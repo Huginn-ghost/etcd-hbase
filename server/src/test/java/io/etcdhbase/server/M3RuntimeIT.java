@@ -40,6 +40,8 @@ import org.junit.jupiter.api.io.TempDir;
 /** Exercises the configured server activation against a disposable HBase cluster. */
 @Timeout(300)
 class M3RuntimeIT {
+  // Keep this result-query regression within the existing scanner queue-wait activation bound.
+  private static final Duration LONG_QUERY_DEADLINE = Duration.ofMinutes(5);
   @TempDir Path directory;
 
   @Test
@@ -70,6 +72,59 @@ class M3RuntimeIT {
         verifyChildProcessRestarts(initialization, plan, initializer, identity,
             firstRun.response().getHeader().getClusterId());
       }
+    }
+  }
+
+  @Test
+  void longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      var initialization = initialization(cluster.clientConfiguration()
+          .getInt("hbase.zookeeper.property.clientPort", -1));
+      var source = TableGroupPlanFactory.create(initialization, "local", null);
+      var plan = M3TableGroupPlan.from(source);
+      var authScope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
+      var activation = new M3RuntimeConfiguration("1", 3_000, 300, 60_000, 30_000,
+          512L << 20, 1_572_864, 2, 16, 10_000);
+      try (var initializer = new HBaseBackendIdentityProvider(source.identityProviderId(), authScope,
+              cluster.clientConfiguration(), HBaseAuthenticators.simpleDevelopment(),
+              (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+              1, 1, Duration.ofSeconds(30));
+          var credentials = new BackendCredentials("m3-initializer", new char[0])) {
+        var identity = initializer.authenticate(credentials, authScope).toCompletableFuture().get(30, TimeUnit.SECONDS);
+        M3TableGroupInitializer.initializeFresh(plan, "sha256:" + source.fingerprint(), identity,
+            initializer, activation.pinConfiguration());
+        var configuration = new RuntimeConfiguration(initialization.schemaVersion(),
+            List.of(new RuntimeConfiguration.Listener("long-result", "127.0.0.1", 0, "local")),
+            initialization.hbaseProfiles(), initialization.saltProfiles(), initialization.tableGroups(),
+            new RuntimeConfiguration.ResourceBudgets(65_536, 2,
+                Math.toIntExact(LONG_QUERY_DEADLINE.toMillis()), 4 << 20, 4 << 20, 4, 0));
+        try (var server = RuntimeServer.startM3(configuration, activation)) {
+          verifyLongDeadlineWrites(server.boundListeners().getFirst().port());
+        }
+      }
+    }
+  }
+
+  private static void verifyLongDeadlineWrites(int port) throws Exception {
+    var channel = NettyChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
+    try {
+      var client = KVGrpc.newBlockingStub(channel)
+          .withDeadlineAfter(LONG_QUERY_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+      var first = ByteString.copyFromUtf8("long-result-put");
+      var second = ByteString.copyFromUtf8("long-result-txn");
+      var value = ByteString.copyFromUtf8("original");
+      var put = client.put(Rpc.PutRequest.newBuilder().setKey(first).setValue(value).build());
+      assertEquals(2, put.getHeader().getRevision());
+      var txn = client.txn(Rpc.TxnRequest.newBuilder().addSuccess(Rpc.RequestOp.newBuilder()
+          .setRequestPut(Rpc.PutRequest.newBuilder().setKey(second).setValue(value))).build());
+      assertTrue(txn.getSucceeded());
+      assertEquals(3, txn.getHeader().getRevision());
+      var read = client.range(Rpc.RangeRequest.newBuilder().setKey(first).build());
+      assertEquals(3, read.getHeader().getRevision());
+      assertEquals(value, read.getKvs(0).getValue());
+    } finally {
+      channel.shutdownNow();
+      assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS));
     }
   }
 

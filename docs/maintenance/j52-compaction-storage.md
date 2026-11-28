@@ -4,7 +4,7 @@
 
 本次提供内部逻辑 Compact 选择器、KV 历史回收许可、系统记录引用闭包和 HBase 精确退休原语。`CompactionService` 复用现有控制行与 system 记录，`GcCoordinator` 复用持久 snapshot pin 注册表。`KV.Compact` 的授权及逻辑选择通过 `CompactGateway` 装配到既有 owner lane，与发布和恢复串行执行；完成等待在离开该 lane 后执行。独立后台 worker 持续回收 KV 历史，J52 保持进行中。
 
-本 PR 按[范围评审结论](https://github.com/Reidddddd/etcd-hbase/pull/68#issuecomment-7210841766)交付 KV 历史实现切片。当前 `physical=true` RPC 的受限投影只确认本次目标所需的 KV 历史回收及 KV/辅助 pin 保护排空，不等待事件、决定、结果等内部记录域完成。因此，该成功响应不满足[完整设计 §6.1](../specs/2026-11-20-m5-auth-gc-lifecycle-design.md#61-逻辑确认与物理完成)，也不代表整个后端物理完成或 J52 完成。HFile 空间归还仍由 HBase compaction 异步执行。
+既有 KV 历史切片按[范围评审结论](https://github.com/Reidddddd/etcd-hbase/pull/68#issuecomment-7210841766)交付 KV 历史实现切片。当前 `physical=true` RPC 的受限投影只确认本次目标所需的 KV 历史回收及 KV/辅助 pin 保护排空，不等待事件、决定、结果等内部记录域完成。因此，该成功响应不满足[完整设计 §6.1](../specs/2026-11-20-m5-auth-gc-lifecycle-design.md#61-逻辑确认与物理完成)，也不代表整个后端物理完成或 J52 完成。HFile 空间归还仍由 HBase compaction 异步执行。
 
 `physical=false` 在逻辑边界与选定操作身份持久化后返回；`COMPACTION` 记录和控制行的选定身份共同登记可恢复工作，各 bucket 检查点由后台延迟创建。`physical=true` 在请求自己的目标 revision 和 baseSequence 均被所有 KV bucket 的持久完成水位覆盖后返回。取消或超时只结束本次等待，不撤销逻辑边界或后台任务；原操作继续执行，同一 revision 重试仍返回 `ErrCompacted`。更强的后续 Compact 任务可以覆盖旧目标，但不能仅凭更高逻辑边界报告旧目标物理完成。
 
@@ -42,7 +42,20 @@ NATIVE 同样保留基线和更高版本。删除明确 timestamp 的 `m/v/f`，
 
 `HBaseSystemRecordClosure` 绑定实际 store 及其路由，保留 invocation 的不可重放证明。其余域按真实身份解码，检查存活 invocation、decision、事件 revision 索引、manifest root/directory/page 和 result directory 的引用；PREPARING/SEALED 事务在后续引用写出前也受保护。确切 pin 根和事务独立于两个 floor 保留。证明扫描完整分页，损坏或超出扫描、行数及字节预算时返回失败，不发布可恢复的成功游标。分页沿实际 HBase 行序推进，墓碑与 lookahead 仍计入物理工作量。
 
-`InvocationWindowCloser` 使用同一 store 的实际 invocation repository。它先核验许可、边界及确切保护，再用 CAS 关闭结果窗口；保留摘要及不可重放绑定，随后通过引用闭包处理 RESULT。仍被 manifest 或其他目录引用的结果继续保留，不能因窗口已关闭就直接删除。
+`InvocationResultResolver` 在读取可回收的决定、manifest 或结果前，通过同一 `SnapshotPinManager` 注册确切事务保护，再向 invocation 行 CAS 写入本次查询的随机 nonce。结果重放不依赖旧业务 KV 历史，因此 pin 的 revision/sequence 要求均取 `Long.MAX_VALUE`，只保护绑定的事务；已推进的 KV floor 不再提前阻断仍开放的结果窗口。GC 先读取绑定，再复核实际 pin：它或者观察到该事务的保护，或者因查询 nonce 改变而无法使用旧绑定完成关窗，不能仅凭注册和一次重读推断并发安全。
+
+结果查询不再要求 deadline 短于 `pin_lease_ms`。每个查询持有一个虚拟续租 worker，使用独立服务 scope 和同一存储费用账本，在 lease 的三分之一间隔续租；请求取消后，续租持续到实际后端 producer 排空。每次读取可回收对象前仍校验并续租，包括结果目录和每一页；若进程暂停过久导致 pin 过期或被撤销，不能继续发送下一次读取，已发出的读取也不能交付成功结果。worker 的停止等待当前续租 IO 排空，不中断正在执行的维护请求。
+
+完整结果加载到受预算约束的内存后，先停止并排空续租 worker，再以 pin 完成 CAS 核实保护仍有效，才交付字节；此后传输只依赖内存。失败查询的保护归请求 scope 所有；取消后等实际 producer 排空才释放，不能以可取消 future 已结束代替物理排空。窗口停止准入或已关闭时返回 `FAILED_PRECONDITION: invocation result is no longer queryable`；保护不可用返回 `UNAVAILABLE`；缺页和损坏仍是内部错误。查询失败不能解释为原写未执行。
+
+`HBaseSystemRecordClosure` 的 INVOCATION 页调用 `InvocationWindowCloser`。仍处于 PREPARING 或无法确认提交结果的绑定继续保留；已收尾但仍停在 SEALED 的绑定先从实际决定及 manifest 确认结果。保留期限到达后，先以完整绑定、窗口证据、墓碑缺失和当前 `gc:g` 的同行 CAS 设置 `query_window_closing`，停止新查询准入，同时保留全部正文引用。随后重新核实确切事务 pin，已有查询排空后才同行 CAS 到 `WINDOW_CLOSED`。已准入查询不因 closing 标记失败，新的查询不能持续续开到期窗口。关闭保留摘要及不可重放绑定，未知 ACK 在后续扫描重读确认；RESULT 页另行按引用闭包回收正文，仍被 manifest 或其他目录引用的结果继续保留。
+
+最短结果保留期由激活配置 `result_window_retention_ms` 指定，默认 `1800000`（30 分钟），允许 1 毫秒至 30 天。首次满足回收的逻辑边界与可确认终态后，GC 先以同行 fence 和完整绑定 CAS 在 `gc:w` 登记版本化的保留时长及 `notBefore`，本轮不关窗。期限从该次健康可信时间的上界开始计算，因此它是从首次回收准入观察起至少保留一段时间，不承诺从业务响应恰好 30 分钟后立即删除。旧记录没有证据时同样先获得完整新窗口，不把 revision/sequence floor 当作时间证据。
+
+后续必须取得健康可信时间，且下界达到持久 `notBefore`，才能在比较同一窗口证据、完整绑定和当前 `gc:g` 的同行 CAS 中停止准入；已有查询保护排空后才最终关闭。时钟不可信、时间溢出或证据缺失都不能作为已到期；损坏证据使该页失败。增加配置时长会先持久扩展仍开放窗口中不足的旧证据；减少配置不会缩短已声明窗口。已停止准入或已关闭的窗口不会因配置变化重新开放。生产复用 Lease 的有界可信时间源；未装配可信时间源的独立 closure 不自动关窗。
+
+完整物理回收等待必须包含结果保留窗口，故 `physical=true` 可能等待 30 分钟或更久；到达请求 deadline 返回超时，后台按原操作继续，不能为了及时回复而提前回收结果。这里不将等待结束称为 HFile 磁盘空间归还。窗口证据写在既有单版本、FOREVER 的维护 family 内；invocation 新增 nonce/closing 字段，事务独立 pin 使用显式 shard 格式 3，旧解码器拒绝这些新增状态；旧维护实现也拒绝新增列。不支持混跑或直接回退 writer，受控迁移仍遵循第 4 节要求。
+
 
 退休用同一 `CheckAndMutate(RowMutations)` 比较完整旧值和墓碑缺失，移除旧 value，并保留 `r={0}` guard 与严格编码的 `t` 墓碑。两者使用保留的内部 timestamp `Long.MAX_VALUE - 1`，使迟到的旧 absent-CAS 不能让记录复活；它不是 KV revision 或应用墙钟。目标 HBase 的 future timestamp 策略必须允许该保留值；拒绝时退休失败，不声明已删除。MiniCluster 覆盖此协议，真实目标环境的 timestamp 配置尚未验收。
 
@@ -68,15 +81,16 @@ GC 要求持久 descriptor 声明 `etcdhbase.m5.gc-fence-format=1`，并存在�
 
 每页有记录数、扫描字节、引用证明及总时长上限，并保留整轮粗粒度 I/O、scanner、清理和内存额度。取消后额度继续占用到实际 producer 排空，调度器还等待清理结果；排队任务在停止后不再启动回收。当前不是逐条 HBase RPC 的完整费用核算，也未交付 GC 导致的前台尾延迟和长期空间收敛验收。
 
+J52.2a 的运行时结果窗口保护与关闭已实现，当前版本仍待 CI 和正式 review。
+
 ## 5. 尚未交付的完整 Compact 能力
 
 以下内容属于已批准的 J52，当前仍需实现：
 
 - 跨副本 Compact owner RPC 转发、完整记录域的调度生命周期，以及真实目标环境的管理权限验收。
-- invocation 结果窗口的运行时关闭、在途结果查询的持久保护，以及不可重放的最小证明。
 - 把事件、决定、结果等内部记录的精确删除、引用解除及保护排空纳入同一目标的持久完成证明。现有系统 GC sweep EOF 不能独立证明该闭包已排空。
 
-本次只设置 KV 历史完成水位，不将它解释为完整 physical 完成，也不宣称 J52 验收通过。完整设计仍要求全部应回收记录完成精确删除和强读确认；本 PR 的受限 RPC 行为及其偏差见第 1 节。
+当前只设置 KV 历史完成水位，不将它解释为完整 physical 完成，也不宣称 J52 验收通过。完整设计仍要求全部应回收记录完成精确删除和强读确认；本 PR 的受限 RPC 行为及其偏差见第 1 节。
 
 ## 6. 格式与验证入口
 
@@ -95,3 +109,7 @@ scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52
 J52 专属门禁在实际执行的 `server` reactor 中登记 `CompactGatewayAuthorizationTest`，覆盖请求身份、每张目标表的 `ADMIN` 权限、真实 gRPC token 传递、CAS 前失效及取消排空；任一授权套件或关键方法缺失均不能通过报告校验。J09 仍执行完整 server 构建，J52 同时保留 GC worker 的真实执行套件。真实 Kerberos/HBase 的 `ADMIN` 授予与撤销反例属于 J04 的安全后端集成测试；替身网关测试和实际后端 ACL 测试各自保留验证范围。
 
 Watch 回放与后台容量的隔离由 server 的确定性回归覆盖：后台保留槽全部占用时仍可在普通预算内回放，在途回放也不抢占最后一个后台槽；普通预算耗尽时仍验证资源拒绝及实际容量诊断。真实双布局 Go 回放、fragment 和断流恢复由既有 J46/J47 门禁验证。
+
+J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease`，用实际 HBase 和 gRPC 验证 5 分钟请求 deadline、10 秒 pin lease 下的 Put/Txn 原结果解析；单测覆盖取消后跨初始 lease 的持续保护、撤销后的下一页/决定读取拒绝，MiniCluster 覆盖 floor 推进后的窗口重放、查询 nonce 与旧关窗 CAS 的竞争，以及到期停止准入后已有查询完成。新增用例尚待当前版本 CI 执行，不能沿用旧版本结果宣称通过。
+
+长 deadline 回归保持在既有扫描排队等待的 5 分钟启动上限内，仍显著超过 pin lease，保留对提交后错误拒绝结果的区分能力。主线接受 10 分钟 RPC 配置却将它直接作为扫描排队上限的装配不一致单独跟踪，不由此结果窗口切片扩大修改范围。

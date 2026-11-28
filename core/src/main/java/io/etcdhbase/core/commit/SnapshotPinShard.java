@@ -47,7 +47,7 @@ record SnapshotPinShard(int shard, long generation, long revisionFloor, long seq
         if (generation == 0 || pinId.length() != 16 || requiredRevision <= 0
             || viewDigest.length() != 32 || expiresAtEpochMillis <= 0
             || transactionId.isPresent() && requiredSequence == 0
-            || transactionId.isPresent() != rootIdentity.isPresent()
+            || rootIdentity.isPresent() && transactionId.isEmpty()
             || rootIdentity.isPresent() != rootDigest.isPresent()
             || rootDigest.filter(digest -> digest.length() != 32).isPresent()) {
           throw new IllegalArgumentException("invalid active snapshot pin slot");

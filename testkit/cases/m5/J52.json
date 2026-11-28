@@ -142,7 +142,8 @@
         "missingConfigurationAndShardCannotChangeAnActiveRegistryBeforeOpenFails",
         "lateInitialCreateCannotRestoreAMissingShardOfAnEstablishedRegistry",
         "corruptedDurableShardFailsClosed",
-        "completionCasLosingToDurableRevocationCannotReportSuccess"
+        "completionCasLosingToDurableRevocationCannotReportSuccess",
+        "resultOnlyTransactionPinUsesExplicitShardFormatAndRejectsLegacyLabelling"
       ]
     },
     {
@@ -319,7 +320,9 @@
         "bucketScanAdvancesAcrossTombstonesAndReturnsFollowingLiveRecord",
         "permitIsUnusableAfterItsScopeClosesAndForAnotherProfile",
         "staleOwnerCannotRetireOrCloseAnInvocationWindow",
-        "durableRegistryDamageRejectsAnAlreadyIssuedPermit"
+        "durableRegistryDamageRejectsAnAlreadyIssuedPermit",
+        "successorRowFenceRejectsAnAlreadyDispatchedWindowClose",
+        "lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding"
       ]
     },
     {
@@ -339,7 +342,12 @@
       "methods": [
         "closesTheWindowFirstAndKeepsTheDigestsNeededToRejectAReplay",
         "anUnresolvedInvocationIsRetainedRatherThanClosed",
-        "closingAWindowRetainsAResultStillReferencedByAManifest"
+        "retainsResolvedWindowsAtTheTerminalCounters",
+        "closingAWindowRetainsAResultStillReferencedByAManifest",
+        "runtimeClosureWaitsForADurableResultQueryThenKeepsTheNonReplayBinding",
+        "closesAFinalizedSealedInvocationWithoutRequiringAClientReplay",
+        "floorAdvanceCannotCloseAnUndeclaredOrUnexpiredWindowAndUnhealthyClockRetainsIt",
+        "retainedWindowCanBeQueriedAboveFloorsAndItsQueryFenceRejectsAnOlderClose"
       ]
     },
     {
@@ -533,6 +541,81 @@
         "rejectsSingleVersionForNativeLayout",
         "historyDescriptorDefaultsToOneVersionAndForeverTtl",
         "nativeDescriptorDefaultsTo64AndAccepts128Versions"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.InvocationResultResolverTest",
+      "methods": [
+        "resolvesLostTransitionAcknowledgementAndReplaysTheSamePersistedBytes",
+        "refusesMissingResultWrongAuthorizationAndClosedQueryWindow",
+        "replaysTheSameNoChangeResultWithoutReadingACommitDecision",
+        "resolvesEitherDurableInvocationOutcomeForProtocolProjection",
+        "noChangeReplayRejectsMissingPagesAndAWindowClosedDuringLoad",
+        "transactionResolutionDistinguishesNoChangeFromMetadataOnlyPublication",
+        "selectedAndNoChangeQueriesHoldExactTransactionUntilMaterialization",
+        "resultQueriesRemainAvailableAfterBothRegistrationFloorsAdvance",
+        "resultQueryProtectionAcceptsTerminalRevisionAndSequence",
+        "expiredOrRevokedQueryCannotDeliverMaterializedBytes",
+        "cancelledQueryKeepsDurableProtectionUntilTheActualProducerStops",
+        "failedProducerDrainKeepsThePinAndSurfacesCleanupFailure",
+        "closedWindowHasAnExplicitFailureForEveryResolutionEntryPoint",
+        "longAndUnboundedRequestDeadlinesCanRegisterExactResultProtection",
+        "cancelledProducerIsRenewedAcrossItsOriginalLeaseUntilPhysicalDrain",
+        "longDeadlineStillResolvesTheAlreadyFinalizedOriginalResult",
+        "lostQueryFenceAcknowledgementAndFreshReplayKeepDistinctAdmissionNonces",
+        "lostAdmissionAckCanFinishAfterClosureStartsButNewQueriesCannotEnter",
+        "revokedDuringControlReadDoesNotDispatchTheCollectableDecision"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.InvocationWindowEvidenceTest",
+      "methods": [
+        "roundTripsOnlyBoundedCompleteEvidenceAndRejectsMissingOrCorruptTime",
+        "absentTrustedClockIsFailClosedAndRetentionIsExplicitlyBounded"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.config.M3RuntimeConfigurationTest",
+      "methods": [
+        "resultWindowDefaultsToThirtyMinutesAndAcceptsOnlyBoundedExplicitDurations"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.InvocationResultErrorRpcTest",
+      "methods": [
+        "distinguishesClosedWindowsProtectionAdmissionAndCorruptionOverRpc"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.ResultCatalogLoadTest",
+      "methods": [
+        "revokedProtectionStopsBeforeTheNextPageAndReturnsNoPartialResult"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M3RuntimeIT",
+      "methods": [
+        "longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.codec.InvocationMessagesTest",
+      "methods": [
+        "queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected"
       ]
     }
   ]

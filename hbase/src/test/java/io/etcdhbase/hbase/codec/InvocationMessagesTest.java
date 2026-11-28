@@ -32,10 +32,10 @@ class InvocationMessagesTest {
     InvocationBinding windowClosed = selected.closeQueryWindow();
     InvocationBinding notSelected = InvocationBinding.restore(INVOCATION, REQUEST_DIGEST,
         AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1, InvocationBinding.State.NOT_SELECTED,
-        Optional.empty(), Optional.empty());
+        Optional.empty(), Optional.empty(), Optional.empty(), false);
     InvocationBinding noChanges = InvocationBinding.restore(INVOCATION, REQUEST_DIGEST,
         AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1, InvocationBinding.State.NO_CHANGES,
-        Optional.empty(), Optional.of(digest(4)));
+        Optional.empty(), Optional.of(digest(4)), Optional.empty(), false);
 
     for (InvocationBinding binding : List.of(
         preparing, sealed, selected, notSelected, windowClosed, noChanges, noChanges.closeQueryWindow())) {
@@ -44,22 +44,40 @@ class InvocationMessagesTest {
   }
 
   @Test
+  void queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected() {
+    var selected = preparing().seal(digest(3)).selected(digest(4));
+    var fenced = InvocationBinding.restore(selected.invocationId(), selected.requestDigest(),
+        selected.authorizationScopeDigest(), selected.transactionId(), selected.preparedOwnerEpoch(),
+        selected.baseSequence(), selected.baseRevision(), selected.state(), selected.manifestRoot(),
+        selected.resultReference(), Optional.of(ByteKey.copyOf(new byte[16])), false);
+    assertSameBinding(fenced, InvocationMessages.decode(InvocationMessages.encode(fenced)));
+    var closing = fenced.beginQueryWindowClosure();
+    assertSameBinding(closing, InvocationMessages.decode(InvocationMessages.encode(closing)));
+    assertSameBinding(closing.closeQueryWindow(),
+        InvocationMessages.decode(InvocationMessages.encode(closing.closeQueryWindow())));
+    assertThrows(IllegalArgumentException.class, () -> InvocationBinding.restore(selected.invocationId(),
+        selected.requestDigest(), selected.authorizationScopeDigest(), selected.transactionId(),
+        selected.preparedOwnerEpoch(), selected.baseSequence(), selected.baseRevision(), selected.state(),
+        selected.manifestRoot(), selected.resultReference(), Optional.of(ByteKey.copyOf(new byte[15])), false));
+  }
+
+  @Test
   void maximumManifestAndResultReferencesRoundTripAndNextByteIsRejected() {
     InvocationBinding maximum = InvocationBinding.restore(INVOCATION, REQUEST_DIGEST,
         AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1, InvocationBinding.State.SELECTED,
         Optional.of(ByteKey.copyOf(new byte[MAX_MANIFEST_ROOT_BYTES])),
-        Optional.of(ByteKey.copyOf(new byte[InvocationBinding.MAX_RESULT_REFERENCE_BYTES])));
+        Optional.of(ByteKey.copyOf(new byte[InvocationBinding.MAX_RESULT_REFERENCE_BYTES])), Optional.empty(), false);
     assertSameBinding(maximum, InvocationMessages.decode(InvocationMessages.encode(maximum)));
 
     assertThrows(IllegalArgumentException.class, () -> InvocationBinding.restore(INVOCATION,
         REQUEST_DIGEST, AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1,
         InvocationBinding.State.SEALED,
         Optional.of(ByteKey.copyOf(new byte[MAX_MANIFEST_ROOT_BYTES + 1])),
-        Optional.empty()));
+        Optional.empty(), Optional.empty(), false));
     assertThrows(IllegalArgumentException.class, () -> InvocationBinding.restore(INVOCATION,
         REQUEST_DIGEST, AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1,
         InvocationBinding.State.SELECTED, Optional.of(digest(3)),
-        Optional.of(ByteKey.copyOf(new byte[InvocationBinding.MAX_RESULT_REFERENCE_BYTES + 1]))));
+        Optional.of(ByteKey.copyOf(new byte[InvocationBinding.MAX_RESULT_REFERENCE_BYTES + 1])), Optional.empty(), false));
   }
 
   @Test
@@ -93,10 +111,10 @@ class InvocationMessagesTest {
 
     assertThrows(IllegalArgumentException.class, () -> InvocationBinding.restore(INVOCATION,
         REQUEST_DIGEST, AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1,
-        InvocationBinding.State.NO_CHANGES, Optional.empty(), Optional.empty()));
+        InvocationBinding.State.NO_CHANGES, Optional.empty(), Optional.empty(), Optional.empty(), false));
     assertThrows(IllegalArgumentException.class, () -> InvocationBinding.restore(INVOCATION,
         REQUEST_DIGEST, AUTHORIZATION_DIGEST, TRANSACTION, 1, 0, 1,
-        InvocationBinding.State.NO_CHANGES, Optional.of(digest(3)), Optional.of(digest(4))));
+        InvocationBinding.State.NO_CHANGES, Optional.of(digest(3)), Optional.of(digest(4)), Optional.empty(), false));
 
     assertThrows(IllegalArgumentException.class,
         () -> InvocationMessages.decode(new byte[16 * 1024 + 1]));
@@ -124,5 +142,7 @@ class InvocationMessagesTest {
     assertEquals(expected.state(), actual.state());
     assertEquals(expected.manifestRoot(), actual.manifestRoot());
     assertEquals(expected.resultReference(), actual.resultReference());
+    assertEquals(expected.resultQueryFence(), actual.resultQueryFence());
+    assertEquals(expected.queryWindowClosing(), actual.queryWindowClosing());
   }
 }

@@ -62,6 +62,8 @@ message InvocationBinding {
   optional InvocationAttemptState state = 9;
   optional bytes manifest_root = 10;
   optional bytes result_reference = 11;
+  optional bytes result_query_fence = 12;
+  optional bool query_window_closing = 13;
 }
 
 // Durable response records bind output to one request, authorization scope and attempt.

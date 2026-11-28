@@ -36,6 +36,7 @@
               <includes>
                 <include>**/GcCheckpointCycleIT.java</include>
                 <include>**/J52PhysicalCompactIT.java</include>
+                <include>**/M3RuntimeIT.java</include>
               </includes>
               <reuseForks>false</reuseForks>
             </configuration>

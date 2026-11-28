@@ -20,6 +20,8 @@ public final class InvocationBinding {
   private final State state;
   private final Optional<ByteKey> manifestRoot;
   private final Optional<ByteKey> resultReference;
+  private final Optional<ByteKey> resultQueryFence;
+  private final boolean queryWindowClosing;
 
   private InvocationBinding(
       InvocationId invocationId,
@@ -31,7 +33,9 @@ public final class InvocationBinding {
       long baseRevision,
       State state,
       Optional<ByteKey> manifestRoot,
-      Optional<ByteKey> resultReference) {
+      Optional<ByteKey> resultReference,
+      Optional<ByteKey> resultQueryFence,
+      boolean queryWindowClosing) {
     this.invocationId = Objects.requireNonNull(invocationId, "invocationId");
     this.requestDigest = requireDigest(requestDigest, "requestDigest");
     this.authorizationScopeDigest = requireDigest(authorizationScopeDigest, "authorizationScopeDigest");
@@ -39,7 +43,10 @@ public final class InvocationBinding {
     this.state = Objects.requireNonNull(state, "state");
     this.manifestRoot = Objects.requireNonNull(manifestRoot, "manifestRoot");
     this.resultReference = Objects.requireNonNull(resultReference, "resultReference");
-    if (preparedOwnerEpoch <= 0 || baseSequence < 0 || baseRevision <= 0
+    this.resultQueryFence = Objects.requireNonNull(resultQueryFence, "resultQueryFence");
+    this.queryWindowClosing = queryWindowClosing;
+    if (resultQueryFence.filter(fence -> fence.length() != 16).isPresent()
+        || preparedOwnerEpoch <= 0 || baseSequence < 0 || baseRevision <= 0
         || manifestRoot.filter(root -> root.length() == 0 || root.length() > 8192).isPresent()
         || resultReference.filter(reference -> reference.length() == 0
             || reference.length() > MAX_RESULT_REFERENCE_BYTES).isPresent()) {
@@ -47,7 +54,7 @@ public final class InvocationBinding {
     }
     switch (state) {
       case PREPARING -> {
-        if (manifestRoot.isPresent() || resultReference.isPresent()) {
+        if (manifestRoot.isPresent() || resultReference.isPresent() || resultQueryFence.isPresent() || queryWindowClosing) {
           throw new IllegalArgumentException("preparing invocation cannot have sealed output");
         }
       }
@@ -92,7 +99,7 @@ public final class InvocationBinding {
       long baseRevision) {
     return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
         transactionId, preparedOwnerEpoch, baseSequence, baseRevision, State.PREPARING,
-        Optional.empty(), Optional.empty());
+        Optional.empty(), Optional.empty(), Optional.empty(), false);
   }
 
   /** Restores a durable invocation record after validating all immutable binding fields. */
@@ -106,10 +113,12 @@ public final class InvocationBinding {
       long baseRevision,
       State state,
       Optional<ByteKey> manifestRoot,
-      Optional<ByteKey> resultReference) {
+      Optional<ByteKey> resultReference,
+      Optional<ByteKey> resultQueryFence,
+      boolean queryWindowClosing) {
     return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
         transactionId, preparedOwnerEpoch, baseSequence, baseRevision, state, manifestRoot,
-        resultReference);
+        resultReference, resultQueryFence, queryWindowClosing);
   }
 
   public InvocationBinding seal(ByteKey rootIdentity) {
@@ -142,8 +151,20 @@ public final class InvocationBinding {
     if (state != State.SELECTED && state != State.NOT_SELECTED && state != State.NO_CHANGES) {
       throw new IllegalStateException("only a resolved invocation can close its query window");
     }
-    return copy(State.WINDOW_CLOSED, manifestRoot, Optional.empty());
+    return beginQueryWindowClosure().copy(State.WINDOW_CLOSED, manifestRoot, Optional.empty());
   }
+
+  /** Stops new query admission, retaining references until already-admitted pins drain. */
+  public InvocationBinding beginQueryWindowClosure() {
+    if (state == State.PREPARING || state == State.WINDOW_CLOSED) {
+      throw new IllegalStateException("invocation cannot begin window closure");
+    }
+    return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
+        transactionId, preparedOwnerEpoch, baseSequence, baseRevision, state, manifestRoot,
+        resultReference, resultQueryFence, true);
+  }
+
+  public boolean queryWindowClosing() { return queryWindowClosing; }
 
   public InvocationId invocationId() { return invocationId; }
   public ByteKey requestDigest() { return requestDigest; }
@@ -155,6 +176,21 @@ public final class InvocationBinding {
   public State state() { return state; }
   public Optional<ByteKey> manifestRoot() { return manifestRoot; }
   public Optional<ByteKey> resultReference() { return resultReference; }
+
+  public Optional<ByteKey> resultQueryFence() { return resultQueryFence; }
+
+  InvocationBinding withResultQueryFence(ByteKey fence) {
+    return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
+        transactionId, preparedOwnerEpoch, baseSequence, baseRevision, state, manifestRoot,
+        resultReference, Optional.of(fence), queryWindowClosing);
+  }
+
+  InvocationBinding preservingQueryWindowFrom(InvocationBinding current) {
+    if (!sameAttempt(current)) throw new IllegalArgumentException("query fence belongs to another attempt");
+    return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
+        transactionId, preparedOwnerEpoch, baseSequence, baseRevision, state, manifestRoot,
+        resultReference, current.resultQueryFence, queryWindowClosing || current.queryWindowClosing);
+  }
 
   public boolean sameAttempt(InvocationBinding other) {
     Objects.requireNonNull(other, "other");
@@ -170,7 +206,7 @@ public final class InvocationBinding {
       Optional<ByteKey> nextResult) {
     return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
         transactionId, preparedOwnerEpoch, baseSequence, baseRevision, nextState, nextRoot,
-        nextResult);
+        nextResult, resultQueryFence, queryWindowClosing);
   }
 
   private static ByteKey requireDigest(ByteKey digest, String name) {

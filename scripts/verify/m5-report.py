@@ -377,6 +377,47 @@ def _validate_j51(task: dict[str, object], repo: Path) -> None:
 
 
 J52_REQUIRED_TESTS = {
+    ('core', 'surefire', 'io.etcdhbase.core.commit.ResultCatalogLoadTest'): {
+        'revokedProtectionStopsBeforeTheNextPageAndReturnsNoPartialResult',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.M3RuntimeIT'): {
+        'longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.codec.InvocationMessagesTest'): {
+        'queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.InvocationResultErrorRpcTest'): {
+        'distinguishesClosedWindowsProtectionAdmissionAndCorruptionOverRpc',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.config.M3RuntimeConfigurationTest'): {
+        'resultWindowDefaultsToThirtyMinutesAndAcceptsOnlyBoundedExplicitDurations',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.InvocationWindowEvidenceTest'): {
+        'roundTripsOnlyBoundedCompleteEvidenceAndRejectsMissingOrCorruptTime',
+        'absentTrustedClockIsFailClosedAndRetentionIsExplicitlyBounded',
+    },
+    ('core', 'surefire', 'io.etcdhbase.core.commit.InvocationResultResolverTest'): {
+        'closedWindowHasAnExplicitFailureForEveryResolutionEntryPoint',
+        'longAndUnboundedRequestDeadlinesCanRegisterExactResultProtection',
+
+        'resultQueryProtectionAcceptsTerminalRevisionAndSequence',
+        'failedProducerDrainKeepsThePinAndSurfacesCleanupFailure',
+        'resolvesLostTransitionAcknowledgementAndReplaysTheSamePersistedBytes',
+        'refusesMissingResultWrongAuthorizationAndClosedQueryWindow',
+        'replaysTheSameNoChangeResultWithoutReadingACommitDecision',
+        'resolvesEitherDurableInvocationOutcomeForProtocolProjection',
+        'noChangeReplayRejectsMissingPagesAndAWindowClosedDuringLoad',
+        'transactionResolutionDistinguishesNoChangeFromMetadataOnlyPublication',
+        'selectedAndNoChangeQueriesHoldExactTransactionUntilMaterialization',
+        'resultQueriesRemainAvailableAfterBothRegistrationFloorsAdvance',
+        'expiredOrRevokedQueryCannotDeliverMaterializedBytes',
+        'cancelledQueryKeepsDurableProtectionUntilTheActualProducerStops',
+        'cancelledProducerIsRenewedAcrossItsOriginalLeaseUntilPhysicalDrain',
+        'longDeadlineStillResolvesTheAlreadyFinalizedOriginalResult',
+        'lostQueryFenceAcknowledgementAndFreshReplayKeepDistinctAdmissionNonces',
+        'lostAdmissionAckCanFinishAfterClosureStartsButNewQueriesCannotEnter',
+        'revokedDuringControlReadDoesNotDispatchTheCollectableDecision',
+    },
     ("hbase", "surefire", "io.etcdhbase.hbase.storage.J52RetentionDescriptorTest"): {
         "rejectsFiniteTtlForEveryLayout",
         "rejectsSingleVersionForNativeLayout",
@@ -391,6 +432,7 @@ J52_REQUIRED_TESTS = {
         "durableFloorsProtectExistingViewsAndRejectNewOlderViews",
         "registrationRacesFloorAdvanceOnTheSameShardCas",
         "completionCasLosingToDurableRevocationCannotReportSuccess",
+        'resultOnlyTransactionPinUsesExplicitShardFormatAndRejectsLegacyLabelling',
     },
     ("core", "surefire", "io.etcdhbase.core.commit.EventIndexMaterializerTest"): {
         "persistsSelectedIndexAndReplaysIdentically",
@@ -498,6 +540,8 @@ J52_REQUIRED_TESTS = {
         'byteLimitedPageDoesNotEndCollectionBeforeTheContinuation',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT'): {
+        'lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding',
+        'successorRowFenceRejectsAnAlreadyDispatchedWindowClose',
         'descriptorChangesAfterOpenRejectFenceAndRetirementWithoutMutations',
         'legacyCompactTableRejectsGcWithoutAutomaticSchemaMutation',
         'fencePreservesLegacyPayloadGetScanAndConditionalWriteLayouts',
@@ -519,9 +563,15 @@ J52_REQUIRED_TESTS = {
         'manifestPagesAndRootsProtectRealCandidateEventAndResultRecords',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.InvocationWindowCloserIT'): {
+        'floorAdvanceCannotCloseAnUndeclaredOrUnexpiredWindowAndUnhealthyClockRetainsIt',
+
+        'retainsResolvedWindowsAtTheTerminalCounters',
+        'runtimeClosureWaitsForADurableResultQueryThenKeepsTheNonReplayBinding',
+        'closesAFinalizedSealedInvocationWithoutRequiringAClientReplay',
         'closesTheWindowFirstAndKeepsTheDigestsNeededToRejectAReplay',
         'anUnresolvedInvocationIsRetainedRatherThanClosed',
         'closingAWindowRetainsAResultStillReferencedByAManifest',
+        'retainedWindowCanBeQueriedAboveFloorsAndItsQueryFenceRejectsAnOlderClose',
     },
 
     ('core', 'surefire', 'io.etcdhbase.core.commit.GcCheckpointStoreTest'): {
@@ -758,7 +808,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         ("m5-j50-public", "hbase"): {"**/HBaseAuthControlIT.java"},
         ("m5-j50-public", "server"): {"**/M5AuthProcessIT.java", "**/M5AuthenticateGatewayProcessIT.java"},
         ("m5-j51-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
-        ("m5-j52-public", "server"): {"**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java"},
+        ("m5-j52-public", "server"): {"**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java", "**/M3RuntimeIT.java"},
         ("m5-j52-public", "hbase"): {
             "**/J52HistoryCollectionIT.java", "**/HBaseSystemRecordRetirementIT.java",
             "**/HBaseSystemRecordClosureIT.java", "**/InvocationWindowCloserIT.java",

@@ -1,5 +1,6 @@
 package io.etcdhbase.core.commit;
 
+import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
@@ -120,6 +121,54 @@ public final class InvocationService {
     return CompletableFuture.completedFuture(binding);
   }
 
+  /**
+   * Orders an exact result pin before a same-row binding CAS. GC must observe either this pin
+   * or different binding bytes; registration alone cannot invalidate a previously captured pass.
+   */
+  CompletableFuture<InvocationBinding> fenceResultQuery(
+      InvocationBinding binding, RequestScope scope) {
+    return fenceResultQuery(binding, scope, 0);
+  }
+
+  private CompletableFuture<InvocationBinding> fenceResultQuery(
+      InvocationBinding expected, RequestScope scope, int attempt) {
+    if (scope.isClosed() || scope.isDeadlineExceeded()) return CompletableFuture.failedFuture(inactive(scope));
+    if (attempt >= MAX_CAS_ATTEMPTS) return CompletableFuture.failedFuture(
+        new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    if (!queryable(expected)) return CompletableFuture.failedFuture(new ResultQueryUnavailable());
+    // Each CAS attempt gets a fresh nonce: retrying with an old nonce would permit ABA.
+    var replacement = expected.withResultQueryFence(
+        ByteKey.copyOf(TransactionId.create().bytes()));
+    return repository.compareAndSet(expected, replacement, scope)
+        .handle((updated, failure) -> new CasResult(updated, failure)).thenCompose(result -> {
+          if (result.failure() != null && !isUnknown(CompletionFailures.unwrapCompletion(result.failure()))) {
+            return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(result.failure()));
+          }
+          if (result.failure() == null && Boolean.TRUE.equals(result.updated())) {
+            return CompletableFuture.completedFuture(replacement);
+          }
+          return repository.read(expected.invocationId(), scope).thenCompose(found -> {
+            var current = found.orElseThrow(() -> new IllegalStateException("invocation binding disappeared"));
+            if (!current.sameAttempt(expected)) throw new IllegalStateException("invocation immutable binding changed");
+            if (hasResultState(current) && current.resultQueryFence().equals(replacement.resultQueryFence())) {
+              return CompletableFuture.completedFuture(current);
+            }
+            if (!queryable(current)) return CompletableFuture.failedFuture(new ResultQueryUnavailable());
+            return fenceResultQuery(current, scope, attempt + 1);
+          });
+        });
+  }
+
+  private static boolean queryable(InvocationBinding binding) {
+    return !binding.queryWindowClosing() && hasResultState(binding);
+  }
+
+  private static boolean hasResultState(InvocationBinding binding) {
+    return binding.state() == InvocationBinding.State.SEALED
+        || binding.state() == InvocationBinding.State.SELECTED
+        || binding.state() == InvocationBinding.State.NO_CHANGES;
+  }
+
   /** Persists a state transition with exact-value CAS and durable reread after an unknown result. */
   public CompletableFuture<InvocationBinding> transition(
       InvocationBinding expected, InvocationBinding replacement, RequestScope scope) {
@@ -202,7 +251,7 @@ public final class InvocationService {
             if (result.updated() == null) {
               return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
             }
-            return transition(current, replacement, scope, attempt + 1);
+            return transition(current, replacement.preservingQueryWindowFrom(current), scope, attempt + 1);
           });
         });
   }
@@ -210,7 +259,9 @@ public final class InvocationService {
   private static void validateTransition(InvocationBinding expected, InvocationBinding replacement) {
     Objects.requireNonNull(expected, "expected");
     Objects.requireNonNull(replacement, "replacement");
-    if (!expected.sameAttempt(replacement) || !legalProgress(expected, replacement)) {
+    if (!expected.sameAttempt(replacement) || !legalProgress(expected, replacement)
+        || !expected.resultQueryFence().equals(replacement.resultQueryFence())
+        || expected.queryWindowClosing() && !replacement.queryWindowClosing()) {
       throw new IllegalArgumentException("invocation transition changes immutable identity or regresses state");
     }
   }

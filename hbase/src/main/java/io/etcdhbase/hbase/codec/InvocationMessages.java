@@ -29,6 +29,8 @@ public final class InvocationMessages {
         .setState(encodeState(binding.state()));
     binding.manifestRoot().ifPresent(root -> builder.setManifestRoot(ByteString.copyFrom(root.bytes())));
     binding.resultReference().ifPresent(result -> builder.setResultReference(ByteString.copyFrom(result.bytes())));
+    if (binding.queryWindowClosing()) builder.setQueryWindowClosing(true);
+    binding.resultQueryFence().ifPresent(fence -> builder.setResultQueryFence(ByteString.copyFrom(fence.bytes())));
     byte[] encoded = builder.build().toByteArray();
     requireLength(encoded.length);
     return encoded;
@@ -43,7 +45,8 @@ public final class InvocationMessages {
           || !message.hasInvocationId() || !message.hasRequestDigest()
           || !message.hasAuthorizationScopeDigest() || !message.hasTransactionId()
           || !message.hasPreparedOwnerEpoch() || !message.hasBaseSequence()
-          || !message.hasBaseRevision() || !message.hasState()) {
+          || !message.hasBaseRevision() || !message.hasState()
+          || message.hasQueryWindowClosing() && !message.getQueryWindowClosing()) {
         throw invalid();
       }
       byte[] invocation = message.getInvocationId().toByteArray();
@@ -57,7 +60,10 @@ public final class InvocationMessages {
           message.hasManifestRoot()
               ? Optional.of(ByteKey.copyOf(message.getManifestRoot().toByteArray())) : Optional.empty(),
           message.hasResultReference()
-              ? Optional.of(ByteKey.copyOf(message.getResultReference().toByteArray())) : Optional.empty());
+              ? Optional.of(ByteKey.copyOf(message.getResultReference().toByteArray())) : Optional.empty(),
+          message.hasResultQueryFence()
+              ? Optional.of(ByteKey.copyOf(message.getResultQueryFence().toByteArray())) : Optional.empty(),
+          message.hasQueryWindowClosing() && message.getQueryWindowClosing());
     } catch (InvalidProtocolBufferException | IllegalArgumentException failure) {
       throw new IllegalArgumentException("invalid persisted invocation binding", failure);
     }

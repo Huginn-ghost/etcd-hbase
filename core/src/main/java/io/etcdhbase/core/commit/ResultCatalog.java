@@ -1,7 +1,7 @@
 package io.etcdhbase.core.commit;
 
-import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import java.nio.ByteBuffer;
 import java.util.Objects;
@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /** Verifies the durable directory and every referenced page without assembling a response. */
 public final class ResultCatalog {
@@ -38,6 +39,13 @@ public final class ResultCatalog {
   /** Loads a complete result under output and IO leases; the caller closes the returned owner. */
   public CompletableFuture<RetainedResult> load(
       ResultReference reference, RequestScope scope, BudgetManager.Account account) {
+    return loadWithReadGuard(reference, scope, account, () -> CompletableFuture.completedFuture(null));
+  }
+
+  /** Runs the caller's protection check before dispatching the directory and every result page. */
+  public CompletableFuture<RetainedResult> loadWithReadGuard(ResultReference reference,
+      RequestScope scope, BudgetManager.Account account, Supplier<CompletableFuture<Void>> beforeRead) {
+    Objects.requireNonNull(beforeRead, "beforeRead");
     Objects.requireNonNull(reference, "reference");
     Objects.requireNonNull(scope, "scope");
     Objects.requireNonNull(account, "account");
@@ -56,7 +64,7 @@ public final class ResultCatalog {
       byte[] bytes = new byte[Math.toIntExact(reference.totalBytes())];
       RetainedResult result = new RetainedResult(bytes, output);
       LeaseOwner readIo = io;
-      return readResult(reference, scope, bytes).thenApply(ignored -> {
+      return readResult(reference, scope, bytes, beforeRead).thenApply(ignored -> {
         if (scope.isClosed() || scope.isDeadlineExceeded()) {
           throw new java.util.concurrent.CompletionException(new BackendFailure(
               scope.isDeadlineExceeded() ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
@@ -99,14 +107,17 @@ public final class ResultCatalog {
   }
 
   private CompletableFuture<Void> readResult(
-      ResultReference reference, RequestScope scope, byte[] target) {
-    return repository.readDirectory(reference.identity(), scope).thenCompose(found -> {
+      ResultReference reference, RequestScope scope, byte[] target,
+      Supplier<CompletableFuture<Void>> beforeRead) {
+    return beforeRead.get().thenCompose(ignored -> repository.readDirectory(reference.identity(), scope))
+        .thenCompose(found -> {
       ResultDirectory directory = matchedDirectory(reference, found);
       int[] offset = {0};
       CompletableFuture<Void> traversal = CompletableFuture.completedFuture(null);
       for (ResultPageReference page : directory.pages()) {
         traversal = traversal.thenCompose(ignored ->
-            repository.readPage(reference.identity(), page.index(), scope).thenAccept(foundPage -> {
+            beforeRead.get().thenCompose(renewed ->
+                repository.readPage(reference.identity(), page.index(), scope)).thenAccept(foundPage -> {
               ResultPage actual = matchedPage(page, foundPage);
               byte[] payload = actual.payload();
               System.arraycopy(payload, 0, target, offset[0], payload.length);

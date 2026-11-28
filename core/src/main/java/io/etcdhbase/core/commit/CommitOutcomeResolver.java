@@ -4,6 +4,7 @@ import io.etcdhbase.core.request.RequestScope;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /** Resolves possible publication outcomes from the control row and durable decision archive. */
 public final class CommitOutcomeResolver {
@@ -50,12 +51,18 @@ public final class CommitOutcomeResolver {
   }
 
   public CompletableFuture<Resolution> resolve(InvocationBinding invocation, RequestScope scope) {
+    return resolveWithReadGuard(invocation, scope, () -> CompletableFuture.completedFuture(null));
+  }
+
+  /** Result queries revalidate their pin after a delayed control read, before archive IO. */
+  CompletableFuture<Resolution> resolveWithReadGuard(InvocationBinding invocation, RequestScope scope,
+      Supplier<CompletableFuture<Void>> beforeDecision) {
     Objects.requireNonNull(invocation, "invocation");
     if (invocation.state() == InvocationBinding.State.WINDOW_CLOSED) {
       return CompletableFuture.completedFuture(new Resolution(
           State.WINDOW_CLOSED, Optional.empty(), Optional.empty()));
     }
-    return resolveDurable(invocation, scope);
+    return resolveDurable(invocation, scope, beforeDecision);
   }
 
   /**
@@ -94,10 +101,11 @@ public final class CommitOutcomeResolver {
   CompletableFuture<Resolution> resolveForFinalization(
       InvocationBinding invocation, RequestScope scope) {
     Objects.requireNonNull(invocation, "invocation");
-    return resolveDurable(invocation, scope);
+    return resolveDurable(invocation, scope, () -> CompletableFuture.completedFuture(null));
   }
 
-  private CompletableFuture<Resolution> resolveDurable(InvocationBinding invocation, RequestScope scope) {
+  private CompletableFuture<Resolution> resolveDurable(InvocationBinding invocation, RequestScope scope,
+      Supplier<CompletableFuture<Void>> beforeDecision) {
     if (invocation.state() == InvocationBinding.State.NO_CHANGES) {
       return CompletableFuture.failedFuture(
           new IllegalArgumentException("no-change results have no publication decision"));
@@ -148,7 +156,7 @@ public final class CommitOutcomeResolver {
       if (state.publishedSequence() < invocation.baseSequence()) {
         return CompletableFuture.completedFuture(indeterminate());
       }
-      return decisions.read(proposedSequence, scope)
+      return beforeDecision.get().thenCompose(ignored -> decisions.read(proposedSequence, scope))
           .thenApply(decision -> resolveArchived(invocation, state, decision));
     });
   }

@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class ResultCatalogLoadTest {
@@ -83,6 +84,21 @@ class ResultCatalogLoadTest {
     }
   }
 
+  @Test
+  void revokedProtectionStopsBeforeTheNextPageAndReturnsNoPartialResult() throws Exception {
+    try (var fixture = new Fixture(false, 1_000_000)) {
+      var checks = new AtomicInteger();
+      var revoked = new IllegalStateException("result pin was revoked");
+      var loading = new ResultCatalog(fixture.repository).loadWithReadGuard(
+          fixture.reference, fixture.scope, fixture.account, () ->
+              checks.incrementAndGet() == 3 ? CompletableFuture.failedFuture(revoked)
+                  : CompletableFuture.completedFuture(null));
+      assertEquals(revoked, assertThrows(CompletionException.class, loading::join).getCause());
+      assertEquals(1, fixture.repository.pageReads);
+      assertEquals(0, fixture.budgets.snapshot().allocatedBytes());
+    }
+  }
+
   private static final class Fixture implements AutoCloseable {
     private final RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(5));
     private final BudgetManager budgets;
@@ -111,6 +127,7 @@ class ResultCatalogLoadTest {
     private final ResultDirectory directory;
     private final List<ResultPage> pages;
     private final boolean slow;
+    private int pageReads;
     private final CompletableFuture<Void> physical = new CompletableFuture<>();
 
     private Repository(ResultDirectory directory, List<ResultPage> pages, boolean slow) {
@@ -129,6 +146,7 @@ class ResultCatalogLoadTest {
     }
     @Override public CompletableFuture<Optional<ResultPage>> readPage(
         ResultIdentity identity, int index, RequestScope scope) {
+      pageReads++;
       if (!slow) return CompletableFuture.completedFuture(Optional.of(pages.get(index)));
       var request = new CompletableFuture<Optional<ResultPage>>();
       scope.trackPhysicalProducer(physical);

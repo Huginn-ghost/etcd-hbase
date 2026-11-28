@@ -3,17 +3,21 @@ package io.etcdhbase.core.commit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
+import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +33,28 @@ import org.junit.jupiter.api.Test;
 class SnapshotPinManagerTest {
   private static final ByteKey PROFILE = digest(3);
   private static final ByteKey AUTHORIZATION = digest(9);
+
+  @Test
+  void resultOnlyTransactionPinUsesExplicitShardFormatAndRejectsLegacyLabelling() {
+    var transaction = TransactionId.create();
+    var slot = SnapshotPinShard.Slot.active(1, ByteKey.copyOf(InvocationId.create().bytes()),
+        Long.MAX_VALUE, Long.MAX_VALUE, PROFILE, 1000,
+        Optional.of(transaction), Optional.empty(), Optional.empty());
+    var shard = new SnapshotPinShard(0, 1, 0, 0, List.of(slot));
+    byte[] encoded = SnapshotPinRecordCodec.encodeShard(shard).bytes();
+    assertEquals(3, ByteBuffer.wrap(encoded).getInt(4));
+    var decoded = SnapshotPinRecordCodec.decodeShard(ByteKey.copyOf(encoded));
+    assertEquals(Optional.of(transaction), decoded.slots().getFirst().transactionId());
+    assertTrue(decoded.slots().getFirst().rootIdentity().isEmpty());
+    for (int legacy : new int[] {1, 2}) {
+      ByteBuffer.wrap(encoded).putInt(4, legacy);
+      int bodyLength = encoded.length - 32;
+      byte[] checksum = ManifestDigest.sha256(Arrays.copyOf(encoded, bodyLength)).bytes();
+      System.arraycopy(checksum, 0, encoded, bodyLength, checksum.length);
+      assertThrows(IllegalArgumentException.class, () ->
+          SnapshotPinRecordCodec.decodeShard(ByteKey.copyOf(encoded)));
+    }
+  }
 
   @Test
   void onlyEventPinsExposeEventPromotionCapability() {
