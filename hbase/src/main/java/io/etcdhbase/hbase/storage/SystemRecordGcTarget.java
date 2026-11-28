@@ -12,9 +12,14 @@ import io.etcdhbase.hbase.codec.ManifestMessages;
 import io.etcdhbase.hbase.codec.ResultMessages;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Optional;
 
 /** Canonical transaction and independent lower fences authenticated by a retirement target. */
-record SystemRecordGcTarget(TransactionId transaction, long revision, long sequence) {
+record SystemRecordGcTarget(Optional<TransactionId> transaction, long revision, long sequence) {
+  SystemRecordGcTarget(TransactionId transaction, long revision, long sequence) {
+    this(Optional.of(transaction), revision, sequence);
+  }
+
   static SystemRecordGcTarget decode(SystemRecordType type, SystemRecordEntry entry) {
     byte[] value = entry.value().bytes();
     return switch (type) {
@@ -30,6 +35,11 @@ record SystemRecordGcTarget(TransactionId transaction, long revision, long seque
       }
       case RESULT -> result(entry);
       case MANIFEST -> manifest(entry);
+      case AUXILIARY -> auxiliary(entry);
+      case LEASE_STATE, LEASE_BINDING -> {
+        var version = LeaseHistoryGcVersion.decode(type, entry);
+        yield new SystemRecordGcTarget(Optional.empty(), 0, version.sequence());
+      }
       case DECISION -> {
         var decision = CommitDecisionMessages.decode(value);
         requireSequenceIdentity(entry.identity(), decision.sequence());
@@ -56,6 +66,17 @@ record SystemRecordGcTarget(TransactionId transaction, long revision, long seque
     return new SystemRecordGcTarget(TransactionId.fromBytes(Arrays.copyOf(identity, 16)), 0, 0);
   }
 
+  private static SystemRecordGcTarget auxiliary(SystemRecordEntry entry) {
+    SystemRecordReferences.auxiliaryReferences(entry, SystemRecordType.AUXILIARY, entry.identity());
+    byte[] identity = entry.identity().bytes();
+    if (identity[16] == ManifestRecordFormat.AUXILIARY_RECORD) {
+      var record = ManifestMessages.decodeAuxiliaryRecord(entry.value().bytes());
+      return new SystemRecordGcTarget(record.transactionId(), 0,
+          record.baseSequence() == Long.MAX_VALUE ? Long.MAX_VALUE : record.baseSequence() + 1);
+    }
+    return new SystemRecordGcTarget(TransactionId.fromBytes(Arrays.copyOf(identity, 16)), 0, 0);
+  }
+
   private static SystemRecordGcTarget result(SystemRecordEntry entry) {
     SystemRecordReferences.resultReferences(entry, entry.identity());
     byte kind = entry.identity().bytes()[16];
@@ -65,8 +86,9 @@ record SystemRecordGcTarget(TransactionId transaction, long revision, long seque
     return prepared(identity.transactionId(), identity.baseRevision(), identity.baseSequence());
   }
 
-  private static SystemRecordGcTarget prepared(TransactionId transaction, long revision, long sequence) {
-    return new SystemRecordGcTarget(transaction, Math.addExact(revision, 1), Math.addExact(sequence, 1));
+  static SystemRecordGcTarget prepared(TransactionId transaction, long revision, long sequence) {
+    return new SystemRecordGcTarget(transaction, revision == Long.MAX_VALUE ? revision : revision + 1,
+        sequence == Long.MAX_VALUE ? sequence : sequence + 1);
   }
 
   static void requireSequenceIdentity(ByteKey identity, long sequence) {

@@ -1,0 +1,211 @@
+package io.etcdhbase.hbase.storage;
+
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.InvocationBinding;
+import io.etcdhbase.core.commit.ManifestRecordFormat;
+import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
+import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
+import io.etcdhbase.core.commit.SystemRecordClosure.ProofStage;
+import io.etcdhbase.core.commit.SystemRecordEntry;
+import io.etcdhbase.core.commit.SystemRecordPage;
+import io.etcdhbase.core.commit.SystemRecordRetirement;
+import io.etcdhbase.core.commit.SystemRecordStore;
+import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.hbase.codec.CommitDecisionMessages;
+import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
+import io.etcdhbase.hbase.codec.InvocationMessages;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
+
+/** Resumes absence proofs under the enclosing checkpoint's frozen plan, binding and row CAS. */
+final class ClosureReferenceProof {
+  private static final long MAX_SCAN_BYTES = 16L << 20;
+  private final SystemRecordStore records;
+  private final int buckets;
+  private final SystemRecordEntry target;
+  private final ByteKey digest;
+  private final Budget budget;
+  private int stage;
+  private int bucket;
+  private Optional<ByteKey> after;
+  private long revision;
+  private long sequence;
+
+  ClosureReferenceProof(SystemRecordStore records, int buckets, SystemRecordEntry target,
+      Optional<Proof> resume, Budget budget) {
+    this.records = records;
+    this.buckets = buckets;
+    this.target = target;
+    this.budget = budget;
+    digest = digest(target.value());
+    var saved = resume.orElseGet(() -> new Proof(target.identity(), digest, ProofStage.TARGET,
+        0, Optional.empty(), 0, 0));
+    if (!saved.target().equals(target.identity()) || !saved.digest().equals(digest)
+        || saved.bucket() >= buckets) throw new IllegalArgumentException("closure proof target changed");
+    stage = saved.stage().ordinal();
+    bucket = saved.bucket();
+    after = saved.afterIdentity();
+    revision = saved.revision();
+    sequence = saved.sequence();
+  }
+
+  CompletableFuture<SystemRecordGcTarget> bounds(SystemRecordGcTarget decoded, RequestScope scope) {
+    if (stage > ProofStage.TARGET.ordinal()) return CompletableFuture.completedFuture(
+        new SystemRecordGcTarget(decoded.transaction(), revision, sequence));
+    if (decoded.revision() != 0 || decoded.sequence() != 0) return remember(decoded);
+    var transaction = decoded.transaction().orElseThrow();
+    var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
+        .put(ManifestRecordFormat.MANIFEST_ROOT).array());
+    return records.read(SystemRecordType.MANIFEST, root, scope).thenCompose(found -> {
+      if (found.isPresent()) return remember(SystemRecordGcTarget.decode(SystemRecordType.MANIFEST,
+          new SystemRecordEntry(root, found.orElseThrow())));
+      return find(ProofStage.TARGET, entry -> invocation(entry).transactionId().equals(transaction), scope)
+          .thenCompose(binding -> remember(binding.map(entry -> {
+            var invocation = invocation(entry);
+            return SystemRecordGcTarget.prepared(transaction, invocation.baseRevision(), invocation.baseSequence());
+          }).orElse(decoded)));
+    });
+  }
+
+  private CompletableFuture<SystemRecordGcTarget> remember(SystemRecordGcTarget bounds) {
+    revision = bounds.revision();
+    sequence = bounds.sequence();
+    return CompletableFuture.completedFuture(bounds);
+  }
+
+  CompletableFuture<Boolean> referenced(Domain domain, SystemRecordGcTarget bounds,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    if (bounds.transaction().isEmpty()) return auxiliaryEdges(domain, scope);
+    var transaction = bounds.transaction().orElseThrow();
+    return exists(ProofStage.INVOCATION, entry -> {
+      var binding = invocation(entry);
+      return binding.transactionId().equals(transaction)
+          && binding.state() != InvocationBinding.State.WINDOW_CLOSED
+          && binding.state() != InvocationBinding.State.NOT_SELECTED;
+    }, scope).thenCompose(found -> found ? yes() : exists(ProofStage.DECISION, entry -> {
+      var decision = CommitDecisionMessages.decode(entry.value().bytes());
+      SystemRecordGcTarget.requireSequenceIdentity(entry.identity(), decision.sequence());
+      return domain == Domain.MANIFEST && decision.manifestRoot().equals(target.identity())
+          || decision.transactionId().equals(transaction)
+              && (decision.revision() >= permit.safeRevision() || decision.sequence() >= permit.safeSequence());
+    }, scope)).thenCompose(found -> found ? yes() : indexEdges(domain, scope));
+  }
+
+  private CompletableFuture<Boolean> indexEdges(Domain domain, RequestScope scope) {
+    return exists(ProofStage.INDEX, entry -> {
+      var index = EventRevisionIndexMessages.decode(entry.value().bytes());
+      SystemRecordGcTarget.requireSequenceIdentity(entry.identity(), index.decision().revision());
+      return switch (domain) {
+        case DECISION -> index.decision().sequence() == ByteBuffer.wrap(target.identity().bytes()).getLong();
+        case MANIFEST -> index.decision().manifestRoot().equals(target.identity())
+            || index.events().identity().equals(target.identity());
+        default -> false;
+      };
+    }, scope).thenCompose(found -> found ? yes() : manifestEdges(domain, scope));
+  }
+
+  private CompletableFuture<Boolean> manifestEdges(Domain domain, RequestScope scope) {
+    return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
+        entry, domain.recordType(), target.identity()), scope).thenCompose(found -> {
+          if (found) return yes();
+          var results = domain == Domain.RESULT ? exists(ProofStage.RESULT,
+              entry -> SystemRecordReferences.resultReferences(entry, target.identity()), scope)
+              : CompletableFuture.completedFuture(false);
+          return results.thenCompose(referenced -> referenced ? yes() : auxiliaryEdges(domain, scope));
+        });
+  }
+
+  private CompletableFuture<Boolean> auxiliaryEdges(Domain domain, RequestScope scope) {
+    return domain == Domain.AUXILIARY || domain == Domain.LEASE_STATE || domain == Domain.LEASE_BINDING
+        ? exists(ProofStage.AUXILIARY, entry -> SystemRecordReferences.auxiliaryReferences(
+            entry, domain.recordType(), target.identity()), scope) : CompletableFuture.completedFuture(false);
+  }
+
+  private CompletableFuture<Boolean> exists(ProofStage source, Predicate<SystemRecordEntry> predicate,
+      RequestScope scope) {
+    return find(source, predicate, scope).thenApply(Optional::isPresent);
+  }
+
+  private CompletableFuture<Optional<SystemRecordEntry>> find(ProofStage source,
+      Predicate<SystemRecordEntry> predicate, RequestScope scope) {
+    if (stage > source.ordinal()) return CompletableFuture.completedFuture(Optional.empty());
+    if (stage < source.ordinal()) {
+      stage = source.ordinal();
+      bucket = 0;
+      after = Optional.empty();
+    }
+    return scan(source, predicate, scope);
+  }
+
+  private CompletableFuture<Optional<SystemRecordEntry>> scan(ProofStage source,
+      Predicate<SystemRecordEntry> predicate, RequestScope scope) {
+    if (scope.isClosed() || scope.isDeadlineExceeded()) return CompletableFuture.failedFuture(
+        new IllegalStateException("closure proof scope is no longer active"));
+    if (bucket == buckets) {
+      stage++;
+      bucket = 0;
+      after = Optional.empty();
+      return CompletableFuture.completedFuture(Optional.empty());
+    }
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, source, bucket, after, revision, sequence)));
+    return records.scanBucket(source.source(), bucket, after, budget.rows(), budget.bytes(), scope)
+        .thenComposeAsync(page -> {
+          budget.charge(page);
+          for (var entry : page.entries()) if (predicate.test(entry)) {
+            return CompletableFuture.completedFuture(Optional.of(entry));
+          }
+          if (page.exhausted()) {
+            bucket++;
+            after = Optional.empty();
+          } else after = page.lastIdentity();
+          return scan(source, predicate, scope);
+        });
+  }
+
+  private static InvocationBinding invocation(SystemRecordEntry entry) {
+    var binding = InvocationMessages.decode(entry.value().bytes());
+    SystemRecordReferences.requireIdentity(entry.identity(), ByteKey.copyOf(binding.invocationId().bytes()));
+    return binding;
+  }
+
+  private static CompletableFuture<Boolean> yes() { return CompletableFuture.completedFuture(true); }
+
+  private static ByteKey digest(ByteKey value) {
+    try { return ByteKey.copyOf(MessageDigest.getInstance("SHA-256").digest(value.bytes())); }
+    catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 is unavailable", impossible); }
+  }
+
+  /** Carries progress to the shard CAS; it is not a storage failure or evidence of absence. */
+  static final class Paused extends RuntimeException {
+    private final Proof proof;
+    Paused(Proof proof) { super("closure proof page is incomplete"); this.proof = proof; }
+    Proof proof() { return proof; }
+  }
+
+  static final class Budget {
+    private static final int MAX_SCANS = 4096;
+    private static final long MAX_ROWS = 32768;
+    private static final long MAX_BYTES = 64L << 20;
+    private int scans;
+    private long rows;
+    private long bytes;
+    // Reserve one complete scan including lookahead; other page work shares the request ledger.
+    boolean available() {
+      return scans < MAX_SCANS && rows + 1025 <= MAX_ROWS && bytes <= MAX_BYTES - MAX_SCAN_BYTES;
+    }
+    int rows() { return 1024; }
+    long bytes() { return MAX_SCAN_BYTES; }
+    void charge(SystemRecordPage page) {
+      scans++;
+      rows = Math.addExact(rows, page.physicalRows());
+      bytes = Math.addExact(bytes, page.encodedBytes());
+      if (rows > MAX_ROWS || bytes > MAX_BYTES) throw new IllegalStateException("closure proof page exceeded budget");
+    }
+  }
+}

@@ -5,37 +5,48 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.AuxiliaryDirectory;
+import io.etcdhbase.core.commit.AuxiliaryPage;
+import io.etcdhbase.core.commit.AuxiliaryRecordReference;
 import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.EventPage;
-import io.etcdhbase.core.commit.ManifestPage;
+import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestCandidateReference;
+import io.etcdhbase.core.commit.ManifestPage;
+import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.PreparedAuxiliaryRecord;
 import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.commit.PreparedEvent;
 import io.etcdhbase.core.commit.PreparedEventReference;
-import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultDirectory;
+import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultPage;
 import io.etcdhbase.core.commit.ResultPageReference;
-import io.etcdhbase.core.storage.StorageMetadata;
-import io.etcdhbase.core.storage.StoredRecord;
-import io.etcdhbase.hbase.codec.ResultMessages;
-import java.nio.ByteBuffer;
-import java.util.List;
-import java.util.concurrent.CompletionException;
-import io.etcdhbase.core.commit.InvocationId;
-import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.lease.LeaseBindingIdentity;
+import io.etcdhbase.core.lease.LeaseBindingVersion;
+import io.etcdhbase.core.lease.LeaseIdentity;
+import io.etcdhbase.core.lease.LeaseRecordIdentity;
+import io.etcdhbase.core.lease.LeaseState;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.storage.StorageMetadata;
+import io.etcdhbase.core.storage.StoredRecord;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
+import io.etcdhbase.hbase.codec.LeaseBindingMessages;
+import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.hbase.codec.ManifestMessages;
+import io.etcdhbase.hbase.codec.ResultMessages;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
+import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
@@ -58,6 +69,89 @@ class HBaseSystemRecordClosureIT {
       "EXPIRY_CANDIDATE", "AUXILIARY", "LEASE_RESULT", "LEASE_BINDING",
       "LEASE_EXPIRY_CHECKPOINT");
   private static final ByteKey AUTHORIZATION_DIGEST = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var store = HBaseSystemRecordStore.open(environment.factory(), environment.identity(),
+          createSystemTable(environment), scope).join();
+      var issued = SystemRecordGcTestFixture.authorize(store, scope);
+      var permit = issued.restrictTo(issued.safeRevision(), 10);
+      createLeaseHistory(store, scope);
+      var graph = createAuxiliaryLeaseGraph(store, scope);
+      var closure = new HBaseSystemRecordClosure(store);
+      for (var domain : List.of(SystemRecordClosure.Domain.LEASE_STATE, SystemRecordClosure.Domain.LEASE_BINDING)) {
+        var protectedPage = closure.collect(domain, 0, Optional.empty(), 16, permit, scope).join();
+        assertEquals(1, protectedPage.pending());
+        assertEquals(0, protectedPage.retired());
+      }
+      assertEquals(4, closure.collect(SystemRecordClosure.Domain.AUXILIARY, 0,
+          Optional.empty(), 16, permit, scope).join().pending());
+      assertEquals(1, closure.collect(SystemRecordClosure.Domain.MANIFEST, 0,
+          Optional.empty(), 16, permit, scope).join().retired());
+      for (int sweep = 0; sweep < 4; sweep++) closure.collect(SystemRecordClosure.Domain.AUXILIARY,
+          0, Optional.empty(), 16, permit, scope).join();
+      for (var identity : graph) assertTrue(store.read(SystemRecordType.AUXILIARY,
+          identity, scope).join().isEmpty());
+      for (var domain : List.of(SystemRecordClosure.Domain.LEASE_STATE, SystemRecordClosure.Domain.LEASE_BINDING)) {
+        var collected = closure.collect(domain, 0, Optional.empty(), 16, permit, scope).join();
+        assertEquals(1, collected.retired());
+        assertEquals(0, collected.pending());
+        ByteKey route = domain == SystemRecordClosure.Domain.LEASE_STATE
+            ? LeaseRecordIdentity.routePrefix(8)
+            : LeaseBindingIdentity.keyRoutePrefix(8, 1, ByteKey.copyOf(new byte[] {8}));
+        assertEquals(5, LeaseHistoryGcVersion.decode(domain.recordType(),
+            store.latestAtOrBefore(domain.recordType(), route, 10, scope).join().orElseThrow()).sequence());
+        assertEquals(12, LeaseHistoryGcVersion.decode(domain.recordType(),
+            store.latestAtOrBefore(domain.recordType(), route, 12, scope).join().orElseThrow()).sequence());
+      }
+    }
+  }
+
+  private static void createLeaseHistory(HBaseSystemRecordStore store, RequestScope scope) {
+    var lease = new LeaseIdentity(8, 1);
+    var key = ByteKey.copyOf(new byte[] {8});
+    var oldState = LeaseState.grant(lease, 60, 60_000, 2);
+    for (long sequence : new long[] {2, 5, 12}) {
+      var state = sequence == 2 ? oldState : oldState.renew(60_000 + sequence, sequence);
+      var binding = new LeaseBindingVersion(lease, key, sequence == 2, sequence, 1, 1);
+      create(store, SystemRecordType.LEASE_STATE,
+          LeaseRecordIdentity.stateVersion(8, sequence),
+          LeaseStateMessages.encode(state).bytes(), scope);
+      create(store, SystemRecordType.LEASE_BINDING,
+          new LeaseBindingIdentity(8, 1, key, sequence).encode(),
+          LeaseBindingMessages.encode(binding).bytes(), scope);
+    }
+  }
+
+  private static List<ByteKey> createAuxiliaryLeaseGraph(HBaseSystemRecordStore store, RequestScope scope) {
+    var lease = new LeaseIdentity(8, 1);
+    var key = ByteKey.copyOf(new byte[] {8});
+    var oldState = LeaseState.grant(lease, 60, 60_000, 2);
+    var oldBinding = new LeaseBindingVersion(lease, key, true, 2, 1, 1);
+    var transaction = TransactionId.create();
+    var stateRecord = PreparedAuxiliaryRecord.create(transaction, 1, 1, 0,
+        SystemRecordType.LEASE_STATE, LeaseRecordIdentity.stateVersion(8, 2),
+        LeaseStateMessages.encode(oldState));
+    var bindingRecord = PreparedAuxiliaryRecord.create(transaction, 1, 1, 1,
+        SystemRecordType.LEASE_BINDING,
+        new LeaseBindingIdentity(8, 1, key, 2).encode(),
+        LeaseBindingMessages.encode(oldBinding));
+    var prepared = List.of(stateRecord, bindingRecord);
+    var page = AuxiliaryPage.create(transaction, 0, prepared.stream()
+        .map(record -> new AuxiliaryRecordReference(record.ordinal(),
+            record.systemIdentity(), record.digest(), record.encodedBytes())).toList());
+    var directory = AuxiliaryDirectory.create(transaction, List.of(page.reference()));
+    var root = ManifestRoot.createWithAuxiliary(transaction, 1, 1, 1, Optional.of(directory.reference()));
+    for (var record : prepared) create(store, SystemRecordType.AUXILIARY, record.systemIdentity(),
+        ManifestMessages.encode(record), scope);
+    create(store, SystemRecordType.AUXILIARY, page.systemIdentity(), ManifestMessages.encode(page), scope);
+    create(store, SystemRecordType.AUXILIARY, directory.systemIdentity(), ManifestMessages.encode(directory), scope);
+    create(store, SystemRecordType.MANIFEST, root.systemIdentity(), root, scope);
+    return List.of(stateRecord.systemIdentity(), bindingRecord.systemIdentity(),
+        page.systemIdentity(), directory.systemIdentity());
+  }
 
   @Test
   void keepsAReferencedManifestAndCollectsAnUnreferencedOne() throws Exception {
@@ -86,6 +180,7 @@ class HBaseSystemRecordClosureIT {
 
       assertEquals(2, page.examined(), "both manifests are examined");
       assertEquals(1, page.retired(), "only the unreferenced manifest is collected");
+      assertEquals(1, page.pending(), "the surviving decision is an unfinished old-range obligation");
       assertTrue(store.read(SystemRecordType.MANIFEST, referencedIdentity, scope).join().isPresent(),
           "a still-referenced manifest must survive");
       assertTrue(store.read(SystemRecordType.MANIFEST, orphanIdentity, scope).join().isEmpty(),
@@ -152,6 +247,7 @@ class HBaseSystemRecordClosureIT {
         var page = closure.collect(domain, 0, Optional.empty(), 16, permit, scope).join();
         assertEquals(0, page.retired(), "durable references protect " + domain);
         assertTrue(page.examined() > 0);
+        assertEquals(page.examined(), page.pending());
       }
     }
   }

@@ -61,6 +61,31 @@ final class SystemRecordReferences {
     };
   }
 
+  static boolean auxiliaryReferences(SystemRecordEntry entry, SystemRecordType type, ByteKey target) {
+    byte[] identity = entry.identity().bytes();
+    if (identity.length < 17) throw new IllegalArgumentException("invalid auxiliary identity");
+    return switch (identity[16]) {
+      case ManifestRecordFormat.AUXILIARY_DIRECTORY -> {
+        var directory = ManifestMessages.decodeAuxiliaryDirectory(entry.value().bytes());
+        requireIdentity(entry.identity(), directory.systemIdentity());
+        yield type == SystemRecordType.AUXILIARY && directory.pages().stream()
+            .anyMatch(page -> page.identity().equals(target));
+      }
+      case ManifestRecordFormat.AUXILIARY_PAGE -> {
+        var page = ManifestMessages.decodeAuxiliaryPage(entry.value().bytes());
+        requireIdentity(entry.identity(), page.systemIdentity());
+        yield type == SystemRecordType.AUXILIARY && page.records().stream()
+            .anyMatch(record -> record.identity().equals(target));
+      }
+      case ManifestRecordFormat.AUXILIARY_RECORD -> {
+        var record = ManifestMessages.decodeAuxiliaryRecord(entry.value().bytes());
+        requireIdentity(entry.identity(), record.systemIdentity());
+        yield record.targetType() == type && record.targetIdentity().equals(target);
+      }
+      default -> throw new IllegalArgumentException("unknown auxiliary record kind");
+    };
+  }
+
   static boolean resultReferences(SystemRecordEntry entry, ByteKey target) {
     byte[] identity = entry.identity().bytes();
     if (identity.length < 17) throw new IllegalArgumentException("invalid result identity");

@@ -52,7 +52,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   public static final int MAX_RECORD_BYTES = 9 * 1024 * 1024;
   public static final int MAX_EXPIRY_CHECKPOINT_SCAN_BYTES = 1 << 20;
   private static final int MAX_SCAN_ENTRIES = 1024;
-  private static final long MAX_SCAN_BYTES = 8L << 20;
+  private static final long MAX_SCAN_BYTES = 16L << 20;
   static final byte[] VALUE = {'r'};
   static final byte[] TOMBSTONE = {'t'};
   static final byte[] RETIRED_VALUE_GUARD = {0};
