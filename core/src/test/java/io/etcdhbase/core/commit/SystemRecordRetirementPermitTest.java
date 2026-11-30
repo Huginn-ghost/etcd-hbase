@@ -26,13 +26,15 @@ class SystemRecordRetirementPermitTest {
     var protection = new SnapshotGcBoundary.Protection(0, 0, 1, REGISTRY, 1, 1,
         java.util.Optional.of(TransactionId.create()), java.util.Optional.of(ByteKey.copyOf(new byte[] {1})),
         java.util.Optional.of(PROFILE));
-    var original = new SystemRecordRetirement.Permit(PROFILE, REGISTRY, seed.operationId(), 3, 7, 5,
+    var original = new SystemRecordRetirement.Permit(PROFILE, REGISTRY, seed.operationId(), 3, 7, 5, 7, 5,
         seed.authority(), java.util.List.of(protection), scope);
     var narrowed = original.restrictTo(4, 3);
     assertEquals(4, narrowed.safeRevision());
     assertEquals(3, narrowed.safeSequence());
     assertEquals(original.operationId(), narrowed.operationId());
     assertEquals(original.generation(), narrowed.generation());
+    assertEquals(original.targetRevision(), narrowed.targetRevision());
+    assertEquals(original.targetSequence(), narrowed.targetSequence());
     assertEquals(original.profile(), narrowed.profile());
     assertEquals(original.registryIdentity(), narrowed.registryIdentity());
     assertEquals(original.authority(), narrowed.authority());
@@ -44,6 +46,34 @@ class SystemRecordRetirementPermitTest {
     scope.close();
     assertThrows(IllegalStateException.class, () -> narrowed.requireUsable(PROFILE, scope));
     assertThrows(IllegalStateException.class, () -> original.restrictTo(4, 3));
+  }
+
+  @Test
+  void compactTargetRemainsFixedAcrossPinLimitsAndLaterPublications() {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      for (long[] safe : new long[][] {{4, 3}, {7, 50}}) {
+        var permit = permit(PROFILE, REGISTRY, InvocationId.create(), 3, safe[0], safe[1], scope);
+        assertEquals(safe[0], permit.safeRevision());
+        assertEquals(safe[1], permit.safeSequence());
+        assertEquals(7, permit.targetRevision());
+        assertEquals(5, permit.targetSequence());
+        var narrowed = permit.restrictTo(2, 1);
+        assertEquals(7, narrowed.targetRevision());
+        assertEquals(5, narrowed.targetSequence());
+      }
+    }
+  }
+
+  @Test
+  void permitRejectsNegativeCompactTargets() {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      var seed = permit(PROFILE, REGISTRY, InvocationId.create(), 3, 7, 5, scope);
+      for (long[] target : new long[][] {{-1, 5}, {7, -1}}) {
+        assertThrows(IllegalArgumentException.class, () -> new SystemRecordRetirement.Permit(
+            PROFILE, REGISTRY, seed.operationId(), 3, 7, 5, target[0], target[1],
+            seed.authority(), java.util.List.of(), scope));
+      }
+    }
   }
 
   @Test
@@ -128,7 +158,7 @@ class SystemRecordRetirementPermitTest {
     var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofMinutes(1));
     var authority = new SystemRecordRetirement.Authority(new CommitOwnerService.OwnerToken("owner", 1), 0,
         configuration, configuration, REGISTRY, REGISTRY);
-    return new SystemRecordRetirement.Permit(profile, registry, operation, generation, revision, sequence,
+    return new SystemRecordRetirement.Permit(profile, registry, operation, generation, revision, sequence, 7, 5,
         authority, java.util.List.of(), scope);
   }
 

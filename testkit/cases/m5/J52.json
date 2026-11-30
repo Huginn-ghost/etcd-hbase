@@ -16,7 +16,8 @@
     }
   ],
   "backend_adapters": [
-    "minicluster-simple"
+    "minicluster-simple",
+    "minicluster-kerberos"
   ],
   "layouts": [
     "HISTORY",
@@ -34,7 +35,9 @@
     "durable-kv-bucket-version-progress-and-target-completion",
     "physical-rpc-old-pin-owner-lane-and-exact-delete",
     "cancelled-rpc-owner-process-death-and-logical-only-resume",
-    "durable-system-domain-completion-and-drained-checkpoint"
+    "durable-system-domain-completion-and-drained-checkpoint",
+    "complete-kv-and-system-receipts-with-event-pin-blocking",
+    "bounded-proof-prefix-and-canonical-result-directory"
   ],
   "tests": [
     {
@@ -158,7 +161,8 @@
         "authorizationBarrierPresenceIsIndependentOfControlFormatAndEventRegistry",
         "missingRequiredFieldsAndCorruptNestedValuesAreRejected",
         "manifestRootAcceptsItsMaximumAndRejectsTheNextByte",
-        "decoderRejectsControlMessagesAboveTheByteLimit"
+        "decoderRejectsControlMessagesAboveTheByteLimit",
+        "physicalSummaryRoundTripsWithoutWeakeningStrictControlDecoding"
       ]
     },
     {
@@ -184,7 +188,8 @@
       "kind": "surefire",
       "class": "io.etcdhbase.hbase.storage.HBaseCommitControlStoreTest",
       "methods": [
-        "authorizationBarrierTransitionIsIndependentOfEventRegistryFormat"
+        "authorizationBarrierTransitionIsIndependentOfEventRegistryFormat",
+        "physicalSummaryCannotBeDroppedRewrittenOrPublishedTogetherWithAnOwnerChange"
       ]
     },
     {
@@ -255,7 +260,9 @@
         "permitBindsProfileRegistryOperationGenerationAndBoundary",
         "permitFailsClosedForAnotherProfileScopeOrAfterItsScopeCloses",
         "permitRejectsAnUnaccountedGenerationOrNegativeBoundary",
-        "tombstoneRequiresAnExactDigestAndAccountedBoundary"
+        "tombstoneRequiresAnExactDigestAndAccountedBoundary",
+        "compactTargetRemainsFixedAcrossPinLimitsAndLaterPublications",
+        "permitRejectsNegativeCompactTargets"
       ]
     },
     {
@@ -308,7 +315,15 @@
         "newerManifestPagesUseRootOrPermanentInvocationBoundsWithoutBlockingOldCompletion",
         "exactRootProtectionCountsAsPendingEvenAboveNumericFloors",
         "changedRetirementOutcomeRemainsPending",
-        "terminalPreparedCountersRemainAtTheNonRetireableUpperBound"
+        "terminalPreparedCountersRemainAtTheNonRetireableUpperBound",
+        "metadataOnlyDecisionStaysOutsideThePreviousWindowAndCollectsAfterItsReferencesDrain",
+        "malformedRecordAfterACompletedPrefixStillAbortsThePage",
+        "resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations",
+        "auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld",
+        "aPublicationMidPagePreservesOnlyTheConfirmedPrefix",
+        "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage",
+        "aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation",
+        "anAuthorityFailureAfterReferenceScanningCannotPublishProof"
       ]
     },
     {
@@ -332,7 +347,8 @@
         "durableRegistryDamageRejectsAnAlreadyIssuedPermit",
         "successorRowFenceRejectsAnAlreadyDispatchedWindowClose",
         "lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding",
-        "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess"
+        "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess",
+        "selectedPublicationStopsRetirementBeforeAnyMutation"
       ]
     },
     {
@@ -400,7 +416,12 @@
         "ownerLossAfterCollectionCannotAdvanceDurableProgressAndAdmissionWaitsForProducer",
         "checkpointWaitsForPhysicalProducerAndCleanupBeforeMetadataCas",
         "failedProducerOrCleanupCannotPublishCheckpointProgress",
-        "durableOwnerChangeDuringDrainCannotAdvanceEvenWithAnUnchangedLocalToken"
+        "durableOwnerChangeDuringDrainCannotAdvanceEvenWithAnUnchangedLocalToken",
+        "laterPublicationsCannotEnlargeTheSelectedCompactionTask",
+        "completedTaskIsNotReopenedByLaterPublicationsOrAnOwnerTakeover",
+        "releasedPinRequiresWorkBeyondTheOlderCompletedBounds",
+        "anExistingWiderUnfinishedSweepKeepsItsAuthorizedBounds",
+        "aCompletedReceiptCannotSkipAnotherGenerationOrAFutureOwner"
       ],
       "kind": "surefire"
     },
@@ -504,16 +525,6 @@
     {
       "module": "server",
       "kind": "surefire",
-      "class": "io.etcdhbase.server.commit.HistoryGcCompletionScanTest",
-      "methods": [
-        "conservativePinBoundsDoNotCompleteTheRequestedTarget",
-        "defaultZeroCountersAreNotACompletedZeroRevisionSweep",
-        "bothRevisionAndSequenceAndEveryBucketMustBeConfirmed"
-      ]
-    },
-    {
-      "module": "server",
-      "kind": "surefire",
       "class": "io.etcdhbase.server.commit.PhysicalCompactionWaiterTest",
       "methods": [
         "waitsForDurableProgressAndGivesEachCallerAnIndependentScan",
@@ -530,7 +541,9 @@
       "methods": [
         "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts",
         "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
-        "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts"
+        "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts",
+        "eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts",
+        "kvOnlyRuntimeCannotReportFullPhysicalCompletion"
       ]
     },
     {
@@ -639,6 +652,81 @@
       "class": "io.etcdhbase.hbase.codec.InvocationMessagesTest",
       "methods": [
         "queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.LeaseExpiryWorkerTest",
+      "methods": [
+        "completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain",
+        "cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.SystemRecordGcTargetTest",
+      "methods": [
+        "metadataOnlyDecisionSharesItsPreparedResultWindowRatherThanBlockingThePreviousRevision",
+        "keyChangingAndTerminalDecisionsKeepTheirActualPublicationBounds"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.PhysicalCompactionSummaryTest",
+      "methods": [
+        "encodingBindsBothTopologiesAndRejectsTruncatedForeignOrIncompleteReceipts",
+        "laterOperationMustDominateEveryBoundAndRegistryAndBothTopologies",
+        "equalGenerationCannotCoverAnotherOperation",
+        "publishingPreservesPublicationAndLogicalStateAndSurvivesTakeoverAndLaterSelection",
+        "staleOwnerAuthorizationOperationOrNamespaceCannotPublish",
+        "anOperationSummaryCannotBeChangedOrRegressAfterPublication"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.PhysicalGcSummaryCycleTest",
+      "methods": [
+        "kvCompletionAloneCannotCompleteAnySystemDomain",
+        "everyDomainAndBucketNeedsBothTargetBounds",
+        "eofAndDefaultZeroBoundsAreNotCompletionReceipts",
+        "conservativePinBoundsDoNotCompleteTheRequestedTarget",
+        "defaultZeroCountersAreNotACompletedZeroRevisionSweep",
+        "bothRevisionAndSequenceAndEveryBucketMustBeConfirmed",
+        "mixedOperationGenerationsCannotBeCombinedIntoASummary",
+        "profileRegistriesNamespaceAndTopologyCannotTransferCompletion",
+        "finalReceiptCannotPublishBeforePhysicalProducersAndCleanupDrain",
+        "ownerChangeDuringFinalDrainCannotPublishWithAnOldLocalToken",
+        "cleanupFailureAndUnappliedControlCasCannotPublishASummary",
+        "cancellationStillDrainsTheLastReceiptButCannotPublish",
+        "aLostSummaryAcknowledgementIsRecoveredFromTheDurableControlValue",
+        "verifiedShardsDoNotCompleteAnRpcBeforeTheSummaryIsDurable",
+        "anOperationOrAuthorizationChangeDuringDrainCannotSealStaleReceipts",
+        "historyAndSystemTopologiesAreAggregatedIndependently",
+        "durableReceiptsSurviveOwnerTakeoverAndAnUnfinishedRefence",
+        "receiptsFromAFutureOwnerCannotBeSealed"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.PhysicalGcCompletionReaderTest",
+      "methods": [
+        "durableOlderReceiptSurvivesANewerPendingSweepAndOwnerTakeover",
+        "storageFailureAndForeignTargetCannotBecomeCompletion",
+        "successorSummaryMustDominateBothBoundsAndBothTopologies"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.PhysicalGcMaintenanceCycleTest",
+      "methods": [
+        "historyProducersAndCleanupDrainBeforeSummaryWorkStarts",
+        "failedHistoryCleanupCannotStartSummaryWork"
       ]
     }
   ]

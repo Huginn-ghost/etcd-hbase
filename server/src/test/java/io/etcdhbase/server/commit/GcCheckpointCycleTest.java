@@ -1,11 +1,38 @@
 package io.etcdhbase.server.commit;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
-import io.etcdhbase.core.commit.*;
+import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.commit.EventHistoryRetention;
+import io.etcdhbase.core.commit.GcCheckpoint;
+import io.etcdhbase.core.commit.GcCheckpointStore;
+import io.etcdhbase.core.commit.GcCoordinator;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.SystemRecordClosure;
+import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
@@ -214,7 +241,7 @@ class GcCheckpointCycleTest {
     selected();
     var permit = permit();
     var narrowed = mock(SystemRecordRetirement.Permit.class);
-    when(permit.restrictTo(7, 8)).thenReturn(narrowed);
+    doReturn(narrowed).when(permit).restrictTo(7, 8);
     when(coordinator.authorizeSystemRecords(any(), same(retention), any(), any(), any()))
         .thenReturn(CompletableFuture.completedFuture(permit));
     when(checkpoints.claim(any(), any())).thenAnswer(call -> {
@@ -346,7 +373,116 @@ class GcCheckpointCycleTest {
     verify(checkpoints, never()).advance(any(), any(), any());
   }
 
-  private static SystemRecordRetirement.Permit permit() {
+  @Test
+  void laterPublicationsCannotEnlargeTheSelectedCompactionTask() {
+    selected();
+    var permit = permit(9, 100, 9, 6);
+    authorize(permit);
+    when(checkpoints.claim(any(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(scanningLease(call.getArgument(0))));
+    when(closure.collect(any(), anyInt(), any(), anyInt(), any(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(new SystemRecordClosure.Page(call.getArgument(0),
+            0, 0, Optional.empty(), true, 0)));
+    when(checkpoints.advance(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(true));
+    try (var scope = scope()) { cycle(budgets(256L << 20)).run(scope).join(); }
+    verify(checkpoints).claim(argThat(proposed -> proposed.plan().safeRevision() == 9
+        && proposed.plan().safeSequence() == 6), any());
+    verify(closure).collect(any(), anyInt(), any(), anyInt(),
+        argThat(derived -> derived.safeRevision() == 9 && derived.safeSequence() == 6), any());
+  }
+
+  @Test
+  void completedTaskIsNotReopenedByLaterPublicationsOrAnOwnerTakeover() {
+    selected();
+    authorize(permit(9, 100, 9, 6));
+    when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(Optional.of(checkpoint(call.getArgument(1), call.getArgument(2),
+            OWNER.epoch() - 1, 9, 6, new GcCheckpoint.Completion(9, 6, 4)))));
+    var budgets = budgets(256L << 20);
+    var cycle = cycle(budgets);
+    for (int page = 0; page < 2 * SystemRecordClosure.Domain.values().length; page++) {
+      try (var scope = scope()) { cycle.run(scope).join(); }
+    }
+    verify(checkpoints, never()).claim(any(), any());
+    verify(checkpoints, never()).advance(any(), any(), any());
+    verifyNoInteractions(closure);
+    assertEquals(0, budgets.snapshot().requests());
+  }
+
+  @Test
+  void releasedPinRequiresWorkBeyondTheOlderCompletedBounds() {
+    selected();
+    var authority = new AtomicReference<>(permit(2, 4, 9, 6));
+    when(coordinator.authorizeSystemRecords(any(), same(retention), any(), any(), any()))
+        .thenAnswer(call -> CompletableFuture.completedFuture(authority.get()));
+    when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(Optional.of(checkpoint(call.getArgument(1), call.getArgument(2),
+            OWNER.epoch(), 2, 4, new GcCheckpoint.Completion(2, 4, 4)))));
+    when(checkpoints.claim(any(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(new GcCheckpointStore.Superseded(call.getArgument(0))));
+    var cycle = cycle(budgets(256L << 20));
+    try (var scope = scope()) { cycle.run(scope).join(); }
+    verify(checkpoints, never()).claim(any(), any());
+    authority.set(permit(9, 100, 9, 6));
+    try (var scope = scope()) { cycle.run(scope).join(); }
+    verify(checkpoints).claim(argThat(proposed -> proposed.plan().safeRevision() == 9
+        && proposed.plan().safeSequence() == 6), any());
+    verifyNoInteractions(closure);
+  }
+
+  @Test
+  void anExistingWiderUnfinishedSweepKeepsItsAuthorizedBounds() {
+    selected();
+    authorize(permit(9, 100, 9, 6));
+    when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(Optional.of(checkpoint(call.getArgument(1), call.getArgument(2),
+            OWNER.epoch(), 9, 80, GcCheckpoint.Completion.none()))));
+    when(checkpoints.claim(any(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(new GcCheckpointStore.Superseded(call.getArgument(0))));
+    try (var scope = scope()) { cycle(budgets(256L << 20)).run(scope).join(); }
+    verify(checkpoints).claim(argThat(proposed -> proposed.plan().safeRevision() == 9
+        && proposed.plan().safeSequence() == 80), any());
+    verifyNoInteractions(closure);
+  }
+
+  @Test
+  void aCompletedReceiptCannotSkipAnotherGenerationOrAFutureOwner() {
+    for (boolean futureOwner : new boolean[] {false, true}) {
+      reset(checkpoints, coordinator);
+      selected();
+      var permit = permit();
+      when(permit.generation()).thenReturn(futureOwner ? 4L : 5L);
+      authorize(permit);
+      when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call ->
+          CompletableFuture.completedFuture(Optional.of(checkpoint(call.getArgument(1), call.getArgument(2),
+              futureOwner ? OWNER.epoch() + 1 : OWNER.epoch(), 9, 10, new GcCheckpoint.Completion(9, 10, 4)))));
+      when(checkpoints.claim(any(), any())).thenAnswer(call ->
+          CompletableFuture.completedFuture(new GcCheckpointStore.Superseded(call.getArgument(0))));
+      try (var scope = scope()) { cycle(budgets(256L << 20)).run(scope).join(); }
+      verify(checkpoints).claim(any(), any());
+      verifyNoInteractions(closure);
+    }
+  }
+
+  private void authorize(SystemRecordRetirement.Permit permit) {
+    when(coordinator.authorizeSystemRecords(any(), same(retention), any(), any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(permit));
+  }
+
+  private static GcCheckpoint checkpoint(SystemRecordClosure.Domain domain, int bucket, long epoch,
+      long revision, long sequence, GcCheckpoint.Completion completion) {
+    var registries = new GcCheckpoint.RegistryBinding(PROFILE, ByteKey.copyOf(new byte[16]),
+        ByteKey.copyOf(new byte[16]), ByteKey.copyOf(new byte[16]));
+    var plan = new GcCheckpoint.Plan(OPERATION, 4, sequence, revision, registries);
+    return new GcCheckpoint("gc-group", domain, epoch, bucket, 2, plan,
+        GcCheckpoint.Position.start(), GcCheckpoint.Position.start(), GcCheckpoint.Phase.SCANNING,
+        1, 0, false, 0, completion);
+  }
+
+  private static SystemRecordRetirement.Permit permit() { return permit(9, 10, 9, 10); }
+
+  private static SystemRecordRetirement.Permit permit(long revision, long sequence,
+      long targetRevision, long targetSequence) {
     var permit = mock(SystemRecordRetirement.Permit.class);
     when(permit.operationId()).thenReturn(OPERATION);
     when(permit.profile()).thenReturn(PROFILE);
@@ -356,8 +492,16 @@ class GcCheckpointCycleTest {
     when(authority.eventNamespace()).thenReturn(ByteKey.copyOf(new byte[16]));
     when(permit.authority()).thenReturn(authority);
     when(permit.generation()).thenReturn(4L);
-    when(permit.safeSequence()).thenReturn(10L);
-    when(permit.safeRevision()).thenReturn(9L);
+    when(permit.safeSequence()).thenReturn(sequence);
+    when(permit.safeRevision()).thenReturn(revision);
+    when(permit.targetRevision()).thenReturn(targetRevision);
+    when(permit.targetSequence()).thenReturn(targetSequence);
+    when(permit.restrictTo(anyLong(), anyLong())).thenAnswer(call -> {
+      long nextRevision = call.getArgument(0);
+      long nextSequence = call.getArgument(1);
+      return nextRevision == revision && nextSequence == sequence ? permit
+          : permit(nextRevision, nextSequence, targetRevision, targetSequence);
+    });
     return permit;
   }
 
@@ -374,6 +518,8 @@ class GcCheckpointCycleTest {
   }
 
   private void selected() {
+    when(checkpoints.read(anyString(), any(), anyInt(), any()))
+        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
     var state = mock(CommitState.class);
     when(state.compactOperationId()).thenReturn(Optional.of(OPERATION));
     when(state.ownerEpoch()).thenReturn(OWNER.epoch());

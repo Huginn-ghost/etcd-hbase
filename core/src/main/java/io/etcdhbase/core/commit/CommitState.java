@@ -33,6 +33,7 @@ public final class CommitState {
   private final boolean authorizationBarrierEnabled;
   private final long authorizationBarrierGeneration;
   private final Optional<InvocationId> compactOperationId;
+  private final Optional<PhysicalCompactionSummary> physicalCompactionSummary;
 
   private CommitState(
       int formatVersion,
@@ -49,7 +50,7 @@ public final class CommitState {
       long compactRevision) {
     this(formatVersion, profileFingerprint, ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis,
         stateVersion, publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
-        publication, compactRevision, Optional.empty(), Optional.empty(), 0, false, 0, Optional.empty());
+        publication, compactRevision, Optional.empty(), Optional.empty(), 0, false, 0, Optional.empty(), Optional.empty());
   }
 
   private CommitState(int formatVersion, ByteKey profileFingerprint, Optional<String> ownerInstance,
@@ -60,7 +61,7 @@ public final class CommitState {
     this(formatVersion, profileFingerprint, ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis,
         stateVersion, publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, false, 0, Optional.empty());
+        eventRegistryAttempts, false, 0, Optional.empty(), Optional.empty());
   }
 
   private CommitState(int formatVersion, ByteKey profileFingerprint, Optional<String> ownerInstance,
@@ -69,8 +70,11 @@ public final class CommitState {
       Optional<PublicationSlot> publication, long compactRevision, Optional<ByteKey> eventRegistryNamespace,
       Optional<ByteKey> pendingEventRegistryNamespace, int eventRegistryAttempts,
       boolean authorizationBarrierEnabled, long authorizationBarrierGeneration,
-      Optional<InvocationId> compactOperationId) {
+      Optional<InvocationId> compactOperationId, Optional<PhysicalCompactionSummary> physicalCompactionSummary) {
+    this.physicalCompactionSummary = Objects.requireNonNull(physicalCompactionSummary, "physicalCompactionSummary");
     this.compactOperationId = Objects.requireNonNull(compactOperationId, "compactOperationId");
+    validatePhysicalSummary(physicalCompactionSummary, profileFingerprint, formatVersion, ownerEpoch,
+        stateVersion, finalizedSequence, compactRevision, authorizationBarrierGeneration, compactOperationId);
     this.profileFingerprint = Objects.requireNonNull(profileFingerprint, "profileFingerprint");
     this.ownerInstance = Objects.requireNonNull(ownerInstance, "ownerInstance");
     this.publication = Objects.requireNonNull(publication, "publication");
@@ -171,7 +175,7 @@ public final class CommitState {
     return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
         ownerLeaseDeadlineEpochMillis, stateVersion, publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
-        pendingEventRegistryNamespace, eventRegistryAttempts, true, authorizationBarrierGeneration, Optional.empty());
+        pendingEventRegistryNamespace, eventRegistryAttempts, true, authorizationBarrierGeneration, Optional.empty(), Optional.empty());
   }
 
   public static CommitState restore(int formatVersion, ByteKey profileFingerprint,
@@ -185,7 +189,7 @@ public final class CommitState {
         ownerLeaseDeadlineEpochMillis, stateVersion, publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        authorizationBarrierGeneration, Optional.empty());
+        authorizationBarrierGeneration, Optional.empty(), Optional.empty());
   }
 
   public static CommitState restore(int formatVersion, ByteKey profileFingerprint,
@@ -199,18 +203,75 @@ public final class CommitState {
         ownerLeaseDeadlineEpochMillis, stateVersion, publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        authorizationBarrierGeneration, compactOperationId);
+        authorizationBarrierGeneration, compactOperationId, Optional.empty());
+  }
+
+  public static CommitState restore(int formatVersion, ByteKey profileFingerprint,
+      Optional<String> ownerInstance, long ownerEpoch, long ownerLeaseDeadlineEpochMillis,
+      long stateVersion, long publishedSequence, long publishedRevision, long finalizedSequence,
+      long finalizedRevision, Optional<PublicationSlot> publication, long compactRevision,
+      Optional<ByteKey> eventRegistryNamespace, Optional<ByteKey> pendingEventRegistryNamespace,
+      int eventRegistryAttempts, boolean authorizationBarrierEnabled,
+      long authorizationBarrierGeneration, Optional<InvocationId> compactOperationId,
+      Optional<PhysicalCompactionSummary> physicalCompactionSummary) {
+    return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
+        ownerLeaseDeadlineEpochMillis, stateVersion, publishedSequence, publishedRevision,
+        finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
+        pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
+        authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Selects one durable maintenance operation without creating a KV revision or sequence. */
   public CommitState selectCompaction(long revision, InvocationId operationId) {
     Objects.requireNonNull(operationId, "operationId");
-    CommitState advanced = advanceCompactRevision(revision);
+    requireCompactRevision(revision);
     return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
-        ownerLeaseDeadlineEpochMillis, advanced.stateVersion(), publishedSequence, publishedRevision,
+        ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, revision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        authorizationBarrierGeneration, Optional.of(operationId));
+        authorizationBarrierGeneration, Optional.of(operationId), physicalCompactionSummary);
+  }
+
+  public Optional<PhysicalCompactionSummary> physicalCompactionSummary() { return physicalCompactionSummary; }
+
+  /** Publishes verified all-domain facts in the same CAS that fences the current maintenance owner. */
+  public CommitState publishPhysicalCompaction(PhysicalCompactionSummary summary) {
+    Objects.requireNonNull(summary, "summary");
+    if (!compactOperationId.equals(Optional.of(summary.operationId())) || summary.ownerEpoch() != ownerEpoch
+        || summary.authorizationGeneration() != authorizationBarrierGeneration
+        || !summary.registries().profile().equals(profileFingerprint)
+        || !eventRegistryNamespace.equals(Optional.of(summary.registries().eventNamespace()))
+        || summary.targetRevision() != compactRevision || summary.targetSequence() > finalizedSequence) {
+      throw new IllegalArgumentException("physical summary differs from current authority");
+    }
+    physicalCompactionSummary.ifPresent(previous -> {
+      if (summary.generation() < previous.generation()
+          || summary.generation() == previous.generation() && !summary.equals(previous)
+          || summary.registries().equals(previous.registries())
+              && (summary.targetRevision() < previous.targetRevision()
+                  || summary.targetSequence() < previous.targetSequence())) {
+        throw new IllegalArgumentException("physical summary cannot change or regress");
+      }
+    });
+    if (physicalCompactionSummary.equals(Optional.of(summary))) return this;
+    return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
+        ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence, publishedRevision,
+        finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
+        pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
+        authorizationBarrierGeneration, compactOperationId, Optional.of(summary));
+  }
+
+  private static void validatePhysicalSummary(Optional<PhysicalCompactionSummary> summary, ByteKey profile,
+      int format, long epoch, long version, long finalizedSequence, long compactRevision, long authorization,
+      Optional<InvocationId> selectedOperation) {
+    if (summary.filter(value -> format < EVENT_REGISTRY_FORMAT_VERSION || selectedOperation.isEmpty()
+        || selectedOperation.equals(Optional.of(value.operationId())) && value.targetRevision() != compactRevision
+        || !value.registries().profile().equals(profile) || value.ownerEpoch() > epoch
+        || value.generation() > version || value.authorizationGeneration() > authorization
+        || value.completedRevision() > compactRevision || value.completedSequence() > finalizedSequence).isPresent()) {
+      throw new IllegalArgumentException("physical summary exceeds durable control authority");
+    }
   }
 
   public Optional<InvocationId> compactOperationId() { return compactOperationId; }
@@ -247,7 +308,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Fences J40 writers before J41 persists Lease binding histories and accounting. */
@@ -262,7 +324,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Fences J41 owners before J43 persists expiry checkpoints and runs automatic revocation. */
@@ -277,7 +340,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Fences older owners before event indexes become mandatory for new KV commits. */
@@ -291,7 +355,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Reserves one bounded staging attempt and fences earlier attempts before any staging writes. */
@@ -307,7 +372,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision, publication,
         compactRevision, Optional.empty(), Optional.of(namespace), eventRegistryAttempts + 1,
-        authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Selects one fully prepared registry namespace and fences the previous owner in the same CAS. */
@@ -323,7 +389,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, Optional.of(namespace), Optional.empty(), eventRegistryAttempts,
-        authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId);
+        authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Fences older control-row writers before enabling authorization publication barriers. */
@@ -337,7 +404,8 @@ public final class CommitState {
         Math.addExact(ownerEpoch, 1), ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
-        eventRegistryAttempts, true, 0, compactOperationId);
+        eventRegistryAttempts, true, 0,
+        compactOperationId, physicalCompactionSummary);
   }
 
   /** Advances the per-table-group authorization fence without changing an existing selection. */
@@ -409,13 +477,16 @@ public final class CommitState {
   }
 
   public CommitState advanceCompactRevision(long newCompactRevision) {
-    if (publication.isPresent() || newCompactRevision < compactRevision
-        || newCompactRevision > finalizedRevision) {
-      throw new IllegalStateException("compact revision is outside the finalized safe range");
-    }
+    requireCompactRevision(newCompactRevision);
     return copy(ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, newCompactRevision);
+  }
+
+  private void requireCompactRevision(long revision) {
+    if (publication.isPresent() || revision < compactRevision || revision > finalizedRevision) {
+      throw new IllegalStateException("compact revision is outside the finalized safe range");
+    }
   }
 
   private void requireOwner(String expectedOwner, long expectedEpoch) {
@@ -443,7 +514,8 @@ public final class CommitState {
         nextPublishedSequence, nextPublishedRevision, nextFinalizedSequence,
         nextFinalizedRevision, nextPublication, nextCompactRevision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        nextAuthorizationBarrierGeneration, compactOperationId);
+        nextAuthorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary);
   }
 
   private long nextStateVersion() {

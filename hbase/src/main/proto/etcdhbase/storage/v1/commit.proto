@@ -25,6 +25,8 @@ message CommitControlState {
   optional int64 authorization_barrier_generation = 16;
   // Exact durable maintenance operation selected with compact_revision.
   optional bytes compact_operation_id = 17;
+  // Bounded immutable all-domain receipt, published by the owner-fenced control CAS.
+  optional bytes physical_compaction_summary = 18;
 }
 
 message PublicationSlot {

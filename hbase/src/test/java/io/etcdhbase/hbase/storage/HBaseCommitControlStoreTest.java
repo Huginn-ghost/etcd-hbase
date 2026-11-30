@@ -7,11 +7,49 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.GcCheckpoint;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.PhysicalCompactionSummary;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class HBaseCommitControlStoreTest {
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void physicalSummaryCannotBeDroppedRewrittenOrPublishedTogetherWithAnOwnerChange() {
+    var operation = InvocationId.create();
+    var registries = new GcCheckpoint.RegistryBinding(FINGERPRINT, ByteKey.copyOf(new byte[16]),
+        ByteKey.copyOf(new byte[16]), ByteKey.copyOf(new byte[16]));
+    var state = CommitState.restore(6, FINGERPRINT, Optional.of("owner"), 3, 10_000, 100,
+        50, 30, 50, 30, Optional.empty(), 10, Optional.of(registries.eventNamespace()),
+        Optional.empty(), 1, true, 4, Optional.of(operation));
+    var summary = new PhysicalCompactionSummary(operation, 11, 3, 4, 10, 20, 10, 20,
+        registries, 2, 3, PhysicalCompactionSummary.allDomains(), FINGERPRINT);
+    var sealed = state.publishPhysicalCompaction(summary);
+    assertTrue(HBaseCommitControlStore.isValidPhysicalSummaryTransition(state, sealed));
+    assertTrue(HBaseCommitControlStore.isValidPhysicalSummaryTransition(sealed, sealed.heartbeat("owner", 3, 20_000)));
+    assertFalse(HBaseCommitControlStore.isValidPhysicalSummaryTransition(sealed,
+        restoreSummary(sealed, Optional.empty(), sealed.stateVersion() + 1)));
+    var changed = new PhysicalCompactionSummary(operation, 11, 3, 4, 10, 20, 10, 21,
+        registries, 2, 3, PhysicalCompactionSummary.allDomains(), FINGERPRINT);
+    assertFalse(HBaseCommitControlStore.isValidPhysicalSummaryTransition(sealed,
+        restoreSummary(sealed, Optional.of(changed), sealed.stateVersion() + 1)));
+    var nextOwner = state.claimOwner("next", 10_000, 20_000);
+    var foreignEpoch = new PhysicalCompactionSummary(operation, 11, 4, 4, 10, 20, 10, 20,
+        registries, 2, 3, PhysicalCompactionSummary.allDomains(), FINGERPRINT);
+    assertFalse(HBaseCommitControlStore.isValidPhysicalSummaryTransition(state,
+        restoreSummary(nextOwner, Optional.of(foreignEpoch), state.stateVersion() + 1)));
+  }
+
+  private static CommitState restoreSummary(CommitState state, Optional<PhysicalCompactionSummary> summary, long version) {
+    return CommitState.restore(state.formatVersion(), state.profileFingerprint(), state.ownerInstance(),
+        state.ownerEpoch(), state.ownerLeaseDeadlineEpochMillis(), version, state.publishedSequence(),
+        state.publishedRevision(), state.finalizedSequence(), state.finalizedRevision(), state.publication(),
+        state.compactRevision(), state.eventRegistryNamespace(), state.pendingEventRegistryNamespace(),
+        state.eventRegistryAttempts(), state.supportsAuthorizationBarrier(), state.authorizationBarrierGeneration(),
+        state.compactOperationId(), summary);
+  }
 
   @Test
   void authorizationBarrierTransitionIsIndependentOfEventRegistryFormat() {

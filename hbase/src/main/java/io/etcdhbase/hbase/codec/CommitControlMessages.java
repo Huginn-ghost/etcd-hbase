@@ -6,6 +6,7 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.PublicationSlot;
+import io.etcdhbase.core.commit.PhysicalCompactionSummary;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.hbase.storage.proto.CommitProtos;
 import java.util.Optional;
@@ -32,6 +33,8 @@ public final class CommitControlMessages {
         .setCompactRevision(state.compactRevision());
     state.compactOperationId().ifPresent(value ->
         builder.setCompactOperationId(ByteString.copyFrom(value.bytes())));
+    state.physicalCompactionSummary().ifPresent(value ->
+        builder.setPhysicalCompactionSummary(ByteString.copyFrom(value.encode().bytes())));
     state.ownerInstance().ifPresent(builder::setOwnerInstance);
     state.publication().ifPresent(slot -> builder.setPublication(encode(slot)));
     state.eventRegistryNamespace().ifPresent(value -> builder.setEventRegistryNamespace(ByteString.copyFrom(value.bytes())));
@@ -90,7 +93,10 @@ public final class CommitControlMessages {
               ? message.getAuthorizationBarrierGeneration() : 0,
           message.hasCompactOperationId()
               ? Optional.of(InvocationId.fromBytes(message.getCompactOperationId().toByteArray()))
-              : Optional.empty());
+              : Optional.empty(),
+          message.hasPhysicalCompactionSummary()
+              ? Optional.of(PhysicalCompactionSummary.decode(ByteKey.copyOf(
+                  message.getPhysicalCompactionSummary().toByteArray()))) : Optional.empty());
     } catch (InvalidProtocolBufferException | IllegalArgumentException failure) {
       throw new IllegalArgumentException("invalid persisted commit control state", failure);
     }

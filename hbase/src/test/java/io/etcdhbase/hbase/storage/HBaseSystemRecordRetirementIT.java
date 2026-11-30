@@ -15,6 +15,7 @@ import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.GcCheckpointStore;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
@@ -62,6 +63,36 @@ class HBaseSystemRecordRetirementIT {
       "EXPIRY_CANDIDATE", "AUXILIARY", "LEASE_RESULT", "LEASE_BINDING",
       "LEASE_EXPIRY_CHECKPOINT");
   private static final ByteKey AUTHORIZATION_DIGEST = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void selectedPublicationStopsRetirementBeforeAnyMutation() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var store = open(environment, scope);
+      var identity = ByteKey.copyOf(new byte[] {101});
+      var value = ByteKey.copyOf(new byte[] {102});
+      store.createIfAbsent(SystemRecordType.WORKSET, identity, value, scope).join();
+      var permit = permit(store, scope);
+      var control = store.controlStore();
+      var observed = control.read(scope).join().orElseThrow();
+      var state = observed.state();
+      var transaction = TransactionId.create();
+      var root = ManifestRoot.create(transaction, state.ownerEpoch(), state.publishedSequence(),
+          state.publishedRevision(), 0, 0, Optional.empty());
+      store.createIfAbsent(SystemRecordType.MANIFEST, root.systemIdentity(),
+          ByteKey.copyOf(ManifestMessages.encode(root)), scope).join();
+      var slot = new PublicationSlot(transaction, InvocationId.create(),
+          state.ownerEpoch(), state.publishedSequence(), state.publishedRevision(),
+          state.publishedSequence() + 1, state.publishedRevision(), false, root.systemIdentity(), root.digest());
+      assertTrue(control.compareAndSet(observed, state.publish(slot), scope).join());
+      var failure = assertThrows(CompletionException.class, () -> store.retire(SystemRecordType.WORKSET,
+          identity, value, permit, SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join());
+      assertInstanceOf(SystemRecordGcAuthority.PublicationInFlight.class,
+          CompletionFailures.unwrapCompletion(failure));
+      assertEquals(Optional.of(value), store.read(SystemRecordType.WORKSET, identity, scope).join());
+      assertTrue(store.readTombstone(SystemRecordType.WORKSET, identity, scope).join().isEmpty());
+    }
+  }
 
   @Test
   void retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess() throws Exception {

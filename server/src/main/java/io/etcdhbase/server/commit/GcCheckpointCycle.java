@@ -111,7 +111,35 @@ final class GcCheckpointCycle {
     requireOwner(token, scope);
     int bucket = shard % buckets;
     var domain = DOMAINS[shard / buckets];
-    var proposed = GcCheckpoint.start(group, domain, token.epoch(), bucket, buckets, permit);
+    var bounded = permit.restrictTo(Math.min(permit.safeRevision(), permit.targetRevision()),
+        Math.min(permit.safeSequence(), permit.targetSequence()));
+    var proposed = GcCheckpoint.start(group, domain, token.epoch(), bucket, buckets, bounded);
+    return checkpoints.read(group, domain, bucket, scope).thenCompose(found -> {
+      if (found.isEmpty()) return collectShard(token, permit, proposed, scope);
+      var previous = found.orElseThrow();
+      if (previous.bucketCount() != buckets || !previous.plan().registries().equals(proposed.plan().registries())) {
+        throw new IllegalArgumentException("GC checkpoint shard or topology mismatch");
+      }
+      boolean sameOperation = previous.plan().operationId().equals(proposed.plan().operationId())
+          && previous.plan().generation() == proposed.plan().generation();
+      if (sameOperation && previous.maintenanceEpoch() <= token.epoch()
+          && previous.completion().generation() == proposed.plan().generation()
+          && previous.completion().covers(bounded.safeRevision(), bounded.safeSequence())) {
+        return CompletableFuture.completedFuture(new Deferred(nextShard()));
+      }
+      // A durable checkpoint may already contain a wider sweep. Finish that authorized work
+      // without lowering durable cursors, completion facts or row fences.
+      var continuation = sameOperation && previous.plan().safeRevision() <= permit.safeRevision()
+          && previous.plan().safeSequence() <= permit.safeSequence()
+              ? GcCheckpoint.start(group, domain, token.epoch(), bucket, buckets,
+                  permit.restrictTo(Math.max(bounded.safeRevision(), previous.plan().safeRevision()),
+                      Math.max(bounded.safeSequence(), previous.plan().safeSequence()))) : proposed;
+      return collectShard(token, permit, continuation, scope);
+    });
+  }
+
+  private CompletableFuture<PageWork> collectShard(CommitOwnerService.OwnerToken token,
+      SystemRecordRetirement.Permit permit, GcCheckpoint proposed, RequestScope scope) {
     return checkpoints.claim(proposed, scope).thenCompose(claim -> {
       requireOwner(token, scope);
       if (claim instanceof GcCheckpointStore.Superseded) return CompletableFuture.completedFuture(new Deferred(nextShard()));
@@ -120,6 +148,8 @@ final class GcCheckpointCycle {
       var pagePermit = sweep.equals(GcCheckpoint.Plan.from(permit)) ? permit
           : permit.restrictTo(sweep.safeRevision(), sweep.safeSequence());
       boolean fencing = acquired.checkpoint().phase() == GcCheckpoint.Phase.FENCING;
+      var domain = proposed.domain();
+      int bucket = proposed.bucket();
       var page = fencing
           ? closure.fence(domain, bucket, acquired.checkpoint().fencePosition().afterIdentity(), pageRecords, pagePermit, scope)
           : acquired.checkpoint().proof().isEmpty()

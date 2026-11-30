@@ -150,8 +150,19 @@ final class GcCheckpointWorker {
     Throwable cause = unwrap(failure);
     var category = cause instanceof BackendFailure backend ? backend.category() : BackendFailure.Category.UNKNOWN;
     metrics.recordGcFailure();
-    if (lastFailure != category) LOG.warn("GC page paused for retry: {}", category);
+    if (lastFailure != category) LOG.warn("GC page paused for retry: {} cause={} at={}",
+        category, cause.getClass().getSimpleName(), failureLocation(cause));
     lastFailure = category;
+  }
+
+  /** A source location diagnoses internal failures without logging backend messages or data. */
+  private static String failureLocation(Throwable failure) {
+    for (var frame : failure.getStackTrace()) {
+      if (frame.getClassName().startsWith("io.etcdhbase.")) {
+        return frame.getClassName() + "#" + frame.getMethodName() + ":" + frame.getLineNumber();
+      }
+    }
+    return "unavailable";
   }
 
   private void completeDrain() {

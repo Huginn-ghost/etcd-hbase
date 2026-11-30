@@ -43,13 +43,15 @@ public final class SystemRecordRetirement {
     private final long generation;
     private final long safeRevision;
     private final long safeSequence;
+    private final long targetRevision;
+    private final long targetSequence;
     private final RequestScope scope;
 
     private final Authority authority;
     private final List<SnapshotGcBoundary.Protection> protections;
 
     Permit(ByteKey profile, ByteKey registryIdentity, InvocationId operationId, long generation,
-        long safeRevision, long safeSequence, Authority authority,
+        long safeRevision, long safeSequence, long targetRevision, long targetSequence, Authority authority,
         List<SnapshotGcBoundary.Protection> protections, RequestScope scope) {
       this.profile = Objects.requireNonNull(profile, "profile");
       this.registryIdentity = Objects.requireNonNull(registryIdentity, "registryIdentity");
@@ -58,12 +60,14 @@ public final class SystemRecordRetirement {
       this.authority = Objects.requireNonNull(authority, "authority");
       this.protections = List.copyOf(protections);
       if (profile.length() != 32 || registryIdentity.length() != 16
-          || generation <= 0 || safeRevision < 0 || safeSequence < 0) {
+          || generation <= 0 || safeRevision < 0 || safeSequence < 0 || targetRevision < 0 || targetSequence < 0) {
         throw new IllegalArgumentException("invalid system-record retirement permit");
       }
       this.generation = generation;
       this.safeRevision = safeRevision;
       this.safeSequence = safeSequence;
+      this.targetRevision = targetRevision;
+      this.targetSequence = targetSequence;
     }
 
     public Authority authority() { return authority; }
@@ -76,6 +80,10 @@ public final class SystemRecordRetirement {
     public long safeRevision() { return safeRevision; }
     public long safeSequence() { return safeSequence; }
 
+    /** Frozen logical Compact bounds; later foreground publications do not enlarge this task. */
+    public long targetRevision() { return targetRevision; }
+    public long targetSequence() { return targetSequence; }
+
     /** Derives conservative sweep bounds without changing the issued authority, roots or scope. */
     public Permit restrictTo(long revision, long sequence) {
       requireUsable(profile, scope);
@@ -84,7 +92,7 @@ public final class SystemRecordRetirement {
       }
       if (revision == safeRevision && sequence == safeSequence) return this;
       return new Permit(profile, registryIdentity, operationId, generation, revision, sequence,
-          authority, protections, scope);
+          targetRevision, targetSequence, authority, protections, scope);
     }
 
     /** Fails closed once the permit's scope closed, expired, or targets another profile. */

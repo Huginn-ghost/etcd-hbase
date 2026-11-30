@@ -52,13 +52,20 @@ final class SystemRecordGcAuthority {
     var owner = identity.owner();
     if (!state.profileFingerprint().equals(permit.profile()) || state.ownerEpoch() != owner.epoch()
         || state.ownerInstance().filter(owner.instance()::equals).isEmpty() || state.ownerLeaseExpired(clock.millis())
-        || !state.supportsAuthorizationBarrier() || state.publication().isPresent()
+        || !state.supportsAuthorizationBarrier()
         || state.authorizationBarrierGeneration() != identity.authorizationGeneration()
         || !state.eventRegistryNamespace().equals(Optional.of(identity.eventNamespace()))
         || !state.compactOperationId().equals(Optional.of(permit.operationId()))
         || state.compactRevision() < permit.safeRevision() || state.finalizedSequence() < permit.safeSequence()) {
       throw new IllegalStateException("retirement permit differs from current durable authority");
     }
+    if (state.publication().isPresent()) throw new PublicationInFlight();
+  }
+
+  /** A transient selected publication stops new retirement without invalidating earlier work. */
+  static final class PublicationInFlight extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    PublicationInFlight() { super("GC waits for the selected publication to finalize"); }
   }
 
   private static void requireOperation(CompactionOperation operation, CommitState state,

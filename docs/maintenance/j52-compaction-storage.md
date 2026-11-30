@@ -4,9 +4,9 @@
 
 本次提供内部逻辑 Compact 选择器、KV 历史回收许可、系统记录引用闭包和 HBase 精确退休原语。`CompactionService` 复用现有控制行与 system 记录，`GcCoordinator` 复用持久 snapshot pin 注册表。`KV.Compact` 的授权及逻辑选择通过 `CompactGateway` 装配到既有 owner lane，与发布和恢复串行执行；完成等待在离开该 lane 后执行。独立后台 worker 持续回收 KV 历史，J52 保持进行中。
 
-既有 KV 历史切片按[范围评审结论](https://github.com/Reidddddd/etcd-hbase/pull/68#issuecomment-7210841766)交付 KV 历史实现切片。当前 `physical=true` RPC 的受限投影只确认本次目标所需的 KV 历史回收及 KV/辅助 pin 保护排空，不等待事件、决定、结果等内部记录域完成。因此，该成功响应不满足[完整设计 §6.1](../specs/2026-11-20-m5-auth-gc-lifecycle-design.md#61-逻辑压缩与物理任务)，也不代表整个后端物理完成或 J52 完成。HFile 空间归还仍由 HBase compaction 异步执行。
+既有 KV 历史切片的范围见[评审结论](https://github.com/Reidddddd/etcd-hbase/pull/68#issuecomment-7210841766)。J52.2c 将 `physical=true` 扩展为等待 KV 和全部十个系统记录域的持久完成回执，对应[设计 §6.1](../specs/2026-11-20-m5-auth-gc-lifecycle-design.md#61-逻辑压缩与物理任务)中的精确删除投影。HFile 空间归还仍由 HBase compaction 异步执行；实现和定向测试不等于正式 review 或真实目标环境验收。
 
-`physical=false` 在逻辑边界与选定操作身份持久化后返回；`COMPACTION` 记录和控制行的选定身份共同登记可恢复工作，各 bucket 检查点由后台延迟创建。`physical=true` 在请求自己的目标 revision 和 baseSequence 均被所有 KV bucket 的持久完成水位覆盖后返回。取消或超时只结束本次等待，不撤销逻辑边界或后台任务；原操作继续执行，同一 revision 重试仍返回 `ErrCompacted`。更强的后续 Compact 任务可以覆盖旧目标，但不能仅凭更高逻辑边界报告旧目标物理完成。
+`physical=false` 在逻辑边界与选定操作身份持久化后返回；`COMPACTION` 记录和控制行的选定身份共同登记可恢复工作，各 bucket 检查点由后台延迟创建。`physical=true` 在请求自己的目标 revision 和 baseSequence 均被所有 KV bucket 及 INVOCATION、EVENT_INDEX、RESULT、CANDIDATE、MANIFEST、DECISION、EVENT、AUXILIARY、LEASE_STATE、LEASE_BINDING 的所有 bucket 持久完成回执覆盖后返回。取消或超时只结束本次等待，不撤销逻辑边界或后台任务；原操作继续执行，同一 revision 重试仍返回 `ErrCompacted`。更强的后续 Compact 任务可以覆盖旧目标，但不能仅凭更高逻辑边界报告旧目标物理完成。
 
 启用会话认证时，网关从当前 RPC 的 token 解析用户身份。创建 COMPACTION 记录前和逻辑边界 CAS 前，均复核同一会话及授权代次，并使用该用户的真实 HBase 连接检查表组内 system、history/native 和 current 表的 `ADMIN` 权限。缺失、无效或已撤销的会话，以及管理权限不足的请求，在准入时不创建操作记录，也不改变控制行；权限检查不受支持或不可用时同样拒绝执行。会话认证关闭时，配置的后端身份仍须通过相同的 `ADMIN` 检查，不因使用服务身份而豁免。
 
@@ -56,6 +56,8 @@ NATIVE 同样保留基线和更高版本。删除明确 timestamp 的 `m/v/f`，
 
 完整物理回收等待必须包含结果保留窗口，故 `physical=true` 可能等待 30 分钟或更久；到达请求 deadline 返回超时，后台按原操作继续，不能为了及时回复而提前回收结果。这里不将等待结束称为 HFile 磁盘空间归还。窗口证据写在既有单版本、FOREVER 的维护 family 内；invocation 新增 nonce/closing 字段，事务独立 pin 使用显式 shard 格式 3，旧解码器拒绝这些新增状态；旧维护实现也拒绝新增列。不支持混跑或直接回退 writer，受控迁移仍遵循第 4 节要求。
 
+不增加 KV revision 的辅助提交，其 decision 也按 `baseRevision + 1` 判断结果窗口，与 invocation、manifest 和 result 保持一致；计数上限饱和为 `Long.MAX_VALUE`。该保守下界避免将仍处于合法结果窗口的 decision 计入前一 revision 的待回收范围，不提前关闭查询窗口。真正增加 KV revision 的 decision 仍使用其发布 revision。
+
 
 退休用同一 `CheckAndMutate(RowMutations)` 比较完整旧值和墓碑缺失，移除旧 value，并保留 `r={0}` guard 与严格编码的 `t` 墓碑。两者使用保留的内部 timestamp `Long.MAX_VALUE - 1`，使迟到的旧 absent-CAS 不能让记录复活；它不是 KV revision 或应用墙钟。目标 HBase 的 future timestamp 策略必须允许该保留值；拒绝时退休失败，不声明已删除。MiniCluster 覆盖此协议，真实目标环境的 timestamp 配置尚未验收。
 
@@ -69,7 +71,7 @@ NATIVE 同样保留基线和更高版本。删除明确 timestamp 的 `m/v/f`，
 
 证明游标包含目标身份与值摘要、源域阶段、源 bucket、最后完整检查的源身份和已确认的 revision/sequence 下界。外层游标停在尚未处理完的目标之前；单页证明最多使用 4096 次扫描、32768 个物理行和 64 MiB 已解码记录字节，并为 lookahead 及完整下一次扫描留出额度。每次源扫描最多 1024 行、16 MiB；辅助记录外层页也允许 16 MiB，以容纳 8 MiB payload 之外的 envelope。证明进度沿用页级 producer/清理排空后的 checkpoint CAS 和同一 owner fencing，不另建永久状态。相同冻结计划的接管在完整重新 fence 后继续源游标，新操作或新 sweep 清空证明进度。目标已退休而上次 checkpoint CAS 未确认时，先强读确认缺失，再丢弃旧证明；损坏不能按缺失处理。
 
-检查点分别保存本轮累计 `pendingRecords` 和最近一次已完成的 revision、sequence、generation。冻结边界内仍受精确保护或存活引用约束、窗口尚未关闭，以及退休条件未命中的记录均计为 pending；冻结边界之外的较新记录合法保留，不计 pending。manifest 子页没有独立计数，使用同事务 root 或永久 invocation 的计数判断范围；两者都不存在时按保守下界处理，并继续核对全部存活引用。尚未决出的 PREPARING/SEALED 不会因扫描结束变成已完成，陈旧准备的后续处理仍属于 J53。
+检查点分别保存本轮累计 `pendingRecords` 和最近一次已完成的 revision、sequence、generation。冻结边界内仍受精确保护或存活引用约束、窗口尚未关闭，以及退休条件未命中的记录均计为 pending；冻结边界之外的较新记录合法保留，不计 pending。manifest 子页和未携带 KV revision 的辅助正文统一使用同事务 root 或永久 invocation 的准备计数判断范围；辅助正文自身的 sequence 不会使仍处于较新 KV 范围的父目录和正文被拆成不同回收义务。两者都不存在时按保守下界处理，并继续核对全部存活引用。尚未决出的 PREPARING/SEALED 不会因扫描结束变成已完成，陈旧准备的后续处理仍属于 J53。
 
 只有 `SCANNING` 到达 EOF 且整轮 pending 为零，才写入正 generation 的完成回执；前页 pending 不会被后页的空 EOF 清除。未完成 sweep 的接管保留累计 pending，重扫才清零；既有完成回执在重扫、较强 Compact 和 owner 接管期间保留。每条回执表示该物理身份下已完成的单调下界，消费方须核对冻结目标及全部域/bucket、profile、注册表和拓扑，不能拿当前逻辑边界或单个域的 EOF 替代其余证明；跨域组合由 J52.2c 接入。初始 `0/0/0` 不证明 `Compact(0)` 已完成。域之间存在引用链时，需要多轮 sweep 逐步解除依赖，再确认每个域和 bucket。
 
@@ -87,26 +89,31 @@ GC 要求持久 descriptor 声明 `etcdhbase.m5.gc-fence-format=1`，并存在�
 
 该 descriptor 由独立的 provisioning helper 显式构造，本 PR 没有在线 schema 升级或回退命令。已启动旧 reader 继续使用原 family，真实基线 reader 的读取和扫描已单独验证；旧二进制的新启动会因 descriptor 不再是单 family 而拒绝绑定。不能靠删除 `gc` family、去掉 marker 或运行旧维护 writer 实现在线回退；启用及后续迁移须停止旧维护 writer，不支持混跑不检查同行 fence 的维护实现。J55 的受控迁移与真实目标环境的滚动升级/回退验收仍未交付。
 
-完整 sweep 结束，或真实许可的操作、代次变化后，持久增加 sweep 编号并重新检查该 bucket。同一 Compact 的安全边界扩大时，当前 sweep 保留原保守边界，从新取得的真实许可派生更窄许可继续分页；下一 sweep 再采用新边界，避免前台 sequence 增长反复重置游标。派生许可保留全部权威、根保护及 scope，拒绝放宽边界。这样，前一轮因 pin 或引用而保留的前缀不会永久跳过；`completedPages` 保持累计，避免重置游标造成检查点 ABA。记录退休仍由后端独立复核实际授权。
+每个 Compact 在逻辑选择时冻结目标 revision 和 `baseSequence`；许可分别携带该任务目标与当前保护机制允许的安全双界。新 sweep 取两者逐项较小值，后续前台或 Lease 发布不会扩大本任务。已有 sweep 保留持久边界；若它比任务目标更宽，必须取得仍覆盖该范围的真实许可才能继续，不能回退游标、完成事实或同行 fence。派生许可保留任务目标、全部权威、根保护及 scope，拒绝放宽授权边界。
 
-每页有记录数、扫描字节、引用证明及总时长上限，并保留整轮粗粒度 I/O、scanner、清理和内存额度。取消后额度继续占用到实际 producer 排空，调度器还等待清理结果；排队任务在停止后不再启动回收。当前不是逐条 HBase RPC 的完整费用核算，也未交付 GC 导致的前台尾延迟和长期空间收敛验收。
+完成回执已覆盖当前受 pin 限制的任务范围时，调度器跳到下一分片，不重新领取或重开该 sweep。pin 释放后，尚未达到冻结目标的分片才提高工作边界；仍有 pending 的完整 sweep 必须增加 sweep 编号并重扫，逐层排空引用。操作或代次变化也建立新 sweep。`completedPages` 保持累计，避免检查点 ABA；记录退休仍由后端独立复核实际授权。
 
-J52.2a 的运行时结果窗口保护与关闭、J52.2b 的系统记录分域完成回执已实现，仍待各自 PR 的当前版本 CI 和正式 review。
+系统记录页最多读取 64 条物理记录；引用证明沿用上述逐页预算，不因高更新量扩大预算。已完成前缀可在证明预算耗尽时单独确认，避免同一未完成大页阻止后续调度。每页另有扫描字节及总时长上限，并保留整轮粗粒度 I/O、scanner、清理和内存额度。取消后额度继续占用到实际 producer 排空，调度器还等待清理结果；排队任务在停止后不再启动回收。当前不是逐条 HBase RPC 的完整费用核算，也未交付 GC 导致的前台尾延迟和长期空间收敛验收。
 
-## 5. 尚未交付的完整 Compact 能力
+J52.2a 的运行时结果窗口保护与关闭、J52.2b 的系统记录分域完成回执已分别通过 PR #71/#72 合并；当前组合版本的验证和汇总验收由 J52.2c 单列。
 
-以下内容属于已批准的 J52，当前仍需实现：
+## 5. 完整物理等待与剩余能力
 
-- 跨副本 Compact owner RPC 转发、完整记录域的调度生命周期，以及真实目标环境的管理权限验收。
-- 在 RPC 等待路径中组合 KV 与全部系统记录域、bucket 的持久完成回执，并核对同一目标、profile 和注册表身份；当前 RPC 尚未消费系统记录完成回执。系统 GC sweep EOF 仍不能单独作为完成证明。
+`PhysicalGcSummaryCycle` 复用既有 history worker，先排空 history 页的实际 producer 和清理，再按页核验全部 KV 与系统记录回执。一次核验固定 operation/generation、当前 owner 和授权屏障，要求各行属于该 operation 和正完成代次、分别覆盖目标 revision/baseSequence，并核对 profile、两个注册表、namespace 和各自桶数。每次最多读取一个分片回执；页的 producer 和清理成功后，才将该观察计入本轮摘要。滚动 SHA-256 绑定源行编码及域/bucket，包含其计划、sweep 和已完成下界；不保留全量回执数组。owner、operation 或授权屏障变化时重新核验。这里的核验轮次由固定的操作与持有者界定，各 bucket 的私有 sweep 序号保留在对应行摘要中。源回执允许来自较早 owner，或处于后续 `FENCING` 阶段；同一 operation/generation 的正完成事实不因接管或重新 fence 失效。未来 owner、其他 operation/generation、默认零值或不足目标的回执仍被拒绝；接受旧事实不授予旧 worker 新的写权限。
 
-当前只设置 KV 历史完成水位，不将它解释为完整 physical 完成，也不宣称 J52 验收通过。完整设计仍要求全部应回收记录完成精确删除和强读确认；本 PR 的受限 RPC 行为及其偏差见第 1 节。
+全部回执齐备后，重读控制行并核对当前持有者及操作，由同一控制行的精确值 fencing CAS 发布单个不可变 `PhysicalCompactionSummary`。汇总绑定 operation/generation、当前 owner、授权屏障、目标及最小已完成双水位、全部域集合、两个注册表和 KV/系统表各自拓扑。HBase 写入边界拒绝清除或同代次改写汇总，也拒绝把新汇总与 owner 切换合并成未核验的替换。未知 ACK 通过强读控制行中的原汇总确认，不假装回滚。
+
+`PhysicalGcCompletionReader` 每次只强读控制行的已发布汇总；逐行观察、EOF、默认零值或尚未发布的核验结果均不能完成 RPC。汇总发布不改变 KV revision/sequence，也不改写正在选择中的 publication。已发布汇总在后继操作和 owner 接管期间保留；较新汇总覆盖旧等待须同时满足更高代次、双目标下界支配和相同 profile/注册表/域集合/拓扑，同代次还须为同一 operation。后台核验游标为有界内存状态，中途重启重新核验持久分片回执；已经发布的汇总可直接强读恢复。
+
+完整证明依赖已装配的事件注册表、回填和系统记录 GC。只启用 KV 的旧装配仍可登记逻辑 Compact 并运行 KV worker，但 `physical=true` 返回 `UNAVAILABLE`；已登记的逻辑工作保留，不以 KV 完成响应冒充完整证明。启用 Lease/事件运行时与 GC 格式的公开临时环境用于正向验证。该装配要求不等于已解除生产 Lease/身份能力门禁。
+
+跨副本 Compact owner RPC 转发和真实目标环境的管理权限验收仍待后续任务。未决旧准备记录继续按引用与保护保留，可能阻止物理完成；J53 负责其判定与清理，不以本轮扫描结束跳过。
 
 ## 6. 格式与验证入口
 
 系统记录 GC 检查点值使用格式 4，编码 fence/扫描游标、未完成的引用证明游标、phase、profile 与两个注册表绑定、本轮累计 pending 及独立完成回执；格式 1、2、3 会被严格拒绝，不自动回退或丢弃旧进度。身份仍为 `GCC/1`；部署前须停止并排空旧维护 writer，已有格式 1、2、3 检查点不能由新 writer 直接恢复。新旧维护格式的受控升级仍待 J55。KV 历史检查点使用独立的 `RECOVERY_CHECKPOINT` 身份 `HGC/1` 和值 `HGV/1`，不复用系统记录扫描游标；编码绑定 profile、16 字节 pin 注册表身份、owner epoch、操作代次、bucket 拓扑和完成回执。
 
-system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compaction-format=1`。没有该能力的 store 拒绝读写 Compact 记录或安装控制身份。系统记录 GC 还要求第 4 节的独立维护 family 和持久 fence 能力；不将原 Compact 标记解释为可直接写入新的维护布局。已有控制格式增加 optional `compact_operation_id`；旧版严格解码器会拒绝该字段，不能把启用后的 writer 回退称为兼容。J55 仍需接入受控升级与启动能力校验。
+system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compaction-format=1`。没有该能力的 store 拒绝读写 Compact 记录或安装控制身份。系统记录 GC 还要求第 4 节的独立维护 family 和持久 fence 能力；不将原 Compact 标记解释为可直接写入新的维护布局。已有控制格式增加 optional `compact_operation_id` 和 `physical_compaction_summary`。后者为格式 1、固定 204 字节的有界二进制汇总；缺失表示尚无汇总，错误长度、版本或不完整域集合会被拒绝。旧版严格解码器会拒绝未知字段，不能混启旧控制 writer，也不能把启用后的 writer 回退称为兼容。J55 仍需接入受控升级与启动能力校验。
 
 公开存储门禁：
 
@@ -114,14 +121,19 @@ system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compactio
 scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52-storage-run
 ```
 
-入口运行确定性逻辑/pin/许可及扫描单测、HISTORY/NATIVE MiniCluster、系统记录与结果窗口 MiniCluster，以及固定 v3.5.23 原生 oracle，校验当前测试报告无失败、错误或跳过。门禁构建至 `server`，保留原有 HBase 集成套件，并覆盖 GC 生命周期、KV 与系统记录检查点及真实双 bucket 重启回收。`J52PhysicalCompactIT` 使用实际管理身份、生产 runtime 和 gRPC，分别验证两种布局下旧 pin 阻塞、owner lane 可继续写入、全部目标版本精确删除及基线保留，以及取消后强杀 owner JVM、接管继续原任务和逻辑请求登记后台工作。测试门禁要求这些方法实际执行，且 Kerberos 测试按 JVM 隔离。它登记在 M5 CI 中，运行报告明确保留第 5 节缺口。真实目标环境、HFile 空间收敛、完整 Java Go 对照和正式 review 不由这个存储门禁替代。
+该入口运行确定性逻辑、pin、许可、扫描和完成汇总单测，HISTORY/NATIVE MiniCluster，系统记录及结果窗口 MiniCluster，以及固定 v3.5.23 原生 oracle。报告要求所登记的方法实际执行，且没有失败、错误或跳过；selector、required-method 集合和防遗漏检查同步维护。门禁构建至 `server`，保留原 HBase 集成套件；Kerberos 测试按 JVM 隔离。
 
-J52 专属门禁在实际执行的 `server` reactor 中登记 `CompactGatewayAuthorizationTest`，覆盖请求身份、每张目标表的 `ADMIN` 权限、真实 gRPC token 传递、CAS 前失效及取消排空；任一授权套件或关键方法缺失均不能通过报告校验。J09 仍执行完整 server 构建，J52 同时保留 GC worker 的真实执行套件。真实 Kerberos/HBase 的 `ADMIN` 授予与撤销反例属于 J04 的安全后端集成测试；替身网关测试和实际后端 ACL 测试各自保留验证范围。
+`J52PhysicalCompactIT` 使用实际管理身份、生产 runtime、gRPC、两桶配置和真实 Lease 时钟，覆盖以下路径：
 
-Watch 回放与后台容量的隔离由 server 的确定性回归覆盖：后台保留槽全部占用时仍可在普通预算内回放，在途回放也不抢占最后一个后台槽；普通预算耗尽时仍验证资源拒绝及实际容量诊断。真实双布局 Go 回放、fragment 和断流恢复由既有 J46/J47 门禁验证。
+- 旧 pin 阻塞期间 owner lane 仍可写入；释放后确认目标版本精确删除、基线保留和控制行汇总。
+- RPC 取消并强杀 owner JVM 后，接管者继续同一任务；逻辑 Compact 也持久登记后台工作。
+- KV 已完成时，事件 pin 仍可阻止完整物理完成；逐域逐桶核对全部系统回执。
+- 非空表上的零 revision Compact 持久完成，随后仍能执行正 revision Compact；缺少完整运行时装配返回 `UNAVAILABLE`。
 
-J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease`，用实际 HBase 和 gRPC 验证 5 分钟请求 deadline、10 秒 pin lease 下的 Put/Txn 原结果解析；单测覆盖取消后跨初始 lease 的持续保护、撤销后的下一页/决定读取拒绝，MiniCluster 覆盖 floor 推进后的窗口重放、查询 nonce 与旧关窗 CAS 的竞争，以及到期停止准入后已有查询完成。新增用例尚待当前版本 CI 执行，不能沿用旧版本结果宣称通过。
+确定性回归还覆盖冻结任务目标与当前授权双界的区别、后续发布不扩大任务、pin 释放后的继续、已完成分片不被重开、既有较宽 sweep 的授权约束，以及旧 owner 完成事实与当前 owner 汇总发布的分工。producer 或清理失败、取消、未知 CAS、混合 operation/generation、缺失域或 bucket、两种独立桶拓扑均有反例；门禁要求这些方法不能被遗漏。
 
-长 deadline 回归保持在既有扫描排队等待的 5 分钟启动上限内，仍显著超过 pin lease，保留对提交后错误拒绝结果的区分能力。主线接受 10 分钟 RPC 配置却将它直接作为扫描排队上限的装配不一致单独跟踪，不由此结果窗口切片扩大修改范围。
+授权回归由 `CompactGatewayAuthorizationTest` 覆盖请求身份、逐表 `ADMIN` 权限、gRPC token 传递、CAS 前失效和取消排空；真实 Kerberos/HBase 的 `ADMIN` 授予与撤销由 J04 验证。结果窗口回归覆盖 5 分钟请求 deadline 与 10 秒 pin lease、取消后的持续保护、floor 推进后的重放、查询 nonce 与关窗 CAS 的竞争，以及停止新准入后已有查询排空。Watch 回放与 GC 后台容量隔离由 server 单测覆盖，真实双布局回放及断流恢复由 J46/J47 验证。
 
-J52.2b 的新增回归登记到同一 selector 与 required-method 校验：覆盖分域下界的保留、证明游标的编解码/接管、超出单页行数的续扫、退休成功但 checkpoint 未落盘、producer/清理失败，以及真实 HBase 中辅助引用逐层解除和 Lease sequence 基线保留。新增测试尚待当前 head 的 GitHub CI 执行；未在本地运行。
+当前修订未在本地编译或运行测试，执行结果以对应 head 的 GitHub CI 为准。此前两桶高更新量场景在 300 秒内未取得全域完成证明，本轮针对任务边界和完成事实复用修正，仍须由真实 RPC 回归确认，不能仅凭静态审查认定超时已消除。该门禁不构成 16 桶完成延迟、生产前台尾延迟、长期空间收敛、HFile 空间归还、正式 review 或真实目标环境验收。
+
+正在选择中的发布仍禁止新的退休 mutation。若它在 collection 页处理途中出现，已完整确认的前缀可返回非 EOF 页面，由原有 owner/profile/Compact 校验、producer/清理排空和精确 checkpoint CAS 持久保存；被打断的目标不越过。若当前目标已实际扫描引用源记录，发布竞争也保存该目标的证明阶段和源游标；即使尚无完整目标，也能通过原有非 EOF 证明页继续。所有阶段已结束时保守重做最后一个源域，不增加终态格式。没有已确认记录或实际源扫描进度时仍失败重试。owner、授权屏障、注册表和操作变化继续失败，不作为可忽略的发布竞争处理。这样辅助发布不会反复抹去已完成的整页前缀，也不能由部分进度产生完成回执。

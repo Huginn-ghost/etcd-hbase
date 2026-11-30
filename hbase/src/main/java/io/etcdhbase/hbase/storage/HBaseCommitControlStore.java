@@ -126,6 +126,7 @@ public final class HBaseCommitControlStore implements CommitControlStore {
         || !observed.state().profileFingerprint().equals(replacement.profileFingerprint())
         || replacement.stateVersion() != Math.addExact(observed.state().stateVersion(), 1)
         || !isValidAuthorizationBarrierTransition(observed.state(), replacement)
+        || !isValidPhysicalSummaryTransition(observed.state(), replacement)
         || replacement.supportsEventRevisionIndex() && !eventRevisionIndexSupported
         || replacement.compactOperationId().isPresent() && !compactionSupported) {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
@@ -180,6 +181,18 @@ public final class HBaseCommitControlStore implements CommitControlStore {
           .build(controlPut(replacement));
       return table.checkAndMutate(condition).thenApply(result -> result.isSuccess());
     });
+  }
+
+  /** A decoded/restored replacement cannot bypass the single owner-fenced summary transition. */
+  static boolean isValidPhysicalSummaryTransition(CommitState observed, CommitState replacement) {
+    if (observed.physicalCompactionSummary().equals(replacement.physicalCompactionSummary())) return true;
+    if (replacement.physicalCompactionSummary().isEmpty()) return false;
+    try {
+      var expected = observed.publishPhysicalCompaction(replacement.physicalCompactionSummary().orElseThrow());
+      return Arrays.equals(CommitControlMessages.encode(expected), CommitControlMessages.encode(replacement));
+    } catch (IllegalArgumentException | IllegalStateException | ArithmeticException invalid) {
+      return false;
+    }
   }
 
   static boolean isValidAuthorizationBarrierTransition(

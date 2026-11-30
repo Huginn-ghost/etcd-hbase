@@ -3,6 +3,7 @@ package io.etcdhbase.hbase.storage;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.ManifestRecordFormat;
+import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
 import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
 import io.etcdhbase.core.commit.SystemRecordClosure.ProofStage;
@@ -15,6 +16,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
 import io.etcdhbase.hbase.codec.InvocationMessages;
+import io.etcdhbase.hbase.codec.ResultMessages;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -30,6 +32,7 @@ final class ClosureReferenceProof {
   private final SystemRecordEntry target;
   private final ByteKey digest;
   private final Budget budget;
+  private final long initialRows;
   private int stage;
   private int bucket;
   private Optional<ByteKey> after;
@@ -42,6 +45,7 @@ final class ClosureReferenceProof {
     this.buckets = buckets;
     this.target = target;
     this.budget = budget;
+    initialRows = budget.rows;
     digest = digest(target.value());
     var saved = resume.orElseGet(() -> new Proof(target.identity(), digest, ProofStage.TARGET,
         0, Optional.empty(), 0, 0));
@@ -57,7 +61,9 @@ final class ClosureReferenceProof {
   CompletableFuture<SystemRecordGcTarget> bounds(SystemRecordGcTarget decoded, RequestScope scope) {
     if (stage > ProofStage.TARGET.ordinal()) return CompletableFuture.completedFuture(
         new SystemRecordGcTarget(decoded.transaction(), revision, sequence));
-    if (decoded.revision() != 0 || decoded.sequence() != 0) return remember(decoded);
+    // Auxiliary records carry sequence but no KV revision. Their directories and payloads
+    // must share the preparation bounds, or retained parents create false old obligations.
+    if (decoded.transaction().isEmpty() || decoded.revision() != 0) return remember(decoded);
     var transaction = decoded.transaction().orElseThrow();
     var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
         .put(ManifestRecordFormat.MANIFEST_ROOT).array());
@@ -97,6 +103,7 @@ final class ClosureReferenceProof {
   }
 
   private CompletableFuture<Boolean> indexEdges(Domain domain, RequestScope scope) {
+    if (domain != Domain.DECISION && domain != Domain.MANIFEST) return manifestEdges(domain, scope);
     return exists(ProofStage.INDEX, entry -> {
       var index = EventRevisionIndexMessages.decode(entry.value().bytes());
       SystemRecordGcTarget.requireSequenceIdentity(entry.identity(), index.decision().revision());
@@ -110,14 +117,30 @@ final class ClosureReferenceProof {
   }
 
   private CompletableFuture<Boolean> manifestEdges(Domain domain, RequestScope scope) {
+    if (domain == Domain.DECISION || domain == Domain.EVENT_INDEX) return auxiliaryEdges(domain, scope);
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
         entry, domain.recordType(), target.identity()), scope).thenCompose(found -> {
           if (found) return yes();
-          var results = domain == Domain.RESULT ? exists(ProofStage.RESULT,
-              entry -> SystemRecordReferences.resultReferences(entry, target.identity()), scope)
-              : CompletableFuture.completedFuture(false);
+          boolean resultPage = domain == Domain.RESULT
+              && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE;
+          var results = resultPage ? resultDirectoryReferences(scope) : CompletableFuture.completedFuture(false);
           return results.thenCompose(referenced -> referenced ? yes() : auxiliaryEdges(domain, scope));
         });
+  }
+
+  private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
+    var page = ResultMessages.decodePage(target.value().bytes());
+    var identity = ResultDirectory.systemIdentity(page.identity());
+    // Result directories can only name ordered pages of their own exact preparation identity.
+    return records.read(SystemRecordType.RESULT, identity, scope).thenApply(found -> {
+      if (found.isEmpty()) return false;
+      var directory = ResultMessages.decodeDirectory(found.orElseThrow().bytes());
+      SystemRecordReferences.requireIdentity(identity, directory.systemIdentity());
+      if (!directory.identity().equals(page.identity())) {
+        throw new IllegalArgumentException("result directory differs from its page preparation");
+      }
+      return page.index() < directory.pages().size();
+    });
   }
 
   private CompletableFuture<Boolean> auxiliaryEdges(Domain domain, RequestScope scope) {
@@ -166,6 +189,15 @@ final class ClosureReferenceProof {
           } else after = page.lastIdentity();
           return scan(source, predicate, scope);
         });
+  }
+
+  Optional<Proof> publicationResume() {
+    if (budget.rows == initialRows) return Optional.empty();
+    // Reuse confirmed source scans under the checkpoint's frozen plan. If all stages finished,
+    // conservatively repeat the last stage; there is no serialized terminal proof stage.
+    var sources = ProofStage.values();
+    var savedStage = sources[Math.min(stage, sources.length - 1)];
+    return Optional.of(new Proof(target.identity(), digest, savedStage, bucket, after, revision, sequence));
   }
 
   private static InvocationBinding invocation(SystemRecordEntry entry) {

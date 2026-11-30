@@ -10,10 +10,13 @@ import com.google.protobuf.UnknownFieldSet;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.GcCheckpoint;
+import io.etcdhbase.core.commit.PhysicalCompactionSummary;
 import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.hbase.storage.proto.CommitProtos;
 import java.util.UUID;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class CommitControlMessagesTest {
@@ -23,6 +26,31 @@ class CommitControlMessagesTest {
       new TransactionId(UUID.fromString("00000000-0000-0000-0000-000000000011"));
   private static final InvocationId INVOCATION =
       new InvocationId(UUID.fromString("00000000-0000-0000-0000-000000000012"));
+
+  @Test
+  void physicalSummaryRoundTripsWithoutWeakeningStrictControlDecoding() throws Exception {
+    var registries = new GcCheckpoint.RegistryBinding(FINGERPRINT, ByteKey.copyOf(new byte[16]),
+        ByteKey.copyOf(new byte[16]), ByteKey.copyOf(new byte[16]));
+    var state = CommitState.restore(6, FINGERPRINT, Optional.of("owner"), 3, 10_000, 100,
+        50, 30, 50, 30, Optional.empty(), 10, Optional.of(registries.eventNamespace()),
+        Optional.empty(), 1, true, 4, Optional.of(INVOCATION));
+    assertFalse(CommitProtos.CommitControlState.parseFrom(CommitControlMessages.encode(state))
+        .hasPhysicalCompactionSummary());
+    var summary = new PhysicalCompactionSummary(INVOCATION, 11, 3, 4, 10, 20, 10, 20,
+        registries, 2, 3, PhysicalCompactionSummary.allDomains(), FINGERPRINT);
+    var sealed = state.publishPhysicalCompaction(summary);
+    assertStateEquals(sealed, roundTrip(sealed));
+    var wire = CommitProtos.CommitControlState.parseFrom(CommitControlMessages.encode(sealed));
+    assertTrue(wire.hasPhysicalCompactionSummary());
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(
+        wire.toBuilder().clearCompactOperationId().build().toByteArray()));
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(
+        wire.toBuilder().setPhysicalCompactionSummary(ByteString.EMPTY).build().toByteArray()));
+    var beyondControl = new PhysicalCompactionSummary(INVOCATION, 11, 3, 4, 10, 20, 10, 51,
+        registries, 2, 3, PhysicalCompactionSummary.allDomains(), FINGERPRINT);
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(wire.toBuilder()
+        .setPhysicalCompactionSummary(ByteString.copyFrom(beyondControl.encode().bytes())).build().toByteArray()));
+  }
 
   @Test
   void auxiliaryControlFormatRoundTripsWithoutChangingLegacyBytes() throws Exception {
@@ -202,6 +230,7 @@ class CommitControlMessagesTest {
     assertEquals(expected.publication(), actual.publication());
     assertEquals(expected.compactRevision(), actual.compactRevision());
     assertEquals(expected.compactOperationId(), actual.compactOperationId());
+    assertEquals(expected.physicalCompactionSummary(), actual.physicalCompactionSummary());
     assertEquals(expected.eventRegistryNamespace(), actual.eventRegistryNamespace());
     assertEquals(expected.pendingEventRegistryNamespace(), actual.pendingEventRegistryNamespace());
     assertEquals(expected.eventRegistryAttempts(), actual.eventRegistryAttempts());

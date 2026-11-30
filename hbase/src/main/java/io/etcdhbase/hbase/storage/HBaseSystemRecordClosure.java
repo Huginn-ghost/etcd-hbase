@@ -76,6 +76,12 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
           if (failure == null) return new Page(domain, progress.examined, progress.retired,
               progress.lastIdentity, exhausted, progress.pending, progress.resume);
           var cause = CompletionFailures.unwrapCompletion(failure);
+          if (cause instanceof SystemRecordGcAuthority.PublicationInFlight && progress.examined > 0) {
+            // A publication cannot erase work already confirmed under this frozen permit.
+            // Stop before the interrupted target; this prefix is never an EOF receipt.
+            return new Page(domain, progress.examined, progress.retired,
+                progress.lastIdentity, false, progress.pending, progress.resume);
+          }
           if (cause instanceof ClosureReferenceProof.Paused paused) return new Page(domain, progress.examined,
               progress.retired, progress.lastIdentity, false, progress.pending, Optional.of(paused.proof()));
           throw new java.util.concurrent.CompletionException(cause);
@@ -165,7 +171,7 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
     var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity()));
     var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget);
     var decoded = SystemRecordGcTarget.decode(domain.recordType(), entry);
-    return proof.bounds(decoded, scope).thenCompose(target -> {
+    return proof.bounds(decoded, scope).<Void>thenCompose(target -> {
       if (target.revision() >= permit.safeRevision() || target.sequence() >= permit.safeSequence()) {
         return CompletableFuture.completedFuture(null);
       }
@@ -191,7 +197,15 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
                   });
             });
           }));
-    });
+    }).exceptionallyCompose(failure -> pauseProofForPublication(proof, failure));
+  }
+
+  private static CompletableFuture<Void> pauseProofForPublication(ClosureReferenceProof proof, Throwable failure) {
+    if (CompletionFailures.unwrapCompletion(failure) instanceof SystemRecordGcAuthority.PublicationInFlight) {
+      var saved = proof.publicationResume();
+      if (saved.isPresent()) return CompletableFuture.failedFuture(new ClosureReferenceProof.Paused(saved.orElseThrow()));
+    }
+    return CompletableFuture.failedFuture(failure);
   }
 
   private CompletableFuture<Boolean> isLeaseBaseline(Domain domain, SystemRecordEntry entry,

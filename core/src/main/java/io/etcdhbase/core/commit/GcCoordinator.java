@@ -94,7 +94,7 @@ public final class GcCoordinator {
           operation.id(), Math.addExact(operation.controlVersion(), 1),
           Math.min(observed.compactRevision(), Math.min(kvBoundary.safeRevision(), eventBoundary.safeRevision())),
           Math.min(observed.finalizedSequence(), Math.min(kvBoundary.safeSequence(), eventBoundary.safeSequence())),
-          authority, protections, scope);
+          operation.revision(), operation.baseSequence(), authority, protections, scope);
     });
   }
 
