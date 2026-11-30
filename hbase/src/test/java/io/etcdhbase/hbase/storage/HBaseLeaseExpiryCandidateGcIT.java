@@ -1,0 +1,480 @@
+package io.etcdhbase.hbase.storage;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.EventHistoryPinManager;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.PublicationSlot;
+import io.etcdhbase.core.commit.SystemRecordRetirement;
+import io.etcdhbase.core.commit.SystemRecordStore;
+import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
+import io.etcdhbase.core.lease.ExpiryCandidateRecord;
+import io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlanner;
+import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
+import io.etcdhbase.core.lease.LeaseIdentity;
+import io.etcdhbase.core.lease.LeaseRecordIdentity;
+import io.etcdhbase.core.lease.LeaseState;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.hbase.api.HBaseConnectionFactory;
+import io.etcdhbase.hbase.codec.LeaseStateMessages;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.salt.HashSaltStrategy;
+import io.etcdhbase.spi.salt.SaltProfile;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncConnection;
+import org.apache.hadoop.hbase.client.AsyncTable;
+import org.apache.hadoop.hbase.client.AsyncTableBuilder;
+import org.apache.hadoop.hbase.client.CheckAndMutate;
+import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
+import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.client.RowMutations;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+/** Real HBase coverage for Lease expiry-index retirement and restart behavior. */
+final class HBaseLeaseExpiryCandidateGcIT {
+  private static final byte[] FAMILY = new byte[] {'s'};
+  private static final int BUCKETS = 4;
+  private static final long LEASE_ID = 73;
+  private static final long INCARNATION = 1;
+  private static final long OLD_DEADLINE = 1_500;
+  private static final long RENEWED_DEADLINE = 2_500;
+  private static final long LATEST_DEADLINE = 3_500;
+  private static final LeaseExpiryCandidateGcPlanner.ExpiryWindow WINDOW =
+      new LeaseExpiryCandidateGcPlanner.ExpiryWindow(1_000, 4_000);
+
+  private static M1TestEnvironment environment;
+
+  @BeforeAll
+  static void startCluster() throws Exception {
+    environment = M1TestEnvironment.start(1);
+  }
+
+  @AfterAll
+  static void stopCluster() throws Exception {
+    if (environment != null) environment.close();
+  }
+
+  @Test
+  void renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3));
+        var renewalScope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      LeaseState original = LeaseState.grant(new LeaseIdentity(LEASE_ID, INCARNATION), 60,
+          OLD_DEADLINE, 1);
+      LeaseState renewed = original.renew(RENEWED_DEADLINE, 2);
+      ByteKey oldCandidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      ByteKey renewedCandidate = putCandidate(fixture, RENEWED_DEADLINE, 1, 2, scope);
+      putLease(fixture, original, scope);
+      putLease(fixture, renewed, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+      var faults = new RetirementFaults(environment.connection());
+      faults.gateNextRetirement.set(true);
+      HBaseSystemRecordStore delayedRecords = HBaseSystemRecordStore.open(
+          faults, environment.identity(), fixture.binding(), scope).join();
+      int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, oldCandidate);
+      CompletableFuture<HBaseLeaseExpiryCandidateGcAdapter.PageResult> pass =
+          new HBaseLeaseExpiryCandidateGcAdapter(delayedRecords).processWindow(bucket, WINDOW,
+              Optional.empty(), HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, permit, scope);
+      try {
+        faults.retirementReached.get(60, TimeUnit.SECONDS);
+
+        LeaseState latest = renewed.renew(LATEST_DEADLINE, 3);
+        ByteKey latestCandidate = putCandidate(fixture, LATEST_DEADLINE, 2, 3, renewalScope);
+        putLease(fixture, latest, renewalScope);
+
+        faults.resume.complete(null);
+        HBaseLeaseExpiryCandidateGcAdapter.PageResult result = pass.get(60, TimeUnit.SECONDS);
+        assertTrue(result.confirmedRetirements() >= 1);
+        assertEquals(Optional.empty(), fixture.records().read(
+            SystemRecordType.EXPIRY_CANDIDATE, oldCandidate, scope).join());
+        assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+            oldCandidate, scope).join().isPresent());
+        assertEquals(Optional.of(new ExpiryCandidateRecord(3).encode()), fixture.records().read(
+            SystemRecordType.EXPIRY_CANDIDATE, latestCandidate, scope).join());
+        assertEquals(Optional.of(LeaseStateMessages.encode(latest)), fixture.records().read(
+            SystemRecordType.LEASE_STATE,
+            LeaseRecordIdentity.stateVersion(LEASE_ID, latest.sequence()), scope).join());
+        assertEquals(Optional.empty(), fixture.records().read(
+            SystemRecordType.EXPIRY_CANDIDATE, renewedCandidate, scope).join());
+        assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+            renewedCandidate, scope).join().isPresent());
+      } finally {
+        faults.resume.complete(null);
+      }
+    }
+  }
+
+  @Test
+  void openExpiryWindowRetainsAStaleCandidate() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1_000, 0);
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+
+      var result = process(fixture.records(), candidate, Optional.empty(), permit, scope);
+
+      assertFalse(result.windowComplete());
+      assertEquals(LeaseExpiryCandidateGcPlanner.Reason.EXPIRY_WINDOW_NOT_CLOSED,
+          result.deferred().orElseThrow().reason());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void candidateBeyondFinalizedSequenceIsRetained() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      long futureSequence = fixture.authority().control().read(scope).join().orElseThrow()
+          .state().finalizedSequence() + 1;
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, futureSequence, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+
+      var result = process(fixture.records(), candidate, Optional.empty(), permit, scope);
+
+      assertFalse(result.windowComplete());
+      assertEquals(LeaseExpiryCandidateGcPlanner.Reason.CANDIDATE_NOT_FINALIZED,
+          result.deferred().orElseThrow().reason());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+    }
+  }
+
+  @Test
+  void protectedEventViewRetainsTheLeaseVersionThatReferencesItsCandidate() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      LeaseState original = LeaseState.grant(new LeaseIdentity(LEASE_ID, INCARNATION), 60,
+          OLD_DEADLINE, 5);
+      LeaseState renewed = original.renew(RENEWED_DEADLINE, 6);
+      ByteKey oldCandidate = putCandidate(fixture, OLD_DEADLINE, 0, 5, scope);
+      putCandidate(fixture, RENEWED_DEADLINE, 1, 6, scope);
+      putLease(fixture, original, scope);
+      putLease(fixture, renewed, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+
+      long compactRevision = fixture.authority().control().read(scope).join().orElseThrow()
+          .state().compactRevision();
+      EventHistoryPinManager.Pin pin = fixture.authority().eventPins().register(
+          new EventHistoryPinManager.Requirement(compactRevision, original.sequence(),
+              SystemRecordGcTestFixture.DIGEST, Optional.empty(), Optional.empty()), scope).join();
+      try {
+        SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+        var result = process(fixture.records(), oldCandidate, Optional.empty(), permit, scope);
+
+        assertEquals(LeaseExpiryCandidateGcPlanner.Reason.PROTECTED_VIEW_REFERENCES_CANDIDATE,
+            result.deferred().orElseThrow().reason());
+        assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+            oldCandidate, scope).join().isPresent());
+        assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+            oldCandidate, scope).join().isEmpty());
+      } finally {
+        pin.complete(scope).join();
+      }
+    }
+  }
+
+  @Test
+  void staleOwnerCannotAdvanceOrRetireAnExpiryCandidate() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+
+      var control = fixture.authority().control();
+      var observed = control.read(scope).join().orElseThrow();
+      long takeoverTime = observed.state().ownerLeaseDeadlineEpochMillis() + 1;
+      assertTrue(control.compareAndSet(observed, observed.state().claimOwner(
+          "lease-gc-successor", takeoverTime, takeoverTime + 180_000), scope).join());
+
+      assertThrows(CompletionException.class, () -> process(fixture.records(),
+          candidate, Optional.empty(), permit, scope));
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void checkpointWithAnotherBucketLayoutFailsClosed() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      putCheckpoint(fixture, scope, BUCKETS / 2, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+
+      assertThrows(CompletionException.class, () -> process(fixture.records(),
+          candidate, Optional.empty(), permit, scope));
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void unscannedEmptyPageCannotCompleteAnExpiryWindow() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.startInclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+      ByteKey probe = new ExpiryCandidateIdentity(OLD_DEADLINE, LEASE_ID,
+          INCARNATION, 0).encode();
+
+      var result = process(fixture.records(), probe, Optional.empty(), permit, scope);
+
+      assertFalse(result.windowComplete());
+      assertTrue(result.nextAfterIdentity().isEmpty());
+      assertEquals(LeaseExpiryCandidateGcPlanner.Reason.EXPIRY_WINDOW_NOT_SCANNED,
+          result.deferred().orElseThrow().reason());
+    }
+  }
+
+  @Test
+  void selectedPublicationBlocksLeaseExpiryGcBeforeScanning() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+
+      var control = fixture.authority().control();
+      var observed = control.read(scope).join().orElseThrow();
+      var state = observed.state();
+      TransactionId transaction = TransactionId.create();
+      ManifestRoot root = ManifestRoot.create(transaction, state.ownerEpoch(),
+          state.publishedSequence(), state.publishedRevision(), 0, 0, Optional.empty());
+      PublicationSlot selected = new PublicationSlot(transaction, InvocationId.create(),
+          state.ownerEpoch(), state.publishedSequence(), state.publishedRevision(),
+          state.publishedSequence() + 1, state.publishedRevision() + 1, true,
+          root.systemIdentity(), root.digest());
+      assertTrue(control.compareAndSet(observed, state.publish(selected), scope).join());
+
+      var result = process(fixture.records(), candidate, Optional.empty(), permit, scope);
+
+      assertFalse(result.windowComplete());
+      assertEquals(LeaseExpiryCandidateGcPlanner.Reason.PENDING_LEASE_WORK,
+          result.deferred().orElseThrow().reason());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone()
+      throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+      var faults = new RetirementFaults(environment.connection());
+      faults.loseNextRetirementAcknowledgement.set(true);
+      HBaseSystemRecordStore ackLostRecords = HBaseSystemRecordStore.open(
+          faults, environment.identity(), fixture.binding(), scope).join();
+      int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
+
+      assertThrows(CompletionException.class, () -> new HBaseLeaseExpiryCandidateGcAdapter(
+          ackLostRecords).processWindow(bucket, WINDOW, Optional.empty(),
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, permit, scope).join());
+      assertFalse(faults.loseNextRetirementAcknowledgement.get(),
+          "the retirement mutation must lose its acknowledgement after HBase applies it");
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isEmpty());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          candidate, scope).join().isPresent());
+
+      var resumed = process(fixture.records(), candidate, Optional.empty(), permit, scope);
+
+      assertTrue(resumed.windowComplete());
+      assertEquals(Optional.of(candidate), resumed.nextAfterIdentity());
+      assertEquals(0, resumed.confirmedRetirements());
+      assertTrue(resumed.deferred().isEmpty());
+      assertFalse(resumed.retirementUnconfirmed());
+    }
+  }
+
+  private static Fixture fixture(RequestScope scope) throws Exception {
+    String suffix = UUID.randomUUID().toString().replace("-", "");
+    var salt = new HashSaltStrategy(new SaltProfile(HashSaltStrategy.STRATEGY_ID, 1,
+        BUCKETS, 2));
+    TableName table = TableName.valueOf("lease_gc_" + suffix);
+    SystemTableBinding binding = new SystemTableBinding(table, FAMILY,
+        "lease-gc-" + suffix, "lease-gc-salt-" + suffix, salt);
+    TableDescriptor descriptor = TableDescriptorBuilder.newBuilder(table)
+        .setColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(FAMILY)
+            .setTimeToLive(HConstants.FOREVER).setMaxVersions(1).build())
+        .setDurability(Durability.SYNC_WAL)
+        .setValue("etcdhbase.m0.table-group-id", binding.tableGroupId())
+        .setValue("etcdhbase.m0.salt-profile-id", "lease-gc-salt-" + suffix)
+        .setValue("etcdhbase.m0.salt-strategy-id", salt.profile().strategyId())
+        .setValue("etcdhbase.m0.salt-encoding-version", "1")
+        .setValue("etcdhbase.m0.salt-bucket-count", Integer.toString(BUCKETS))
+        .setValue("etcdhbase.m0.salt-width-bytes", "2")
+        .setValue("etcdhbase.m0.record-categories", String.join(",", "CONTROL",
+            "INVOCATION", "CANDIDATE", "MANIFEST", "DECISION", "SNAPSHOT_PIN",
+            "RESULT", "TABLE_GROUP_IDENTITY", "WORKSET", "LEASE_STATE",
+            "LEASE_ENUMERATION", "EXPIRY_CANDIDATE", "AUXILIARY", "LEASE_RESULT",
+            "LEASE_BINDING", "LEASE_EXPIRY_CHECKPOINT"))
+        .setValue("etcdhbase.m4.auxiliary-format", "3")
+        .build();
+    environment.create(table, SystemRecordGcTestFixture.descriptor(binding, descriptor),
+        salt.splitKeys().toArray(byte[][]::new));
+    HBaseSystemRecordStore records = HBaseSystemRecordStore.open(environment.factory(),
+        environment.identity(), binding, scope).join();
+    return new Fixture(binding, records, SystemRecordGcTestFixture.prepare(records, scope));
+  }
+
+  private static void putCheckpoint(Fixture fixture, RequestScope scope, int bucketCount,
+      long trustedTimeLower, long scannedThrough) {
+    var state = fixture.authority().control().read(scope).join().orElseThrow().state();
+    long checkpointSequence = state.finalizedSequence();
+    LeaseExpiryCheckpoint checkpoint = new LeaseExpiryCheckpoint(state.ownerEpoch(),
+        checkpointSequence, bucketCount, checkpointSequence - 1, trustedTimeLower,
+        LeaseExpiryCheckpoint.idleAt(scannedThrough));
+    assertEquals(SystemRecordStore.CreateResult.CREATED, fixture.records().createIfAbsent(
+        SystemRecordType.LEASE_EXPIRY_CHECKPOINT,
+        LeaseExpiryCheckpoint.versionIdentity(checkpoint.sequence()), checkpoint.encode(), scope).join());
+  }
+
+  private static void putLease(Fixture fixture, LeaseState state, RequestScope scope) {
+    assertEquals(SystemRecordStore.CreateResult.CREATED, fixture.records().createIfAbsent(
+        SystemRecordType.LEASE_STATE,
+        LeaseRecordIdentity.stateVersion(state.identity().leaseId(), state.sequence()),
+        LeaseStateMessages.encode(state), scope).join());
+  }
+
+  private static ByteKey putCandidate(Fixture fixture, long deadline, long renewalGeneration,
+      long stateSequence, RequestScope scope) {
+    ByteKey identity = new ExpiryCandidateIdentity(deadline, LEASE_ID, INCARNATION,
+        renewalGeneration).encode();
+    assertEquals(SystemRecordStore.CreateResult.CREATED, fixture.records().createIfAbsent(
+        SystemRecordType.EXPIRY_CANDIDATE, identity,
+        new ExpiryCandidateRecord(stateSequence).encode(), scope).join());
+    return identity;
+  }
+
+  private static HBaseLeaseExpiryCandidateGcAdapter.PageResult process(
+      HBaseSystemRecordStore records, ByteKey candidateIdentity, Optional<ByteKey> afterIdentity,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    int bucket = records.bucket(SystemRecordType.EXPIRY_CANDIDATE, candidateIdentity);
+    return new HBaseLeaseExpiryCandidateGcAdapter(records).processWindow(bucket, WINDOW,
+        afterIdentity, HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+        HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, permit, scope).join();
+  }
+
+  private record Fixture(SystemTableBinding binding, HBaseSystemRecordStore records,
+      SystemRecordGcTestFixture.Authority authority) {}
+
+  /** Intercepts only the row-atomic retirement mutation, leaving reads and fencing real. */
+  private static final class RetirementFaults implements HBaseConnectionFactory {
+    final AtomicBoolean gateNextRetirement = new AtomicBoolean();
+    final AtomicBoolean loseNextRetirementAcknowledgement = new AtomicBoolean();
+    final CompletableFuture<Void> retirementReached = new CompletableFuture<>();
+    final CompletableFuture<Void> resume = new CompletableFuture<>();
+    private final AsyncConnection proxy;
+
+    RetirementFaults(AsyncConnection connection) {
+      proxy = (AsyncConnection) Proxy.newProxyInstance(AsyncConnection.class.getClassLoader(),
+          new Class<?>[] {AsyncConnection.class}, (self, method, arguments) -> {
+            Object result = invoke(connection, method, arguments);
+            return method.getName().equals("getTableBuilder") ? builder(result) : result;
+          });
+    }
+
+    private Object builder(Object target) {
+      return Proxy.newProxyInstance(AsyncTableBuilder.class.getClassLoader(),
+          new Class<?>[] {AsyncTableBuilder.class}, (self, method, arguments) -> {
+            Object result = invoke(target, method, arguments);
+            if (result == target) return self;
+            return method.getName().equals("build") ? table(result) : result;
+          });
+    }
+
+    private Object table(Object target) {
+      return Proxy.newProxyInstance(AsyncTable.class.getClassLoader(),
+          new Class<?>[] {AsyncTable.class}, (self, method, arguments) -> {
+            if (!method.getName().equals("checkAndMutate") || arguments == null
+                || arguments.length == 0 || !(arguments[0] instanceof CheckAndMutate mutation)
+                || !(mutation.getAction() instanceof RowMutations)) {
+              return invoke(target, method, arguments);
+            }
+            if (gateNextRetirement.compareAndSet(true, false)) {
+              retirementReached.complete(null);
+              return resume.thenCompose(ignored -> future(invoke(target, method, arguments)));
+            }
+            CompletableFuture<Object> applied = future(invoke(target, method, arguments));
+            if (loseNextRetirementAcknowledgement.compareAndSet(true, false)) {
+              return applied.thenCompose(ignored -> CompletableFuture.failedFuture(
+                  new BackendFailure(BackendFailure.Category.UNKNOWN)));
+            }
+            return applied;
+          });
+    }
+
+    private static Object invoke(Object target, java.lang.reflect.Method method, Object[] arguments) {
+      try {
+        return method.invoke(target, arguments);
+      } catch (InvocationTargetException failure) {
+        throw new CompletionException(failure.getCause());
+      } catch (ReflectiveOperationException failure) {
+        throw new CompletionException(failure);
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static CompletableFuture<Object> future(Object value) {
+      return (CompletableFuture<Object>) value;
+    }
+
+    @Override
+    public CompletableFuture<AsyncConnection> connectionFor(AuthorizedBackendIdentity identity) {
+      return CompletableFuture.completedFuture(proxy);
+    }
+
+    @Override
+    public void close() {}
+  }
+}
