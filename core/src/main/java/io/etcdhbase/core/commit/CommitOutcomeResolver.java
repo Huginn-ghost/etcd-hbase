@@ -104,6 +104,21 @@ public final class CommitOutcomeResolver {
     return resolveDurable(invocation, scope, () -> CompletableFuture.completedFuture(null));
   }
 
+  /**
+   * Rechecks whether a closed invocation can still be selected before its replay fence is retired.
+   * Rootless closed attempts are probed as preparing attempts so an empty slot in the same owner
+   * epoch remains indeterminate.
+   */
+  public CompletableFuture<Resolution> resolveForGc(InvocationBinding invocation, RequestScope scope) {
+    Objects.requireNonNull(invocation, "invocation");
+    Objects.requireNonNull(scope, "scope");
+    if (invocation.state() != InvocationBinding.State.WINDOW_CLOSED) {
+      return CompletableFuture.completedFuture(indeterminate());
+    }
+    return resolveDurable(invocation.gcResolutionProbe(), scope,
+        () -> CompletableFuture.completedFuture(null));
+  }
+
   private CompletableFuture<Resolution> resolveDurable(InvocationBinding invocation, RequestScope scope,
       Supplier<CompletableFuture<Void>> beforeDecision) {
     if (invocation.state() == InvocationBinding.State.NO_CHANGES) {
