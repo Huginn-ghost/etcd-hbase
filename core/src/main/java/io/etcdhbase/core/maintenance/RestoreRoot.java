@@ -1,0 +1,556 @@
+package io.etcdhbase.core.maintenance;
+
+import io.etcdhbase.core.bytes.ByteKey;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
+
+/**
+ * Versioned evidence for the imported storage-table content, bound to a plan and a caller-supplied
+ * source cut. Physical table proofs describe the bytes observed at each side; they may differ after
+ * re-keying or rebuilding derived records. Logical proofs compare only the documented normalized
+ * retained records, while derived proofs compare the expected target-profile output with its strong
+ * readback. This root does not authenticate the source cut, prove its relation to the scanned bytes,
+ * or prove that source writers were fenced.
+ */
+public final class RestoreRoot {
+  public static final int FORMAT_VERSION = 3;
+  public static final int TRANSFORMATION_VERSION = 3;
+  public static final int LOGICAL_NORMALIZATION_VERSION = 1;
+  private static final byte[] MAGIC = {'E', 'H', 'R', 'R'};
+  private static final int DIGEST_BYTES = 32;
+  private static final int MAX_TABLES = 64;
+  private static final int MAX_DERIVED_PROOFS = 8;
+  private static final int MAX_IDENTITY_BYTES = 256;
+  private static final int MAX_TABLE_ID_BYTES = 128;
+  private static final int MAX_ENCODED_BYTES = 1 << 20;
+  private static final Pattern TABLE_ID = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,127}");
+
+  /** Caller-supplied closed control cut; this record validates its shape, not its authenticity. */
+  public record SourceCut(long clusterId, long ownerEpoch, long stateVersion,
+      long publishedSequence, long publishedRevision, long finalizedSequence,
+      long finalizedRevision, long compactRevision) {
+    public SourceCut {
+      if (clusterId == 0 || ownerEpoch < 0 || stateVersion <= 0 || publishedSequence < 0
+          || publishedRevision <= 0 || finalizedSequence != publishedSequence
+          || finalizedRevision != publishedRevision || compactRevision < 0
+          || compactRevision > finalizedRevision) {
+        throw new IllegalArgumentException("source cut is not a closed, valid control state");
+      }
+    }
+  }
+
+  /** Exact physical evidence for a raw HBase table scan, including versions and tombstones. */
+  public record PhysicalProof(long rowCount, long cellCount, long encodedBytes,
+      ByteKey contentDigest) {
+    public PhysicalProof {
+      requireDigest(contentDigest, "physical contentDigest");
+      if (rowCount < 0 || cellCount < rowCount || encodedBytes < 0) {
+        throw new IllegalArgumentException("invalid physical table proof");
+      }
+    }
+  }
+
+  /**
+   * Version 1 normalization hashes retained data by logical key and revision, decoded metadata,
+   * value bytes, and Lease identity/incarnation/deadline. It excludes physical row keys, profile
+   * descriptors, and rebuilt guards/indexes. Counts and digests must match across source/target.
+   */
+  public record LogicalProof(int normalizationVersion, long sourceRecordCount,
+      long targetRecordCount, ByteKey sourceDigest, ByteKey targetDigest) {
+    public LogicalProof {
+      requireDigest(sourceDigest, "source logical digest");
+      requireDigest(targetDigest, "target logical digest");
+      if (normalizationVersion != LOGICAL_NORMALIZATION_VERSION || sourceRecordCount < 0
+          || targetRecordCount != sourceRecordCount || !sourceDigest.equals(targetDigest)) {
+        throw new IllegalArgumentException("source and target logical content do not match");
+      }
+    }
+  }
+
+  /** Rebuilt target-side guards or indexes, checked against the expected target-profile output. */
+  public record DerivedProof(DerivedDomain domain, long expectedRowCount, long observedRowCount,
+      long expectedCellCount, long observedCellCount, long expectedEncodedBytes,
+      long observedEncodedBytes, ByteKey expectedDigest, ByteKey observedDigest) {
+    public DerivedProof {
+      Objects.requireNonNull(domain, "domain");
+      requireDigest(expectedDigest, "expected derived digest");
+      requireDigest(observedDigest, "observed derived digest");
+      if (expectedRowCount < 0 || observedRowCount != expectedRowCount
+          || expectedCellCount < expectedRowCount || observedCellCount != expectedCellCount
+          || expectedEncodedBytes < 0 || observedEncodedBytes != expectedEncodedBytes
+          || !expectedDigest.equals(observedDigest)) {
+        throw new IllegalArgumentException("rebuilt target state differs from its strong readback");
+      }
+    }
+  }
+
+  /** Finite set of target-side materialization structures rebuilt during import. */
+  public enum DerivedDomain {
+    CURRENT_ROW_GUARD,
+    HISTORY_ROW_GUARD,
+    NATIVE_ROW_GUARD,
+    EVENT_REVISION_INDEX,
+    LEASE_ENUMERATION,
+    LEASE_EXPIRY_CANDIDATE
+  }
+
+  /** A logical table pairing with independent physical and normalized content evidence. */
+  public record TableProof(String tableId, ByteKey sourcePhysicalTable,
+      ByteKey targetPhysicalTable, PhysicalProof sourcePhysical, PhysicalProof targetPhysical,
+      LogicalProof logical, List<DerivedProof> derived) {
+    public TableProof {
+      Objects.requireNonNull(tableId, "tableId");
+      requireTableId(tableId);
+      requireIdentity(sourcePhysicalTable, "sourcePhysicalTable");
+      requireIdentity(targetPhysicalTable, "targetPhysicalTable");
+      Objects.requireNonNull(sourcePhysical, "sourcePhysical");
+      Objects.requireNonNull(targetPhysical, "targetPhysical");
+      Objects.requireNonNull(logical, "logical");
+      if (sourcePhysicalTable.equals(targetPhysicalTable)) {
+        throw new IllegalArgumentException("restore must use a fresh target table name");
+      }
+      derived = canonicalDerived(derived);
+    }
+  }
+
+  private final ByteKey planDigest;
+  private final long targetGenerationId;
+  private final long targetClusterId;
+  private final ByteKey targetProfileFingerprint;
+  private final ByteKey targetDescriptorDigest;
+  private final SourceCut sourceCut;
+  private final List<TableProof> tableProofs;
+  private final ByteKey digest;
+
+  private RestoreRoot(ByteKey planDigest, long targetGenerationId, long targetClusterId,
+      ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
+      List<TableProof> tableProofs, ByteKey digest) {
+    requireDigest(planDigest, "planDigest");
+    requireDigest(targetProfileFingerprint, "targetProfileFingerprint");
+    requireDigest(targetDescriptorDigest, "targetDescriptorDigest");
+    if (targetGenerationId <= 0 || targetClusterId == 0) {
+      throw new IllegalArgumentException("invalid target generation or cluster ID");
+    }
+    Objects.requireNonNull(sourceCut, "sourceCut");
+    requireDigest(digest, "digest");
+    this.planDigest = planDigest;
+    this.targetGenerationId = targetGenerationId;
+    this.targetClusterId = targetClusterId;
+    this.targetProfileFingerprint = targetProfileFingerprint;
+    this.targetDescriptorDigest = targetDescriptorDigest;
+    this.sourceCut = sourceCut;
+    this.tableProofs = canonicalProofs(tableProofs);
+    this.digest = digest;
+    if (!digest.equals(sha256(encodePayload(planDigest, targetGenerationId, targetClusterId,
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, this.tableProofs)))) {
+      throw new IllegalArgumentException("restore-root digest does not match its content");
+    }
+  }
+
+  public static RestoreRoot create(GenerationRebuildPlan plan, SourceCut sourceCut,
+      List<TableProof> tableProofs) {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(sourceCut, "sourceCut");
+    if (sourceCut.clusterId() != plan.source().clusterId()) {
+      throw new IllegalArgumentException("source cut belongs to another source cluster");
+    }
+    List<TableProof> canonical = canonicalProofs(tableProofs);
+    validateTableCoverage(plan, canonical);
+    ByteKey planDigest = plan.digest();
+    long targetGenerationId = plan.target().generationId();
+    long targetClusterId = plan.target().clusterId();
+    ByteKey targetProfileFingerprint = plan.target().profileFingerprint();
+    ByteKey targetDescriptorDigest = plan.target().descriptorDigest();
+    return new RestoreRoot(planDigest, targetGenerationId, targetClusterId, targetProfileFingerprint,
+        targetDescriptorDigest, sourceCut, canonical, sha256(encodePayload(planDigest,
+            targetGenerationId, targetClusterId, targetProfileFingerprint, targetDescriptorDigest,
+            sourceCut, canonical)));
+  }
+
+  public static RestoreRoot decode(byte[] encoded, GenerationRebuildPlan expectedPlan) {
+    Objects.requireNonNull(encoded, "encoded");
+    Objects.requireNonNull(expectedPlan, "expectedPlan");
+    if (encoded.length <= DIGEST_BYTES || encoded.length > MAX_ENCODED_BYTES) {
+      throw new IllegalArgumentException("invalid restore-root length");
+    }
+    int payloadLength = encoded.length - DIGEST_BYTES;
+    byte[] payload = Arrays.copyOf(encoded, payloadLength);
+    ByteKey suppliedDigest = ByteKey.copyOf(
+        Arrays.copyOfRange(encoded, payloadLength, encoded.length));
+    if (!MessageDigest.isEqual(sha256(payload).bytes(), suppliedDigest.bytes())) {
+      throw new IllegalArgumentException("restore-root digest mismatch");
+    }
+    try (var input = new DataInputStream(new ByteArrayInputStream(payload))) {
+      byte[] magic = new byte[MAGIC.length];
+      input.readFully(magic);
+      int version = input.readInt();
+      int transformationVersion = input.readInt();
+      if (!Arrays.equals(magic, MAGIC) || version != FORMAT_VERSION
+          || transformationVersion != TRANSFORMATION_VERSION) {
+        throw new IllegalArgumentException("unsupported restore-root format or transformation");
+      }
+      ByteKey planDigest = readBytes(input, DIGEST_BYTES);
+      long targetGenerationId = input.readLong();
+      long targetClusterId = input.readLong();
+      ByteKey targetProfileFingerprint = readBytes(input, DIGEST_BYTES);
+      ByteKey targetDescriptorDigest = readBytes(input, DIGEST_BYTES);
+      SourceCut sourceCut = readSourceCut(input);
+      int tableCount = input.readInt();
+      if (tableCount < 1 || tableCount > MAX_TABLES) {
+        throw new IllegalArgumentException("invalid restore-root table count");
+      }
+      List<TableProof> proofs = new ArrayList<>(tableCount);
+      for (int index = 0; index < tableCount; index++) {
+        String tableId = readTableId(input);
+        ByteKey source = readBytes(input, MAX_IDENTITY_BYTES);
+        ByteKey target = readBytes(input, MAX_IDENTITY_BYTES);
+        PhysicalProof sourcePhysical = readPhysicalProof(input);
+        PhysicalProof targetPhysical = readPhysicalProof(input);
+        LogicalProof logical = new LogicalProof(input.readInt(), input.readLong(),
+            input.readLong(), readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES));
+        int derivedCount = input.readInt();
+        if (derivedCount < 0 || derivedCount > MAX_DERIVED_PROOFS) {
+          throw new IllegalArgumentException("invalid restore-root derived proof count");
+        }
+        List<DerivedProof> derived = new ArrayList<>(derivedCount);
+        for (int derivedIndex = 0; derivedIndex < derivedCount; derivedIndex++) {
+          int domainId = input.readInt();
+          if (domainId < 0 || domainId >= DerivedDomain.values().length) {
+            throw new IllegalArgumentException("unknown restore-root derived domain");
+          }
+          derived.add(new DerivedProof(DerivedDomain.values()[domainId], input.readLong(),
+              input.readLong(), input.readLong(), input.readLong(), input.readLong(),
+              input.readLong(), readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES)));
+        }
+        proofs.add(new TableProof(tableId, source, target, sourcePhysical, targetPhysical,
+            logical, derived));
+      }
+      if (input.available() != 0) throw new IllegalArgumentException("trailing restore-root data");
+      RestoreRoot root = new RestoreRoot(planDigest, targetGenerationId, targetClusterId,
+          targetProfileFingerprint, targetDescriptorDigest, sourceCut, proofs, suppliedDigest);
+      root.verify(expectedPlan);
+      if (!Arrays.equals(root.encode(), encoded)) {
+        throw new IllegalArgumentException("restore-root encoding is not canonical");
+      }
+      return root;
+    } catch (IOException malformed) {
+      throw new IllegalArgumentException("invalid restore-root encoding", malformed);
+    }
+  }
+
+  public int formatVersion() { return FORMAT_VERSION; }
+  public int transformationVersion() { return TRANSFORMATION_VERSION; }
+  public ByteKey planDigest() { return planDigest; }
+  public long targetGenerationId() { return targetGenerationId; }
+  public long targetClusterId() { return targetClusterId; }
+  public ByteKey targetProfileFingerprint() { return targetProfileFingerprint; }
+  public ByteKey targetDescriptorDigest() { return targetDescriptorDigest; }
+  public SourceCut sourceCut() { return sourceCut; }
+  public List<TableProof> tableProofs() { return tableProofs; }
+  public ByteKey digest() { return digest; }
+
+  /** Aggregate of exact source physical scans, suitable as the source-side closure evidence. */
+  public ByteKey sourcePhysicalClosureDigest() {
+    return aggregateProofDigest((proof, output) -> writePhysicalAggregate(output,
+        proof.tableId(), proof.sourcePhysicalTable(), proof.sourcePhysical()),
+        new byte[] {'E', 'H', 'R', 'S', 2});
+  }
+
+  /** Aggregate of exact target physical scans, including rebuilt guards and indexes. */
+  public ByteKey targetPhysicalContentDigest() {
+    return aggregateProofDigest((proof, output) -> writePhysicalAggregate(output,
+        proof.tableId(), proof.targetPhysicalTable(), proof.targetPhysical()),
+        new byte[] {'E', 'H', 'R', 'T', 2});
+  }
+
+  /** Aggregate of the explicitly normalized logical records preserved by the import. */
+  public ByteKey logicalClosureDigest() {
+    return aggregateProofDigest((proof, output) -> {
+      writeString(output, proof.tableId());
+      output.writeInt(proof.logical().normalizationVersion());
+      output.writeLong(proof.logical().sourceRecordCount());
+      writeBytes(output, proof.logical().sourceDigest());
+    }, new byte[] {'E', 'H', 'R', 'L', 1});
+  }
+
+  /** Aggregate of target-profile guards and indexes rebuilt and then strongly read back. */
+  public ByteKey targetDerivedContentDigest() {
+    return aggregateProofDigest((proof, output) -> {
+      writeString(output, proof.tableId());
+      output.writeInt(proof.derived().size());
+      for (DerivedProof derived : proof.derived()) {
+        output.writeInt(derived.domain().ordinal());
+        output.writeLong(derived.observedRowCount());
+        output.writeLong(derived.observedCellCount());
+        output.writeLong(derived.observedEncodedBytes());
+        writeBytes(output, derived.observedDigest());
+      }
+    }, new byte[] {'E', 'H', 'R', 'D', 1});
+  }
+
+  /** Verifies the operation, exact target generation/profile/descriptors, and paired table set. */
+  public void verify(GenerationRebuildPlan plan) {
+    Objects.requireNonNull(plan, "plan");
+    if (!plan.digest().equals(planDigest)
+        || plan.source().clusterId() != sourceCut.clusterId()
+        || plan.target().generationId() != targetGenerationId
+        || plan.target().clusterId() != targetClusterId
+        || !plan.target().profileFingerprint().equals(targetProfileFingerprint)
+        || !plan.target().descriptorDigest().equals(targetDescriptorDigest)) {
+      throw new IllegalArgumentException("restore root belongs to another generation plan");
+    }
+    validateTableCoverage(plan, tableProofs);
+  }
+
+  public void verify(GenerationRebuildPlan plan, SourceCut expectedSourceCut) {
+    verify(plan);
+    if (!sourceCut.equals(Objects.requireNonNull(expectedSourceCut, "expectedSourceCut"))) {
+      throw new IllegalArgumentException("restore root belongs to another source cut");
+    }
+  }
+
+  public byte[] encode() {
+    byte[] payload = encodePayload(planDigest, targetGenerationId, targetClusterId,
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, tableProofs);
+    byte[] encoded = Arrays.copyOf(payload, payload.length + DIGEST_BYTES);
+    System.arraycopy(digest.bytes(), 0, encoded, payload.length, DIGEST_BYTES);
+    return encoded;
+  }
+
+  private ByteKey aggregateProofDigest(ProofWriter writer, byte[] domain) {
+    try {
+      var bytes = new ByteArrayOutputStream();
+      try (var output = new DataOutputStream(bytes)) {
+        output.write(domain);
+        output.writeInt(tableProofs.size());
+        for (TableProof proof : tableProofs) writer.write(proof, output);
+      }
+      return sha256(bytes.toByteArray());
+    } catch (IOException impossible) {
+      throw new IllegalStateException("cannot encode restore-root aggregate digest", impossible);
+    }
+  }
+
+  private static List<TableProof> canonicalProofs(List<TableProof> proofs) {
+    Objects.requireNonNull(proofs, "tableProofs");
+    if (proofs.isEmpty() || proofs.size() > MAX_TABLES) {
+      throw new IllegalArgumentException("invalid restore-root table count");
+    }
+    List<TableProof> canonical = proofs.stream()
+        .map(proof -> Objects.requireNonNull(proof, "tableProof"))
+        .sorted(java.util.Comparator.comparing(TableProof::tableId)).toList();
+    var tableIds = new HashSet<String>();
+    for (TableProof proof : canonical) {
+      if (!tableIds.add(proof.tableId())) {
+        throw new IllegalArgumentException("duplicate restore-root table ID");
+      }
+    }
+    return canonical;
+  }
+
+  private static List<DerivedProof> canonicalDerived(List<DerivedProof> proofs) {
+    Objects.requireNonNull(proofs, "derived");
+    if (proofs.size() > MAX_DERIVED_PROOFS) {
+      throw new IllegalArgumentException("too many restore-root derived proofs");
+    }
+    List<DerivedProof> canonical = proofs.stream()
+        .map(proof -> Objects.requireNonNull(proof, "derivedProof"))
+        .sorted(java.util.Comparator.comparing(DerivedProof::domain)).toList();
+    for (int index = 1; index < canonical.size(); index++) {
+      if (canonical.get(index - 1).domain() == canonical.get(index).domain()) {
+        throw new IllegalArgumentException("duplicate restore-root derived domain");
+      }
+    }
+    return canonical;
+  }
+
+  private static void validateTableCoverage(GenerationRebuildPlan plan, List<TableProof> proofs) {
+    if (proofs.size() != plan.tableMappings().size()) {
+      throw new IllegalArgumentException("restore root does not cover the planned table set");
+    }
+    Map<String, GenerationRebuildPlan.TableMapping> mappings = new HashMap<>();
+    for (GenerationRebuildPlan.TableMapping mapping : plan.tableMappings()) {
+      mappings.put(mapping.tableId(), mapping);
+    }
+    for (TableProof proof : proofs) {
+      GenerationRebuildPlan.TableMapping mapping = mappings.remove(proof.tableId());
+      if (mapping == null || !mapping.sourcePhysicalTable().equals(proof.sourcePhysicalTable())
+          || !mapping.targetPhysicalTable().equals(proof.targetPhysicalTable())) {
+        throw new IllegalArgumentException("restore-root table proof does not match its planned pair");
+      }
+      if (!new HashSet<>(mapping.requiredDerivedDomains()).equals(
+          proof.derived().stream().map(DerivedProof::domain).collect(java.util.stream.Collectors.toSet()))) {
+        throw new IllegalArgumentException("restore-root does not cover the planned derived domains");
+      }
+    }
+    if (!mappings.isEmpty()) throw new IllegalArgumentException("restore root omits a planned table");
+  }
+
+  private static byte[] encodePayload(ByteKey planDigest, long targetGenerationId,
+      long targetClusterId,
+      ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
+      List<TableProof> proofs) {
+    try {
+      var bytes = new ByteArrayOutputStream();
+      try (var output = new DataOutputStream(bytes)) {
+        output.write(MAGIC);
+        output.writeInt(FORMAT_VERSION);
+        output.writeInt(TRANSFORMATION_VERSION);
+        writeBytes(output, planDigest);
+        output.writeLong(targetGenerationId);
+        output.writeLong(targetClusterId);
+        writeBytes(output, targetProfileFingerprint);
+        writeBytes(output, targetDescriptorDigest);
+        writeSourceCut(output, sourceCut);
+        output.writeInt(proofs.size());
+        for (TableProof proof : proofs) {
+          writeString(output, proof.tableId());
+          writeBytes(output, proof.sourcePhysicalTable());
+          writeBytes(output, proof.targetPhysicalTable());
+          writePhysicalProof(output, proof.sourcePhysical());
+          writePhysicalProof(output, proof.targetPhysical());
+          output.writeInt(proof.logical().normalizationVersion());
+          output.writeLong(proof.logical().sourceRecordCount());
+          output.writeLong(proof.logical().targetRecordCount());
+          writeBytes(output, proof.logical().sourceDigest());
+          writeBytes(output, proof.logical().targetDigest());
+          output.writeInt(proof.derived().size());
+          for (DerivedProof derived : proof.derived()) {
+            output.writeInt(derived.domain().ordinal());
+            output.writeLong(derived.expectedRowCount());
+            output.writeLong(derived.observedRowCount());
+            output.writeLong(derived.expectedCellCount());
+            output.writeLong(derived.observedCellCount());
+            output.writeLong(derived.expectedEncodedBytes());
+            output.writeLong(derived.observedEncodedBytes());
+            writeBytes(output, derived.expectedDigest());
+            writeBytes(output, derived.observedDigest());
+          }
+        }
+      }
+      byte[] payload = bytes.toByteArray();
+      if (payload.length + DIGEST_BYTES > MAX_ENCODED_BYTES) {
+        throw new IllegalArgumentException("restore-root exceeds its encoded size limit");
+      }
+      return payload;
+    } catch (IOException impossible) {
+      throw new IllegalStateException("cannot encode restore root", impossible);
+    }
+  }
+
+  private static void writePhysicalAggregate(DataOutputStream output, String tableId,
+      ByteKey table, PhysicalProof proof) throws IOException {
+    writeString(output, tableId);
+    writeBytes(output, table);
+    output.writeLong(proof.rowCount());
+    output.writeLong(proof.cellCount());
+    output.writeLong(proof.encodedBytes());
+    writeBytes(output, proof.contentDigest());
+  }
+
+  private static void writePhysicalProof(DataOutputStream output, PhysicalProof proof)
+      throws IOException {
+    output.writeLong(proof.rowCount());
+    output.writeLong(proof.cellCount());
+    output.writeLong(proof.encodedBytes());
+    writeBytes(output, proof.contentDigest());
+  }
+
+  private static PhysicalProof readPhysicalProof(DataInputStream input) throws IOException {
+    return new PhysicalProof(input.readLong(), input.readLong(), input.readLong(),
+        readBytes(input, DIGEST_BYTES));
+  }
+
+  private static void writeSourceCut(DataOutputStream output, SourceCut cut) throws IOException {
+    output.writeLong(cut.clusterId());
+    output.writeLong(cut.ownerEpoch());
+    output.writeLong(cut.stateVersion());
+    output.writeLong(cut.publishedSequence());
+    output.writeLong(cut.publishedRevision());
+    output.writeLong(cut.finalizedSequence());
+    output.writeLong(cut.finalizedRevision());
+    output.writeLong(cut.compactRevision());
+  }
+
+  private static SourceCut readSourceCut(DataInputStream input) throws IOException {
+    return new SourceCut(input.readLong(), input.readLong(), input.readLong(), input.readLong(),
+        input.readLong(), input.readLong(), input.readLong(), input.readLong());
+  }
+
+  private static void writeString(DataOutputStream output, String value) throws IOException {
+    writeBytes(output, ByteKey.copyOf(value.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  private static void writeBytes(DataOutputStream output, ByteKey value) throws IOException {
+    output.writeInt(value.length());
+    output.write(value.bytes());
+  }
+
+  private static String readTableId(DataInputStream input) throws IOException {
+    ByteKey bytes = readBytes(input, MAX_TABLE_ID_BYTES);
+    String tableId = new String(bytes.bytes(), StandardCharsets.UTF_8);
+    requireTableId(tableId);
+    if (!Arrays.equals(bytes.bytes(), tableId.getBytes(StandardCharsets.UTF_8))) {
+      throw new IllegalArgumentException("invalid restore-root table ID encoding");
+    }
+    return tableId;
+  }
+
+  private static ByteKey readBytes(DataInputStream input, int maximumLength) throws IOException {
+    int length = input.readInt();
+    if (length < 1 || length > maximumLength) {
+      throw new IllegalArgumentException("invalid restore-root field length");
+    }
+    byte[] bytes = new byte[length];
+    input.readFully(bytes);
+    return ByteKey.copyOf(bytes);
+  }
+
+  private static void requireTableId(String value) {
+    byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+    if (!TABLE_ID.matcher(value).matches() || bytes.length > MAX_TABLE_ID_BYTES) {
+      throw new IllegalArgumentException("invalid restore-root table ID");
+    }
+  }
+
+  private static void requireIdentity(ByteKey value, String name) {
+    Objects.requireNonNull(value, name);
+    if (value.length() < 1 || value.length() > MAX_IDENTITY_BYTES) {
+      throw new IllegalArgumentException("invalid " + name);
+    }
+  }
+
+  private static void requireDigest(ByteKey value, String name) {
+    Objects.requireNonNull(value, name);
+    if (value.length() != DIGEST_BYTES) {
+      throw new IllegalArgumentException(name + " must be a SHA-256 digest");
+    }
+  }
+
+  private static ByteKey sha256(byte[] bytes) {
+    try {
+      return ByteKey.copyOf(MessageDigest.getInstance("SHA-256").digest(bytes));
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
+  }
+
+  @FunctionalInterface
+  private interface ProofWriter {
+    void write(TableProof proof, DataOutputStream output) throws IOException;
+  }
+}
