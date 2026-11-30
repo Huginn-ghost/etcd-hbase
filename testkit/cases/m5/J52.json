@@ -321,7 +321,7 @@
         "aFullLastBucketCanStillBeExhausted",
         "preparingInvocationProtectsRecordsBeforeItsManifestIsWritten",
         "closedInvocationDoesNotRetainItsTransactionForever",
-        "unselectedInvocationDoesNotProtectAbandonedTransactionRecords",
+        "unselectedInvocationProtectsRecordsUntilItsClosureIsProven",
         "lookaheadRowsDoNotMakeTheRemainingPageBudgetNegative",
         "byteLimitedPageDoesNotEndCollectionBeforeTheContinuation",
         "newerManifestPagesUseRootOrPermanentInvocationBoundsWithoutBlockingOldCompletion",

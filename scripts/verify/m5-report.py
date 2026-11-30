@@ -576,7 +576,7 @@ J52_REQUIRED_TESTS = {
         'aFullLastBucketCanStillBeExhausted',
         'preparingInvocationProtectsRecordsBeforeItsManifestIsWritten',
         'closedInvocationDoesNotRetainItsTransactionForever',
-        'unselectedInvocationDoesNotProtectAbandonedTransactionRecords',
+        'unselectedInvocationProtectsRecordsUntilItsClosureIsProven',
         'lookaheadRowsDoNotMakeTheRemainingPageBudgetNegative',
         'byteLimitedPageDoesNotEndCollectionBeforeTheContinuation',
     },
