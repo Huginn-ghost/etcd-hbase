@@ -249,8 +249,27 @@ class InvocationWindowCloserIT {
       assertEquals(binding.requestDigest(), stored.requestDigest(),
           "the retained request digest is what refuses a duplicate write");
       assertEquals(binding.authorizationScopeDigest(), stored.authorizationScopeDigest());
+
+      var root = ManifestRoot.create(binding.transactionId(), binding.preparedOwnerEpoch(),
+          binding.baseSequence(), binding.baseRevision(), 0, 0, Optional.empty());
+      assertEquals(binding.manifestRoot().orElseThrow(), root.systemIdentity());
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          store.createIfAbsent(SystemRecordType.MANIFEST, root.systemIdentity(),
+              ByteKey.copyOf(io.etcdhbase.hbase.codec.ManifestMessages.encode(root)), scope).join());
+      var decision = new CommitDecision(binding.transactionId(), binding.invocationId(),
+          binding.baseSequence() + 1, binding.baseRevision(), binding.baseRevision(),
+          root.systemIdentity(), root.digest(), false);
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          new HBaseCommitDecisionRepository(store).createIfAbsent(decision, scope).join());
+      var closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
+      var invocationPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION,
+          store.bucket(SystemRecordType.INVOCATION, identity), Optional.empty(), Optional.empty(),
+          16, permit, scope).join();
+      assertEquals(0, invocationPage.retired(), "a selected invocation keeps its replay fence");
+      assertTrue(store.readInvocationClosureEvidence(identity, scope).join().isPresent(),
+          "the complete selected graph is receipted before its result is released");
       assertEquals(1, collectResults(store, resultRow, permit, scope).retired(),
-          "the result sweep retires the unreferenced directory after closure");
+          "the result sweep retires the unreferenced directory after closure proof");
       assertTrue(store.read(SystemRecordType.RESULT, resultRow, scope).join().isEmpty(),
           "a retired result must no longer be queryable");
       assertTrue(store.readTombstone(SystemRecordType.RESULT, resultRow, scope).join().isPresent(),
