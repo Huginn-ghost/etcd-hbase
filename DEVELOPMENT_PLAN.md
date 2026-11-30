@@ -949,7 +949,7 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
   - 依赖：J43/J52。
   - 完成标准：存储长期增长有界，后台不冲击前台配额。
   - 验证层次：L1 内核/生命周期 + L2 协议；运行/制品另记工程验收。
-  - 跟踪：状态=J53.1 已提交、待当前 CI 与正式评审；J53.2–J53.4 及完整 J53 验收未完成；负责人=待分配；完成日期=—；PR/commit=[PR #77](https://github.com/Reidddddd/etcd-hbase/pull/77)，当前 head=`dcf6dae`；验证报告=PR 描述中的 J53.1 定向结果；评审人/结论=待维护者分派。
+  - 跟踪：状态=J53.1 已提交、待当前 CI 与正式评审；J53.2–J53.4 及完整 J53 验收未完成；负责人=待分配；完成日期=—；PR/commit=[PR #77](https://github.com/Reidddddd/etcd-hbase/pull/77)，J53.1 提交=`2d3ec59`、`03237e6`，CI 登记修复=`dcf6dae`；验证报告=PR 描述中的 J53.1 定向结果；评审人/结论=待维护者分派。
 
 - [ ] **J54｜MemberList/Status/Alarm 和 unsupported RPC**
   - 依赖：J03/J21。
