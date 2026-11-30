@@ -7,11 +7,13 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
-/** Durable progress for the verified table-import portion of a generation rebuild. */
+/** Durable, resumable progress for a bounded generation rebuild import. */
 public final class GenerationRebuildProgress {
   public enum Stage {
     TARGET_VALIDATED_EMPTY,
@@ -22,7 +24,11 @@ public final class GenerationRebuildProgress {
 
   private static final byte[] TARGET_EMPTY_DOMAIN = {'E', 'H', 'G', 'V', 1};
   private static final byte[] IMPORT_INTENT_DOMAIN = {'E', 'H', 'G', 'I', 1};
+  private static final byte[] PAGE_STATE_DOMAIN = {'E', 'H', 'G', 'C', 1};
   private static final int DIGEST_BYTES = 32;
+  public static final int MAX_PAGE_STREAMS = 96;
+  public static final int MAX_CURSOR_BYTES = 32_767;
+  private static final Pattern PAGE_STREAM_ID = Pattern.compile("[A-Za-z][A-Za-z0-9_.:-]{0,159}");
 
   /** Read-only result of one persisted stage transition. */
   public static final class Receipt {
@@ -56,15 +62,37 @@ public final class GenerationRebuildProgress {
     }
   }
 
+  /** Last strongly verified page boundary for one logical table or system-record stream. */
+  public record PageCheckpoint(String streamId, Optional<ByteKey> lastSourceRow,
+      long pageCount, long sourceRows, long sourceCells, long sourceBytes,
+      ByteKey rollingDigest, boolean complete) {
+    public PageCheckpoint {
+      Objects.requireNonNull(streamId, "streamId");
+      Objects.requireNonNull(lastSourceRow, "lastSourceRow");
+      Objects.requireNonNull(rollingDigest, "rollingDigest");
+      if (!PAGE_STREAM_ID.matcher(streamId).matches() || pageCount < 1 || sourceRows < 0
+          || sourceCells < sourceRows || sourceBytes < 0
+          || (sourceRows == 0) != lastSourceRow.isEmpty()
+          || lastSourceRow.filter(row -> row.length() == 0
+              || row.length() > MAX_CURSOR_BYTES).isPresent()) {
+        throw new IllegalArgumentException("invalid generation rebuild page checkpoint");
+      }
+      requireDigest(rollingDigest, "rollingDigest");
+    }
+  }
+
   private final GenerationRebuildPlan plan;
   private final RestoreRoot.SourceCut sourceCut;
   private final List<Receipt> receipts;
+  private final List<PageCheckpoint> pageCheckpoints;
 
   private GenerationRebuildProgress(GenerationRebuildPlan plan,
-      RestoreRoot.SourceCut sourceCut, List<Receipt> receipts) {
+      RestoreRoot.SourceCut sourceCut, List<Receipt> receipts,
+      List<PageCheckpoint> pageCheckpoints) {
     this.plan = plan;
     this.sourceCut = sourceCut;
     this.receipts = List.copyOf(receipts);
+    this.pageCheckpoints = canonicalPageCheckpoints(pageCheckpoints, receipts);
   }
 
   public static GenerationRebuildProgress begin(GenerationRebuildPlan plan,
@@ -74,12 +102,14 @@ public final class GenerationRebuildProgress {
     if (sourceCut.clusterId() != plan.source().clusterId()) {
       throw new IllegalArgumentException("source cut belongs to another source cluster");
     }
-    return new GenerationRebuildProgress(plan, sourceCut, List.of());
+    return new GenerationRebuildProgress(plan, sourceCut, List.of(), List.of());
   }
 
   static GenerationRebuildProgress replay(GenerationRebuildPlan plan,
-      RestoreRoot.SourceCut sourceCut, List<EncodedReceipt> encodedReceipts) {
+      RestoreRoot.SourceCut sourceCut, List<EncodedReceipt> encodedReceipts,
+      List<PageCheckpoint> pageCheckpoints) {
     Objects.requireNonNull(encodedReceipts, "encodedReceipts");
+    Objects.requireNonNull(pageCheckpoints, "pageCheckpoints");
     if (encodedReceipts.size() > Stage.values().length) {
       throw new IllegalArgumentException("too many generation rebuild receipts");
     }
@@ -87,7 +117,7 @@ public final class GenerationRebuildProgress {
     for (EncodedReceipt receipt : encodedReceipts) {
       progress = progress.append(receipt.stage(), receipt.resultDigest());
     }
-    return progress;
+    return new GenerationRebuildProgress(plan, sourceCut, progress.receipts, pageCheckpoints);
   }
 
   /** Records only after the importer has strongly verified every target table is empty. */
@@ -103,6 +133,7 @@ public final class GenerationRebuildProgress {
   /** Records only the physical import proof returned after strong target readback. */
   public GenerationRebuildProgress dataImported(RestoreRoot root) {
     verifyRoot(root);
+    requirePageStreamsComplete();
     return append(Stage.DATA_IMPORTED, root.targetPhysicalContentDigest());
   }
 
@@ -115,7 +146,74 @@ public final class GenerationRebuildProgress {
   public GenerationRebuildPlan plan() { return plan; }
   public RestoreRoot.SourceCut sourceCut() { return sourceCut; }
   public List<Receipt> receipts() { return receipts; }
-  public long stateVersion() { return receipts.size() + 1L; }
+  public List<PageCheckpoint> pageCheckpoints() { return pageCheckpoints; }
+
+  public long stateVersion() {
+    long version = receipts.size() + 1L;
+    for (PageCheckpoint checkpoint : pageCheckpoints) {
+      version = Math.addExact(version, checkpoint.pageCount());
+    }
+    return version;
+  }
+
+  public Optional<PageCheckpoint> pageCheckpoint(String streamId) {
+    Objects.requireNonNull(streamId, "streamId");
+    return pageCheckpoints.stream().filter(checkpoint -> checkpoint.streamId().equals(streamId))
+        .findFirst();
+  }
+
+  /**
+   * Persists one page only after all target rows in that page were strongly read back. The cursor
+   * is the last source physical row inspected, including rows intentionally excluded by the
+   * import-domain policy, so a resumed scan cannot skip an unclassified gap.
+   */
+  public GenerationRebuildProgress pageImported(String streamId,
+      Optional<ByteKey> lastSourceRow, long pageRows, long pageCells, long pageBytes,
+      ByteKey pageDigest, boolean complete) {
+    Objects.requireNonNull(streamId, "streamId");
+    Objects.requireNonNull(lastSourceRow, "lastSourceRow");
+    Objects.requireNonNull(pageDigest, "pageDigest");
+    if (completedStage().orElse(null) != Stage.IMPORT_STARTED) {
+      throw new IllegalStateException("page checkpoints require a started import");
+    }
+    requireDigest(pageDigest, "pageDigest");
+    if (!PAGE_STREAM_ID.matcher(streamId).matches() || pageRows < 0 || pageCells < 0
+        || pageBytes < 0 || (pageRows == 0 && (!complete || pageCells != 0 || pageBytes != 0))
+        || (pageRows > 0 && (lastSourceRow.isEmpty() || pageCells < pageRows || pageBytes == 0))) {
+      throw new IllegalArgumentException("invalid imported page evidence");
+    }
+    lastSourceRow.filter(row -> row.length() == 0 || row.length() > MAX_CURSOR_BYTES)
+        .ifPresent(ignored -> { throw new IllegalArgumentException("page cursor exceeds its bound"); });
+
+    PageCheckpoint previous = pageCheckpoint(streamId).orElse(null);
+    if (previous != null && previous.complete()) {
+      throw new IllegalStateException("completed page stream cannot advance");
+    }
+    if (pageRows > 0 && previous != null && previous.lastSourceRow().isPresent()
+        && lastSourceRow.orElseThrow().compareTo(previous.lastSourceRow().orElseThrow()) <= 0) {
+      throw new IllegalArgumentException("page cursor must advance in source row order");
+    }
+    if (pageRows == 0 && previous != null
+        && !lastSourceRow.equals(previous.lastSourceRow())) {
+      throw new IllegalArgumentException("empty completion page must retain its prior cursor");
+    }
+
+    long pageCount = Math.addExact(previous == null ? 0 : previous.pageCount(), 1);
+    long sourceRows = Math.addExact(previous == null ? 0 : previous.sourceRows(), pageRows);
+    long sourceCells = Math.addExact(previous == null ? 0 : previous.sourceCells(), pageCells);
+    long sourceBytes = Math.addExact(previous == null ? 0 : previous.sourceBytes(), pageBytes);
+    ByteKey previousDigest = previous == null ? initialPageDigest(streamId)
+        : previous.rollingDigest();
+    ByteKey rollingDigest = advancePageDigest(streamId, previousDigest, pageDigest,
+        lastSourceRow, pageRows, pageCells, pageBytes, complete);
+    var replacement = new PageCheckpoint(streamId, lastSourceRow, pageCount, sourceRows,
+        sourceCells, sourceBytes, rollingDigest, complete);
+    var next = new ArrayList<>(pageCheckpoints);
+    next.removeIf(checkpoint -> checkpoint.streamId().equals(streamId));
+    next.add(replacement);
+    next.sort(Comparator.comparing(PageCheckpoint::streamId));
+    return new GenerationRebuildProgress(plan, sourceCut, receipts, next);
+  }
 
   public Optional<Stage> completedStage() {
     return receipts.isEmpty() ? Optional.empty()
@@ -142,14 +240,19 @@ public final class GenerationRebuildProgress {
 
   public boolean isDirectSuccessorOf(GenerationRebuildProgress previous) {
     Objects.requireNonNull(previous, "previous");
-    return isBoundTo(previous.plan, previous.sourceCut)
-        && stateVersion() == previous.stateVersion() + 1
+    if (!isBoundTo(previous.plan, previous.sourceCut)
+        || stateVersion() != previous.stateVersion() + 1) return false;
+    if (receipts.equals(previous.receipts)) {
+      return isPageCheckpointSuccessorOf(previous);
+    }
+    return receipts.size() == previous.receipts.size() + 1
+        && pageCheckpoints.equals(previous.pageCheckpoints)
         && previous.nextStage().equals(completedStage());
   }
 
   public boolean sameState(GenerationRebuildProgress other) {
     return other != null && isBoundTo(other.plan, other.sourceCut)
-        && receipts.equals(other.receipts);
+        && receipts.equals(other.receipts) && pageCheckpoints.equals(other.pageCheckpoints);
   }
 
   private GenerationRebuildProgress append(Stage stage, ByteKey resultDigest) {
@@ -165,9 +268,99 @@ public final class GenerationRebuildProgress {
     if (index != receipts.size()) {
       throw new IllegalArgumentException("generation rebuild stage skipped or regressed");
     }
+    if ((stage == Stage.DATA_IMPORTED || stage == Stage.TARGET_VERIFIED)
+        && pageCheckpoints.stream().anyMatch(checkpoint -> !checkpoint.complete())) {
+      throw new IllegalStateException("all persisted import page streams must be complete first");
+    }
     var nextReceipts = new ArrayList<>(receipts);
     nextReceipts.add(new Receipt(stage, resultDigest));
-    return new GenerationRebuildProgress(plan, sourceCut, nextReceipts);
+    return new GenerationRebuildProgress(plan, sourceCut, nextReceipts, pageCheckpoints);
+  }
+
+  private boolean isPageCheckpointSuccessorOf(GenerationRebuildProgress previous) {
+    if (pageCheckpoints.size() < previous.pageCheckpoints.size()
+        || pageCheckpoints.size() > previous.pageCheckpoints.size() + 1) return false;
+    int changed = 0;
+    for (PageCheckpoint current : pageCheckpoints) {
+      PageCheckpoint prior = previous.pageCheckpoint(current.streamId()).orElse(null);
+      if (current.equals(prior)) continue;
+      changed++;
+      if (current.pageCount() != (prior == null ? 1 : prior.pageCount() + 1)
+          || prior != null && (prior.complete() || current.sourceRows() < prior.sourceRows()
+              || current.sourceCells() < prior.sourceCells()
+              || current.sourceBytes() < prior.sourceBytes()
+              || current.lastSourceRow().isEmpty() && current.sourceRows() > 0
+              || current.lastSourceRow().isPresent() && prior.lastSourceRow().isPresent()
+                  && current.lastSourceRow().orElseThrow().compareTo(
+                      prior.lastSourceRow().orElseThrow()) <= 0
+                  && !(current.complete() && current.sourceRows() == prior.sourceRows()
+                      && current.lastSourceRow().equals(prior.lastSourceRow()))
+              || current.sourceRows() == prior.sourceRows()
+                  && !(current.complete() && current.lastSourceRow().equals(prior.lastSourceRow())))) {
+        return false;
+      }
+    }
+    return changed == 1;
+  }
+
+  private void requirePageStreamsComplete() {
+    if (pageCheckpoints.stream().anyMatch(checkpoint -> !checkpoint.complete())) {
+      throw new IllegalStateException("cannot record import completion with unfinished page streams");
+    }
+  }
+
+  private static List<PageCheckpoint> canonicalPageCheckpoints(List<PageCheckpoint> checkpoints,
+      List<Receipt> receipts) {
+    Objects.requireNonNull(checkpoints, "pageCheckpoints");
+    if (checkpoints.size() > MAX_PAGE_STREAMS
+        || !checkpoints.isEmpty() && receipts.size() < 2
+        || receipts.size() > 2 && checkpoints.stream().anyMatch(checkpoint -> !checkpoint.complete())) {
+      throw new IllegalArgumentException("page checkpoints do not match the import stage");
+    }
+    var ordered = checkpoints.stream()
+        .map(checkpoint -> Objects.requireNonNull(checkpoint, "pageCheckpoint"))
+        .sorted(Comparator.comparing(PageCheckpoint::streamId)).toList();
+    for (int index = 1; index < ordered.size(); index++) {
+      if (ordered.get(index - 1).streamId().equals(ordered.get(index).streamId())) {
+        throw new IllegalArgumentException("duplicate generation rebuild page stream");
+      }
+    }
+    return ordered;
+  }
+
+  private static ByteKey initialPageDigest(String streamId) {
+    try {
+      var bytes = new ByteArrayOutputStream();
+      try (var output = new DataOutputStream(bytes)) {
+        output.write(PAGE_STATE_DOMAIN);
+        writeString(output, streamId);
+      }
+      return sha256(bytes.toByteArray());
+    } catch (IOException impossible) {
+      throw new IllegalStateException("cannot encode page stream identity", impossible);
+    }
+  }
+
+  private static ByteKey advancePageDigest(String streamId, ByteKey previousDigest,
+      ByteKey pageDigest, Optional<ByteKey> lastSourceRow, long pageRows, long pageCells,
+      long pageBytes, boolean complete) {
+    try {
+      var bytes = new ByteArrayOutputStream();
+      try (var output = new DataOutputStream(bytes)) {
+        output.write(PAGE_STATE_DOMAIN);
+        writeString(output, streamId);
+        writeBytes(output, previousDigest);
+        writeBytes(output, pageDigest);
+        writeBytes(output, lastSourceRow.orElse(ByteKey.copyOf(new byte[0])));
+        output.writeLong(pageRows);
+        output.writeLong(pageCells);
+        output.writeLong(pageBytes);
+        output.writeBoolean(complete);
+      }
+      return sha256(bytes.toByteArray());
+    } catch (IOException impossible) {
+      throw new IllegalStateException("cannot encode page checkpoint", impossible);
+    }
   }
 
   private void verifyRoot(RestoreRoot root) {

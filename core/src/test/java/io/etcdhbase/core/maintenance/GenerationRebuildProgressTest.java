@@ -7,7 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.etcdhbase.core.bytes.ByteKey;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -50,6 +53,42 @@ class GenerationRebuildProgressTest {
   }
 
   @Test
+  void pageCheckpointsAdvanceInSourceOrderAndRequireExplicitStreamCompletion() {
+    var started = GenerationRebuildProgress.begin(plan(), SOURCE_CUT)
+        .targetValidatedEmpty()
+        .importStarted();
+    ByteKey firstRow = ByteKey.copyOf(new byte[] {1});
+    ByteKey secondRow = ByteKey.copyOf(new byte[] {2});
+    ByteKey firstDigest = digest("first page");
+    ByteKey secondDigest = digest("second page");
+
+    var firstPage = started.pageImported("storage:history", Optional.of(firstRow),
+        2, 3, 128, firstDigest, false);
+    assertTrue(firstPage.isDirectSuccessorOf(started));
+    assertEquals(4, firstPage.stateVersion());
+    assertThrows(IllegalArgumentException.class, () -> firstPage.pageImported(
+        "storage:history", Optional.of(firstRow), 1, 1, 32, secondDigest, false));
+
+    var lastDataPage = firstPage.pageImported("storage:history", Optional.of(secondRow),
+        1, 2, 64, secondDigest, false);
+    assertTrue(lastDataPage.isDirectSuccessorOf(firstPage));
+    var completedTable = lastDataPage.pageImported("storage:history", Optional.of(secondRow),
+        0, 0, 0, digest("end of source stream"), true);
+    assertTrue(completedTable.isDirectSuccessorOf(lastDataPage));
+    assertTrue(completedTable.pageCheckpoint("storage:history").orElseThrow().complete());
+    assertThrows(IllegalStateException.class, () -> completedTable.pageImported(
+        "storage:history", Optional.of(ByteKey.copyOf(new byte[] {3})),
+        1, 1, 32, digest("after completion"), false));
+
+    var completedEmptyStream = completedTable.pageImported("system:records", Optional.empty(),
+        0, 0, 0, digest("empty stream"), true);
+    assertTrue(completedEmptyStream.isDirectSuccessorOf(completedTable));
+    assertEquals(2, completedEmptyStream.pageCheckpoints().size());
+    assertEquals(0, completedEmptyStream.pageCheckpoint("system:records")
+        .orElseThrow().sourceRows());
+  }
+
+  @Test
   void bindsProgressToThePlanAndClosedSourceCut() {
     var plan = plan();
     var progress = GenerationRebuildProgress.begin(plan, SOURCE_CUT)
@@ -69,13 +108,19 @@ class GenerationRebuildProgressTest {
     var plan = plan();
     var progress = GenerationRebuildProgress.begin(plan, SOURCE_CUT)
         .targetValidatedEmpty()
-        .importStarted();
+        .importStarted()
+        .pageImported("storage:history", Optional.of(ByteKey.copyOf(new byte[] {1, 2})),
+            2, 3, 128, digest("history page one"), false)
+        .pageImported("storage:history", Optional.of(ByteKey.copyOf(new byte[] {1, 3})),
+            1, 2, 64, digest("history page two"), true)
+        .pageImported("system:records", Optional.empty(), 0, 0, 0,
+            digest("empty system stream"), true);
     byte[] encoded = GenerationRebuildProgressCodec.encode(progress);
 
     var decoded = GenerationRebuildProgressCodec.decode(encoded, plan, SOURCE_CUT);
     assertTrue(decoded.sameState(progress));
     assertArrayEquals(encoded, GenerationRebuildProgressCodec.encode(decoded));
-    assertEquals(1, GenerationRebuildProgressCodec.FORMAT_VERSION);
+    assertEquals(2, GenerationRebuildProgressCodec.FORMAT_VERSION);
 
     byte[] corrupted = encoded.clone();
     corrupted[corrupted.length - 1] ^= 1;
@@ -89,5 +134,9 @@ class GenerationRebuildProgressTest {
     var differentCut = new RestoreRoot.SourceCut(101, 2, 5, 3, 4, 3, 4, 0);
     assertThrows(IllegalArgumentException.class,
         () -> GenerationRebuildProgressCodec.decode(encoded, plan, differentCut));
+  }
+
+  private static ByteKey digest(String value) {
+    return GenerationRebuildProgress.sha256(value.getBytes(StandardCharsets.UTF_8));
   }
 }
