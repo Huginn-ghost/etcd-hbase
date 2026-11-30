@@ -15,6 +15,7 @@ import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.GcCheckpointStore;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.OnlineGcCheckpointStore;
 import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SystemRecordClosure;
@@ -117,6 +118,89 @@ class HBaseSystemRecordRetirementIT {
       org.mockito.Mockito.doCallRealMethod().when(store).readTombstone(SystemRecordType.WORKSET, identity, scope);
       assertTrue(store.retire(SystemRecordType.WORKSET, identity, value, permit,
           SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join().alreadyRetired());
+    }
+  }
+
+  @Test
+  void lostRetirementAcknowledgementRequiresMatchingStrongTombstoneReadback() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var table = createRetirementCapableSystemTable(environment);
+      var actual = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
+      var permit = permit(actual, scope);
+      var faults = new Faults(environment.connection());
+      var delayed = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
+
+      var appliedIdentity = ByteKey.copyOf(new byte[] {117});
+      var appliedValue = ByteKey.copyOf(new byte[] {118});
+      actual.createIfAbsent(SystemRecordType.WORKSET, appliedIdentity, appliedValue, scope).join();
+      faults.loseRetirementAcknowledgement.set(true);
+      var confirmed = delayed.retire(SystemRecordType.WORKSET, appliedIdentity, appliedValue, permit,
+          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join();
+      assertFalse(faults.loseRetirementAcknowledgement.get());
+      assertTrue(faults.retirementWriteApplied.get(), "the HBase row mutation committed before its ACK was lost");
+      assertFalse(confirmed.retiredNow(), "an unknown ACK cannot claim this caller performed the retirement");
+      assertTrue(confirmed.alreadyRetired(), "a matching durable tombstone confirms the retired state");
+      var appliedTombstone = actual.readTombstone(SystemRecordType.WORKSET, appliedIdentity, scope).join()
+          .orElseThrow();
+      assertEquals(SystemRecordType.WORKSET, appliedTombstone.type());
+      assertEquals(appliedIdentity, appliedTombstone.identity());
+      assertEquals(permit.generation(), appliedTombstone.maintenanceGeneration());
+      assertEquals(permit.operationId(), appliedTombstone.operationId());
+      assertEquals(Optional.empty(), actual.read(SystemRecordType.WORKSET, appliedIdentity, scope).join());
+
+      var missingIdentity = ByteKey.copyOf(new byte[] {119});
+      var missingValue = ByteKey.copyOf(new byte[] {120});
+      actual.createIfAbsent(SystemRecordType.WORKSET, missingIdentity, missingValue, scope).join();
+      faults.retirementWriteApplied.set(false);
+      faults.applyRetirementBeforeLosingAcknowledgement.set(false);
+      faults.loseRetirementAcknowledgement.set(true);
+      var missing = assertThrows(CompletionException.class, () -> delayed.retire(SystemRecordType.WORKSET,
+          missingIdentity, missingValue, permit, SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
+          scope).join());
+      assertEquals(BackendFailure.Category.UNKNOWN,
+          assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(missing)).category());
+      assertFalse(faults.retirementWriteApplied.get());
+      assertEquals(Optional.of(missingValue), actual.read(SystemRecordType.WORKSET, missingIdentity, scope).join());
+      assertTrue(actual.readTombstone(SystemRecordType.WORKSET, missingIdentity, scope).join().isEmpty(),
+          "missing readback cannot confirm an unknown mutation result");
+
+      var conflictIdentity = ByteKey.copyOf(new byte[] {121});
+      var conflictValue = ByteKey.copyOf(new byte[] {122});
+      actual.createIfAbsent(SystemRecordType.WORKSET, conflictIdentity, conflictValue, scope).join();
+      var conflictingTombstone = new RetirementTombstone(SystemRecordType.WORKSET, conflictIdentity,
+          ByteKey.copyOf(new byte[32]), permit.generation(), InvocationId.create(),
+          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, permit.safeRevision(), permit.safeSequence());
+      var conflictStore = org.mockito.Mockito.spy(delayed);
+      org.mockito.Mockito.doReturn(CompletableFuture.completedFuture(Optional.of(conflictingTombstone)))
+          .when(conflictStore).readTombstone(SystemRecordType.WORKSET, conflictIdentity, scope);
+      faults.applyRetirementBeforeLosingAcknowledgement.set(true);
+      faults.retirementWriteApplied.set(false);
+      faults.loseRetirementAcknowledgement.set(true);
+      var conflict = assertThrows(CompletionException.class, () -> conflictStore.retire(SystemRecordType.WORKSET,
+          conflictIdentity, conflictValue, permit, SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
+          scope).join());
+      assertTrue(faults.retirementWriteApplied.get());
+      assertInstanceOf(IllegalArgumentException.class, CompletionFailures.unwrapCompletion(conflict));
+
+      var unavailableIdentity = ByteKey.copyOf(new byte[] {123});
+      var unavailableValue = ByteKey.copyOf(new byte[] {124});
+      actual.createIfAbsent(SystemRecordType.WORKSET, unavailableIdentity, unavailableValue, scope).join();
+      var readFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
+      var unavailableStore = org.mockito.Mockito.spy(delayed);
+      org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readFailure)).when(unavailableStore)
+          .readTombstone(SystemRecordType.WORKSET, unavailableIdentity, scope);
+      faults.retirementWriteApplied.set(false);
+      faults.loseRetirementAcknowledgement.set(true);
+      var unavailable = assertThrows(CompletionException.class, () -> unavailableStore.retire(
+          SystemRecordType.WORKSET, unavailableIdentity, unavailableValue, permit,
+          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join());
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class,
+              CompletionFailures.unwrapCompletion(unavailable)).category());
+      assertTrue(faults.retirementWriteApplied.get());
+      assertEquals(Optional.empty(), actual.read(SystemRecordType.WORKSET, unavailableIdentity, scope).join());
+      assertTrue(actual.readTombstone(SystemRecordType.WORKSET, unavailableIdentity, scope).join().isPresent());
     }
   }
 
@@ -293,6 +377,87 @@ class HBaseSystemRecordRetirementIT {
         var collected = new HBaseSystemRecordClosure(store).collect(domain, bucket, Optional.empty(), 16,
             nextPermit, successorScope).join();
         assertEquals(1, collected.retired(), "the successor can still collect through its actual authority");
+      } finally {
+        faults.resume.complete(null);
+      }
+    }
+  }
+
+  @Test
+  void onlineCheckpointRecoversUnknownAckAndFencesTheOldWorkerOnTakeover() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3));
+        var successorScope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var table = createRetirementCapableSystemTable(environment);
+      var store = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
+      var authority = SystemRecordGcTestFixture.prepare(store, scope);
+      var root = ManifestRoot.create(TransactionId.create(), 1, 0, 1, 0, 0, Optional.empty());
+      var identity = root.systemIdentity();
+      var value = ByteKey.copyOf(ManifestMessages.encode(root));
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          store.createIfAbsent(SystemRecordType.MANIFEST, identity, value, scope).join());
+      int bucket = store.bucket(SystemRecordType.MANIFEST, identity);
+      var domain = SystemRecordClosure.Domain.MANIFEST;
+      var checkpoints = new OnlineGcCheckpointStore(store);
+      var faults = new Faults(environment.connection());
+      var delayed = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
+
+      var unknownScope = RequestScope.withTimeout(Duration.ofMinutes(1));
+      try {
+        var permit = authority.authorize(unknownScope);
+        var proposed = GcCheckpoint.start(table.tableGroupId(), domain, authority.owner().epoch(),
+            bucket, table.saltProfile().bucketCount(), permit);
+        var delayedCheckpoints = new OnlineGcCheckpointStore(delayed);
+        var held = (GcCheckpointStore.Held) delayedCheckpoints.claim(proposed, unknownScope).join();
+        var fence = new HBaseSystemRecordClosure(store).fence(domain, bucket, Optional.empty(),
+            16, permit, unknownScope).join();
+        assertTrue(fence.exhausted());
+        faults.loseFenceAcknowledgement.set(true);
+        var failure = assertThrows(CompletionException.class,
+            () -> delayedCheckpoints.advance(held, fence, unknownScope).join());
+        assertEquals(BackendFailure.Category.UNKNOWN,
+            assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(failure)).category());
+        assertTrue(faults.fenceWriteApplied.get(), "checkpoint CAS committed before its acknowledgement was lost");
+      } finally {
+        unknownScope.close();
+        unknownScope.cleanupOutcomeCompletion().toCompletableFuture().get(20, TimeUnit.SECONDS);
+        unknownScope.physicalProducersCompletion().handle((ignored, failure) -> null).toCompletableFuture()
+            .get(20, TimeUnit.SECONDS);
+      }
+
+      var permit = authority.authorize(scope);
+      var proposed = GcCheckpoint.start(table.tableGroupId(), domain, authority.owner().epoch(),
+          bucket, table.saltProfile().bucketCount(), permit);
+      var oldHeld = (GcCheckpointStore.Held) checkpoints.claim(proposed, scope).join();
+      assertEquals(GcCheckpoint.Phase.SCANNING, oldHeld.checkpoint().phase());
+      assertEquals(1, oldHeld.checkpoint().completedPages(), "readback recovered the committed fence page");
+      faults.gateNext.set(true);
+      var oldCollection = new HBaseSystemRecordClosure(delayed).collectOnline(domain, bucket,
+          Optional.empty(), Optional.empty(), 16, permit, scope);
+      try {
+        faults.mutationReached.get(20, TimeUnit.SECONDS);
+        var observed = authority.control().read(successorScope).join().orElseThrow();
+        long takeover = observed.state().ownerLeaseDeadlineEpochMillis() + 1;
+        assertTrue(authority.control().compareAndSet(observed,
+            observed.state().claimOwner("successor", takeover, takeover + 180_000), successorScope).join());
+        var successor = new CommitOwnerService.OwnerToken("successor", observed.state().ownerEpoch() + 1);
+        var nextAuthority = new SystemRecordGcTestFixture.Authority(authority.control(), authority.coordinator(),
+            authority.retention(), successor, authority.pins(), authority.eventPins());
+        var nextPermit = nextAuthority.authorize(successorScope);
+        var nextProposal = GcCheckpoint.start(table.tableGroupId(), domain, successor.epoch(),
+            bucket, table.saltProfile().bucketCount(), nextPermit);
+        var nextHeld = (GcCheckpointStore.Held) checkpoints.claim(nextProposal, successorScope).join();
+        assertEquals(GcCheckpoint.Phase.FENCING, nextHeld.checkpoint().phase());
+        var fence = new HBaseSystemRecordClosure(store).fence(domain, bucket, Optional.empty(),
+            16, nextPermit, successorScope).join();
+        assertTrue(checkpoints.advance(nextHeld, fence, successorScope).join());
+        faults.resume.complete(null);
+        var oldPage = oldCollection.get(20, TimeUnit.SECONDS);
+        assertEquals(0, oldPage.retired());
+        assertFalse(checkpoints.advance(oldHeld, oldPage, scope).join());
+        assertEquals(Optional.of(value), store.read(SystemRecordType.MANIFEST, identity, successorScope).join());
+        assertEquals(1, new HBaseSystemRecordClosure(store).collectOnline(domain, bucket,
+            Optional.empty(), Optional.empty(), 16, nextPermit, successorScope).join().retired());
       } finally {
         faults.resume.complete(null);
       }
@@ -761,7 +926,10 @@ class HBaseSystemRecordRetirementIT {
     final AtomicBoolean gateNextWindow = new AtomicBoolean();
     final AtomicBoolean loseWindowAcknowledgement = new AtomicBoolean();
     final AtomicBoolean loseFenceAcknowledgement = new AtomicBoolean();
+    final AtomicBoolean loseRetirementAcknowledgement = new AtomicBoolean();
+    final AtomicBoolean applyRetirementBeforeLosingAcknowledgement = new AtomicBoolean(true);
     final AtomicBoolean fenceWriteApplied = new AtomicBoolean();
+    final AtomicBoolean retirementWriteApplied = new AtomicBoolean();
     final CompletableFuture<Void> mutationReached = new CompletableFuture<>();
     final CompletableFuture<Void> resume = new CompletableFuture<>();
     final AsyncConnection proxy;
@@ -790,6 +958,18 @@ class HBaseSystemRecordRetirementIT {
                         && gateNextWindow.compareAndSet(true, false))) {
               mutationReached.complete(null);
               return resume.thenCompose(ignored -> future(invoke(target, method, args)));
+            }
+            if (args[0] instanceof CheckAndMutate mutation
+                && mutation.getAction() instanceof RowMutations
+                && loseRetirementAcknowledgement.compareAndSet(true, false)) {
+              if (!applyRetirementBeforeLosingAcknowledgement.get()) {
+                return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
+              }
+              var retirement = future(invoke(target, method, args));
+              return retirement.thenCompose(value -> {
+                retirementWriteApplied.set(((CheckAndMutateResult) value).isSuccess());
+                return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
+              });
             }
             var actual = future(invoke(target, method, args));
             if (args[0] instanceof CheckAndMutate mutation && mutation.getAction() instanceof Put put

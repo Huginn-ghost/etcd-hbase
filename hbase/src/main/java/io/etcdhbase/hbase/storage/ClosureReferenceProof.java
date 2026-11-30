@@ -28,6 +28,7 @@ import java.util.function.Predicate;
 final class ClosureReferenceProof {
   private static final long MAX_SCAN_BYTES = 16L << 20;
   private final SystemRecordStore records;
+  private final HBaseSystemRecordStore retirement;
   private final int buckets;
   private final SystemRecordEntry target;
   private final ByteKey digest;
@@ -40,8 +41,9 @@ final class ClosureReferenceProof {
   private long sequence;
 
   ClosureReferenceProof(SystemRecordStore records, int buckets, SystemRecordEntry target,
-      Optional<Proof> resume, Budget budget) {
+      Optional<Proof> resume, Budget budget, HBaseSystemRecordStore retirement) {
     this.records = records;
+    this.retirement = retirement;
     this.buckets = buckets;
     this.target = target;
     this.budget = budget;
@@ -88,18 +90,85 @@ final class ClosureReferenceProof {
       SystemRecordRetirement.Permit permit, RequestScope scope) {
     if (bounds.transaction().isEmpty()) return auxiliaryEdges(domain, scope);
     var transaction = bounds.transaction().orElseThrow();
-    return exists(ProofStage.INVOCATION, entry -> {
-      var binding = invocation(entry);
-      return binding.transactionId().equals(transaction)
-          && binding.state() != InvocationBinding.State.WINDOW_CLOSED
-          && binding.state() != InvocationBinding.State.NOT_SELECTED;
-    }, scope).thenCompose(found -> found ? yes() : exists(ProofStage.DECISION, entry -> {
+    return protectingInvocation(transaction, scope).thenCompose(found -> found ? yes() : exists(ProofStage.DECISION, entry -> {
       var decision = CommitDecisionMessages.decode(entry.value().bytes());
       SystemRecordGcTarget.requireSequenceIdentity(entry.identity(), decision.sequence());
       return domain == Domain.MANIFEST && decision.manifestRoot().equals(target.identity())
           || decision.transactionId().equals(transaction)
               && (decision.revision() >= permit.safeRevision() || decision.sequence() >= permit.safeSequence());
     }, scope)).thenCompose(found -> found ? yes() : indexEdges(domain, scope));
+  }
+
+  private CompletableFuture<Boolean> protectingInvocation(
+      io.etcdhbase.core.commit.TransactionId transaction, RequestScope scope) {
+    var source = ProofStage.INVOCATION;
+    if (stage > source.ordinal()) return CompletableFuture.completedFuture(false);
+    if (stage < source.ordinal()) {
+      stage = source.ordinal();
+      bucket = 0;
+      after = Optional.empty();
+    }
+    return scanInvocations(transaction, scope);
+  }
+
+  private CompletableFuture<Boolean> scanInvocations(
+      io.etcdhbase.core.commit.TransactionId transaction, RequestScope scope) {
+    if (scope.isClosed() || scope.isDeadlineExceeded()) return CompletableFuture.failedFuture(
+        new IllegalStateException("closure proof scope is no longer active"));
+    if (bucket == buckets) {
+      stage++;
+      bucket = 0;
+      after = Optional.empty();
+      return CompletableFuture.completedFuture(false);
+    }
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.INVOCATION, bucket, after, revision, sequence)));
+    return records.scanBucket(SystemRecordType.INVOCATION, bucket, after, budget.rows(), budget.bytes(), scope)
+        .thenComposeAsync(page -> {
+          budget.charge(page);
+          return inspectInvocationPage(page.entries(), 0, transaction, scope).thenCompose(found -> {
+            if (found) return yes();
+            if (page.exhausted()) {
+              bucket++;
+              after = Optional.empty();
+            } else after = page.lastIdentity();
+            return scanInvocations(transaction, scope);
+          });
+        });
+  }
+
+  private CompletableFuture<Boolean> inspectInvocationPage(java.util.List<SystemRecordEntry> entries,
+      int index, io.etcdhbase.core.commit.TransactionId transaction, RequestScope scope) {
+    if (index == entries.size()) return CompletableFuture.completedFuture(false);
+    SystemRecordEntry entry = entries.get(index);
+    InvocationBinding binding = invocation(entry);
+    if (!binding.transactionId().equals(transaction)) {
+      return inspectInvocationPage(entries, index + 1, transaction, scope);
+    }
+    if (binding.state() == InvocationBinding.State.WINDOW_CLOSED) {
+      if (binding.manifestRoot().isEmpty()) {
+        return inspectInvocationPage(entries, index + 1, transaction, scope);
+      }
+      return retirement.readInvocationClosureEvidence(entry.identity(), scope).thenCompose(receipt -> {
+        if (receipt.isEmpty()) return yes();
+        return requireMatchingReceipt(receipt.orElseThrow(), binding, scope)
+            .thenCompose(ignored -> inspectInvocationPage(entries, index + 1, transaction, scope));
+      });
+    }
+    if (binding.state() != InvocationBinding.State.NOT_SELECTED) return yes();
+    return retirement.readInvocationClosureEvidence(entry.identity(), scope).thenCompose(receipt -> {
+      if (receipt.isEmpty()) return yes();
+      return requireMatchingReceipt(receipt.orElseThrow(), binding, scope)
+          .thenCompose(ignored -> inspectInvocationPage(entries, index + 1, transaction, scope));
+    });
+  }
+
+  private CompletableFuture<Void> requireMatchingReceipt(ByteKey receipt, InvocationBinding binding,
+      RequestScope scope) {
+    return PreparationClosureProof.receiptMatchesBinding(
+        receipt, binding, records, retirement, scope).thenAccept(matches -> {
+          if (!matches) throw new IllegalStateException("invocation closure receipt differs from its root");
+        });
   }
 
   private CompletableFuture<Boolean> indexEdges(Domain domain, RequestScope scope) {
@@ -196,7 +265,7 @@ final class ClosureReferenceProof {
     // Reuse confirmed source scans under the checkpoint's frozen plan. If all stages finished,
     // conservatively repeat the last stage; there is no serialized terminal proof stage.
     var sources = ProofStage.values();
-    var savedStage = sources[Math.min(stage, sources.length - 1)];
+    var savedStage = sources[Math.min(stage, ProofStage.AUXILIARY.ordinal())];
     return Optional.of(new Proof(target.identity(), digest, savedStage, bucket, after, revision, sequence));
   }
 

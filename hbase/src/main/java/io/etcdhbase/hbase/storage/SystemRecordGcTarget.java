@@ -8,6 +8,7 @@ import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
+import io.etcdhbase.hbase.codec.InvocationMessages;
 import io.etcdhbase.hbase.codec.ManifestMessages;
 import io.etcdhbase.hbase.codec.ResultMessages;
 import java.nio.ByteBuffer;
@@ -23,6 +24,12 @@ record SystemRecordGcTarget(Optional<TransactionId> transaction, long revision, 
   static SystemRecordGcTarget decode(SystemRecordType type, SystemRecordEntry entry) {
     byte[] value = entry.value().bytes();
     return switch (type) {
+      case INVOCATION -> {
+        var invocation = InvocationMessages.decode(value);
+        SystemRecordReferences.requireIdentity(entry.identity(),
+            ByteKey.copyOf(invocation.invocationId().bytes()));
+        yield prepared(invocation.transactionId(), invocation.baseRevision(), invocation.baseSequence());
+      }
       case CANDIDATE -> {
         var candidate = ManifestMessages.decodeCandidate(value);
         SystemRecordReferences.requireIdentity(entry.identity(), candidate.systemIdentity());

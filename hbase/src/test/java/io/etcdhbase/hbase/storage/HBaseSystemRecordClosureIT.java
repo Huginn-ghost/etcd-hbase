@@ -10,10 +10,14 @@ import io.etcdhbase.core.commit.AuxiliaryPage;
 import io.etcdhbase.core.commit.AuxiliaryRecordReference;
 import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.EventPage;
+import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.GcCheckpoint;
+import io.etcdhbase.core.commit.GcCheckpointStore;
 import io.etcdhbase.core.commit.ManifestCandidateReference;
 import io.etcdhbase.core.commit.ManifestPage;
 import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.OnlineGcCheckpointStore;
 import io.etcdhbase.core.commit.PreparedAuxiliaryRecord;
 import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.commit.PreparedEvent;
@@ -36,6 +40,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StorageMetadata;
 import io.etcdhbase.core.storage.StoredRecord;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
+import io.etcdhbase.hbase.codec.InvocationMessages;
 import io.etcdhbase.hbase.codec.LeaseBindingMessages;
 import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.hbase.codec.ManifestMessages;
@@ -69,6 +74,154 @@ class HBaseSystemRecordClosureIT {
       "EXPIRY_CANDIDATE", "AUXILIARY", "LEASE_RESULT", "LEASE_BINDING",
       "LEASE_EXPIRY_CHECKPOINT");
   private static final ByteKey AUTHORIZATION_DIGEST = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void unselectedSealedGraphResumesAndRetainsMissingChildren() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var table = createSystemTable(environment);
+      var store = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
+      var competing = new java.util.concurrent.atomic.AtomicReference<CommitDecision>();
+      var authority = SystemRecordGcTestFixture.prepare(store, scope, decision -> {
+        if (decision.sequence() == 1) competing.set(decision);
+      });
+      var permit = authority.authorize(scope);
+      new HBaseCommitDecisionRepository(store).createIfAbsent(competing.get(), scope).join();
+
+      var transaction = TransactionId.create();
+      var invocationId = InvocationId.create();
+      long epoch = authority.owner().epoch();
+      var candidates = new java.util.ArrayList<PreparedCandidate>();
+      for (int i = 1; i <= 5; i++) {
+        var record = StoredRecord.live(ByteKey.copyOf(new byte[] {(byte) i}),
+            new StorageMetadata(2, 2, 1, 0, StorageMetadata.State.LIVE, 1), new byte[] {1});
+        candidates.add(new PreparedCandidate(transaction, epoch, 0, 1, record));
+      }
+      var leaf = ManifestPage.create(transaction, 0, candidates.stream()
+          .map(candidate -> ManifestCandidateReference.from(candidate,
+              store.bucket(SystemRecordType.CANDIDATE, candidate.systemIdentity()))).toList());
+      var root = ManifestRoot.create(transaction, epoch, 0, 1, 5, 5, Optional.of(leaf.reference()));
+      var binding = InvocationBinding.begin(invocationId, AUTHORIZATION_DIGEST, AUTHORIZATION_DIGEST,
+          transaction, epoch, 0, 1).seal(root.systemIdentity());
+      ByteKey identity = ByteKey.copyOf(invocationId.bytes());
+      create(store, SystemRecordType.INVOCATION, identity, InvocationMessages.encode(binding), scope);
+      create(store, SystemRecordType.MANIFEST, root.systemIdentity(), root, scope);
+      create(store, SystemRecordType.MANIFEST, leaf.systemIdentity(), ManifestMessages.encode(leaf), scope);
+      for (var candidate : candidates.subList(0, 4)) {
+        create(store, SystemRecordType.CANDIDATE, candidate.systemIdentity(), ManifestMessages.encode(candidate), scope);
+      }
+      SystemRecordGcTestFixture.prepareExpiredResultWindow(store, identity, permit, scope);
+
+      var domain = SystemRecordClosure.Domain.INVOCATION;
+      int bucket = store.bucket(SystemRecordType.INVOCATION, identity);
+      var checkpoints = new OnlineGcCheckpointStore(store);
+      var start = GcCheckpoint.start(table.tableGroupId(), domain, epoch, bucket, 1, permit);
+      var held = (GcCheckpointStore.Held) checkpoints.claim(start, scope).join();
+      var closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
+      var fence = closure.fence(domain, bucket, Optional.empty(), 64, permit, scope).join();
+      assertTrue(checkpoints.advance(held, fence, scope).join());
+      held = (GcCheckpointStore.Held) checkpoints.claim(start, scope).join();
+      var first = closure.collectOnline(domain, bucket, held.checkpoint().position().afterIdentity(),
+          held.checkpoint().proof(), 64, permit, scope).join();
+      assertTrue(first.proof().isPresent());
+      assertTrue(checkpoints.advance(held, first, scope).join());
+      var protectedCandidates = closure.collect(SystemRecordClosure.Domain.CANDIDATE, 0,
+          Optional.empty(), 64, permit, scope).join();
+      assertEquals(0, protectedCandidates.retired());
+
+      closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
+      SystemRecordClosure.Page missing = null;
+      for (int attempts = 0; attempts < 5; attempts++) {
+        held = (GcCheckpointStore.Held) checkpoints.claim(start, scope).join();
+        var checkpoint = held.checkpoint();
+        missing = closure.collectOnline(domain, bucket, checkpoint.position().afterIdentity(),
+            checkpoint.proof(), 64, permit, scope).join();
+        if (missing.pending() > 0) break;
+        assertTrue(missing.proof().isPresent(), "missing child must remain under a resumable proof");
+        assertTrue(checkpoints.advance(held, missing, scope).join());
+      }
+      assertTrue(missing != null);
+      assertTrue(missing.pending() > 0);
+      assertTrue(store.read(SystemRecordType.INVOCATION, identity, scope).join().isPresent());
+      assertTrue(checkpoints.advance(held, missing, scope).join());
+
+      var last = candidates.getLast();
+      create(store, SystemRecordType.CANDIDATE, last.systemIdentity(), ManifestMessages.encode(last), scope);
+      for (int attempts = 0; attempts < 5 && store.read(SystemRecordType.INVOCATION, identity, scope).join().isPresent(); attempts++) {
+        held = (GcCheckpointStore.Held) checkpoints.claim(start, scope).join();
+        var checkpoint = held.checkpoint();
+        var page = closure.collectOnline(domain, bucket, checkpoint.position().afterIdentity(),
+            checkpoint.proof(), 64, permit, scope).join();
+        assertTrue(checkpoints.advance(held, page, scope).join());
+      }
+      assertTrue(store.read(SystemRecordType.INVOCATION, identity, scope).join().isEmpty());
+      assertTrue(store.readTombstone(SystemRecordType.INVOCATION, identity, scope).join().isPresent());
+      assertTrue(store.readInvocationClosureEvidence(identity, scope).join().isEmpty());
+      var replay = InvocationBinding.begin(invocationId, AUTHORIZATION_DIGEST, AUTHORIZATION_DIGEST,
+          transaction, epoch, 0, 1);
+      assertThrows(CompletionException.class, () -> new io.etcdhbase.core.commit.InvocationService(
+          new HBaseInvocationRepository(store)).bindOrJoin(replay, scope).join());
+    }
+  }
+
+  @Test
+  void closedLegacyInvocationReprovesItsPreparationBeforeRetirement() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var store = HBaseSystemRecordStore.open(environment.factory(), environment.identity(),
+          createSystemTable(environment), scope).join();
+      var competing = new java.util.concurrent.atomic.AtomicReference<CommitDecision>();
+      var authority = SystemRecordGcTestFixture.prepare(store, scope, decision -> {
+        if (decision.sequence() == 1) competing.set(decision);
+      });
+      var permit = authority.authorize(scope);
+      new HBaseCommitDecisionRepository(store).createIfAbsent(competing.get(), scope).join();
+
+      long epoch = authority.owner().epoch();
+      var transaction = TransactionId.create();
+      var invocationId = InvocationId.create();
+      var candidate = new PreparedCandidate(transaction, epoch, 0, 1,
+          StoredRecord.live(ByteKey.copyOf(new byte[] {1}),
+              new StorageMetadata(2, 2, 1, 0, StorageMetadata.State.LIVE, 1), new byte[] {1}));
+      var leaf = ManifestPage.create(transaction, 0, List.of(ManifestCandidateReference.from(candidate,
+          store.bucket(SystemRecordType.CANDIDATE, candidate.systemIdentity()))));
+      var root = ManifestRoot.create(transaction, epoch, 0, 1, 1, 1, Optional.of(leaf.reference()));
+      var sealed = InvocationBinding.begin(invocationId, AUTHORIZATION_DIGEST, AUTHORIZATION_DIGEST,
+          transaction, epoch, 0, 1).seal(root.systemIdentity());
+      var outcome = new io.etcdhbase.core.commit.CommitOutcomeResolver(store.controlStore(),
+          new HBaseCommitDecisionRepository(store)).resolve(sealed, scope).join();
+      assertEquals(io.etcdhbase.core.commit.CommitOutcomeResolver.State.NOT_SELECTED, outcome.state());
+      var closed = sealed.notSelected(outcome.notSelectedProof().orElseThrow()).closeQueryWindow();
+      ByteKey identity = ByteKey.copyOf(invocationId.bytes());
+      create(store, SystemRecordType.INVOCATION, identity, InvocationMessages.encode(closed), scope);
+      create(store, SystemRecordType.MANIFEST, root.systemIdentity(), root, scope);
+      create(store, SystemRecordType.MANIFEST, leaf.systemIdentity(), ManifestMessages.encode(leaf), scope);
+      SystemRecordGcTestFixture.prepareExpiredResultWindow(store, identity, permit, scope);
+
+      var closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
+      int bucket = store.bucket(SystemRecordType.INVOCATION, identity);
+      var incomplete = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, bucket,
+          Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertTrue(incomplete.pending() > 0, "a missing prepared candidate must keep the legacy fence");
+      assertTrue(store.read(SystemRecordType.INVOCATION, identity, scope).join().isPresent());
+      assertTrue(store.readInvocationClosureEvidence(identity, scope).join().isEmpty());
+
+      int rootBucket = store.bucket(SystemRecordType.MANIFEST, root.systemIdentity());
+      closure.fence(SystemRecordClosure.Domain.MANIFEST, rootBucket, Optional.empty(), 64, permit, scope).join();
+      var blockedRoot = closure.collectOnline(SystemRecordClosure.Domain.MANIFEST, rootBucket,
+          Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertEquals(0, blockedRoot.retired(), "an unproven legacy preparation still protects its root");
+      assertTrue(store.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope).join().isPresent());
+
+      create(store, SystemRecordType.CANDIDATE, candidate.systemIdentity(),
+          ManifestMessages.encode(candidate), scope);
+      var recovered = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, bucket,
+          Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertEquals(1, recovered.retired(), "a complete legacy preparation can install its receipt and retire");
+      assertTrue(store.read(SystemRecordType.INVOCATION, identity, scope).join().isEmpty());
+      assertTrue(store.readTombstone(SystemRecordType.INVOCATION, identity, scope).join().isPresent());
+    }
+  }
 
   @Test
   void auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines() throws Exception {
@@ -248,6 +401,108 @@ class HBaseSystemRecordClosureIT {
         assertEquals(0, page.retired(), "durable references protect " + domain);
         assertTrue(page.examined() > 0);
         assertEquals(page.examined(), page.pending());
+      }
+    }
+  }
+
+  @Test
+  void onlineClosureReclaimsLargeResultPagesAfterWindowAndKeepsInvocationFence() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3));
+        var environment = M1TestEnvironment.start(1)) {
+      var binding = createSystemTable(environment);
+      var records = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), binding, scope).join();
+      var authority = SystemRecordGcTestFixture.prepare(records, scope);
+      long ownerEpoch = authority.owner().epoch();
+      var invocationId = InvocationId.create();
+      var transactionId = TransactionId.create();
+      var resultIdentity = new ResultIdentity(invocationId, transactionId, AUTHORIZATION_DIGEST,
+          AUTHORIZATION_DIGEST, ownerEpoch, 0, 1);
+      var resultPages = new java.util.ArrayList<ResultPage>();
+      for (int index = 0; index < 16; index++) {
+        resultPages.add(new ResultPage(resultIdentity, index, new byte[ResultPage.MAX_PAYLOAD_BYTES]));
+      }
+      var resultDirectory = ResultDirectory.create(resultIdentity,
+          resultPages.stream().map(ResultPageReference::from).toList());
+      var root = ManifestRoot.createWithResult(transactionId, ownerEpoch, 0, 1, 0, 0,
+          Optional.empty(), 0, 0, Optional.empty(), resultDirectory.reference());
+      var invocation = InvocationBinding.begin(invocationId, AUTHORIZATION_DIGEST, AUTHORIZATION_DIGEST,
+          transactionId, ownerEpoch, 0, 1).seal(root.systemIdentity()).selected(resultDirectory.reference().token());
+      var decision = new CommitDecision(transactionId, invocationId, 1, 1, 1,
+          root.systemIdentity(), root.digest(), false);
+      ByteKey invocationIdentity = ByteKey.copyOf(invocationId.bytes());
+      ByteKey decisionIdentity = ByteKey.copyOf(ByteBuffer.allocate(Long.BYTES).putLong(decision.sequence()).array());
+      create(records, SystemRecordType.INVOCATION, invocationIdentity, InvocationMessages.encode(invocation), scope);
+      create(records, SystemRecordType.DECISION, decisionIdentity, CommitDecisionMessages.encode(decision), scope);
+      create(records, SystemRecordType.MANIFEST, root.systemIdentity(), root, scope);
+      create(records, SystemRecordType.RESULT, resultDirectory.systemIdentity(),
+          ResultMessages.encode(resultDirectory), scope);
+      for (var page : resultPages) {
+        create(records, SystemRecordType.RESULT, page.systemIdentity(), ResultMessages.encode(page), scope);
+      }
+
+      var permit = authority.authorize(scope);
+      var closure = new HBaseSystemRecordClosure(records, SystemRecordGcTestFixture.resultWindowRetention());
+      var resultBucket = records.bucket(SystemRecordType.RESULT, resultPages.getFirst().systemIdentity());
+      var openWindow = closure.collectOnline(SystemRecordClosure.Domain.RESULT, resultBucket,
+          Optional.empty(), Optional.empty(), 64, permit, scope).join();
+      assertEquals(0, openWindow.retired(), "open result queries must retain the payload pages");
+      for (var page : resultPages) {
+        assertTrue(records.read(SystemRecordType.RESULT, page.systemIdentity(), scope).join().isPresent());
+      }
+
+      SystemRecordGcTestFixture.prepareExpiredResultWindow(records, invocationIdentity, permit, scope);
+      int invocationBucket = records.bucket(SystemRecordType.INVOCATION, invocationIdentity);
+      var invocationPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION,
+          invocationBucket, Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertTrue(records.readInvocationClosureEvidence(invocationIdentity, scope).join().isEmpty());
+      int rootBucket = records.bucket(SystemRecordType.MANIFEST, root.systemIdentity());
+      closure.fence(SystemRecordClosure.Domain.MANIFEST, rootBucket, Optional.empty(), 64, permit, scope).join();
+      var protectedRoot = closure.collectOnline(SystemRecordClosure.Domain.MANIFEST, rootBucket,
+          Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertEquals(0, protectedRoot.retired(), "a selected closed invocation protects its graph until verified");
+      assertTrue(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope).join().isPresent());
+      for (int attempt = 0; attempt < resultPages.size() + 4
+          && records.readInvocationClosureEvidence(invocationIdentity, scope).join().isEmpty(); attempt++) {
+        invocationPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION,
+            invocationBucket, invocationPage.lastIdentity(), invocationPage.proof(), 16, permit, scope).join();
+        if (invocationPage.proof().isEmpty()
+            && records.readInvocationClosureEvidence(invocationIdentity, scope).join().isEmpty()) {
+          invocationPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION,
+              invocationBucket, Optional.empty(), Optional.empty(), 16, permit, scope).join();
+        }
+      }
+      assertEquals(0, invocationPage.retired(), "a selected invocation keeps its minimum replay fence");
+      assertTrue(records.readInvocationClosureEvidence(invocationIdentity, scope).join().isPresent(),
+          "a selected finalized invocation records a complete preparation graph before releasing its children");
+      var retainedFence = new HBaseInvocationRepository(records).read(invocationId, scope).join().orElseThrow();
+      assertEquals(InvocationBinding.State.WINDOW_CLOSED, retainedFence.state());
+      assertEquals(invocation.requestDigest(), retainedFence.requestDigest());
+      assertEquals(invocation.transactionId(), retainedFence.transactionId());
+      assertTrue(retainedFence.resultReference().isEmpty());
+
+      var decisionPage = closure.collectOnline(SystemRecordClosure.Domain.DECISION,
+          records.bucket(SystemRecordType.DECISION, decisionIdentity), Optional.empty(), Optional.empty(),
+          16, permit, scope).join();
+      assertEquals(1, decisionPage.retired(), "the completed decision can retire after the window closes");
+      var manifestPage = closure.collectOnline(SystemRecordClosure.Domain.MANIFEST,
+          records.bucket(SystemRecordType.MANIFEST, root.systemIdentity()), Optional.empty(), Optional.empty(),
+          16, permit, scope).join();
+      assertEquals(1, manifestPage.retired(), "the now-unreferenced result root can retire");
+
+      int retiredResults = 0;
+      for (int pass = 0; pass < 3; pass++) {
+        retiredResults += closure.collectOnline(SystemRecordClosure.Domain.RESULT, resultBucket,
+            Optional.empty(), Optional.empty(), 64, permit, scope).join().retired();
+      }
+      assertEquals(resultPages.size() + 1, retiredResults,
+          "the directory and its large result payload pages are reclaimed after references drain");
+      assertTrue(records.read(SystemRecordType.INVOCATION, invocationIdentity, scope).join().isPresent());
+      assertTrue(records.read(SystemRecordType.DECISION, decisionIdentity, scope).join().isEmpty());
+      assertTrue(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope).join().isEmpty());
+      assertTrue(records.read(SystemRecordType.RESULT, resultDirectory.systemIdentity(), scope).join().isEmpty());
+      for (var page : resultPages) {
+        assertTrue(records.read(SystemRecordType.RESULT, page.systemIdentity(), scope).join().isEmpty());
+        assertTrue(records.readTombstone(SystemRecordType.RESULT, page.systemIdentity(), scope).join().isPresent());
       }
     }
   }

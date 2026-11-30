@@ -133,7 +133,8 @@ public final class GcCheckpointStore {
 
   private void requireCursorShard(GcCheckpoint checkpoint) {
     checkpoint.proof().ifPresent(proof -> {
-      if (records.bucket(checkpoint.domain().recordType(), proof.target()) != checkpoint.bucket()
+      if (proof.stage().preparation()
+          || records.bucket(checkpoint.domain().recordType(), proof.target()) != checkpoint.bucket()
           || proof.afterIdentity().filter(identity -> records.bucket(proof.stage().source(), identity)
               != proof.bucket()).isPresent()) {
         throw new IllegalArgumentException("GC proof cursor belongs to another bucket");

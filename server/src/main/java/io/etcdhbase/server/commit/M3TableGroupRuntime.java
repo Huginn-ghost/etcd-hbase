@@ -13,6 +13,7 @@ import io.etcdhbase.core.commit.AuxiliaryLeasePlanVerifier;
 import io.etcdhbase.core.commit.EventIndexFormatUpgrade;
 import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.EventHistoryRegistryUpgrade;
+import io.etcdhbase.core.commit.GcCoordinator;
 import io.etcdhbase.core.commit.LeaseBindingFormatUpgrade;
 import io.etcdhbase.core.commit.LeaseExpiryFormatUpgrade;
 import io.etcdhbase.core.commit.InvocationService;
@@ -23,6 +24,7 @@ import io.etcdhbase.core.commit.LeaseReadView;
 import io.etcdhbase.core.commit.ManifestCatalog;
 import io.etcdhbase.core.commit.ManifestPreparation;
 import io.etcdhbase.core.commit.MutationOperationEnvelope;
+import io.etcdhbase.core.commit.OnlineGcCheckpointStore;
 import io.etcdhbase.core.commit.OwnerForwarding;
 import io.etcdhbase.core.commit.RecoveryManager;
 import io.etcdhbase.core.commit.ResultPreparation;
@@ -49,6 +51,7 @@ import io.etcdhbase.hbase.codec.LeaseBindingMessages;
 import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordClosure;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.observability.RequestMetrics;
@@ -903,15 +906,21 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           new io.etcdhbase.core.commit.EventIndexBackfillReader(stores.records(), stores.manifests()));
       if (stores.records().supportsCompaction()) {
         stores.records().requireGcFencing();
+        var coordinator = new GcCoordinator(stores.control(), compactions, stores.pins(), Clock.systemUTC());
+        var closure = new HBaseSystemRecordClosure(stores.records(),
+            new io.etcdhbase.hbase.storage.ResultWindowRetention(
+                Duration.ofMillis(activation.resultWindowRetentionMs()), lease.time()));
         var gcCycle = new GcCheckpointCycle(plan.source().tableGroupId(), owner::currentToken, stores.control(),
-            new io.etcdhbase.core.commit.GcCoordinator(stores.control(), compactions, stores.pins(), Clock.systemUTC()),
-            eventRetention, authorization, new io.etcdhbase.hbase.storage.HBaseSystemRecordClosure(stores.records(),
-                new io.etcdhbase.hbase.storage.ResultWindowRetention(
-                    Duration.ofMillis(activation.resultWindowRetentionMs()), lease.time())),
+            coordinator, eventRetention, authorization, closure,
             new io.etcdhbase.core.commit.GcCheckpointStore(stores.records()), budgets, GcCheckpointCycle.MEMORY,
             plan.system().saltProfile().bucketCount(), SYSTEM_GC_PAGE_RECORDS, business.metrics());
+        var preparationGcCycle = new PreparationGcCycle(plan.source().tableGroupId(), owner::currentToken,
+            stores.control(), coordinator, eventRetention, authorization, closure,
+            new OnlineGcCheckpointStore(stores.records()), budgets, GcCheckpointCycle.MEMORY,
+            plan.system().saltProfile().bucketCount(), SYSTEM_GC_PAGE_RECORDS, business.metrics());
+        var gcDispatcher = new GcCycleDispatcher(gcCycle::run, preparationGcCycle::run);
         pending.installGcWorker(new GcCheckpointWorker(pending.worker, pending.timers(),
-            Duration.ofMillis(GC_TIMEOUT_MILLIS), gcCycle::run, business.metrics()));
+            Duration.ofMillis(GC_TIMEOUT_MILLIS), gcDispatcher::run, business.metrics()));
       }
       pending.installEventHistoryWorker(new EventHistoryWorker(
           pending.timers(), owner::currentToken, history::run, business.metrics()));

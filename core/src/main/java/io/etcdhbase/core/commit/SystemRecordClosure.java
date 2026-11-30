@@ -32,11 +32,30 @@ public interface SystemRecordClosure {
   public enum ProofStage {
     TARGET(SystemRecordType.INVOCATION), INVOCATION(SystemRecordType.INVOCATION),
     DECISION(SystemRecordType.DECISION), INDEX(SystemRecordType.EVENT_REVISION_INDEX),
-    MANIFEST(SystemRecordType.MANIFEST), RESULT(SystemRecordType.RESULT), AUXILIARY(SystemRecordType.AUXILIARY);
+    MANIFEST(SystemRecordType.MANIFEST), RESULT(SystemRecordType.RESULT), AUXILIARY(SystemRecordType.AUXILIARY),
+    PREPARATION_CANDIDATE(SystemRecordType.INVOCATION, true),
+    PREPARATION_EVENT(SystemRecordType.INVOCATION, true),
+    PREPARATION_RESULT(SystemRecordType.INVOCATION, true),
+    PREPARATION_AUXILIARY(SystemRecordType.INVOCATION, true);
 
     private final SystemRecordType source;
-    ProofStage(SystemRecordType source) { this.source = source; }
+    private final boolean preparation;
+    ProofStage(SystemRecordType source) { this(source, false); }
+    ProofStage(SystemRecordType source, boolean preparation) {
+      this.source = source;
+      this.preparation = preparation;
+    }
     public SystemRecordType source() { return source; }
+    public boolean preparation() { return preparation; }
+
+    public ProofStage nextPreparationStage() {
+      return switch (this) {
+        case PREPARATION_CANDIDATE -> PREPARATION_EVENT;
+        case PREPARATION_EVENT -> PREPARATION_RESULT;
+        case PREPARATION_RESULT -> PREPARATION_AUXILIARY;
+        default -> throw new IllegalStateException("preparation proof has no next stage");
+      };
+    }
   }
 
   /** Bounded source-scan progress, owned and fenced by the enclosing shard checkpoint. */
