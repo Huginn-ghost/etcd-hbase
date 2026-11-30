@@ -73,6 +73,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncAdmin;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
@@ -125,7 +126,12 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.COMPACT_REJECTION);
   }
 
-  private enum Scenario { BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION }
+  @Test
+  void forwardedCompactRequiresActualAdminAndRejectsRevocation() throws Exception {
+    exerciseAuthenticatedRuntimes(Scenario.COMPACT_ACL);
+  }
+
+  private enum Scenario { BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
     boolean publicTestLease = scenario == Scenario.WATCH_ACL || scenario == Scenario.KEEP_ALIVE_ACL;
@@ -155,7 +161,7 @@ class M5AuthenticateGatewayProcessIT {
       M3RuntimeConfiguration bootstrapActivation = activation("51", ownerLeaseMs, heartbeatMs);
       var clusters = initializeTableGroup(
           hbase, plan, adminPrincipal, adminKeytab, bootstrapActivation);
-      if (compactRejection) {
+      if (compactRejection || scenario == Scenario.COMPACT_ACL) {
         enableCompactCapabilities(hbase, plan, adminPrincipal, adminKeytab);
       }
       String hbaseClusterId = clusters.hbaseClusterId();
@@ -216,6 +222,10 @@ class M5AuthenticateGatewayProcessIT {
 
           String token = verifyAuthenticateOnAAndKvThroughB(processA.port(), processB.port(),
               apiCertificate.certificate(), realm, ownerControl, ownerAfterAStarts);
+          if (scenario == Scenario.COMPACT_ACL) {
+            verifyForwardedCompactAcl(hbase, plan, adminPrincipal, adminKeytab,
+                processB.port(), apiCertificate.certificate(), token, ownerControl, ownerAfterAStarts);
+          }
           if (scenario == Scenario.RANGE_ACL) {
             verifyExternalAclRemoval(hbase, plan, adminPrincipal, adminKeytab,
                 processA.port(), processB.port(), apiCertificate.certificate(), token);
@@ -252,6 +262,87 @@ class M5AuthenticateGatewayProcessIT {
         closeProcess(processA);
       }
     }
+  }
+
+  private static void verifyForwardedCompactAcl(Configuration configuration, M3TableGroupPlan plan,
+      String principal, Path keytab, int followerPort, Path certificate, String token,
+      OwnerControlReader control, CommitState expectedOwner) throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(principal, keytab);
+         var connection = ConnectionFactory.createAsyncConnection(configuration, operator.user())
+             .get(60, TimeUnit.SECONDS)) {
+      ManagedChannel channel = tlsChannel(followerPort, certificate);
+      try {
+        var kv = authenticatedKv(channel, token);
+        var before = control.read();
+        assertSameOwner(expectedOwner, before, "before denied follower Compact");
+        long target = before.publishedRevision();
+        long beforeRecords = control.countRecords(SystemRecordType.COMPACTION);
+        assertCompactDenied(kv, target);
+        assertCompactUnchanged(control, before, beforeRecords, expectedOwner);
+
+        var admin = connection.getAdmin();
+        grantCompactAdmin(admin, plan);
+        assertForwardedCompactSelected(kv, target, control, expectedOwner, beforeRecords);
+        verifyCompactAfterAdminRevocation(admin, plan, kv, control, expectedOwner);
+      } finally {
+        closeChannel(channel);
+      }
+    }
+  }
+
+  private static void grantCompactAdmin(AsyncAdmin admin, M3TableGroupPlan plan) throws Exception {
+    for (var schema : plan.source().tables()) {
+      var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
+      var permission = Permission.newBuilder(table).withActions(Action.ADMIN).build();
+      admin.grant(new UserPermission("alice", permission), true).get(60, TimeUnit.SECONDS);
+      waitForPermission(admin, permission, true);
+    }
+  }
+
+  private static void assertForwardedCompactSelected(KVGrpc.KVBlockingStub kv, long target,
+      OwnerControlReader control, CommitState expectedOwner, long beforeRecords) throws Exception {
+    var result = kv.withDeadlineAfter(60, TimeUnit.SECONDS)
+        .compact(Rpc.CompactionRequest.newBuilder().setRevision(target).build());
+    assertEquals(52, result.getHeader().getMemberId());
+    assertEquals(target, result.getHeader().getRevision());
+    var selected = control.read();
+    assertSameOwner(expectedOwner, selected, "after authorized follower Compact");
+    assertEquals(target, selected.compactRevision());
+    assertTrue(selected.compactOperationId().isPresent());
+    assertEquals(beforeRecords + 1, control.countRecords(SystemRecordType.COMPACTION));
+  }
+
+  private static void verifyCompactAfterAdminRevocation(AsyncAdmin admin, M3TableGroupPlan plan,
+      KVGrpc.KVBlockingStub kv, OwnerControlReader control, CommitState expectedOwner) throws Exception {
+    var permission = Permission.newBuilder(plan.primary().table()).withActions(Action.ADMIN).build();
+    admin.revoke(new UserPermission("alice", permission)).get(60, TimeUnit.SECONDS);
+    waitForPermission(admin, permission, false);
+    var dataPermission = Permission.newBuilder(plan.primary().table())
+        .withActions(Action.READ, Action.WRITE, Action.EXEC).build();
+    waitForPermission(admin, dataPermission, true);
+    // Exercise the same authenticated session after ADMIN is gone; data writes must still work.
+    long next = kv.withDeadlineAfter(60, TimeUnit.SECONDS).put(Rpc.PutRequest.newBuilder()
+        .setKey(ByteString.copyFromUtf8("j52-compact-after-revoke"))
+        .setValue(ByteString.copyFromUtf8("new")).build()).getHeader().getRevision();
+    var beforeRevoked = control.read();
+    long recordsAfterGrant = control.countRecords(SystemRecordType.COMPACTION);
+    assertCompactDenied(kv, next);
+    assertCompactUnchanged(control, beforeRevoked, recordsAfterGrant, expectedOwner);
+  }
+
+  private static void assertCompactDenied(KVGrpc.KVBlockingStub kv, long revision) {
+    var failure = assertThrows(StatusRuntimeException.class, () -> kv.withDeadlineAfter(60, TimeUnit.SECONDS)
+        .compact(Rpc.CompactionRequest.newBuilder().setRevision(revision).build()));
+    assertEquals(Status.Code.PERMISSION_DENIED, failure.getStatus().getCode());
+  }
+
+  private static void assertCompactUnchanged(OwnerControlReader control, CommitState before,
+      long records, CommitState expectedOwner) throws Exception {
+    var after = control.read();
+    assertSameOwner(expectedOwner, after, "after denied follower Compact");
+    assertEquals(before.compactRevision(), after.compactRevision());
+    assertEquals(before.compactOperationId(), after.compactOperationId());
+    assertEquals(records, control.countRecords(SystemRecordType.COMPACTION), "denial must not create a COMPACTION record");
   }
 
   private void verifyKeepAliveAclRemoval(Configuration configuration, M3TableGroupPlan plan,

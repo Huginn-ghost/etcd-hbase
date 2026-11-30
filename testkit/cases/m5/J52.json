@@ -29,6 +29,8 @@
     "late-materializer-new-write-and-cancellation",
     "logical-selection-and-unknown-outcome",
     "native-v3.5.23-compact-range-watch-oracle",
+    "go-java-compact-range-watch-both-layouts",
+    "forwarded-compact-real-admin-and-revocation",
     "durable-system-retirement-and-reference-closure",
     "invocation-window-close-before-result-retirement",
     "bucket-checkpoint-restart-pin-retention-and-physical-drain",
@@ -550,6 +552,7 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.server.J52PhysicalCompactIT",
       "methods": [
+        "pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts",
         "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts",
         "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
         "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts",
@@ -564,7 +567,8 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
       "methods": [
-        "ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork"
+        "ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork",
+        "forwardedCompactRequiresActualAdminAndRejectsRevocation"
       ]
     },
     {
