@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -209,6 +210,56 @@ class PreparationGcCycleTest {
   }
 
   @Test
+  void partialOnlineShardGetsABoundedPageBurstBeforeRotating() {
+    selected();
+    var permit = permit();
+    authorize(permit);
+    var invocation = scanningCheckpoint(permit, SystemRecordClosure.Domain.INVOCATION, 0, 1);
+    var invocationPages = new AtomicInteger();
+    when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call -> {
+      var domain = call.getArgument(1, SystemRecordClosure.Domain.class);
+      return CompletableFuture.completedFuture(domain == SystemRecordClosure.Domain.INVOCATION
+          ? Optional.of(invocation) : Optional.empty());
+    });
+    when(checkpoints.claim(any(), any())).thenAnswer(call -> {
+      var proposed = call.getArgument(0, GcCheckpoint.class);
+      var held = proposed.domain() == SystemRecordClosure.Domain.INVOCATION ? invocation : proposed;
+      return CompletableFuture.completedFuture(new GcCheckpointStore.Held(held, held.encode()));
+    });
+    when(closure.collectOnline(any(), anyInt(), any(), any(), anyInt(), same(permit), any()))
+        .thenAnswer(call -> {
+          var domain = call.getArgument(0, SystemRecordClosure.Domain.class);
+          if (domain == SystemRecordClosure.Domain.INVOCATION) {
+            invocationPages.incrementAndGet();
+            return CompletableFuture.completedFuture(new SystemRecordClosure.Page(domain, 1, 0,
+                Optional.of(KEY), false, 0));
+          }
+          return CompletableFuture.completedFuture(new SystemRecordClosure.Page(
+              domain, 1, 0, Optional.of(KEY), true, 0));
+        });
+    when(closure.fence(any(), anyInt(), any(), anyInt(), same(permit), any()))
+        .thenAnswer(call -> CompletableFuture.completedFuture(new SystemRecordClosure.Page(
+            call.getArgument(0, SystemRecordClosure.Domain.class), 1, 0, Optional.of(KEY), true, 0)));
+    when(checkpoints.advance(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(true));
+    var cycle = cycle(budgets(256L << 20), 1);
+
+    for (int page = 0; page < PreparationGcCycle.MAX_PAGES_PER_SHARD_TURN; page++) {
+      try (var scope = scope()) {
+        assertEquals(Outcome.PROGRESSED, cycle.run(scope).join());
+      }
+    }
+    try (var scope = scope()) {
+      assertEquals(Outcome.PROGRESSED, cycle.run(scope).join());
+    }
+
+    assertEquals(PreparationGcCycle.MAX_PAGES_PER_SHARD_TURN, invocationPages.get());
+    verify(closure, times(PreparationGcCycle.MAX_PAGES_PER_SHARD_TURN)).collectOnline(
+        eq(SystemRecordClosure.Domain.INVOCATION), eq(0), any(), any(), eq(1), same(permit), any());
+    verify(closure).fence(eq(SystemRecordClosure.Domain.EVENT_INDEX), eq(0),
+        eq(Optional.empty()), eq(1), same(permit), any());
+  }
+
+  @Test
   void proofContinuationYieldsToOtherShardsAndResumesAfterRotation() {
     var fixture = proofContinuationFixture();
     runProofContinuation(fixture);
@@ -238,7 +289,7 @@ class PreparationGcCycleTest {
     when(checkpoints.claim(any(), any())).thenAnswer(call -> {
       var proposed = call.getArgument(0, GcCheckpoint.class);
       var checkpoint = proposed.domain() == SystemRecordClosure.Domain.INVOCATION && proposed.bucket() == 0
-          ? persisted.get() : proposed;
+          ? persisted.get() : scanningCheckpoint(permit, proposed.domain(), proposed.bucket(), buckets);
       return CompletableFuture.completedFuture(new GcCheckpointStore.Held(checkpoint, checkpoint.encode()));
     });
     when(closure.fence(any(), anyInt(), any(), anyInt(), same(permit), any())).thenAnswer(call ->
@@ -279,8 +330,8 @@ class PreparationGcCycleTest {
 
   private void assertProofContinuationYieldedAndResumed(ProofContinuationFixture fixture) {
     assertEquals(2, fixture.invocationPages().get());
-    verify(closure).fence(eq(SystemRecordClosure.Domain.INVOCATION), eq(1), eq(Optional.empty()),
-        eq(1), same(fixture.permit()), any());
+    verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(1), eq(Optional.empty()),
+        eq(Optional.empty()), eq(1), same(fixture.permit()), any());
     verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),
         eq(Optional.empty()), eq(Optional.empty()), eq(1), same(fixture.permit()), any());
     verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),

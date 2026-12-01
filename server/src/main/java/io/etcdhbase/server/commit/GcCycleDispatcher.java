@@ -6,11 +6,12 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
-/** Alternates physical Compact GC and online preparation GC under one bounded worker schedule. */
+/** Gives physical Compact GC two bounded pages per online preparation page on one worker. */
 final class GcCycleDispatcher {
+  private static final int PHYSICAL_CYCLES_PER_ONLINE_CYCLE = 2;
   private final Function<RequestScope, CompletableFuture<Outcome>> physical;
   private final Function<RequestScope, CompletableFuture<Outcome>> online;
-  private boolean onlineNext;
+  private int physicalCycles;
 
   GcCycleDispatcher(Function<RequestScope, CompletableFuture<Outcome>> physical,
       Function<RequestScope, CompletableFuture<Outcome>> online) {
@@ -22,8 +23,13 @@ final class GcCycleDispatcher {
     Objects.requireNonNull(scope, "scope");
     Function<RequestScope, CompletableFuture<Outcome>> selected;
     synchronized (this) {
-      selected = onlineNext ? online : physical;
-      onlineNext = !onlineNext;
+      if (physicalCycles == PHYSICAL_CYCLES_PER_ONLINE_CYCLE) {
+        physicalCycles = 0;
+        selected = online;
+      } else {
+        physicalCycles++;
+        selected = physical;
+      }
     }
     return selected.apply(scope);
   }

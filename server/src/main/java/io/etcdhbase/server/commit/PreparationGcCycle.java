@@ -25,6 +25,7 @@ import java.util.function.Supplier;
 
 /** Runs online system-record collection with progress separate from Compact's physical proof. */
 final class PreparationGcCycle {
+  static final int MAX_PAGES_PER_SHARD_TURN = 4;
   private static final BudgetManager.Reservation CHECKPOINT_MEMORY =
       new BudgetManager.Reservation(64L << 10, 1L << 20, 1L << 20, 1L << 20, 1L << 20);
 
@@ -55,6 +56,7 @@ final class PreparationGcCycle {
   private final int pageRecords;
   private final RequestMetrics metrics;
   private int shard;
+  private int pagesInShardTurn;
 
   private sealed interface PageWork permits Deferred, Collected {}
   private record Deferred(Outcome outcome) implements PageWork {}
@@ -200,9 +202,15 @@ final class PreparationGcCycle {
       return checkpoints.advance(collected.acquired(), collected.page(), scope).thenApply(updated -> {
         if (!updated) return Outcome.IDLE;
         metrics.recordGcPage(collected.page().examined(), collected.page().retired());
-        var next = nextShard();
-        return collected.acquired().checkpoint().phase() == GcCheckpoint.Phase.SCANNING
-            && collected.page().exhausted() ? next : Outcome.PROGRESSED;
+        if (collected.acquired().checkpoint().phase() != GcCheckpoint.Phase.SCANNING) {
+          return Outcome.PROGRESSED;
+        }
+        if (collected.page().exhausted() || collected.page().proof().isPresent()
+            || ++pagesInShardTurn >= MAX_PAGES_PER_SHARD_TURN) {
+          pagesInShardTurn = 0;
+          return nextShard();
+        }
+        return Outcome.PROGRESSED;
       });
     });
   }

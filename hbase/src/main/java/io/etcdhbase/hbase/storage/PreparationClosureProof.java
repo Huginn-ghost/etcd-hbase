@@ -36,8 +36,7 @@ import java.util.concurrent.CompletableFuture;
 
 /** Validates a sealed preparation in bounded, checkpointable ordinal steps. */
 final class PreparationClosureProof {
-  private static final int ITEMS_PER_PAGE = 1;
-  private static final int MAX_READS = 32;
+  static final int MAX_READS = 32;
   private static final long MAX_BYTES = 48L << 20;
   private final SystemRecordStore records;
   private final Budget budget;
@@ -57,13 +56,6 @@ final class PreparationClosureProof {
   private static final class Budget {
     private int reads;
     private long bytes;
-    private int items;
-
-    private boolean reserveItem() {
-      if (items == ITEMS_PER_PAGE) return false;
-      items++;
-      return true;
-    }
 
     private boolean reserve(long maximumBytes) {
       if (reads == MAX_READS || bytes > MAX_BYTES - maximumBytes) return false;
@@ -163,10 +155,6 @@ final class PreparationClosureProof {
         return CompletableFuture.completedFuture(new Result(true, Optional.empty(), Optional.empty()));
       }
       return visit(root, target, digest, stage.nextPreparationStage(), 0, scope);
-    }
-    if (!budget.reserveItem()) {
-      return CompletableFuture.completedFuture(new Result(false, Optional.of(
-          new Proof(target, digest, stage, 0, Optional.empty(), ordinal, 0)), Optional.empty()));
     }
     CompletableFuture<Boolean> checked = switch (stage) {
       case PREPARATION_CANDIDATE -> candidate(root, root.candidateDirectory().orElseThrow(), ordinal, scope);

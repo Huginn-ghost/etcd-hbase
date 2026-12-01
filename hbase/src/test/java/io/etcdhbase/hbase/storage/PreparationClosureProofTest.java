@@ -2,6 +2,7 @@ package io.etcdhbase.hbase.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -16,6 +17,7 @@ import io.etcdhbase.core.commit.AuxiliaryRecordReference;
 import io.etcdhbase.core.commit.EventPage;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.ManifestChildReference;
 import io.etcdhbase.core.commit.ManifestCandidateReference;
 import io.etcdhbase.core.commit.ManifestDirectoryPage;
 import io.etcdhbase.core.commit.ManifestPage;
@@ -49,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class PreparationClosureProofTest {
@@ -57,18 +60,24 @@ class PreparationClosureProofTest {
   @Test
   void verifiesEveryGraphKindAcrossRestartedBoundedPages() {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
-      var fixture = new Fixture(scope);
+      var fixture = new Fixture(scope, 20);
+      fixture.reads.set(0);
       var first = fixture.verify(Optional.empty());
       assertFalse(first.complete());
       var cursor = first.continuation().orElseThrow();
-      assertEquals(1, cursor.revision());
-      var second = fixture.verify(Optional.of(cursor));
-      assertFalse(second.complete());
-      assertEquals(2, second.continuation().orElseThrow().revision());
-      PreparationClosureProof.Result result = second;
-      int pages = 2;
+      assertTrue(cursor.revision() > 1,
+          "one page should verify multiple items up to the bounded read budget");
+      assertTrue(fixture.reads.get() <= PreparationClosureProof.MAX_READS);
+      PreparationClosureProof.Result result = first;
+      int pages = 1;
       while (result.continuation().isPresent()) {
-        result = fixture.verify(result.continuation());
+        var previous = result.continuation().orElseThrow();
+        fixture.reads.set(0);
+        result = fixture.verify(Optional.of(previous));
+        assertTrue(fixture.reads.get() <= PreparationClosureProof.MAX_READS,
+            "each restarted proof stays within its read budget");
+        result.continuation().ifPresent(next -> assertNotEquals(previous, next,
+            "a bounded continuation must make ordinal progress"));
         pages++;
         assertTrue(pages < 16, "proof must make bounded progress");
       }
@@ -152,31 +161,41 @@ class PreparationClosureProofTest {
     final SystemRecordStore records = mock(SystemRecordStore.class);
     final Map<Row, ByteKey> values = new HashMap<>();
     final List<Row> requiredRows = new ArrayList<>();
+    final AtomicInteger reads = new AtomicInteger();
     final InvocationBinding binding;
     final SystemRecordEntry entry;
     final RequestScope scope;
 
     Fixture(RequestScope scope) {
+      this(scope, 5);
+    }
+
+    Fixture(RequestScope scope, int candidateCount) {
       this.scope = scope;
-      when(records.read(any(), any(), eq(scope))).thenAnswer(call -> CompletableFuture.completedFuture(
-          Optional.ofNullable(values.get(new Row(call.getArgument(0), call.getArgument(1))))));
+      when(records.read(any(), any(), eq(scope))).thenAnswer(call -> {
+        reads.incrementAndGet();
+        return CompletableFuture.completedFuture(
+            Optional.ofNullable(values.get(new Row(call.getArgument(0), call.getArgument(1)))));
+      });
       var transaction = TransactionId.create();
       var invocation = InvocationId.create();
       var candidates = new ArrayList<PreparedCandidate>();
-      for (int i = 0; i < 5; i++) {
+      for (int i = 0; i < candidateCount; i++) {
         var key = ByteKey.copyOf(new byte[] {(byte) (i + 1)});
         var record = StoredRecord.live(key,
             new StorageMetadata(2, 2, 1, 0, StorageMetadata.State.LIVE, 1), new byte[] {1});
         candidates.add(new PreparedCandidate(transaction, 1, 0, 1, record));
       }
-      var left = ManifestPage.create(transaction, 0, candidates.subList(0, 3).stream()
-          .map(candidate -> ManifestCandidateReference.from(candidate, 0)).toList());
-      var right = ManifestPage.create(transaction, 1, candidates.subList(3, 5).stream()
-          .map(candidate -> ManifestCandidateReference.from(candidate, 0)).toList());
-      var directory = ManifestDirectoryPage.create(transaction, 0, 1, List.of(left.reference(), right.reference()));
       for (var candidate : candidates) add(SystemRecordType.CANDIDATE, candidate.systemIdentity(), ManifestMessages.encode(candidate));
-      add(SystemRecordType.MANIFEST, left.systemIdentity(), ManifestMessages.encode(left));
-      add(SystemRecordType.MANIFEST, right.systemIdentity(), ManifestMessages.encode(right));
+      var candidatePages = new ArrayList<ManifestChildReference>();
+      for (int start = 0, pageIndex = 0; start < candidates.size(); start += 3, pageIndex++) {
+        int end = Math.min(candidates.size(), start + 3);
+        var page = ManifestPage.create(transaction, pageIndex, candidates.subList(start, end).stream()
+            .map(candidate -> ManifestCandidateReference.from(candidate, 0)).toList());
+        add(SystemRecordType.MANIFEST, page.systemIdentity(), ManifestMessages.encode(page));
+        candidatePages.add(page.reference());
+      }
+      var directory = ManifestDirectoryPage.create(transaction, 0, 1, candidatePages);
       add(SystemRecordType.MANIFEST, directory.systemIdentity(), ManifestMessages.encode(directory));
       var event = new PreparedEvent(transaction, 1, 0, 1, 0, PreparedEvent.Kind.PUT,
           candidates.getFirst().record(), Optional.empty());
@@ -196,7 +215,7 @@ class PreparationClosureProofTest {
       add(SystemRecordType.AUXILIARY, auxiliary.systemIdentity(), ManifestMessages.encode(auxiliary));
       add(SystemRecordType.AUXILIARY, auxPage.systemIdentity(), ManifestMessages.encode(auxPage));
       add(SystemRecordType.AUXILIARY, auxDirectory.systemIdentity(), ManifestMessages.encode(auxDirectory));
-      var root = ManifestRoot.createWithResultAndAuxiliary(transaction, 1, 0, 1, 5, 5,
+      var root = ManifestRoot.createWithResultAndAuxiliary(transaction, 1, 0, 1, candidateCount, candidateCount,
           Optional.of(directory.reference()), 1, eventPage.eventBytes(), Optional.of(eventPage.reference()),
           result.reference(), auxDirectory.reference());
       add(SystemRecordType.MANIFEST, root.systemIdentity(), ManifestMessages.encode(root));

@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Test;
 
 class GcCycleDispatcherTest {
   @Test
-  void alternatesOneBoundedCyclePerWorkerTickEvenWhenOneCycleBacklogs() {
+  void prioritizesPhysicalProgressAndStillSchedulesOnlineGcWhenPhysicalBacklogs() {
     var calls = new ArrayList<String>();
     var dispatcher = new GcCycleDispatcher(scope -> {
       calls.add("physical");
@@ -23,11 +23,14 @@ class GcCycleDispatcherTest {
 
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(1))) {
       assertEquals(Outcome.BACKLOG, dispatcher.run(scope).join());
-      assertEquals(java.util.List.of("physical"), calls);
-      assertEquals(Outcome.PROGRESSED, dispatcher.run(scope).join());
-      assertEquals(java.util.List.of("physical", "online"), calls);
       assertEquals(Outcome.BACKLOG, dispatcher.run(scope).join());
-      assertEquals(java.util.List.of("physical", "online", "physical"), calls);
+      assertEquals(Outcome.PROGRESSED, dispatcher.run(scope).join());
+      assertEquals(java.util.List.of("physical", "physical", "online"), calls);
+      assertEquals(Outcome.BACKLOG, dispatcher.run(scope).join());
+      assertEquals(Outcome.BACKLOG, dispatcher.run(scope).join());
+      assertEquals(Outcome.PROGRESSED, dispatcher.run(scope).join());
+      assertEquals(java.util.List.of("physical", "physical", "online",
+          "physical", "physical", "online"), calls);
     }
   }
 }

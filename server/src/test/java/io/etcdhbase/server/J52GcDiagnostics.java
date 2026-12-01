@@ -4,6 +4,7 @@ import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.GcCheckpointStore;
+import io.etcdhbase.core.commit.OnlineGcCheckpointStore;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordStore;
@@ -24,18 +25,13 @@ final class J52GcDiagnostics {
 
   static void print(SystemRecordStore records, M3TableGroupPlan plan, RequestScope scope) {
     var checkpoints = new GcCheckpointStore(records);
+    var onlineCheckpoints = new OnlineGcCheckpointStore(records);
     for (var domain : SystemRecordClosure.Domain.values()) {
       for (int bucket = 0; bucket < plan.system().saltProfile().bucketCount(); bucket++) {
-        var checkpoint = checkpoints.read(plan.source().tableGroupId(), domain, bucket, scope).join();
-        System.err.printf("j52-completion domain=%s bucket=%d progress=%s%n", domain, bucket,
-            checkpoint.map(value -> value.phase() + ":pages=" + value.completedPages()
-                + ":sweep=" + value.sweep() + ":eof=" + value.exhausted()
-                + ":safeRevision=" + value.plan().safeRevision()
-                + ":safeSequence=" + value.plan().safeSequence()
-                + ":cursor=" + value.position().afterIdentity().isPresent()
-                + ":proof=" + value.proof().map(proof -> proof.stage().name()).orElse("none")
-                + ":pending=" + value.pendingRecords() + ":complete=" + value.completion())
-                .orElse("missing"));
+        printCheckpoint("j52-completion", domain, bucket,
+            checkpoints.read(plan.source().tableGroupId(), domain, bucket, scope).join());
+        printCheckpoint("j52-online", domain, bucket,
+            onlineCheckpoints.read(plan.source().tableGroupId(), domain, bucket, scope).join());
       }
     }
     for (int bucket = 0; bucket < plan.system().saltProfile().bucketCount(); bucket++) {
@@ -43,6 +39,19 @@ final class J52GcDiagnostics {
           bucket, scope).join();
       if (checkpoint.isPresent()) printDecisionReferences(records, bucket, checkpoint.orElseThrow().plan(), scope);
     }
+  }
+
+  private static void printCheckpoint(String label, SystemRecordClosure.Domain domain, int bucket,
+      Optional<GcCheckpoint> checkpoint) {
+    System.err.printf("%s domain=%s bucket=%d progress=%s%n", label, domain, bucket,
+        checkpoint.map(value -> value.phase() + ":pages=" + value.completedPages()
+            + ":sweep=" + value.sweep() + ":eof=" + value.exhausted()
+            + ":safeRevision=" + value.plan().safeRevision()
+            + ":safeSequence=" + value.plan().safeSequence()
+            + ":cursor=" + value.position().afterIdentity().isPresent()
+            + ":proof=" + value.proof().map(proof -> proof.stage().name()).orElse("none")
+            + ":pending=" + value.pendingRecords() + ":complete=" + value.completion())
+            .orElse("missing"));
   }
 
   private static void printDecisionReferences(SystemRecordStore records, int bucket,
