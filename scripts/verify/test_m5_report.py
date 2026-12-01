@@ -822,5 +822,62 @@ class M5J52ReportTest(unittest.TestCase):
                         m5_report._validate_maven_profile(repo, "server", "m5-j52-public")
 
 
+class M5J53ReportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = Path(__file__).parents[2]
+        self.path = self.repo / "testkit/cases/m5/J53.json"
+        self.task = json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_j53_gate_selects_both_lease_gc_and_import_suites(self) -> None:
+        m5_report._validate_task(self.task, self.path, self.repo)
+        surefire, failsafe = m5_report._maven_selectors(self.task)
+        self.assertIn("LeaseExpiryCandidateGcPlannerTest", surefire.split(","))
+        self.assertIn("GenerationRebuildPlanTest", surefire.split(","))
+        self.assertIn("SystemRecordGcFenceTest", surefire.split(","))
+        self.assertIn("RestoreRootTest", surefire.split(","))
+        self.assertIn("HBaseGenerationRebuildImporterTest", surefire.split(","))
+        progress = next(test for test in self.task["tests"]
+                        if test["class"] == "io.etcdhbase.core.maintenance.GenerationRebuildProgressTest")
+        self.assertIn("replayRejectsCompletedImportWithoutEveryCompletePlannedStream",
+                      progress["methods"])
+        self.assertIn("HBaseLeaseExpiryCandidateGcIT#", failsafe)
+        self.assertIn("restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone",
+                      failsafe)
+        self.assertIn("J53GenerationRebuildIT#", failsafe)
+        self.assertIn("refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress", failsafe)
+        self.assertIn("durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry", failsafe)
+        self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)
+
+    def test_j53_requires_the_real_admin_maven_profile(self) -> None:
+        task = json.loads(json.dumps(self.task))
+        task["maven_profiles"] = []
+        with self.assertRaisesRegex(m5_report.ReportError, "both HBase GC and admin import profiles"):
+            m5_report._validate_task(task, self.path, self.repo)
+
+        for module in ("hbase", "admin"):
+            task = json.loads(json.dumps(self.task))
+            task["maven_profiles"] = [
+                profile for profile in task["maven_profiles"] if profile["module"] != module]
+            with self.subTest(missing_profile=module):
+                with self.assertRaisesRegex(
+                        m5_report.ReportError, "both HBase GC and admin import profiles"):
+                    m5_report._validate_task(task, self.path, self.repo)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            pom = repo / "admin/pom.xml"
+            pom.parent.mkdir(parents=True)
+            original = (self.repo / "admin/pom.xml").read_text(encoding="utf-8")
+            pom.write_text(original, encoding="utf-8")
+            m5_report._validate_maven_profile(repo, "admin", "m5-j53-public")
+            for invalid in (
+                    original.replace("<skipITs>false</skipITs>", "<skipITs>true</skipITs>"),
+                    original.replace("**/J53GenerationRebuildIT.java", "**/MissingIT.java")):
+                with self.subTest(profile=invalid):
+                    pom.write_text(invalid, encoding="utf-8")
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_maven_profile(repo, "admin", "m5-j53-public")
+
+
 if __name__ == "__main__":
     unittest.main()

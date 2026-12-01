@@ -177,7 +177,7 @@ jobs:
           retention-days: 14
   j53:
     if: ${{ !cancelled() }}
-    name: J53 Lease 过期候选回收与页预算验证
+    name: J53.2 Lease GC 与 J53.4 闭包导入组合门禁
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -217,7 +217,7 @@ jobs:
             scripts/dev/maven-repository.sh
             scripts/dev/prepare-maven-dependencies.py
             .github/workflows/maven-dependencies.yml
-      - name: 验证 J53 Lease 过期候选回收
+      - name: 验证 J53.2 Lease GC 与 J53.4 闭包导入
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m5.sh --scope public --task J53 --artifact-root ".artifacts/m5/j53-${{ github.run_id }}-${{ github.run_attempt }}"
@@ -239,7 +239,7 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: 检查 J50、J51、J52 和 J53 存储门禁
+      - name: 检查 J50、J51、J52 与 J53.2/J53.4 组合门禁
         env:
           J50_RESULT: ${{ needs.j50.result }}
           J51_RESULT: ${{ needs.j51.result }}

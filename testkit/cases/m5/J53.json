@@ -9,13 +9,20 @@
     {
       "module": "hbase",
       "id": "m5-j53-public"
+    },
+    {
+      "module": "admin",
+      "id": "m5-j53-public"
     }
   ],
   "backend_adapters": [
     "minicluster-simple"
   ],
   "layouts": [
-    "system-record-hbase"
+    "system-record-hbase",
+    "CURRENT",
+    "HISTORY",
+    "NATIVE"
   ],
   "scenarios": [
     "closed-window-finalized-sequence-and-owner-fences",
@@ -23,7 +30,13 @@
     "scan-row-byte-budget-is-admitted-before-scan",
     "operation-budget-stops-before-each-hbase-operation",
     "protected-view-fanout-is-deduplicated-and-bounded",
-    "durable-tombstone-confirmation-and-cursor-recovery"
+    "durable-tombstone-confirmation-and-cursor-recovery",
+    "same-minicluster-current-history-native-import",
+    "retained-lease-state-and-retirement-tombstone",
+    "excluded-recovery-and-maintenance-checkpoints",
+    "durable-progress-cas-conflict-and-retry",
+    "system-page-cas-failure-retries-exact-target-rows",
+    "persisted-restore-root-and-binding-rejection"
   ],
   "tests": [
     {
@@ -63,6 +76,14 @@
     },
     {
       "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.SystemRecordGcFenceTest",
+      "methods": [
+        "scannedPayloadReaderBindsRetirementTombstonesToTheirRow"
+      ]
+    },
+    {
+      "module": "hbase",
       "kind": "failsafe",
       "class": "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT",
       "methods": [
@@ -83,6 +104,65 @@
         "unscannedEmptyPageCannotCompleteAnExpiryWindow",
         "selectedPublicationBlocksLeaseExpiryGcBeforeScanning",
         "restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.maintenance.GenerationRebuildPlanTest",
+      "methods": [
+        "canonicalizesTableOrderAndCopiesCallerLists",
+        "rejectsReusedNamesAndGenerationOrProfile",
+        "requiresUniqueMappingsCoveringBothPhysicalTableSets",
+        "keepsSystemRecordsInTheirOwnBindingAndRetentionContract",
+        "rejectsInvalidAndDuplicateTableIdentities"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.maintenance.GenerationRebuildProgressTest",
+      "methods": [
+        "recordsOnlyTheOrderedImportStagesAndRetriesIdentically",
+        "pageCheckpointsAdvanceInSourceOrderAndRequireExplicitStreamCompletion",
+        "replayRejectsCompletedImportWithoutEveryCompletePlannedStream",
+        "bindsProgressToThePlanAndClosedSourceCut",
+        "codecRoundTripsProgressAndRejectsChangedIdentityOrBytes"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.maintenance.RestoreRootTest",
+      "methods": [
+        "encodingBindsStorageAndSystemClosureBindingsCutAndPageReceipts",
+        "keepsTheVersionedRecordAllowlistAndExcludesControlAndMaintenanceState",
+        "rejectsTamperingWrongPlanWrongBindingFormatAndAnotherSourceCut",
+        "rejectsMissingDuplicateAndUnplannedTablePairsAndIncompleteSystemEvidence",
+        "rejectsLogicalDamageMismatchedDerivedStateAndInvalidPhysicalProofs"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "surefire",
+      "class": "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest",
+      "methods": [
+        "descriptorDigestDoesNotDependOnInputOrder",
+        "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",
+        "descriptorDigestRejectsDuplicateTableNames",
+        "descriptorDigestRejectsAnEmptyDescriptorSet"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.admin.J53GenerationRebuildIT",
+      "methods": [
+        "importsRetainedClosureAcrossSaltProfilesAndPersistsVerifiedRestoreRoot",
+        "refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress",
+        "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
+        "durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry",
+        "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites"
       ]
     }
   ]

@@ -1,6 +1,7 @@
 package io.etcdhbase.core.maintenance;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.SystemRecordType;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -16,26 +17,28 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
- * Versioned evidence for the imported storage-table content, bound to a plan and a caller-supplied
+ * Versioned evidence for a retained generation closure, bound to a plan and a caller-supplied
  * source cut. Physical table proofs describe the bytes observed at each side; they may differ after
- * re-keying or rebuilding derived records. Logical proofs compare only the documented normalized
- * retained records, while derived proofs compare the expected target-profile output with its strong
- * readback. This root does not authenticate the source cut, prove its relation to the scanned bytes,
- * or prove that source writers were fenced.
+ * re-keying or rebuilding derived records. Logical proofs compare retained storage records and
+ * system-record domains, while page receipts bind the durable resume checkpoints to the closed
+ * import. This root does not authenticate the source cut or prove that source writers were fenced.
  */
 public final class RestoreRoot {
-  public static final int FORMAT_VERSION = 3;
-  public static final int TRANSFORMATION_VERSION = 3;
+  public static final int FORMAT_VERSION = 4;
+  public static final int TRANSFORMATION_VERSION = 4;
   public static final int LOGICAL_NORMALIZATION_VERSION = 1;
   private static final byte[] MAGIC = {'E', 'H', 'R', 'R'};
   private static final int DIGEST_BYTES = 32;
   private static final int MAX_TABLES = 64;
   private static final int MAX_DERIVED_PROOFS = 8;
+  private static final int MAX_SYSTEM_RECORD_TYPE_PROOFS = SystemRecordType.values().length;
   private static final int MAX_IDENTITY_BYTES = 256;
   private static final int MAX_TABLE_ID_BYTES = 128;
+  private static final int MAX_PAGE_STREAM_ID_BYTES = 160;
   private static final int MAX_ENCODED_BYTES = 1 << 20;
   private static final Pattern TABLE_ID = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,127}");
 
@@ -127,6 +130,58 @@ public final class RestoreRoot {
     }
   }
 
+  /** Normalized per-type evidence for one raw system-record domain. */
+  public record SystemRecordTypeProof(SystemRecordType type, long sourceRowCount,
+      long targetRowCount, long sourceRetiredRowCount, long targetRetiredRowCount,
+      ByteKey sourceDigest, ByteKey targetDigest) {
+    public SystemRecordTypeProof {
+      Objects.requireNonNull(type, "type");
+      requireDigest(sourceDigest, "source system-record digest");
+      requireDigest(targetDigest, "target system-record digest");
+      if (sourceRowCount < 0 || targetRowCount < 0 || sourceRetiredRowCount < 0
+          || targetRetiredRowCount < 0 || sourceRetiredRowCount > sourceRowCount
+          || targetRetiredRowCount > targetRowCount) {
+        throw new IllegalArgumentException("invalid system-record type proof");
+      }
+    }
+  }
+
+  /** Exact physical and logical evidence for the separately bound system-record table. */
+  public record SystemTableProof(String tableId, ByteKey sourcePhysicalTable,
+      ByteKey targetPhysicalTable, ByteKey sourceBindingFingerprint,
+      ByteKey targetBindingFingerprint, int sourceKeyCodecFormat, int targetKeyCodecFormat,
+      PhysicalProof sourcePhysical, PhysicalProof targetPhysical,
+      List<SystemRecordTypeProof> recordTypeProofs) {
+    public SystemTableProof {
+      Objects.requireNonNull(tableId, "tableId");
+      requireTableId(tableId);
+      requireIdentity(sourcePhysicalTable, "source system physical table");
+      requireIdentity(targetPhysicalTable, "target system physical table");
+      if (sourcePhysicalTable.equals(targetPhysicalTable)) {
+        throw new IllegalArgumentException("system restore must use a fresh target table name");
+      }
+      requireDigest(sourceBindingFingerprint, "source system binding fingerprint");
+      requireDigest(targetBindingFingerprint, "target system binding fingerprint");
+      if (sourceKeyCodecFormat <= 0 || targetKeyCodecFormat <= 0) {
+        throw new IllegalArgumentException("system key codec formats must be positive");
+      }
+      Objects.requireNonNull(sourcePhysical, "sourcePhysical");
+      Objects.requireNonNull(targetPhysical, "targetPhysical");
+      recordTypeProofs = canonicalSystemRecordTypeProofs(recordTypeProofs);
+      long sourceRows = sumCounts(recordTypeProofs, SystemRecordTypeProof::sourceRowCount);
+      long targetRows = sumCounts(recordTypeProofs, SystemRecordTypeProof::targetRowCount);
+      long sourceRetired = sumCounts(recordTypeProofs,
+          SystemRecordTypeProof::sourceRetiredRowCount);
+      long targetRetired = sumCounts(recordTypeProofs,
+          SystemRecordTypeProof::targetRetiredRowCount);
+      if (sourcePhysical.rowCount() != sourceRows || targetPhysical.rowCount() != targetRows
+          || sourcePhysical.cellCount() != Math.addExact(sourceRows, sourceRetired)
+          || targetPhysical.cellCount() != Math.addExact(targetRows, targetRetired)) {
+        throw new IllegalArgumentException("system physical proof differs from its record-type counts");
+      }
+    }
+  }
+
   private final ByteKey planDigest;
   private final long targetGenerationId;
   private final long targetClusterId;
@@ -134,11 +189,14 @@ public final class RestoreRoot {
   private final ByteKey targetDescriptorDigest;
   private final SourceCut sourceCut;
   private final List<TableProof> tableProofs;
+  private final SystemTableProof systemTableProof;
+  private final List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints;
   private final ByteKey digest;
 
   private RestoreRoot(ByteKey planDigest, long targetGenerationId, long targetClusterId,
       ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
-      List<TableProof> tableProofs, ByteKey digest) {
+      List<TableProof> tableProofs, SystemTableProof systemTableProof,
+      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints, ByteKey digest) {
     requireDigest(planDigest, "planDigest");
     requireDigest(targetProfileFingerprint, "targetProfileFingerprint");
     requireDigest(targetDescriptorDigest, "targetDescriptorDigest");
@@ -154,15 +212,22 @@ public final class RestoreRoot {
     this.targetDescriptorDigest = targetDescriptorDigest;
     this.sourceCut = sourceCut;
     this.tableProofs = canonicalProofs(tableProofs);
+    this.systemTableProof = Objects.requireNonNull(systemTableProof, "systemTableProof");
+    this.pageCheckpoints = Objects.requireNonNull(pageCheckpoints, "pageCheckpoints").stream()
+        .map(checkpoint -> Objects.requireNonNull(checkpoint, "pageCheckpoint"))
+        .sorted(java.util.Comparator.comparing(GenerationRebuildProgress.PageCheckpoint::streamId))
+        .toList();
     this.digest = digest;
     if (!digest.equals(sha256(encodePayload(planDigest, targetGenerationId, targetClusterId,
-        targetProfileFingerprint, targetDescriptorDigest, sourceCut, this.tableProofs)))) {
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, this.tableProofs,
+        this.systemTableProof, this.pageCheckpoints)))) {
       throw new IllegalArgumentException("restore-root digest does not match its content");
     }
   }
 
   public static RestoreRoot create(GenerationRebuildPlan plan, SourceCut sourceCut,
-      List<TableProof> tableProofs) {
+      List<TableProof> tableProofs, SystemTableProof systemTableProof,
+      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints) {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(sourceCut, "sourceCut");
     if (sourceCut.clusterId() != plan.source().clusterId()) {
@@ -170,15 +235,21 @@ public final class RestoreRoot {
     }
     List<TableProof> canonical = canonicalProofs(tableProofs);
     validateTableCoverage(plan, canonical);
+    Objects.requireNonNull(systemTableProof, "systemTableProof");
+    validateSystemTableCoverage(plan, systemTableProof);
+    List<GenerationRebuildProgress.PageCheckpoint> canonicalPages = canonicalPageCheckpoints(
+        plan, canonical, systemTableProof, pageCheckpoints);
     ByteKey planDigest = plan.digest();
     long targetGenerationId = plan.target().generationId();
     long targetClusterId = plan.target().clusterId();
     ByteKey targetProfileFingerprint = plan.target().profileFingerprint();
     ByteKey targetDescriptorDigest = plan.target().descriptorDigest();
-    return new RestoreRoot(planDigest, targetGenerationId, targetClusterId, targetProfileFingerprint,
-        targetDescriptorDigest, sourceCut, canonical, sha256(encodePayload(planDigest,
-            targetGenerationId, targetClusterId, targetProfileFingerprint, targetDescriptorDigest,
-            sourceCut, canonical)));
+    byte[] payload = encodePayload(planDigest, targetGenerationId, targetClusterId,
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, canonical,
+        systemTableProof, canonicalPages);
+    return new RestoreRoot(planDigest, targetGenerationId, targetClusterId,
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, canonical,
+        systemTableProof, canonicalPages, sha256(payload));
   }
 
   public static RestoreRoot decode(byte[] encoded, GenerationRebuildPlan expectedPlan) {
@@ -210,7 +281,7 @@ public final class RestoreRoot {
       ByteKey targetDescriptorDigest = readBytes(input, DIGEST_BYTES);
       SourceCut sourceCut = readSourceCut(input);
       int tableCount = input.readInt();
-      if (tableCount < 1 || tableCount > MAX_TABLES) {
+      if (tableCount < 1 || tableCount >= MAX_TABLES) {
         throw new IllegalArgumentException("invalid restore-root table count");
       }
       List<TableProof> proofs = new ArrayList<>(tableCount);
@@ -239,9 +310,19 @@ public final class RestoreRoot {
         proofs.add(new TableProof(tableId, source, target, sourcePhysical, targetPhysical,
             logical, derived));
       }
+      SystemTableProof systemProof = readSystemTableProof(input);
+      int pageCount = input.readInt();
+      if (pageCount < 1 || pageCount > GenerationRebuildProgress.MAX_PAGE_STREAMS) {
+        throw new IllegalArgumentException("invalid restore-root page receipt count");
+      }
+      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints = new ArrayList<>(pageCount);
+      for (int index = 0; index < pageCount; index++) {
+        pageCheckpoints.add(readPageCheckpoint(input));
+      }
       if (input.available() != 0) throw new IllegalArgumentException("trailing restore-root data");
       RestoreRoot root = new RestoreRoot(planDigest, targetGenerationId, targetClusterId,
-          targetProfileFingerprint, targetDescriptorDigest, sourceCut, proofs, suppliedDigest);
+          targetProfileFingerprint, targetDescriptorDigest, sourceCut, proofs, systemProof,
+          pageCheckpoints, suppliedDigest);
       root.verify(expectedPlan);
       if (!Arrays.equals(root.encode(), encoded)) {
         throw new IllegalArgumentException("restore-root encoding is not canonical");
@@ -261,20 +342,26 @@ public final class RestoreRoot {
   public ByteKey targetDescriptorDigest() { return targetDescriptorDigest; }
   public SourceCut sourceCut() { return sourceCut; }
   public List<TableProof> tableProofs() { return tableProofs; }
+  public SystemTableProof systemTableProof() { return systemTableProof; }
+  public List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints() {
+    return pageCheckpoints;
+  }
   public ByteKey digest() { return digest; }
 
   /** Aggregate of exact source physical scans, suitable as the source-side closure evidence. */
   public ByteKey sourcePhysicalClosureDigest() {
     return aggregateProofDigest((proof, output) -> writePhysicalAggregate(output,
         proof.tableId(), proof.sourcePhysicalTable(), proof.sourcePhysical()),
-        new byte[] {'E', 'H', 'R', 'S', 2});
+        (proof, output) -> writeSystemPhysicalAggregate(output, proof, true),
+        new byte[] {'E', 'H', 'R', 'S', 3});
   }
 
   /** Aggregate of exact target physical scans, including rebuilt guards and indexes. */
   public ByteKey targetPhysicalContentDigest() {
     return aggregateProofDigest((proof, output) -> writePhysicalAggregate(output,
         proof.tableId(), proof.targetPhysicalTable(), proof.targetPhysical()),
-        new byte[] {'E', 'H', 'R', 'T', 2});
+        (proof, output) -> writeSystemPhysicalAggregate(output, proof, false),
+        new byte[] {'E', 'H', 'R', 'T', 3});
   }
 
   /** Aggregate of the explicitly normalized logical records preserved by the import. */
@@ -284,7 +371,23 @@ public final class RestoreRoot {
       output.writeInt(proof.logical().normalizationVersion());
       output.writeLong(proof.logical().sourceRecordCount());
       writeBytes(output, proof.logical().sourceDigest());
-    }, new byte[] {'E', 'H', 'R', 'L', 1});
+    }, (proof, output) -> {
+      writeString(output, proof.tableId());
+      writeBytes(output, proof.sourceBindingFingerprint());
+      writeBytes(output, proof.targetBindingFingerprint());
+      output.writeInt(proof.sourceKeyCodecFormat());
+      output.writeInt(proof.targetKeyCodecFormat());
+      output.writeInt(proof.recordTypeProofs().size());
+      for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
+        output.writeInt(typeProof.type().ordinal());
+        output.writeLong(typeProof.sourceRowCount());
+        output.writeLong(typeProof.targetRowCount());
+        output.writeLong(typeProof.sourceRetiredRowCount());
+        output.writeLong(typeProof.targetRetiredRowCount());
+        writeBytes(output, typeProof.sourceDigest());
+        writeBytes(output, typeProof.targetDigest());
+      }
+    }, new byte[] {'E', 'H', 'R', 'L', 2});
   }
 
   /** Aggregate of target-profile guards and indexes rebuilt and then strongly read back. */
@@ -314,6 +417,8 @@ public final class RestoreRoot {
       throw new IllegalArgumentException("restore root belongs to another generation plan");
     }
     validateTableCoverage(plan, tableProofs);
+    validateSystemTableCoverage(plan, systemTableProof);
+    canonicalPageCheckpoints(plan, tableProofs, systemTableProof, pageCheckpoints);
   }
 
   public void verify(GenerationRebuildPlan plan, SourceCut expectedSourceCut) {
@@ -325,19 +430,26 @@ public final class RestoreRoot {
 
   public byte[] encode() {
     byte[] payload = encodePayload(planDigest, targetGenerationId, targetClusterId,
-        targetProfileFingerprint, targetDescriptorDigest, sourceCut, tableProofs);
+        targetProfileFingerprint, targetDescriptorDigest, sourceCut, tableProofs,
+        systemTableProof, pageCheckpoints);
     byte[] encoded = Arrays.copyOf(payload, payload.length + DIGEST_BYTES);
     System.arraycopy(digest.bytes(), 0, encoded, payload.length, DIGEST_BYTES);
     return encoded;
   }
 
   private ByteKey aggregateProofDigest(ProofWriter writer, byte[] domain) {
+    return aggregateProofDigest(writer, null, domain);
+  }
+
+  private ByteKey aggregateProofDigest(ProofWriter writer, SystemProofWriter systemWriter,
+      byte[] domain) {
     try {
       var bytes = new ByteArrayOutputStream();
       try (var output = new DataOutputStream(bytes)) {
         output.write(domain);
-        output.writeInt(tableProofs.size());
+        output.writeInt(tableProofs.size() + (systemWriter == null ? 0 : 1));
         for (TableProof proof : tableProofs) writer.write(proof, output);
+        if (systemWriter != null) systemWriter.write(systemTableProof, output);
       }
       return sha256(bytes.toByteArray());
     } catch (IOException impossible) {
@@ -360,6 +472,30 @@ public final class RestoreRoot {
       }
     }
     return canonical;
+  }
+
+  private static List<SystemRecordTypeProof> canonicalSystemRecordTypeProofs(
+      List<SystemRecordTypeProof> proofs) {
+    Objects.requireNonNull(proofs, "recordTypeProofs");
+    if (proofs.size() != MAX_SYSTEM_RECORD_TYPE_PROOFS) {
+      throw new IllegalArgumentException("restore root must cover every system-record type");
+    }
+    List<SystemRecordTypeProof> canonical = proofs.stream()
+        .map(proof -> Objects.requireNonNull(proof, "systemRecordTypeProof"))
+        .sorted(java.util.Comparator.comparing(SystemRecordTypeProof::type)).toList();
+    for (int index = 0; index < canonical.size(); index++) {
+      if (canonical.get(index).type() != SystemRecordType.values()[index]) {
+        throw new IllegalArgumentException("restore-root system-record types are missing or duplicated");
+      }
+    }
+    return canonical;
+  }
+
+  private static long sumCounts(List<SystemRecordTypeProof> proofs,
+      java.util.function.ToLongFunction<SystemRecordTypeProof> count) {
+    long total = 0;
+    for (SystemRecordTypeProof proof : proofs) total = Math.addExact(total, count.applyAsLong(proof));
+    return total;
   }
 
   private static List<DerivedProof> canonicalDerived(List<DerivedProof> proofs) {
@@ -400,10 +536,95 @@ public final class RestoreRoot {
     if (!mappings.isEmpty()) throw new IllegalArgumentException("restore root omits a planned table");
   }
 
+  private static void validateSystemTableCoverage(GenerationRebuildPlan plan,
+      SystemTableProof proof) {
+    GenerationRebuildPlan.SystemTableMapping mapping = plan.systemTableMapping();
+    if (!mapping.tableId().equals(proof.tableId())
+        || !mapping.sourcePhysicalTable().equals(proof.sourcePhysicalTable())
+        || !mapping.targetPhysicalTable().equals(proof.targetPhysicalTable())
+        || !mapping.sourceBindingFingerprint().equals(proof.sourceBindingFingerprint())
+        || !mapping.targetBindingFingerprint().equals(proof.targetBindingFingerprint())
+        || mapping.sourceKeyCodecFormat() != proof.sourceKeyCodecFormat()
+        || mapping.targetKeyCodecFormat() != proof.targetKeyCodecFormat()) {
+      throw new IllegalArgumentException("restore-root system table proof differs from its binding plan");
+    }
+    if (proof.recordTypeProofs().size() != SystemRecordType.values().length) {
+      throw new IllegalArgumentException("restore-root system closure does not cover every record type");
+    }
+    for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
+      boolean retained = mapping.retainedRecordTypes().contains(typeProof.type());
+      if (retained) {
+        if (typeProof.sourceRowCount() != typeProof.targetRowCount()
+            || typeProof.sourceRetiredRowCount() != typeProof.targetRetiredRowCount()) {
+          throw new IllegalArgumentException("retained system-record count differs after import");
+        }
+        boolean tableIdentity = typeProof.type() == SystemRecordType.TABLE_GROUP_IDENTITY;
+        if (!tableIdentity || plan.source().clusterId() == plan.target().clusterId()) {
+          if (!typeProof.sourceDigest().equals(typeProof.targetDigest())) {
+            throw new IllegalArgumentException("retained system-record content differs after import");
+          }
+        }
+      } else if (typeProof.targetRowCount() != 0 || typeProof.targetRetiredRowCount() != 0) {
+        throw new IllegalArgumentException("excluded control or maintenance records reached the target");
+      }
+      if (typeProof.type() == SystemRecordType.TABLE_GROUP_IDENTITY
+          && (typeProof.sourceRowCount() != 1 || typeProof.targetRowCount() != 1
+              || typeProof.sourceRetiredRowCount() != 0 || typeProof.targetRetiredRowCount() != 0)) {
+        throw new IllegalArgumentException("system table must preserve one live group identity record");
+      }
+    }
+  }
+
+  private static List<GenerationRebuildProgress.PageCheckpoint> canonicalPageCheckpoints(
+      GenerationRebuildPlan plan, List<TableProof> tableProofs, SystemTableProof systemProof,
+      List<GenerationRebuildProgress.PageCheckpoint> checkpoints) {
+    Objects.requireNonNull(checkpoints, "pageCheckpoints");
+    List<String> expectedStreams = plan.importStreamIds();
+    if (checkpoints.size() != expectedStreams.size()) {
+      throw new IllegalArgumentException("restore root must cover every persisted import stream");
+    }
+    List<GenerationRebuildProgress.PageCheckpoint> canonical = checkpoints.stream()
+        .map(checkpoint -> Objects.requireNonNull(checkpoint, "pageCheckpoint"))
+        .sorted(java.util.Comparator.comparing(GenerationRebuildProgress.PageCheckpoint::streamId))
+        .toList();
+    Map<String, GenerationRebuildProgress.PageCheckpoint> byStream = new HashMap<>();
+    for (GenerationRebuildProgress.PageCheckpoint checkpoint : canonical) {
+      if (byStream.put(checkpoint.streamId(), checkpoint) != null || !checkpoint.complete()) {
+        throw new IllegalArgumentException("restore root contains duplicate or unfinished page receipts");
+      }
+    }
+    if (!canonical.stream().map(GenerationRebuildProgress.PageCheckpoint::streamId).toList()
+        .equals(expectedStreams)) {
+      throw new IllegalArgumentException("restore root page receipts differ from the planned import streams");
+    }
+
+    Map<String, TableProof> storageProofs = new HashMap<>();
+    tableProofs.forEach(proof -> storageProofs.put(proof.tableId(), proof));
+    for (GenerationRebuildPlan.TableMapping mapping : plan.tableMappings()) {
+      TableProof proof = storageProofs.get(mapping.tableId());
+      GenerationRebuildProgress.PageCheckpoint checkpoint =
+          byStream.get("storage:" + mapping.tableId());
+      requirePageCounts(checkpoint, proof.sourcePhysical());
+    }
+    requirePageCounts(byStream.get("system:" + plan.systemTableMapping().tableId()),
+        systemProof.sourcePhysical());
+    return canonical;
+  }
+
+  private static void requirePageCounts(GenerationRebuildProgress.PageCheckpoint checkpoint,
+      PhysicalProof proof) {
+    if (checkpoint == null || checkpoint.sourceRows() != proof.rowCount()
+        || checkpoint.sourceCells() != proof.cellCount()
+        || checkpoint.sourceBytes() != proof.encodedBytes()) {
+      throw new IllegalArgumentException("persisted page receipt differs from the closed source scan");
+    }
+  }
+
   private static byte[] encodePayload(ByteKey planDigest, long targetGenerationId,
       long targetClusterId,
       ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
-      List<TableProof> proofs) {
+      List<TableProof> proofs, SystemTableProof systemProof,
+      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints) {
     try {
       var bytes = new ByteArrayOutputStream();
       try (var output = new DataOutputStream(bytes)) {
@@ -441,6 +662,11 @@ public final class RestoreRoot {
             writeBytes(output, derived.observedDigest());
           }
         }
+        writeSystemTableProof(output, systemProof);
+        output.writeInt(pageCheckpoints.size());
+        for (GenerationRebuildProgress.PageCheckpoint checkpoint : pageCheckpoints) {
+          writePageCheckpoint(output, checkpoint);
+        }
       }
       byte[] payload = bytes.toByteArray();
       if (payload.length + DIGEST_BYTES > MAX_ENCODED_BYTES) {
@@ -460,6 +686,99 @@ public final class RestoreRoot {
     output.writeLong(proof.cellCount());
     output.writeLong(proof.encodedBytes());
     writeBytes(output, proof.contentDigest());
+  }
+
+  private static void writeSystemPhysicalAggregate(DataOutputStream output,
+      SystemTableProof proof, boolean source) throws IOException {
+    writeString(output, proof.tableId());
+    writeBytes(output, source ? proof.sourcePhysicalTable() : proof.targetPhysicalTable());
+    writeBytes(output, source ? proof.sourceBindingFingerprint() : proof.targetBindingFingerprint());
+    output.writeInt(source ? proof.sourceKeyCodecFormat() : proof.targetKeyCodecFormat());
+    writePhysicalProof(output, source ? proof.sourcePhysical() : proof.targetPhysical());
+  }
+
+  private static void writeSystemTableProof(DataOutputStream output, SystemTableProof proof)
+      throws IOException {
+    writeString(output, proof.tableId());
+    writeBytes(output, proof.sourcePhysicalTable());
+    writeBytes(output, proof.targetPhysicalTable());
+    writeBytes(output, proof.sourceBindingFingerprint());
+    writeBytes(output, proof.targetBindingFingerprint());
+    output.writeInt(proof.sourceKeyCodecFormat());
+    output.writeInt(proof.targetKeyCodecFormat());
+    writePhysicalProof(output, proof.sourcePhysical());
+    writePhysicalProof(output, proof.targetPhysical());
+    output.writeInt(proof.recordTypeProofs().size());
+    for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
+      output.writeInt(typeProof.type().ordinal());
+      output.writeLong(typeProof.sourceRowCount());
+      output.writeLong(typeProof.targetRowCount());
+      output.writeLong(typeProof.sourceRetiredRowCount());
+      output.writeLong(typeProof.targetRetiredRowCount());
+      writeBytes(output, typeProof.sourceDigest());
+      writeBytes(output, typeProof.targetDigest());
+    }
+  }
+
+  private static SystemTableProof readSystemTableProof(DataInputStream input) throws IOException {
+    String tableId = readTableId(input);
+    ByteKey sourceTable = readBytes(input, MAX_IDENTITY_BYTES);
+    ByteKey targetTable = readBytes(input, MAX_IDENTITY_BYTES);
+    ByteKey sourceBinding = readBytes(input, DIGEST_BYTES);
+    ByteKey targetBinding = readBytes(input, DIGEST_BYTES);
+    int sourceKeyCodecFormat = input.readInt();
+    int targetKeyCodecFormat = input.readInt();
+    PhysicalProof sourcePhysical = readPhysicalProof(input);
+    PhysicalProof targetPhysical = readPhysicalProof(input);
+    int typeCount = input.readInt();
+    if (typeCount != MAX_SYSTEM_RECORD_TYPE_PROOFS) {
+      throw new IllegalArgumentException("invalid restore-root system record type count");
+    }
+    List<SystemRecordTypeProof> typeProofs = new ArrayList<>(typeCount);
+    for (int index = 0; index < typeCount; index++) {
+      int typeOrdinal = input.readInt();
+      if (typeOrdinal < 0 || typeOrdinal >= SystemRecordType.values().length) {
+        throw new IllegalArgumentException("unknown restore-root system record type");
+      }
+      typeProofs.add(new SystemRecordTypeProof(SystemRecordType.values()[typeOrdinal],
+          input.readLong(), input.readLong(), input.readLong(), input.readLong(),
+          readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES)));
+    }
+    return new SystemTableProof(tableId, sourceTable, targetTable, sourceBinding, targetBinding,
+        sourceKeyCodecFormat, targetKeyCodecFormat, sourcePhysical, targetPhysical, typeProofs);
+  }
+
+  private static void writePageCheckpoint(DataOutputStream output,
+      GenerationRebuildProgress.PageCheckpoint checkpoint) throws IOException {
+    writeString(output, checkpoint.streamId());
+    output.writeBoolean(checkpoint.lastSourceRow().isPresent());
+    if (checkpoint.lastSourceRow().isPresent()) writeBytes(output, checkpoint.lastSourceRow().orElseThrow());
+    output.writeLong(checkpoint.pageCount());
+    output.writeLong(checkpoint.sourceRows());
+    output.writeLong(checkpoint.sourceCells());
+    output.writeLong(checkpoint.sourceBytes());
+    writeBytes(output, checkpoint.rollingDigest());
+    output.writeBoolean(checkpoint.complete());
+  }
+
+  private static GenerationRebuildProgress.PageCheckpoint readPageCheckpoint(DataInputStream input)
+      throws IOException {
+    String streamId = readUtf8(input, MAX_PAGE_STREAM_ID_BYTES);
+    Optional<ByteKey> lastSourceRow = input.readBoolean()
+        ? Optional.of(readBytes(input, GenerationRebuildProgress.MAX_CURSOR_BYTES))
+        : Optional.empty();
+    return new GenerationRebuildProgress.PageCheckpoint(streamId, lastSourceRow,
+        input.readLong(), input.readLong(), input.readLong(), input.readLong(),
+        readBytes(input, DIGEST_BYTES), input.readBoolean());
+  }
+
+  private static String readUtf8(DataInputStream input, int maximumLength) throws IOException {
+    ByteKey encoded = readBytes(input, maximumLength);
+    String value = new String(encoded.bytes(), StandardCharsets.UTF_8);
+    if (!Arrays.equals(encoded.bytes(), value.getBytes(StandardCharsets.UTF_8))) {
+      throw new IllegalArgumentException("invalid restore-root UTF-8 encoding");
+    }
+    return value;
   }
 
   private static void writePhysicalProof(DataOutputStream output, PhysicalProof proof)
@@ -552,5 +871,10 @@ public final class RestoreRoot {
   @FunctionalInterface
   private interface ProofWriter {
     void write(TableProof proof, DataOutputStream output) throws IOException;
+  }
+
+  @FunctionalInterface
+  private interface SystemProofWriter {
+    void write(SystemTableProof proof, DataOutputStream output) throws IOException;
   }
 }

@@ -2,12 +2,16 @@ package io.etcdhbase.core.maintenance;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.SystemRecordType;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -17,15 +21,26 @@ class RestoreRootTest {
       new RestoreRoot.SourceCut(7, 2, 4, 10, 12, 10, 12, 0);
 
   @Test
-  void encodingIsDeterministicAndBindsTargetProfileAndSourceCut() {
+  void encodingBindsStorageAndSystemClosureBindingsCutAndPageReceipts() {
     var plan = plan();
-    var proofs = proofs();
-    RestoreRoot root = RestoreRoot.create(plan, SOURCE_CUT, proofs);
-    RestoreRoot reordered = RestoreRoot.create(plan, SOURCE_CUT,
-        List.of(proofs.get(1), proofs.get(0)));
+    var proofs = proofs(plan);
+    var systemProof = systemProof(plan);
+    var checkpoints = pageCheckpoints(plan, SOURCE_CUT, proofs, systemProof);
+    RestoreRoot root = create(plan, SOURCE_CUT, proofs, systemProof, checkpoints);
+    var reversedTypes = new ArrayList<>(systemProof.recordTypeProofs());
+    java.util.Collections.reverse(reversedTypes);
+    var reorderedSystemProof = new RestoreRoot.SystemTableProof(systemProof.tableId(),
+        systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(),
+        systemProof.sourceBindingFingerprint(), systemProof.targetBindingFingerprint(),
+        systemProof.sourceKeyCodecFormat(), systemProof.targetKeyCodecFormat(),
+        systemProof.sourcePhysical(), systemProof.targetPhysical(), reversedTypes);
+    var reorderedPages = new ArrayList<>(checkpoints);
+    java.util.Collections.reverse(reorderedPages);
+    RestoreRoot reordered = create(plan, SOURCE_CUT, List.of(proofs.getFirst()),
+        reorderedSystemProof, reorderedPages);
 
-    assertEquals(RestoreRoot.FORMAT_VERSION, root.formatVersion());
-    assertEquals(RestoreRoot.TRANSFORMATION_VERSION, root.transformationVersion());
+    assertEquals(4, root.formatVersion());
+    assertEquals(4, root.transformationVersion());
     assertEquals(plan.target().generationId(), root.targetGenerationId());
     assertEquals(plan.target().clusterId(), root.targetClusterId());
     assertEquals(plan.target().profileFingerprint(), root.targetProfileFingerprint());
@@ -39,93 +54,215 @@ class RestoreRootTest {
     RestoreRoot decoded = RestoreRoot.decode(root.encode(), plan);
     assertEquals(root.planDigest(), decoded.planDigest());
     assertEquals(root.tableProofs(), decoded.tableProofs());
+    assertEquals(root.systemTableProof(), decoded.systemTableProof());
+    assertEquals(root.pageCheckpoints(), decoded.pageCheckpoints());
     assertEquals(root.sourceCut(), decoded.sourceCut());
     assertEquals(root.digest(), decoded.digest());
     decoded.verify(plan, SOURCE_CUT);
   }
 
   @Test
-  void permitsPhysicalChangesWhenNormalizedLogicalContentAndDerivedReadbackMatch() {
-    var root = RestoreRoot.create(plan(), SOURCE_CUT, proofs());
-    var system = root.tableProofs().get(1);
+  void progressReceiptsRemainBoundToTheExactRestoreRoot() {
+    var plan = plan();
+    RestoreRoot importedRoot = root(plan, SOURCE_CUT);
+    RestoreRoot.TableProof originalProof = importedRoot.tableProofs().getFirst();
+    RestoreRoot.PhysicalProof originalTarget = originalProof.targetPhysical();
+    var changedTarget = new RestoreRoot.PhysicalProof(originalTarget.rowCount(),
+        originalTarget.cellCount(), originalTarget.encodedBytes(), digest(999));
+    var changedProof = new RestoreRoot.TableProof(originalProof.tableId(),
+        originalProof.sourcePhysicalTable(), originalProof.targetPhysicalTable(),
+        originalProof.sourcePhysical(), changedTarget, originalProof.logical(),
+        originalProof.derived());
+    RestoreRoot alternateRoot = RestoreRoot.create(plan, SOURCE_CUT,
+        List.of(changedProof), importedRoot.systemTableProof(), importedRoot.pageCheckpoints());
 
-    assertNotEquals(system.sourcePhysical().rowCount(), system.targetPhysical().rowCount());
-    assertNotEquals(system.sourcePhysical().cellCount(), system.targetPhysical().cellCount());
-    assertNotEquals(system.sourcePhysical().encodedBytes(), system.targetPhysical().encodedBytes());
-    assertNotEquals(system.sourcePhysical().contentDigest(), system.targetPhysical().contentDigest());
-    assertEquals(system.logical().sourceRecordCount(), system.logical().targetRecordCount());
-    assertEquals(system.logical().sourceDigest(), system.logical().targetDigest());
-    assertEquals(RestoreRoot.DerivedDomain.LEASE_ENUMERATION,
-        system.derived().getFirst().domain());
+    var importStarted = GenerationRebuildProgress.begin(plan, SOURCE_CUT)
+        .targetValidatedEmpty()
+        .importStarted();
+    var importReceipts = importStarted.receipts().stream()
+        .map(receipt -> new GenerationRebuildProgress.EncodedReceipt(
+            receipt.stage(), receipt.resultDigest()))
+        .toList();
+    GenerationRebuildProgress readyForReceipt = GenerationRebuildProgress.replay(
+        plan, SOURCE_CUT, importReceipts, importedRoot.pageCheckpoints());
+    GenerationRebuildProgress dataImported = readyForReceipt.dataImported(importedRoot);
+
+    assertNotEquals(importedRoot.targetPhysicalContentDigest(),
+        alternateRoot.targetPhysicalContentDigest());
+    assertThrows(IllegalArgumentException.class,
+        () -> dataImported.targetVerified(alternateRoot));
+    GenerationRebuildProgress targetVerified = dataImported.targetVerified(importedRoot);
+    assertThrows(IllegalArgumentException.class,
+        () -> targetVerified.targetVerified(alternateRoot));
+
+    var branchedReceipts = new ArrayList<>(dataImported.receipts().stream()
+        .map(receipt -> new GenerationRebuildProgress.EncodedReceipt(
+            receipt.stage(), receipt.resultDigest()))
+        .toList());
+    branchedReceipts.set(GenerationRebuildProgress.Stage.DATA_IMPORTED.ordinal(),
+        new GenerationRebuildProgress.EncodedReceipt(
+            GenerationRebuildProgress.Stage.DATA_IMPORTED,
+            alternateRoot.targetPhysicalContentDigest()));
+    branchedReceipts.add(new GenerationRebuildProgress.EncodedReceipt(
+        GenerationRebuildProgress.Stage.TARGET_VERIFIED, alternateRoot.digest()));
+    GenerationRebuildProgress branched = GenerationRebuildProgress.replay(
+        plan, SOURCE_CUT, branchedReceipts, dataImported.pageCheckpoints());
+    assertFalse(branched.isDirectSuccessorOf(dataImported));
   }
 
   @Test
-  void rejectsTamperingWrongPlanWrongTargetProfileAndAnotherSourceCut() {
+  void keepsTheVersionedRecordAllowlistAndExcludesControlAndMaintenanceState() {
     var plan = plan();
-    byte[] encoded = RestoreRoot.create(plan, SOURCE_CUT, proofs()).encode();
+    RestoreRoot root = root(plan, SOURCE_CUT);
+    var typeProofs = root.systemTableProof().recordTypeProofs();
+
+    assertEquals(SystemRecordType.values().length, typeProofs.size());
+    for (SystemRecordType type : SystemRecordType.values()) {
+      var proof = typeProofs.get(type.ordinal());
+      assertEquals(type, proof.type());
+      boolean retained = plan.systemTableMapping().retainedRecordTypes().contains(type);
+      if (retained) {
+        assertEquals(proof.sourceRowCount(), proof.targetRowCount());
+        assertEquals(proof.sourceRetiredRowCount(), proof.targetRetiredRowCount());
+        if (type != SystemRecordType.TABLE_GROUP_IDENTITY) {
+          assertEquals(proof.sourceDigest(), proof.targetDigest());
+        }
+      } else {
+        assertEquals(0, proof.targetRowCount());
+        assertEquals(0, proof.targetRetiredRowCount());
+      }
+    }
+    assertEquals(1, typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).targetRowCount());
+    assertNotEquals(
+        typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).sourceDigest(),
+        typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).targetDigest());
+  }
+
+  @Test
+  void rejectsTamperingWrongPlanWrongBindingFormatAndAnotherSourceCut() {
+    var plan = plan();
+    RestoreRoot root = root(plan, SOURCE_CUT);
+    byte[] encoded = root.encode();
     encoded[encoded.length - 1] ^= 1;
     assertThrows(IllegalArgumentException.class, () -> RestoreRoot.decode(encoded, plan));
 
-    RestoreRoot root = RestoreRoot.create(plan, SOURCE_CUT, proofs());
     var otherOperation = new GenerationRebuildPlan(new UUID(0, 2), plan.tableGroupIdentity(),
-        plan.source(), plan.target(), plan.tableMappings());
+        plan.source(), plan.target(), plan.tableMappings(), plan.systemTableMapping());
     assertThrows(IllegalArgumentException.class, () -> root.verify(otherOperation));
     assertThrows(IllegalArgumentException.class,
         () -> RestoreRoot.decode(root.encode(), otherOperation));
 
-    var wrongTarget = new GenerationRebuildPlan.Generation(4, 9, digest(9), digest(10),
+    var wrongTarget = new GenerationRebuildPlan.Generation(4, 8, digest(9), digest(10),
         plan.target().physicalTables());
     var wrongProfilePlan = new GenerationRebuildPlan(OPERATION, plan.tableGroupIdentity(),
-        plan.source(), wrongTarget, plan.tableMappings());
+        plan.source(), wrongTarget, plan.tableMappings(), plan.systemTableMapping());
     assertThrows(IllegalArgumentException.class, () -> root.verify(wrongProfilePlan));
     assertThrows(IllegalArgumentException.class,
-        () -> root.verify(plan, new RestoreRoot.SourceCut(8, 2, 4, 10, 12, 10, 12, 0)));
+        () -> root.verify(plan, new RestoreRoot.SourceCut(7, 2, 4, 10, 12, 10, 12, 1)));
     assertThrows(IllegalArgumentException.class,
-        () -> RestoreRoot.create(plan, new RestoreRoot.SourceCut(8, 2, 4, 10, 12, 10, 12, 0), proofs()));
+        () -> root(plan, new RestoreRoot.SourceCut(8, 2, 4, 10, 12, 10, 12, 0)));
 
     var wrongTargetCluster = new GenerationRebuildPlan(OPERATION, plan.tableGroupIdentity(),
         plan.source(), GenerationRebuildPlanTest.generation(plan.target().generationId(), 9,
-            plan.target().profileFingerprint(), plan.target().physicalTables()), plan.tableMappings());
+            plan.target().profileFingerprint(), plan.target().physicalTables()),
+        plan.tableMappings(), plan.systemTableMapping());
     assertThrows(IllegalArgumentException.class, () -> root.verify(wrongTargetCluster));
+
+    var systemProof = systemProof(plan);
+    var wrongBinding = new RestoreRoot.SystemTableProof(systemProof.tableId(),
+        systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(), digest(30),
+        systemProof.targetBindingFingerprint(), systemProof.sourceKeyCodecFormat(),
+        systemProof.targetKeyCodecFormat(), systemProof.sourcePhysical(),
+        systemProof.targetPhysical(), systemProof.recordTypeProofs());
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs(plan), wrongBinding,
+            pageCheckpoints(plan, SOURCE_CUT, proofs(plan), systemProof)));
+    var wrongFormat = new RestoreRoot.SystemTableProof(systemProof.tableId(),
+        systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(),
+        systemProof.sourceBindingFingerprint(), systemProof.targetBindingFingerprint(), 9,
+        systemProof.targetKeyCodecFormat(), systemProof.sourcePhysical(),
+        systemProof.targetPhysical(), systemProof.recordTypeProofs());
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs(plan), wrongFormat,
+            pageCheckpoints(plan, SOURCE_CUT, proofs(plan), systemProof)));
   }
 
   @Test
-  void rejectsMissingDuplicateAndUnplannedTablePairs() {
+  void rejectsMissingDuplicateAndUnplannedTablePairsAndIncompleteSystemEvidence() {
     var plan = plan();
-    List<RestoreRoot.TableProof> proofs = proofs();
+    List<RestoreRoot.TableProof> proofs = proofs(plan);
+    var systemProof = systemProof(plan);
+    var checkpoints = pageCheckpoints(plan, SOURCE_CUT, proofs, systemProof);
     assertThrows(IllegalArgumentException.class,
-        () -> RestoreRoot.create(plan, SOURCE_CUT, List.of(proofs.getFirst())));
+        () -> create(plan, SOURCE_CUT, List.of(), systemProof, checkpoints));
     assertThrows(IllegalArgumentException.class,
-        () -> RestoreRoot.create(plan, SOURCE_CUT,
-            List.of(proofs.getFirst(), proofs.getFirst())));
+        () -> create(plan, SOURCE_CUT, List.of(proofs.getFirst(), proofs.getFirst()),
+            systemProof, checkpoints));
 
     var wrongPair = tableProof("history", "source-history", "unplanned-target-history",
-        2, 2, 200, 1, 3, digest(3), 3, digest(3), List.of());
+        2, 4, 200, 3, 6, digest(3), 3, digest(7),
+        List.of(new RestoreRoot.DerivedProof(RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD,
+            2, 2, 2, 2, 80, 80, digest(8), digest(8))));
     assertThrows(IllegalArgumentException.class,
-        () -> RestoreRoot.create(plan, SOURCE_CUT, List.of(proofs.getFirst(), wrongPair)));
+        () -> create(plan, SOURCE_CUT, List.of(wrongPair), systemProof, checkpoints));
 
-    var missingDerived = new ArrayList<>(proofs);
-    missingDerived.set(0, tableProof("system", "source-system", "target-system",
-        4, 8, 600, 4, 11, digest(3), 4, digest(3), List.of()));
+    var missingDerived = tableProof("history", "source-history", "target-history",
+        2, 4, 200, 3, 6, digest(3), 3, digest(7), List.of());
     assertThrows(IllegalArgumentException.class,
-        () -> RestoreRoot.create(plan, SOURCE_CUT, missingDerived));
+        () -> create(plan, SOURCE_CUT, List.of(missingDerived), systemProof, checkpoints));
+
+    var missingType = new ArrayList<>(systemProof.recordTypeProofs());
+    missingType.removeLast();
+    assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.SystemTableProof(
+        systemProof.tableId(), systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(),
+        systemProof.sourceBindingFingerprint(), systemProof.targetBindingFingerprint(),
+        systemProof.sourceKeyCodecFormat(), systemProof.targetKeyCodecFormat(),
+        systemProof.sourcePhysical(), systemProof.targetPhysical(), missingType));
+
+    var changedTypes = new ArrayList<>(systemProof.recordTypeProofs());
+    var decision = changedTypes.get(SystemRecordType.DECISION.ordinal());
+    changedTypes.set(SystemRecordType.DECISION.ordinal(), new RestoreRoot.SystemRecordTypeProof(
+        decision.type(), decision.sourceRowCount(), decision.targetRowCount(),
+        decision.sourceRetiredRowCount(), decision.targetRetiredRowCount(),
+        decision.sourceDigest(), digest(29)));
+    var mismatchedSystem = withTypeProofs(systemProof, changedTypes);
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs, mismatchedSystem, checkpoints));
+
+    var includedControl = new ArrayList<>(systemProof.recordTypeProofs());
+    var control = includedControl.get(SystemRecordType.CONTROL.ordinal());
+    includedControl.set(SystemRecordType.CONTROL.ordinal(), new RestoreRoot.SystemRecordTypeProof(
+        control.type(), control.sourceRowCount(), 1, control.sourceRetiredRowCount(), 0,
+        control.sourceDigest(), digest(28)));
+    var controlSystem = new RestoreRoot.SystemTableProof(systemProof.tableId(),
+        systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(),
+        systemProof.sourceBindingFingerprint(), systemProof.targetBindingFingerprint(),
+        systemProof.sourceKeyCodecFormat(), systemProof.targetKeyCodecFormat(),
+        systemProof.sourcePhysical(), physical(19, 20, 2_000, 33), includedControl);
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs, controlSystem, checkpoints));
+
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs, systemProof, checkpoints.subList(0, 1)));
+    var wrongPageCounts = new ArrayList<>(checkpoints);
+    var history = wrongPageCounts.getFirst();
+    wrongPageCounts.set(0, new GenerationRebuildProgress.PageCheckpoint(history.streamId(),
+        history.lastSourceRow(), history.pageCount(), history.sourceRows() + 1,
+        history.sourceCells(), history.sourceBytes(), history.rollingDigest(), history.complete()));
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, proofs, systemProof, wrongPageCounts));
   }
 
   @Test
-  void rejectsLogicalDamageAndMismatchedRebuiltDerivedState() {
+  void rejectsLogicalDamageMismatchedDerivedStateAndInvalidPhysicalProofs() {
     assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.LogicalProof(
         RestoreRoot.LOGICAL_NORMALIZATION_VERSION, 3, 3, digest(3), digest(8)));
-
     assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.DerivedProof(
         RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD, 2, 2, 2, 2, 90, 90,
         digest(5), digest(6)));
     assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.DerivedProof(
         RestoreRoot.DerivedDomain.EVENT_REVISION_INDEX, 2, 1, 2, 1, 90, 45,
         digest(5), digest(5)));
-  }
-
-  @Test
-  void rejectsInvalidPhysicalProofsAndOpenSourceCuts() {
     assertThrows(IllegalArgumentException.class, () -> physical(-1, 0, 0, 1));
     assertThrows(IllegalArgumentException.class, () -> physical(2, 1, 20, 1));
     assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.SourceCut(7, 2, 4,
@@ -140,23 +277,83 @@ class RestoreRootTest {
             List.of(name("source-history"), name("source-system"))),
         GenerationRebuildPlanTest.generation(3, 8, digest(2),
             List.of(name("target-history"), name("target-system"))),
-        List.of(
-            new GenerationRebuildPlan.TableMapping("history", name("source-history"),
-                name("target-history"), List.of(RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD)),
-            new GenerationRebuildPlan.TableMapping("system", name("source-system"),
-                name("target-system"), List.of(RestoreRoot.DerivedDomain.LEASE_ENUMERATION))));
+        List.of(new GenerationRebuildPlan.TableMapping("history", name("source-history"),
+            name("target-history"), List.of(RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD))),
+        new GenerationRebuildPlan.SystemTableMapping("system", name("source-system"),
+            name("target-system"), digest(4), digest(5), 2, 2,
+            GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES));
   }
 
-  private static List<RestoreRoot.TableProof> proofs() {
-    var system = tableProof("system", "source-system", "target-system",
-        4, 8, 600, 6, 11, digest(2), 4, digest(3),
-        List.of(new RestoreRoot.DerivedProof(RestoreRoot.DerivedDomain.LEASE_ENUMERATION,
-            2, 2, 2, 2, 90, 90, digest(5), digest(5))));
-    var history = tableProof("history", "source-history", "target-history",
+  private static List<RestoreRoot.TableProof> proofs(GenerationRebuildPlan plan) {
+    return List.of(tableProof("history", "source-history", "target-history",
         2, 4, 200, 3, 6, digest(4), 3, digest(7),
         List.of(new RestoreRoot.DerivedProof(RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD,
-            2, 2, 2, 2, 80, 80, digest(8), digest(8))));
-    return List.of(system, history);
+            2, 2, 2, 2, 80, 80, digest(8), digest(8)))));
+  }
+
+  private static RestoreRoot.SystemTableProof systemProof(GenerationRebuildPlan plan) {
+    List<RestoreRoot.SystemRecordTypeProof> typeProofs = new ArrayList<>();
+    for (SystemRecordType type : SystemRecordType.values()) {
+      boolean retained = plan.systemTableMapping().retainedRecordTypes().contains(type);
+      long targetRows = retained ? 1 : 0;
+      long sourceRetiredRows = type == SystemRecordType.MANIFEST ? 1 : 0;
+      long targetRetiredRows = retained ? sourceRetiredRows : 0;
+      ByteKey sourceDigest = digest(20 + type.ordinal());
+      ByteKey targetDigest = !retained ? digest(60 + type.ordinal())
+          : type == SystemRecordType.TABLE_GROUP_IDENTITY ? digest(80) : sourceDigest;
+      typeProofs.add(new RestoreRoot.SystemRecordTypeProof(type, 1, targetRows,
+          sourceRetiredRows, targetRetiredRows, sourceDigest, targetDigest));
+    }
+    var mapping = plan.systemTableMapping();
+    return new RestoreRoot.SystemTableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
+        mapping.targetPhysicalTable(), mapping.sourceBindingFingerprint(),
+        mapping.targetBindingFingerprint(), mapping.sourceKeyCodecFormat(),
+        mapping.targetKeyCodecFormat(), physical(23, 24, 2_300, 31),
+        physical(18, 19, 1_900, 32), typeProofs);
+  }
+
+  private static List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints(
+      GenerationRebuildPlan plan, RestoreRoot.SourceCut cut,
+      List<RestoreRoot.TableProof> proofs, RestoreRoot.SystemTableProof systemProof) {
+    var progress = GenerationRebuildProgress.begin(plan, cut)
+        .targetValidatedEmpty()
+        .importStarted();
+    for (GenerationRebuildPlan.TableMapping mapping : plan.tableMappings()) {
+      var proof = proofs.stream().filter(value -> value.tableId().equals(mapping.tableId()))
+          .findFirst().orElseThrow();
+      var physical = proof.sourcePhysical();
+      var cursor = physical.rowCount() == 0 ? Optional.<ByteKey>empty()
+          : Optional.of(name("last:" + mapping.tableId()));
+      progress = progress.pageImported("storage:" + mapping.tableId(), cursor,
+          physical.rowCount(), physical.cellCount(), physical.encodedBytes(),
+          digest(100 + mapping.tableId().hashCode()), true);
+    }
+    var physical = systemProof.sourcePhysical();
+    progress = progress.pageImported("system:" + plan.systemTableMapping().tableId(),
+        Optional.of(name("last-system")), physical.rowCount(), physical.cellCount(),
+        physical.encodedBytes(), digest(111), true);
+    return progress.pageCheckpoints();
+  }
+
+  static RestoreRoot root(GenerationRebuildPlan plan, RestoreRoot.SourceCut cut) {
+    var proofs = proofs(plan);
+    var systemProof = systemProof(plan);
+    return create(plan, cut, proofs, systemProof,
+        pageCheckpoints(plan, cut, proofs, systemProof));
+  }
+
+  static RestoreRoot create(GenerationRebuildPlan plan, RestoreRoot.SourceCut cut,
+      List<RestoreRoot.TableProof> proofs, RestoreRoot.SystemTableProof systemProof,
+      List<GenerationRebuildProgress.PageCheckpoint> checkpoints) {
+    return RestoreRoot.create(plan, cut, proofs, systemProof, checkpoints);
+  }
+
+  private static RestoreRoot.SystemTableProof withTypeProofs(
+      RestoreRoot.SystemTableProof proof, List<RestoreRoot.SystemRecordTypeProof> typeProofs) {
+    return new RestoreRoot.SystemTableProof(proof.tableId(), proof.sourcePhysicalTable(),
+        proof.targetPhysicalTable(), proof.sourceBindingFingerprint(), proof.targetBindingFingerprint(),
+        proof.sourceKeyCodecFormat(), proof.targetKeyCodecFormat(), proof.sourcePhysical(),
+        proof.targetPhysical(), typeProofs);
   }
 
   private static RestoreRoot.TableProof tableProof(String tableId, String source, String target,

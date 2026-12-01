@@ -818,7 +818,6 @@ J52_REQUIRED_TESTS = {
     },
 }
 
-
 def _validate_j52(task: dict[str, object], repo: Path) -> None:
     if task.get("backend_adapters") != ["minicluster-simple", "minicluster-kerberos"] or task.get("layouts") != ["HISTORY", "NATIVE"]:
         raise ReportError("J52 storage gate must cover both real MiniCluster layouts")
@@ -858,73 +857,126 @@ def _validate_j52(task: dict[str, object], repo: Path) -> None:
     found = _validate_suites(task, repo, "J52", J52_REQUIRED_TESTS, {"core", "hbase", "server"})
 
 
+J53_LAYOUTS = ["system-record-hbase", "CURRENT", "HISTORY", "NATIVE"]
 J53_SCENARIOS = {
     "closed-window-finalized-sequence-and-owner-fences",
-    "lease-renewal-and-protected-view-retention",
-    "scan-row-byte-budget-is-admitted-before-scan",
-    "operation-budget-stops-before-each-hbase-operation",
-    "protected-view-fanout-is-deduplicated-and-bounded",
+    "durable-progress-cas-conflict-and-retry",
     "durable-tombstone-confirmation-and-cursor-recovery",
+    "excluded-recovery-and-maintenance-checkpoints",
+    "lease-renewal-and-protected-view-retention",
+    "operation-budget-stops-before-each-hbase-operation",
+    "persisted-restore-root-and-binding-rejection",
+    "protected-view-fanout-is-deduplicated-and-bounded",
+    "retained-lease-state-and-retirement-tombstone",
+    "same-minicluster-current-history-native-import",
+    "scan-row-byte-budget-is-admitted-before-scan",
+    "system-page-cas-failure-retries-exact-target-rows",
 }
 J53_REQUIRED_TESTS = {
-    ("core", "surefire", "io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlannerTest"):
-        {
-            "matchingActiveLeaseCandidateIsNeverRetiredByIndexGc",
-            "renewalMakesOldCandidateRetirableOnlyAfterProtectionAndClosureEvidence",
-            "absentRevokedOrReusedLeaseCanRetireOnlyTheCandidateAfterAllFences",
-            "pendingWorkUnfinalizedStateOrFutureOwnerCheckpointRetainsCandidate",
-            "checkpointFromPreviousOwnerCanBeResumedAfterOwnershipChanges",
-            "checkpointReadBarrierMustIncludeCandidateSequence",
-            "referencedOrUnfinalizedProtectedViewRetainsCandidate",
-            "openOrUnscannedExpiryWindowAndInconsistentCurrentVersionAreRetained",
-            "candidateVersionAheadOfAuthorityIsNotTreatedAsStale",
-            "rejectsEvidenceForAnotherLeaseOrWindow",
-        },
-    ("core", "surefire", "io.etcdhbase.core.request.RequestScopeTest"):
-        {
-            "storageOperationGateAdmitsBeforeStartAndOnlyCountsStartedOperations",
-            "scanRpcStartsAreReportedOnlyAfterAdmission",
-            "operationGateChildUsesItsOwnDeadlineCappedByTheParent",
-        },
-    ("core", "surefire", "io.etcdhbase.core.commit.SystemRecordRetirementPermitTest"):
-        {"permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope"},
-    ("hbase", "failsafe", "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT"):
-        {
-            "cancelledPageRetainsParentAdmissionUntilProducerDrains",
-            "closedPageRetainsParentAdmissionUntilProducerDrains",
-            "completedPageReleasesParentAdmissionAfterProducerDrains",
-            "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
-            "openExpiryWindowRetainsAStaleCandidate",
-            "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",
-            "scanBudgetIsReservedBeforeScanAndExhaustionLeavesTheCursorUnchanged",
-            "protectedViewFanoutIsDeduplicatedAndBounded",
-            "operationBudgetStopsAfterLastConfirmedCandidateAndFreshBudgetResumes",
-            "operationBudgetStopsBeforeRetirementAndBeforeTombstoneConfirmation",
-            "candidateBeyondFinalizedSequenceIsRetained",
-            "protectedEventViewRetainsTheLeaseVersionThatReferencesItsCandidate",
-            "staleOwnerCannotAdvanceOrRetireAnExpiryCandidate",
-            "checkpointWithAnotherBucketLayoutFailsClosed",
-            "unscannedEmptyPageCannotCompleteAnExpiryWindow",
-            "selectedPublicationBlocksLeaseExpiryGcBeforeScanning",
-            "restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone",
-        },
+    ("admin", "failsafe", "io.etcdhbase.admin.J53GenerationRebuildIT"): {
+        "durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry",
+        "importsRetainedClosureAcrossSaltProfilesAndPersistsVerifiedRestoreRoot",
+        "refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress",
+        "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites",
+        "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
+    },
+    ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {
+        "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",
+        "descriptorDigestDoesNotDependOnInputOrder",
+        "descriptorDigestRejectsAnEmptyDescriptorSet",
+        "descriptorDigestRejectsDuplicateTableNames",
+    },
+    ("core", "surefire", "io.etcdhbase.core.commit.SystemRecordRetirementPermitTest"): {
+        "permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope",
+    },
+    ("core", "surefire", "io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlannerTest"): {
+        "absentRevokedOrReusedLeaseCanRetireOnlyTheCandidateAfterAllFences",
+        "candidateVersionAheadOfAuthorityIsNotTreatedAsStale",
+        "checkpointFromPreviousOwnerCanBeResumedAfterOwnershipChanges",
+        "checkpointReadBarrierMustIncludeCandidateSequence",
+        "matchingActiveLeaseCandidateIsNeverRetiredByIndexGc",
+        "openOrUnscannedExpiryWindowAndInconsistentCurrentVersionAreRetained",
+        "pendingWorkUnfinalizedStateOrFutureOwnerCheckpointRetainsCandidate",
+        "referencedOrUnfinalizedProtectedViewRetainsCandidate",
+        "rejectsEvidenceForAnotherLeaseOrWindow",
+        "renewalMakesOldCandidateRetirableOnlyAfterProtectionAndClosureEvidence",
+    },
+    ("core", "surefire", "io.etcdhbase.core.maintenance.GenerationRebuildPlanTest"): {
+        "canonicalizesTableOrderAndCopiesCallerLists",
+        "keepsSystemRecordsInTheirOwnBindingAndRetentionContract",
+        "rejectsInvalidAndDuplicateTableIdentities",
+        "rejectsReusedNamesAndGenerationOrProfile",
+        "requiresUniqueMappingsCoveringBothPhysicalTableSets",
+    },
+    ("core", "surefire", "io.etcdhbase.core.maintenance.GenerationRebuildProgressTest"): {
+        "bindsProgressToThePlanAndClosedSourceCut",
+        "codecRoundTripsProgressAndRejectsChangedIdentityOrBytes",
+        "pageCheckpointsAdvanceInSourceOrderAndRequireExplicitStreamCompletion",
+        "recordsOnlyTheOrderedImportStagesAndRetriesIdentically",
+        "replayRejectsCompletedImportWithoutEveryCompletePlannedStream",
+    },
+    ("core", "surefire", "io.etcdhbase.core.maintenance.RestoreRootTest"): {
+        "encodingBindsStorageAndSystemClosureBindingsCutAndPageReceipts",
+        "keepsTheVersionedRecordAllowlistAndExcludesControlAndMaintenanceState",
+        "rejectsLogicalDamageMismatchedDerivedStateAndInvalidPhysicalProofs",
+        "rejectsMissingDuplicateAndUnplannedTablePairsAndIncompleteSystemEvidence",
+        "rejectsTamperingWrongPlanWrongBindingFormatAndAnotherSourceCut",
+    },
+    ("core", "surefire", "io.etcdhbase.core.request.RequestScopeTest"): {
+        "operationGateChildUsesItsOwnDeadlineCappedByTheParent",
+        "scanRpcStartsAreReportedOnlyAfterAdmission",
+        "storageOperationGateAdmitsBeforeStartAndOnlyCountsStartedOperations",
+    },
+    ("hbase", "failsafe", "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT"): {
+        "cancelledPageRetainsParentAdmissionUntilProducerDrains",
+        "candidateBeyondFinalizedSequenceIsRetained",
+        "checkpointWithAnotherBucketLayoutFailsClosed",
+        "closedPageRetainsParentAdmissionUntilProducerDrains",
+        "completedPageReleasesParentAdmissionAfterProducerDrains",
+        "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",
+        "openExpiryWindowRetainsAStaleCandidate",
+        "operationBudgetStopsAfterLastConfirmedCandidateAndFreshBudgetResumes",
+        "operationBudgetStopsBeforeRetirementAndBeforeTombstoneConfirmation",
+        "protectedEventViewRetainsTheLeaseVersionThatReferencesItsCandidate",
+        "protectedViewFanoutIsDeduplicatedAndBounded",
+        "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
+        "restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone",
+        "scanBudgetIsReservedBeforeScanAndExhaustionLeavesTheCursorUnchanged",
+        "selectedPublicationBlocksLeaseExpiryGcBeforeScanning",
+        "staleOwnerCannotAdvanceOrRetireAnExpiryCandidate",
+        "unscannedEmptyPageCannotCompleteAnExpiryWindow",
+    },
+    ("hbase", "surefire", "io.etcdhbase.hbase.storage.SystemRecordGcFenceTest"): {
+        "scannedPayloadReaderBindsRetirementTombstonesToTheirRow",
+    },
 }
 
 
 def _validate_j53(task: dict[str, object], repo: Path) -> None:
-    if task.get("backend_adapters") != ["minicluster-simple"]:
-        raise ReportError("J53 must register the real HBase MiniCluster adapter")
-    if task.get("layouts") != ["system-record-hbase"]:
-        raise ReportError("J53 must identify the HBase system-record table layout")
+    if (task.get("backend_adapters") != ["minicluster-simple"]
+            or task.get("layouts") != J53_LAYOUTS):
+        raise ReportError(
+            "J53 must cover the HBase system-record layout and all three import layouts")
     scenarios = task.get("scenarios")
     if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
             or len(scenarios) != len(set(scenarios)) or set(scenarios) != J53_SCENARIOS):
-        raise ReportError("J53 Lease expiry GC scenarios are incomplete")
-    if task.get("maven_profiles") != [{"module": "hbase", "id": "m5-j53-public"}]:
-        raise ReportError("J53 must execute its real HBase adapter integration profile")
-    _validate_maven_profile(repo, "hbase", "m5-j53-public")
-    _validate_suites(task, repo, "J53", J53_REQUIRED_TESTS, {"core", "hbase"})
-
+        raise ReportError("J53 Lease GC and import scenarios are incomplete")
+    expected_profiles = [
+        {"module": "hbase", "id": "m5-j53-public"},
+        {"module": "admin", "id": "m5-j53-public"},
+    ]
+    if task.get("maven_profiles") != expected_profiles:
+        raise ReportError("J53 must execute both HBase GC and admin import profiles")
+    for entry in expected_profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    found = _validate_suites(
+        task, repo, "J53", J53_REQUIRED_TESTS, {"core", "hbase", "admin"})
+    required_integration_suites = {
+        ("hbase", "failsafe", "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT"),
+        ("admin", "failsafe", "io.etcdhbase.admin.J53GenerationRebuildIT"),
+    }
+    if not required_integration_suites.issubset(found):
+        raise ReportError("J53 must execute both the real Lease GC and import MiniCluster suites")
 
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
@@ -1026,6 +1078,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
             "**/HBaseSystemRecordClosureIT.java", "**/InvocationWindowCloserIT.java",
         },
         ("m5-j53-public", "hbase"): {"**/HBaseLeaseExpiryCandidateGcIT.java"},
+        ("m5-j53-public", "admin"): {"**/J53GenerationRebuildIT.java"},
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
@@ -1109,12 +1162,12 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id == "J52":
+    if task_id in {"J52", "J53"}:
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")
             if report.is_symlink():
-                raise ReportError("J52 selected report must not be a symbolic link")
+                raise ReportError(f"{task_id} selected report must not be a symbolic link")
             report.unlink(missing_ok=True)
     registry_path = repo / "testkit/cases/m5" / f"{task_id}.json"
     profiles = task["maven_profiles"]
@@ -1147,6 +1200,13 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         run["unverified"] = [
             "production-environment management authorization and deployment-specific mTLS configuration",
             "target-environment acceptance and HFile space reclamation",
+        ]
+    if task_id == "J53":
+        run["unverified"] = [
+            "source-writer fencing and closed-cut authentication",
+            "full selected and not-selected closure export, binding activation, and old-generation isolation",
+            "generation retirement, deletion, and recovery across every task phase",
+            "long-running layout churn, target-environment acceptance, and full J53 GC completion",
         ]
     _write_json(artifact_root / "run.json", run)
 

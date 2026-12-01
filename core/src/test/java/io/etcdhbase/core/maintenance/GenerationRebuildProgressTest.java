@@ -26,7 +26,7 @@ class GenerationRebuildProgressTest {
         GenerationRebuildPlanTest.generation(3, 202, GenerationRebuildPlanTest.digest(2),
             List.of(GenerationRebuildPlanTest.name("ns:new-history"),
                 GenerationRebuildPlanTest.name("ns:new-system"))),
-        GenerationRebuildPlanTest.mappings());
+        GenerationRebuildPlanTest.mappings(), GenerationRebuildPlanTest.systemMapping());
   }
 
   @Test
@@ -80,12 +80,75 @@ class GenerationRebuildProgressTest {
         "storage:history", Optional.of(ByteKey.copyOf(new byte[] {3})),
         1, 1, 32, digest("after completion"), false));
 
-    var completedEmptyStream = completedTable.pageImported("system:records", Optional.empty(),
+    var completedEmptyStream = completedTable.pageImported("system:system", Optional.empty(),
         0, 0, 0, digest("empty stream"), true);
     assertTrue(completedEmptyStream.isDirectSuccessorOf(completedTable));
     assertEquals(2, completedEmptyStream.pageCheckpoints().size());
-    assertEquals(0, completedEmptyStream.pageCheckpoint("system:records")
+    assertEquals(0, completedEmptyStream.pageCheckpoint("system:system")
         .orElseThrow().sourceRows());
+  }
+
+  @Test
+  void rejectsPageCheckpointsForStreamsOutsideThePlan() {
+    var plan = plan();
+    var started = GenerationRebuildProgress.begin(plan, SOURCE_CUT)
+        .targetValidatedEmpty()
+        .importStarted();
+    ByteKey row = ByteKey.copyOf(new byte[] {1});
+
+    assertThrows(IllegalArgumentException.class, () -> started.pageImported(
+        "storage:unplanned", Optional.of(row), 1, 1, 32, digest("unplanned"), true));
+
+    var receipts = started.receipts().stream()
+        .map(receipt -> new GenerationRebuildProgress.EncodedReceipt(
+            receipt.stage(), receipt.resultDigest()))
+        .toList();
+    var unplanned = new GenerationRebuildProgress.PageCheckpoint("storage:unplanned",
+        Optional.of(row), 1, 1, 1, 32, digest("unplanned checkpoint"), true);
+    assertThrows(IllegalArgumentException.class, () -> GenerationRebuildProgress.replay(
+        plan, SOURCE_CUT, receipts, List.of(unplanned)));
+  }
+
+  @Test
+  void replayRejectsCompletedImportWithoutEveryCompletePlannedStream() {
+    var plan = plan();
+    var started = GenerationRebuildProgress.begin(plan, SOURCE_CUT)
+        .targetValidatedEmpty()
+        .importStarted();
+    var receipts = List.of(
+        new GenerationRebuildProgress.EncodedReceipt(
+            GenerationRebuildProgress.Stage.TARGET_VALIDATED_EMPTY,
+            started.receipts().get(0).resultDigest()),
+        new GenerationRebuildProgress.EncodedReceipt(
+            GenerationRebuildProgress.Stage.IMPORT_STARTED,
+            started.receipts().get(1).resultDigest()),
+        new GenerationRebuildProgress.EncodedReceipt(
+            GenerationRebuildProgress.Stage.DATA_IMPORTED, digest("import receipt")));
+
+    var partialStreams = started.pageImported("storage:history",
+        Optional.of(ByteKey.copyOf(new byte[] {1})), 1, 1, 32,
+        digest("unfinished storage page"), false)
+        .pageImported("system:system", Optional.empty(), 0, 0, 0,
+            digest("completed empty system stream"), true)
+        .pageCheckpoints();
+    var completeStreams = started.pageImported("storage:history",
+        Optional.of(ByteKey.copyOf(new byte[] {1})), 1, 1, 32,
+        digest("complete storage page"), true)
+        .pageImported("system:system", Optional.empty(), 0, 0, 0,
+            digest("complete empty system stream"), true)
+        .pageCheckpoints();
+
+    assertThrows(IllegalArgumentException.class,
+        () -> GenerationRebuildProgress.replay(plan, SOURCE_CUT, receipts, List.of()));
+    assertThrows(IllegalArgumentException.class,
+        () -> GenerationRebuildProgress.replay(plan, SOURCE_CUT, receipts, partialStreams));
+
+    var completed = GenerationRebuildProgress.replay(plan, SOURCE_CUT, receipts, completeStreams);
+    assertEquals(GenerationRebuildProgress.Stage.DATA_IMPORTED,
+        completed.completedStage().orElseThrow());
+    byte[] encoded = GenerationRebuildProgressCodec.encode(completed);
+    assertTrue(GenerationRebuildProgressCodec.decode(encoded, plan, SOURCE_CUT)
+        .sameState(completed));
   }
 
   @Test
@@ -113,7 +176,7 @@ class GenerationRebuildProgressTest {
             2, 3, 128, digest("history page one"), false)
         .pageImported("storage:history", Optional.of(ByteKey.copyOf(new byte[] {1, 3})),
             1, 2, 64, digest("history page two"), true)
-        .pageImported("system:records", Optional.empty(), 0, 0, 0,
+        .pageImported("system:system", Optional.empty(), 0, 0, 0,
             digest("empty system stream"), true);
     byte[] encoded = GenerationRebuildProgressCodec.encode(progress);
 
@@ -128,7 +191,7 @@ class GenerationRebuildProgressTest {
         () -> GenerationRebuildProgressCodec.decode(corrupted, plan, SOURCE_CUT));
 
     var differentPlan = new GenerationRebuildPlan(new UUID(0, 100), plan.tableGroupIdentity(),
-        plan.source(), plan.target(), plan.tableMappings());
+        plan.source(), plan.target(), plan.tableMappings(), plan.systemTableMapping());
     assertThrows(IllegalArgumentException.class,
         () -> GenerationRebuildProgressCodec.decode(encoded, differentPlan, SOURCE_CUT));
     var differentCut = new RestoreRoot.SourceCut(101, 2, 5, 3, 4, 3, 4, 0);

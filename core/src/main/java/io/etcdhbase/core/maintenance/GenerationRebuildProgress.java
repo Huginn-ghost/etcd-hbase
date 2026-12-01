@@ -92,7 +92,7 @@ public final class GenerationRebuildProgress {
     this.plan = plan;
     this.sourceCut = sourceCut;
     this.receipts = List.copyOf(receipts);
-    this.pageCheckpoints = canonicalPageCheckpoints(pageCheckpoints, receipts);
+    this.pageCheckpoints = canonicalPageCheckpoints(plan, pageCheckpoints, receipts);
   }
 
   public static GenerationRebuildProgress begin(GenerationRebuildPlan plan,
@@ -113,11 +113,18 @@ public final class GenerationRebuildProgress {
     if (encodedReceipts.size() > Stage.values().length) {
       throw new IllegalArgumentException("too many generation rebuild receipts");
     }
-    GenerationRebuildProgress progress = begin(plan, sourceCut);
-    for (EncodedReceipt receipt : encodedReceipts) {
-      progress = progress.append(receipt.stage(), receipt.resultDigest());
+    GenerationRebuildProgress validationContext = begin(plan, sourceCut);
+    List<Receipt> receipts = new ArrayList<>(encodedReceipts.size());
+    for (int index = 0; index < encodedReceipts.size(); index++) {
+      EncodedReceipt encodedReceipt = Objects.requireNonNull(
+          encodedReceipts.get(index), "receipt");
+      if (encodedReceipt.stage().ordinal() != index) {
+        throw new IllegalArgumentException("generation rebuild stage skipped or regressed");
+      }
+      validationContext.validateStageDigest(encodedReceipt.stage(), encodedReceipt.resultDigest());
+      receipts.add(new Receipt(encodedReceipt.stage(), encodedReceipt.resultDigest()));
     }
-    return new GenerationRebuildProgress(plan, sourceCut, progress.receipts, pageCheckpoints);
+    return new GenerationRebuildProgress(plan, sourceCut, receipts, pageCheckpoints);
   }
 
   /** Records only after the importer has strongly verified every target table is empty. */
@@ -175,6 +182,9 @@ public final class GenerationRebuildProgress {
     Objects.requireNonNull(pageDigest, "pageDigest");
     if (completedStage().orElse(null) != Stage.IMPORT_STARTED) {
       throw new IllegalStateException("page checkpoints require a started import");
+    }
+    if (!plan.importStreamIds().contains(streamId)) {
+      throw new IllegalArgumentException("page checkpoint stream is not part of the rebuild plan");
     }
     requireDigest(pageDigest, "pageDigest");
     if (!PAGE_STREAM_ID.matcher(streamId).matches() || pageRows < 0 || pageCells < 0
@@ -246,6 +256,7 @@ public final class GenerationRebuildProgress {
       return isPageCheckpointSuccessorOf(previous);
     }
     return receipts.size() == previous.receipts.size() + 1
+        && receipts.subList(0, previous.receipts.size()).equals(previous.receipts)
         && pageCheckpoints.equals(previous.pageCheckpoints)
         && previous.nextStage().equals(completedStage());
   }
@@ -280,6 +291,9 @@ public final class GenerationRebuildProgress {
   private boolean isPageCheckpointSuccessorOf(GenerationRebuildProgress previous) {
     if (pageCheckpoints.size() < previous.pageCheckpoints.size()
         || pageCheckpoints.size() > previous.pageCheckpoints.size() + 1) return false;
+    for (PageCheckpoint prior : previous.pageCheckpoints) {
+      if (pageCheckpoint(prior.streamId()).isEmpty()) return false;
+    }
     int changed = 0;
     for (PageCheckpoint current : pageCheckpoints) {
       PageCheckpoint prior = previous.pageCheckpoint(current.streamId()).orElse(null);
@@ -304,17 +318,24 @@ public final class GenerationRebuildProgress {
   }
 
   private void requirePageStreamsComplete() {
-    if (pageCheckpoints.stream().anyMatch(checkpoint -> !checkpoint.complete())) {
-      throw new IllegalStateException("cannot record import completion with unfinished page streams");
+    List<String> expectedStreams = plan.importStreamIds();
+    if (pageCheckpoints.size() != expectedStreams.size()) {
+      throw new IllegalStateException("cannot record import completion with missing page streams");
+    }
+    for (String streamId : expectedStreams) {
+      PageCheckpoint checkpoint = pageCheckpoint(streamId).orElse(null);
+      if (checkpoint == null || !checkpoint.complete()) {
+        throw new IllegalStateException("cannot record import completion with unfinished page streams");
+      }
     }
   }
 
-  private static List<PageCheckpoint> canonicalPageCheckpoints(List<PageCheckpoint> checkpoints,
-      List<Receipt> receipts) {
+  private static List<PageCheckpoint> canonicalPageCheckpoints(GenerationRebuildPlan plan,
+      List<PageCheckpoint> checkpoints, List<Receipt> receipts) {
+    Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(checkpoints, "pageCheckpoints");
     if (checkpoints.size() > MAX_PAGE_STREAMS
-        || !checkpoints.isEmpty() && receipts.size() < 2
-        || receipts.size() > 2 && checkpoints.stream().anyMatch(checkpoint -> !checkpoint.complete())) {
+        || !checkpoints.isEmpty() && receipts.size() < 2) {
       throw new IllegalArgumentException("page checkpoints do not match the import stage");
     }
     var ordered = checkpoints.stream()
@@ -324,6 +345,16 @@ public final class GenerationRebuildProgress {
       if (ordered.get(index - 1).streamId().equals(ordered.get(index).streamId())) {
         throw new IllegalArgumentException("duplicate generation rebuild page stream");
       }
+    }
+    List<String> plannedStreams = plan.importStreamIds();
+    if (ordered.stream().anyMatch(checkpoint -> !plannedStreams.contains(checkpoint.streamId()))) {
+      throw new IllegalArgumentException("page checkpoint stream is not part of the rebuild plan");
+    }
+    if (receipts.size() > Stage.DATA_IMPORTED.ordinal()
+        && (ordered.size() != plannedStreams.size()
+            || ordered.stream().anyMatch(checkpoint -> !checkpoint.complete()))) {
+      throw new IllegalArgumentException(
+          "completed import progress must contain every complete planned page stream");
     }
     return ordered;
   }
@@ -364,7 +395,20 @@ public final class GenerationRebuildProgress {
   }
 
   private void verifyRoot(RestoreRoot root) {
-    Objects.requireNonNull(root, "root").verify(plan, sourceCut);
+    RestoreRoot checked = Objects.requireNonNull(root, "root");
+    checked.verify(plan, sourceCut);
+    if (!checked.pageCheckpoints().equals(pageCheckpoints)) {
+      throw new IllegalArgumentException("restore root does not contain the persisted import page receipts");
+    }
+    ByteKey importedContentDigest = checked.targetPhysicalContentDigest();
+    if (resultDigest(Stage.DATA_IMPORTED)
+        .filter(receipt -> !receipt.equals(importedContentDigest)).isPresent()) {
+      throw new IllegalArgumentException("restore root differs from the persisted import receipt");
+    }
+    if (resultDigest(Stage.TARGET_VERIFIED)
+        .filter(receipt -> !receipt.equals(checked.digest())).isPresent()) {
+      throw new IllegalArgumentException("restore root differs from the persisted verification receipt");
+    }
   }
 
   private static ByteKey importIntentDigest(GenerationRebuildPlan plan,
