@@ -669,6 +669,60 @@ class HBaseSystemRecordClosureTest {
   }
 
   @Test
+  void preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var control = mock(HBaseCommitControlStore.class);
+      when(retirement.controlStore()).thenReturn(control);
+      when(control.read(eq(scope))).thenReturn(CompletableFuture.completedFuture(
+          Optional.of(new ControlSnapshot(controlState(2), new byte[] {1}))));
+
+      var invocations = java.util.stream.IntStream.range(0, 33)
+          .mapToObj(ignored -> sealedInvocationWithMissingRoot())
+          .sorted(java.util.Comparator.comparing(SystemRecordEntry::identity))
+          .toList();
+      var rootReads = new AtomicInteger();
+      when(records.read(eq(SystemRecordType.MANIFEST), any(), eq(scope))).thenAnswer(call -> {
+        rootReads.incrementAndGet();
+        return CompletableFuture.completedFuture(Optional.empty());
+      });
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenAnswer(call -> {
+            Optional<ByteKey> after = call.getArgument(2);
+            int maximumRecords = call.getArgument(3);
+            var remaining = invocations.stream()
+                .filter(entry -> after.isEmpty() || entry.identity().compareTo(after.orElseThrow()) > 0)
+                .toList();
+            var entries = remaining.subList(0, Math.min(maximumRecords, remaining.size()));
+            Optional<ByteKey> lastIdentity = entries.isEmpty()
+                ? Optional.empty() : Optional.of(entries.getLast().identity());
+            long encodedBytes = entries.stream().mapToLong(entry -> entry.value().length()).sum();
+            return CompletableFuture.completedFuture(new SystemRecordPage(entries, lastIdentity,
+                entries.size() == remaining.size(), encodedBytes));
+          });
+
+      var closure = closure(records, retirement, DIGEST, 1);
+      var firstPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0,
+          Optional.empty(), Optional.empty(), 64, permit(scope), scope).join();
+      assertFalse(firstPage.exhausted());
+      assertEquals(32, firstPage.examined());
+      assertEquals(32, firstPage.pending());
+      assertEquals(Optional.of(invocations.get(31).identity()), firstPage.lastIdentity());
+      assertEquals(32, rootReads.get());
+
+      var secondPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0,
+          firstPage.lastIdentity(), firstPage.proof(), 64, permit(scope), scope).join();
+      assertTrue(secondPage.exhausted());
+      assertEquals(1, secondPage.examined());
+      assertEquals(1, secondPage.pending());
+      assertEquals(Optional.of(invocations.get(32).identity()), secondPage.lastIdentity());
+      assertEquals(33, rootReads.get());
+    }
+  }
+
+  @Test
   void lookaheadRowsDoNotMakeTheRemainingPageBudgetNegative() {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
       var records = mock(SystemRecordStore.class);
@@ -875,6 +929,17 @@ class HBaseSystemRecordClosureTest {
   }
 
   private static ByteKey key(int value) { return ByteKey.copyOf(new byte[] {(byte) value}); }
+
+  private static SystemRecordEntry sealedInvocationWithMissingRoot() {
+    var transaction = TransactionId.create();
+    var invocationId = InvocationId.create();
+    var root = ManifestRoot.create(transaction, 1, 0, 1, 0, 0, Optional.empty());
+    var binding = InvocationBinding.begin(invocationId, DIGEST, DIGEST, transaction, 1, 0, 1)
+        .seal(root.systemIdentity());
+    return new SystemRecordEntry(ByteKey.copyOf(invocationId.bytes()),
+        ByteKey.copyOf(InvocationMessages.encode(binding)));
+  }
+
   @Test
   void resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations() {
     for (int state = 0; state < 4; state++) {

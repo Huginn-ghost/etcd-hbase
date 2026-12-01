@@ -626,6 +626,11 @@ class M5J52ReportTest(unittest.TestCase):
                 'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
                 'auxiliaryDirectoryAndPageProtectTheirActualChildren',
                 'auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload',
+                'preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot',
+            ),
+            'PreparationClosurePageBudgetTest': (
+                'readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage',
+                'maximumReadByteBudgetIsSharedAcrossInvocationRoots',
             ),
             'HBaseSystemRecordClosureIT': (
                 'auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines',

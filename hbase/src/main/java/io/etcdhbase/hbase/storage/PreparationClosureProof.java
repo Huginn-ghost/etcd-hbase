@@ -37,18 +37,24 @@ import java.util.concurrent.CompletableFuture;
 /** Validates a sealed preparation in bounded, checkpointable ordinal steps. */
 final class PreparationClosureProof {
   private static final int ITEMS_PER_PAGE = 1;
+  private static final int MAX_READS = 32;
+  private static final long MAX_BYTES = 48L << 20;
   private final SystemRecordStore records;
   private final Budget budget;
+  private final PageBudget pageBudget;
 
   PreparationClosureProof(SystemRecordStore records) {
-    this.records = java.util.Objects.requireNonNull(records, "records");
-    this.budget = new Budget();
+    this(records, new PageBudget());
   }
 
-  /** Bounds one graph proof; outer GC admission accounts aggregate request I/O. */
+  PreparationClosureProof(SystemRecordStore records, PageBudget pageBudget) {
+    this.records = java.util.Objects.requireNonNull(records, "records");
+    this.budget = new Budget();
+    this.pageBudget = java.util.Objects.requireNonNull(pageBudget, "pageBudget");
+  }
+
+  /** Bounds one invocation graph; PageBudget caps all such proofs in the enclosing GC page. */
   private static final class Budget {
-    private static final int MAX_READS = 32;
-    private static final long MAX_BYTES = 48L << 20;
     private int reads;
     private long bytes;
     private int items;
@@ -63,6 +69,34 @@ final class PreparationClosureProof {
       if (reads == MAX_READS || bytes > MAX_BYTES - maximumBytes) return false;
       reads++;
       bytes += maximumBytes;
+      return true;
+    }
+  }
+
+  /** Aggregate read cap shared by all invocation proofs in one closure page. */
+  static final class PageBudget {
+    private final int maximumReads;
+    private final long maximumBytes;
+    private int reads;
+    private long bytes;
+
+    PageBudget() {
+      this(MAX_READS, MAX_BYTES);
+    }
+
+    PageBudget(int maximumReads, long maximumBytes) {
+      if (maximumReads < 1 || maximumBytes < 1) {
+        throw new IllegalArgumentException("invalid preparation page budget");
+      }
+      this.maximumReads = maximumReads;
+      this.maximumBytes = maximumBytes;
+    }
+
+    synchronized boolean reserve(long requestedBytes) {
+      if (requestedBytes < 0) throw new IllegalArgumentException("negative preparation read bytes");
+      if (reads >= maximumReads || requestedBytes > maximumBytes - bytes) return false;
+      reads++;
+      bytes = Math.addExact(bytes, requestedBytes);
       return true;
     }
   }
@@ -99,6 +133,15 @@ final class PreparationClosureProof {
       return visit(root, entry.identity(), digest, saved.stage(), saved.revision(), scope)
           .thenApply(result -> result.complete()
               ? new Result(true, Optional.empty(), Optional.of(receipt)) : result);
+    }).exceptionallyCompose(failure -> {
+      var cause = io.etcdhbase.core.error.CompletionFailures.unwrapCompletion(failure);
+      if (cause instanceof PageBudgetExhausted) return CompletableFuture.failedFuture(cause);
+      if (cause instanceof BudgetExhausted) {
+        // The root read has no digest-bound continuation yet. Stop before this invocation row
+        // so the enclosing checkpoint can retry it with a fresh page budget.
+        return CompletableFuture.failedFuture(new PageBudgetExhausted());
+      }
+      return CompletableFuture.failedFuture(failure);
     });
   }
 
@@ -289,6 +332,7 @@ final class PreparationClosureProof {
   private CompletableFuture<Optional<ByteKey>> read(SystemRecordType type, ByteKey identity,
       long maximumBytes, RequestScope scope) {
     if (!budget.reserve(maximumBytes)) return CompletableFuture.failedFuture(new BudgetExhausted());
+    if (!pageBudget.reserve(maximumBytes)) return CompletableFuture.failedFuture(new PageBudgetExhausted());
     return records.read(type, identity, scope).thenApply(found -> {
       if (found.filter(value -> value.length() > maximumBytes).isPresent()) {
         throw new IllegalArgumentException("preparation proof record exceeds its byte bound");
@@ -299,6 +343,14 @@ final class PreparationClosureProof {
 
   private static final class BudgetExhausted extends RuntimeException {
     private static final long serialVersionUID = 1L;
+  }
+
+  static final class PageBudgetExhausted extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    PageBudgetExhausted() {
+      super("preparation closure page read budget exhausted");
+    }
   }
 
   static ByteKey receipt(InvocationBinding binding, ByteKey root) {

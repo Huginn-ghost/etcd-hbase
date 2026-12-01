@@ -101,6 +101,12 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
             return new Page(domain, progress.examined, progress.retired,
                 progress.lastIdentity, false, progress.pending, progress.resume);
           }
+          if (cause instanceof PreparationClosureProof.PageBudgetExhausted) {
+            // Keep the exclusive cursor at the last completed invocation. The next checkpoint
+            // page retries the current row with a fresh aggregate read budget.
+            return new Page(domain, progress.examined, progress.retired,
+                progress.lastIdentity, false, progress.pending, progress.resume);
+          }
           if (cause instanceof ClosureReferenceProof.Paused paused) return new Page(domain, progress.examined,
               progress.retired, progress.lastIdentity, false, progress.pending, Optional.of(paused.proof()));
           throw new java.util.concurrent.CompletionException(cause);
@@ -210,7 +216,7 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
         }
         var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity())
             && proof.stage().preparation());
-        return new PreparationClosureProof(records)
+        return new PreparationClosureProof(records, progress.preparationBudget)
             .verify(entry, binding, saved, scope).thenCompose(proof -> {
           if (proof.continuation().isPresent()) {
             return CompletableFuture.failedFuture(new ClosureReferenceProof.Paused(proof.continuation().orElseThrow()));
@@ -255,7 +261,8 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
       }
       var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity())
           && proof.stage().preparation());
-      return new PreparationClosureProof(records).verify(entry, binding, saved, scope).thenCompose(proof -> {
+      return new PreparationClosureProof(records, progress.preparationBudget)
+          .verify(entry, binding, saved, scope).thenCompose(proof -> {
         if (proof.continuation().isPresent()) {
           return CompletableFuture.failedFuture(new ClosureReferenceProof.Paused(proof.continuation().orElseThrow()));
         }
@@ -453,6 +460,8 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
 
   private static final class Progress {
     private final ClosureReferenceProof.Budget proofBudget = new ClosureReferenceProof.Budget();
+    private final PreparationClosureProof.PageBudget preparationBudget =
+        new PreparationClosureProof.PageBudget();
     private Optional<Proof> resume;
     private int remainingRows;
     private Optional<ByteKey> lastIdentity;

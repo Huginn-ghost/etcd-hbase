@@ -313,6 +313,7 @@
         "retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof",
         "auxiliaryDirectoryAndPageProtectTheirActualChildren",
         "auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload",
+        "preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot",
         "retainsCandidateReferencedByManifestPage",
         "retainsEventReferencedByEventPage",
         "retainsResultReferencedByManifestRoot",
@@ -336,6 +337,15 @@
         "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage",
         "aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation",
         "anAuthorityFailureAfterReferenceScanningCannotPublishProof"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.PreparationClosurePageBudgetTest",
+      "methods": [
+        "readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage",
+        "maximumReadByteBudgetIsSharedAcrossInvocationRoots"
       ]
     },
     {
