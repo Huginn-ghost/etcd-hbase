@@ -123,7 +123,7 @@ class WatchGoInteropTest {
       when(tailer.isClosed()).thenReturn(false);
       when(tailer.completedRevision()).thenReturn(revision);
       long storedCompactRevision = compactRevision == -1 ? 0 : compactRevision;
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong())).thenAnswer(invocation -> {
             KeyRange range = invocation.getArgument(0);
             var pending = new ConcurrentLinkedQueue<SharedEventTailer.Delivery>();

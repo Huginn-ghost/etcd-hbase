@@ -203,7 +203,7 @@ class WatchHistoryReplayTest {
       queued.add(afterBarrier);
       when(live.poll()).thenAnswer(ignored -> Optional.ofNullable(queued.pollFirst()));
       when(live.termination()).thenReturn(Optional.empty());
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(live, 0, 1));
 
@@ -751,7 +751,7 @@ class WatchHistoryReplayTest {
       when(tailer.isClosed()).thenReturn(false);
       when(tailer.completedRevision()).thenReturn(fixture.state.publishedRevision());
       when(tailer.completedSequence()).thenReturn(fixture.state.publishedSequence());
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(live, 0, 1));
       when(live.poll()).thenReturn(Optional.empty());
@@ -808,7 +808,7 @@ class WatchHistoryReplayTest {
       SharedEventTailer tailer = mock(SharedEventTailer.class);
       SharedEventTailer.Subscription live = mock(SharedEventTailer.Subscription.class);
       when(tailer.isClosed()).thenReturn(false);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(live, 0, 1));
       when(live.termination()).thenReturn(Optional.empty());
@@ -867,7 +867,7 @@ class WatchHistoryReplayTest {
       when(tailer.isClosed()).thenReturn(false);
       when(tailer.completedRevision()).thenReturn(fixture.state.publishedRevision());
       when(tailer.completedSequence()).thenReturn(fixture.state.publishedSequence());
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(live, 0, 1));
       when(live.poll()).thenReturn(Optional.empty());
