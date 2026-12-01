@@ -279,6 +279,15 @@ class BootstrapRegistryBindingTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> planReference(CANONICAL_JSON.writeValueAsString(summary)));
+
+    ObjectNode unsupportedInputSchema =
+        (ObjectNode) JSON.readTree(context.plan().canonicalSummary());
+    unsupportedInputSchema.put(
+        "input_schema_version", BootstrapPlanInput.CURRENT_SCHEMA_VERSION + 1);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> planReference(CANONICAL_JSON.writeValueAsString(unsupportedInputSchema)));
+
     String canonicalSummary = context.plan().canonicalSummary();
     String digest = context.plan().digest();
     BootstrapPlanReference restored =
@@ -287,6 +296,19 @@ class BootstrapRegistryBindingTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> BootstrapPlanReference.fromStored(canonicalSummary, changeLastHexCharacter(digest)));
+  }
+
+  @Test
+  void planReferenceRejectsUnknownFieldsEvenWhenTheSummaryDigestMatches() throws Exception {
+    PlanContext context = context(7, "bootstrap-request", 2);
+    ObjectNode summary =
+        (ObjectNode) JSON.readTree(context.plan().canonicalSummary());
+    ((ObjectNode) summary.get("hbase_profile"))
+        .put("future_credential_reference", "secret://test/private-marker");
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> planReference(CANONICAL_JSON.writeValueAsString(summary)));
   }
 
   @Test

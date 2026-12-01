@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.etcdhbase.admin.BootstrapPlan;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -25,6 +26,47 @@ public final class BootstrapPlanReference {
   private static final String DIGEST_PREFIX = "sha256:";
   private static final String OPERATION_ID_CANDIDATE_PREFIX = "bootstrap-candidate-v1-";
   private static final int MAX_SUMMARY_BYTES = 64 * 1024;
+  private static final Set<String> SUMMARY_FIELDS =
+      Set.of(
+          "format",
+          "format_version",
+          "input_schema_version",
+          "generation",
+          "table_group",
+          "hbase_profile",
+          "history_layout",
+          "salt_profile",
+          "physical_tables",
+          "configured_namespace_tables",
+          "required_capabilities",
+          "durability",
+          "region_replication",
+          "pin_registry");
+  private static final Set<String> TABLE_GROUP_FIELDS =
+      Set.of("id", "schema_version", "identity_provider_id");
+  private static final Set<String> HBASE_PROFILE_FIELDS =
+      Set.of("id", "namespace", "authentication_mode", "binding_fingerprint");
+  private static final Set<String> SALT_PROFILE_FIELDS =
+      Set.of(
+          "id",
+          "strategy_id",
+          "encoding_version",
+          "bucket_count",
+          "salt_width_bytes",
+          "split_keys_hex");
+  private static final Set<String> PHYSICAL_TABLE_FIELDS =
+      Set.of(
+          "physical_name",
+          "schema_version",
+          "profile_version",
+          "split_keys_hex",
+          "record_categories",
+          "identity_permissions_fingerprint",
+          "column_families");
+  private static final Set<String> COLUMN_FAMILY_FIELDS =
+      Set.of("name", "min_versions", "max_versions", "ttl_seconds", "keep_deleted_cells");
+  private static final Set<String> PIN_REGISTRY_FIELDS =
+      Set.of("shard_count", "slots_per_shard", "lease_millis");
   private static final Set<String> SENSITIVE_FIELDS =
       Set.of("connection_string", "credential_reference", "password", "quorum", "secret", "token");
   private static final ObjectMapper CANONICAL_JSON =
@@ -75,7 +117,7 @@ public final class BootstrapPlanReference {
     targetProfileId = nestedString(summary, "hbase_profile", "id");
     targetNamespace = nestedString(summary, "hbase_profile", "namespace");
     targetTableGroupId = nestedString(summary, "table_group", "id");
-    requireCredentialFree(summary);
+    requireSupportedCredentialFreeSummary(summary);
   }
 
   public static BootstrapPlanReference from(BootstrapPlan plan) {
@@ -150,16 +192,101 @@ public final class BootstrapPlanReference {
     }
   }
 
-  private static void requireCredentialFree(Object value) {
+  private static void requireSupportedCredentialFreeSummary(Map<?, ?> summary) {
+    // J55.1a version 1 is a closed schema; additions need a format-version change.
+    requireFields(summary, SUMMARY_FIELDS);
+    Map<?, ?> tableGroup = requireObject(summary.get("table_group"), TABLE_GROUP_FIELDS);
+    Map<?, ?> hbaseProfile = requireObject(summary.get("hbase_profile"), HBASE_PROFILE_FIELDS);
+    Map<?, ?> saltProfile = requireObject(summary.get("salt_profile"), SALT_PROFILE_FIELDS);
+    Map<?, ?> pinRegistry = requireObject(summary.get("pin_registry"), PIN_REGISTRY_FIELDS);
+
+    requireStringFields(summary, "format", "history_layout", "durability");
+    requireInteger(summary, "input_schema_version", BootstrapPlanInput.CURRENT_SCHEMA_VERSION);
+    requireInteger(summary, "region_replication");
+    requireStringFields(tableGroup, "id", "identity_provider_id");
+    requireInteger(tableGroup, "schema_version");
+    requireStringFields(
+        hbaseProfile, "id", "namespace", "authentication_mode", "binding_fingerprint");
+    requireStringFields(saltProfile, "id", "strategy_id");
+    requireInteger(saltProfile, "encoding_version");
+    requireInteger(saltProfile, "bucket_count");
+    requireInteger(saltProfile, "salt_width_bytes");
+    requireStringArray(saltProfile, "split_keys_hex");
+    requireStringArray(summary, "configured_namespace_tables");
+    requireStringArray(summary, "required_capabilities");
+    requireInteger(pinRegistry, "shard_count");
+    requireInteger(pinRegistry, "slots_per_shard");
+    requireInteger(pinRegistry, "lease_millis");
+
+    for (Object physicalTableValue : requireArray(summary, "physical_tables")) {
+      Map<?, ?> physicalTable = requireObject(physicalTableValue, PHYSICAL_TABLE_FIELDS);
+      requireStringFields(physicalTable, "physical_name", "identity_permissions_fingerprint");
+      requireInteger(physicalTable, "schema_version");
+      requireInteger(physicalTable, "profile_version");
+      requireStringArray(physicalTable, "split_keys_hex");
+      requireStringArray(physicalTable, "record_categories");
+      for (Object columnFamilyValue : requireArray(physicalTable, "column_families")) {
+        Map<?, ?> columnFamily = requireObject(columnFamilyValue, COLUMN_FAMILY_FIELDS);
+        requireStringFields(columnFamily, "name", "keep_deleted_cells");
+        requireInteger(columnFamily, "min_versions");
+        requireInteger(columnFamily, "max_versions");
+        requireInteger(columnFamily, "ttl_seconds");
+      }
+    }
+
+    requireNoSensitiveFields(summary);
+  }
+
+  private static void requireFields(Map<?, ?> value, Set<String> expectedFields) {
+    if (!value.keySet().equals(expectedFields)) {
+      throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+    }
+  }
+
+  private static Map<?, ?> requireObject(Object value, Set<String> expectedFields) {
+    if (!(value instanceof Map<?, ?> object)) {
+      throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+    }
+    requireFields(object, expectedFields);
+    return object;
+  }
+
+  private static List<?> requireArray(Map<?, ?> value, String field) {
+    Object array = value.get(field);
+    if (!(array instanceof List<?> elements)) {
+      throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+    }
+    return elements;
+  }
+
+  private static void requireStringFields(Map<?, ?> value, String... fields) {
+    for (String field : fields) {
+      if (!(value.get(field) instanceof String)) {
+        throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+      }
+    }
+  }
+
+  private static void requireStringArray(Map<?, ?> value, String field) {
+    if (requireArray(value, field).stream().anyMatch(element -> !(element instanceof String))) {
+      throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+    }
+  }
+
+  private static void requireInteger(Map<?, ?> value, String field) {
+    integer(value, field);
+  }
+
+  private static void requireNoSensitiveFields(Object value) {
     if (value instanceof Map<?, ?> object) {
       for (Map.Entry<?, ?> entry : object.entrySet()) {
         if (entry.getKey() instanceof String field && SENSITIVE_FIELDS.contains(field)) {
           throw new IllegalArgumentException("bootstrap plan summary contains a sensitive field");
         }
-        requireCredentialFree(entry.getValue());
+        requireNoSensitiveFields(entry.getValue());
       }
     } else if (value instanceof List<?> array) {
-      array.forEach(BootstrapPlanReference::requireCredentialFree);
+      array.forEach(BootstrapPlanReference::requireNoSensitiveFields);
     }
   }
 
