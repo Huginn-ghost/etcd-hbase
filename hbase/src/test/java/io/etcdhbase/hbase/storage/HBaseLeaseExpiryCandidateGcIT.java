@@ -576,7 +576,8 @@ final class HBaseLeaseExpiryCandidateGcIT {
       var readbackFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
       org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readbackFailure))
           .when(unavailableReadbackRecords)
-          .readTombstone(SystemRecordType.EXPIRY_CANDIDATE, candidate,
+          .readTombstone(org.mockito.ArgumentMatchers.eq(SystemRecordType.EXPIRY_CANDIDATE),
+              org.mockito.ArgumentMatchers.eq(candidate),
               org.mockito.ArgumentMatchers.any(RequestScope.class));
       int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
 
