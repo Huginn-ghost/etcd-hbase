@@ -44,6 +44,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class PreparationGcCycleTest {
+  private record ProofContinuationFixture(PreparationGcCycle cycle,
+      SystemRecordRetirement.Permit permit, SystemRecordClosure.Proof proof,
+      AtomicInteger invocationPages) {}
+
   private static final InvocationId OPERATION = InvocationId.create();
   private static final ByteKey PROFILE = ByteKey.copyOf(new byte[32]);
   private static final CommitOwnerService.OwnerToken OWNER = new CommitOwnerService.OwnerToken("owner", 3);
@@ -206,6 +210,12 @@ class PreparationGcCycleTest {
 
   @Test
   void proofContinuationYieldsToOtherShardsAndResumesAfterRotation() {
+    var fixture = proofContinuationFixture();
+    runProofContinuation(fixture);
+    assertProofContinuationYieldedAndResumed(fixture);
+  }
+
+  private ProofContinuationFixture proofContinuationFixture() {
     selected();
     var permit = permit();
     authorize(permit);
@@ -255,21 +265,26 @@ class PreparationGcCycleTest {
       }
       return CompletableFuture.completedFuture(true);
     });
-    var cycle = cycle(budgets(256L << 20), buckets);
+    return new ProofContinuationFixture(cycle(budgets(256L << 20), buckets), permit, proof,
+        invocationPages);
+  }
 
-    for (int tick = 0; tick < 64 && invocationPages.get() < 2; tick++) {
+  private void runProofContinuation(ProofContinuationFixture fixture) {
+    for (int tick = 0; tick < 64 && fixture.invocationPages().get() < 2; tick++) {
       try (var scope = scope()) {
-        cycle.run(scope).join();
+        fixture.cycle().run(scope).join();
       }
     }
+  }
 
-    assertEquals(2, invocationPages.get());
+  private void assertProofContinuationYieldedAndResumed(ProofContinuationFixture fixture) {
+    assertEquals(2, fixture.invocationPages().get());
     verify(closure).fence(eq(SystemRecordClosure.Domain.INVOCATION), eq(1), eq(Optional.empty()),
-        eq(1), same(permit), any());
+        eq(1), same(fixture.permit()), any());
     verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),
-        eq(Optional.empty()), eq(Optional.empty()), eq(1), same(permit), any());
+        eq(Optional.empty()), eq(Optional.empty()), eq(1), same(fixture.permit()), any());
     verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),
-        eq(Optional.of(KEY)), eq(Optional.of(proof)), eq(1), same(permit), any());
+        eq(Optional.of(KEY)), eq(Optional.of(fixture.proof())), eq(1), same(fixture.permit()), any());
   }
 
   @Test

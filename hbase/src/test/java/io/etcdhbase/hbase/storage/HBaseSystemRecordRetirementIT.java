@@ -70,6 +70,11 @@ class HBaseSystemRecordRetirementIT {
       SystemRecordClosure.Domain domain, OnlineGcCheckpointStore checkpoints, Faults faults,
       HBaseSystemRecordStore delayedRecords) {}
 
+  private record LostRetirementAcknowledgementFixture(HBaseSystemRecordStore actual,
+      SystemRecordRetirement.Permit permit, Faults faults, HBaseSystemRecordStore delayedRecords) {}
+
+  private record WorksetTarget(ByteKey identity, ByteKey value) {}
+
   @Test
   void selectedPublicationStopsRetirementBeforeAnyMutation() throws Exception {
     try (var environment = M1TestEnvironment.start(1);
@@ -130,83 +135,109 @@ class HBaseSystemRecordRetirementIT {
   void lostRetirementAcknowledgementRequiresMatchingStrongTombstoneReadback() throws Exception {
     try (var environment = M1TestEnvironment.start(1);
         var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
-      var table = createRetirementCapableSystemTable(environment);
-      var actual = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
-      var permit = permit(actual, scope);
-      var faults = new Faults(environment.connection());
-      var delayed = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
-
-      var appliedIdentity = ByteKey.copyOf(new byte[] {117});
-      var appliedValue = ByteKey.copyOf(new byte[] {118});
-      actual.createIfAbsent(SystemRecordType.WORKSET, appliedIdentity, appliedValue, scope).join();
-      faults.loseRetirementAcknowledgement.set(true);
-      var confirmed = delayed.retire(SystemRecordType.WORKSET, appliedIdentity, appliedValue, permit,
-          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join();
-      assertFalse(faults.loseRetirementAcknowledgement.get());
-      assertTrue(faults.retirementWriteApplied.get(), "the HBase row mutation committed before its ACK was lost");
-      assertFalse(confirmed.retiredNow(), "an unknown ACK cannot claim this caller performed the retirement");
-      assertTrue(confirmed.alreadyRetired(), "a matching durable tombstone confirms the retired state");
-      var appliedTombstone = actual.readTombstone(SystemRecordType.WORKSET, appliedIdentity, scope).join()
-          .orElseThrow();
-      assertEquals(SystemRecordType.WORKSET, appliedTombstone.type());
-      assertEquals(appliedIdentity, appliedTombstone.identity());
-      assertEquals(permit.generation(), appliedTombstone.maintenanceGeneration());
-      assertEquals(permit.operationId(), appliedTombstone.operationId());
-      assertEquals(Optional.empty(), actual.read(SystemRecordType.WORKSET, appliedIdentity, scope).join());
-
-      var missingIdentity = ByteKey.copyOf(new byte[] {119});
-      var missingValue = ByteKey.copyOf(new byte[] {120});
-      actual.createIfAbsent(SystemRecordType.WORKSET, missingIdentity, missingValue, scope).join();
-      faults.retirementWriteApplied.set(false);
-      faults.applyRetirementBeforeLosingAcknowledgement.set(false);
-      faults.loseRetirementAcknowledgement.set(true);
-      var missing = assertThrows(CompletionException.class, () -> delayed.retire(SystemRecordType.WORKSET,
-          missingIdentity, missingValue, permit, SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
-          scope).join());
-      assertEquals(BackendFailure.Category.UNKNOWN,
-          assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(missing)).category());
-      assertFalse(faults.retirementWriteApplied.get());
-      assertEquals(Optional.of(missingValue), actual.read(SystemRecordType.WORKSET, missingIdentity, scope).join());
-      assertTrue(actual.readTombstone(SystemRecordType.WORKSET, missingIdentity, scope).join().isEmpty(),
-          "missing readback cannot confirm an unknown mutation result");
-
-      var conflictIdentity = ByteKey.copyOf(new byte[] {121});
-      var conflictValue = ByteKey.copyOf(new byte[] {122});
-      actual.createIfAbsent(SystemRecordType.WORKSET, conflictIdentity, conflictValue, scope).join();
-      var conflictingTombstone = new RetirementTombstone(SystemRecordType.WORKSET, conflictIdentity,
-          ByteKey.copyOf(new byte[32]), permit.generation(), InvocationId.create(),
-          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, permit.safeRevision(), permit.safeSequence());
-      var conflictStore = org.mockito.Mockito.spy(delayed);
-      org.mockito.Mockito.doReturn(CompletableFuture.completedFuture(Optional.of(conflictingTombstone)))
-          .when(conflictStore).readTombstone(SystemRecordType.WORKSET, conflictIdentity, scope);
-      faults.applyRetirementBeforeLosingAcknowledgement.set(true);
-      faults.retirementWriteApplied.set(false);
-      faults.loseRetirementAcknowledgement.set(true);
-      var conflict = assertThrows(CompletionException.class, () -> conflictStore.retire(SystemRecordType.WORKSET,
-          conflictIdentity, conflictValue, permit, SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
-          scope).join());
-      assertTrue(faults.retirementWriteApplied.get());
-      assertInstanceOf(IllegalArgumentException.class, CompletionFailures.unwrapCompletion(conflict));
-
-      var unavailableIdentity = ByteKey.copyOf(new byte[] {123});
-      var unavailableValue = ByteKey.copyOf(new byte[] {124});
-      actual.createIfAbsent(SystemRecordType.WORKSET, unavailableIdentity, unavailableValue, scope).join();
-      var readFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
-      var unavailableStore = org.mockito.Mockito.spy(delayed);
-      org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readFailure)).when(unavailableStore)
-          .readTombstone(SystemRecordType.WORKSET, unavailableIdentity, scope);
-      faults.retirementWriteApplied.set(false);
-      faults.loseRetirementAcknowledgement.set(true);
-      var unavailable = assertThrows(CompletionException.class, () -> unavailableStore.retire(
-          SystemRecordType.WORKSET, unavailableIdentity, unavailableValue, permit,
-          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join());
-      assertEquals(BackendFailure.Category.UNAVAILABLE,
-          assertInstanceOf(BackendFailure.class,
-              CompletionFailures.unwrapCompletion(unavailable)).category());
-      assertTrue(faults.retirementWriteApplied.get());
-      assertEquals(Optional.empty(), actual.read(SystemRecordType.WORKSET, unavailableIdentity, scope).join());
-      assertTrue(actual.readTombstone(SystemRecordType.WORKSET, unavailableIdentity, scope).join().isPresent());
+      var fixture = openLostRetirementAcknowledgementFixture(environment, scope);
+      assertAppliedRetirementIsConfirmedByMatchingTombstone(fixture, scope);
+      assertUnappliedRetirementRemainsUnknown(fixture, scope);
+      assertConflictingTombstoneIsRejected(fixture, scope);
+      assertUnavailableReadbackPropagates(fixture, scope);
     }
+  }
+
+  private static LostRetirementAcknowledgementFixture openLostRetirementAcknowledgementFixture(
+      M1TestEnvironment environment, RequestScope scope) throws Exception {
+    var table = createRetirementCapableSystemTable(environment);
+    var actual = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
+    var permit = permit(actual, scope);
+    var faults = new Faults(environment.connection());
+    var delayed = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
+    return new LostRetirementAcknowledgementFixture(actual, permit, faults, delayed);
+  }
+
+  private static WorksetTarget createWorksetTarget(
+      LostRetirementAcknowledgementFixture fixture, RequestScope scope, int identityByte, int valueByte) {
+    var identity = ByteKey.copyOf(new byte[] {(byte) identityByte});
+    var value = ByteKey.copyOf(new byte[] {(byte) valueByte});
+    fixture.actual().createIfAbsent(SystemRecordType.WORKSET, identity, value, scope).join();
+    return new WorksetTarget(identity, value);
+  }
+
+  private static void assertAppliedRetirementIsConfirmedByMatchingTombstone(
+      LostRetirementAcknowledgementFixture fixture, RequestScope scope) {
+    var target = createWorksetTarget(fixture, scope, 117, 118);
+    fixture.faults().loseRetirementAcknowledgement.set(true);
+    var confirmed = fixture.delayedRecords().retire(SystemRecordType.WORKSET, target.identity(), target.value(),
+        fixture.permit(), SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join();
+    assertFalse(fixture.faults().loseRetirementAcknowledgement.get());
+    assertTrue(fixture.faults().retirementWriteApplied.get(),
+        "the HBase row mutation committed before its ACK was lost");
+    assertFalse(confirmed.retiredNow(), "an unknown ACK cannot claim this caller performed the retirement");
+    assertTrue(confirmed.alreadyRetired(), "a matching durable tombstone confirms the retired state");
+    var tombstone = fixture.actual().readTombstone(SystemRecordType.WORKSET, target.identity(), scope).join()
+        .orElseThrow();
+    assertEquals(SystemRecordType.WORKSET, tombstone.type());
+    assertEquals(target.identity(), tombstone.identity());
+    assertEquals(fixture.permit().generation(), tombstone.maintenanceGeneration());
+    assertEquals(fixture.permit().operationId(), tombstone.operationId());
+    assertEquals(Optional.empty(), fixture.actual().read(SystemRecordType.WORKSET, target.identity(), scope).join());
+  }
+
+  private static void assertUnappliedRetirementRemainsUnknown(
+      LostRetirementAcknowledgementFixture fixture, RequestScope scope) {
+    var target = createWorksetTarget(fixture, scope, 119, 120);
+    fixture.faults().retirementWriteApplied.set(false);
+    fixture.faults().applyRetirementBeforeLosingAcknowledgement.set(false);
+    fixture.faults().loseRetirementAcknowledgement.set(true);
+    var missing = assertThrows(CompletionException.class, () -> fixture.delayedRecords().retire(
+        SystemRecordType.WORKSET, target.identity(), target.value(), fixture.permit(),
+        SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join());
+    assertEquals(BackendFailure.Category.UNKNOWN,
+        assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(missing)).category());
+    assertFalse(fixture.faults().retirementWriteApplied.get());
+    assertEquals(Optional.of(target.value()),
+        fixture.actual().read(SystemRecordType.WORKSET, target.identity(), scope).join());
+    assertTrue(fixture.actual().readTombstone(SystemRecordType.WORKSET, target.identity(), scope)
+        .join().isEmpty(), "missing readback cannot confirm an unknown mutation result");
+  }
+
+  private static void assertConflictingTombstoneIsRejected(
+      LostRetirementAcknowledgementFixture fixture, RequestScope scope) {
+    var target = createWorksetTarget(fixture, scope, 121, 122);
+    var conflictingTombstone = new RetirementTombstone(SystemRecordType.WORKSET, target.identity(),
+        ByteKey.copyOf(new byte[32]), fixture.permit().generation(), InvocationId.create(),
+        SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
+        fixture.permit().safeRevision(), fixture.permit().safeSequence());
+    var conflictStore = org.mockito.Mockito.spy(fixture.delayedRecords());
+    org.mockito.Mockito.doReturn(CompletableFuture.completedFuture(Optional.of(conflictingTombstone)))
+        .when(conflictStore).readTombstone(SystemRecordType.WORKSET, target.identity(), scope);
+    fixture.faults().applyRetirementBeforeLosingAcknowledgement.set(true);
+    fixture.faults().retirementWriteApplied.set(false);
+    fixture.faults().loseRetirementAcknowledgement.set(true);
+    var conflict = assertThrows(CompletionException.class, () -> conflictStore.retire(SystemRecordType.WORKSET,
+        target.identity(), target.value(), fixture.permit(), SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
+        scope).join());
+    assertTrue(fixture.faults().retirementWriteApplied.get());
+    assertInstanceOf(IllegalArgumentException.class, CompletionFailures.unwrapCompletion(conflict));
+  }
+
+  private static void assertUnavailableReadbackPropagates(
+      LostRetirementAcknowledgementFixture fixture, RequestScope scope) {
+    var target = createWorksetTarget(fixture, scope, 123, 124);
+    var readFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
+    var unavailableStore = org.mockito.Mockito.spy(fixture.delayedRecords());
+    org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readFailure)).when(unavailableStore)
+        .readTombstone(SystemRecordType.WORKSET, target.identity(), scope);
+    fixture.faults().retirementWriteApplied.set(false);
+    fixture.faults().loseRetirementAcknowledgement.set(true);
+    var unavailable = assertThrows(CompletionException.class, () -> unavailableStore.retire(
+        SystemRecordType.WORKSET, target.identity(), target.value(), fixture.permit(),
+        SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join());
+    assertEquals(BackendFailure.Category.UNAVAILABLE,
+        assertInstanceOf(BackendFailure.class,
+            CompletionFailures.unwrapCompletion(unavailable)).category());
+    assertTrue(fixture.faults().retirementWriteApplied.get());
+    assertEquals(Optional.empty(), fixture.actual().read(SystemRecordType.WORKSET, target.identity(), scope).join());
+    assertTrue(fixture.actual().readTombstone(SystemRecordType.WORKSET, target.identity(), scope)
+        .join().isPresent());
   }
 
   @Test
