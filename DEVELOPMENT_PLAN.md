@@ -934,7 +934,7 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
   - 依赖：原型按 J52.1 提前；完整 Compact/回收依赖 J26/J27/J47。
   - 完成标准：逻辑压缩边界、当前有效值和读引用正确；两种物理历史候选原型验证版本数、TTL、删除标记、compaction 和读保护后按选定布局回收，不提前删除可读版本。
   - 子任务 / 交付物（各项记录状态、负责人、日期、PR 与证据）：
-    - [ ] **J52.1** M1/M2 原型：依赖 J11/J20 的候选格式，验证版本数、TTL、删除标记和 compaction 配置，提出安全回收约束；支持 J24 选型，不等待完整 Compact RPC。当前仅补充[保留参数契约与待验证项](docs/reports/m5-j52-compaction-prototype.md)及 descriptor 单测；版本淘汰、TTL 到期、删除标记与 compaction 实验仍待完成。
+    - [ ] **J52.1** M1/M2 原型：依赖 J11/J20 的候选格式，验证版本数、TTL、删除标记和 compaction 配置，提出安全回收约束；支持 J24 选型，不等待完整 Compact RPC。[PR #75](https://github.com/Reidddddd/etcd-hbase/pull/75)交付双布局版本容量、TTL、删除标记和实际 major compaction 实验；[实验报告](docs/reports/m5-j52-compaction-prototype.md)记录历史观测与证据边界。当前已衔接最新 main 与前置 #74，补齐阶段断言并整理观测职责，待新 head 的 GitHub CI 和正式复审；最终布局及真实目标环境仍未验收。
     - [ ] **J52.2** M5 完整回收：依赖 J26/J27/J47，交付 Compact、事件/决定与历史安全 GC，覆盖活跃读和 Watch 竞争。
       - [x] **J52.2a** 结果窗口：运行时有界关闭、在途结果查询持久保护及不可重放绑定；状态=已合并（PR #71）；当前组合版本的集成验证由 J52.2c 记录；分支=`codex/j52-result-window`。
       - [x] **J52.2b** 系统记录完成证明：持久记录目标范围内的精确删除、引用解除及保护排空；状态=已合并（PR #72）；分支=`codex/j52-system-completion`；J52.2a 已合并。格式 4 绑定两个注册表，持久保存有界引用证明游标，覆盖 auxiliary 与 Lease 版本基线，并区分 pending、EOF 和正代次完成回执；完整 RPC 等待由 J52.2c 接入。

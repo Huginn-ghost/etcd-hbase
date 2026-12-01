@@ -41,7 +41,10 @@
     "mtls-compact-forwarding-owner-takeover-and-drained-identity",
     "mtls-ordinary-user-compact-denied-before-control-write",
     "result-query-page-pin-blocks-physical-completion-in-both-layouts",
-    "cancelled-older-compact-does-not-overwrite-newer-operation"
+    "cancelled-older-compact-does-not-overwrite-newer-operation",
+    "native-capacity-admission-and-raw-pinned-version-eviction",
+    "finite-ttl-wall-clock-and-revision-timestamp-expiry",
+    "actual-major-compaction-active-hfiles-and-late-put-guards"
   ],
   "tests": [
     {
@@ -237,7 +240,10 @@
         "doesNotEndEnumerationInsideAHighChurnKey",
         "resumesAcrossSaltBucketsWithoutComparingGlobalLogicalOrder",
         "boundsKeyEnumerationToOneDurableBucketInBothLayouts",
-        "activeReadPinPreventsDeletionUntilReleaseInBothLayouts"
+        "activeReadPinPreventsDeletionUntilReleaseInBothLayouts",
+        "nativeAdmissionPreservesPinnedHistoryWhileRawVersionEvictionIgnoresPins",
+        "finiteTtlExpiresWallClockCellsAndImmediatelyHidesRevisionTimestampsInBothLayouts",
+        "unfencedLatePutCanReappearAfterItsDeleteMarkerIsCompacted"
       ]
     },
     {

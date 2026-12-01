@@ -515,6 +515,9 @@ J52_REQUIRED_TESTS = {
         'rejectsEventIndexWhenOnlyLeaseExpiryCapabilityIsPresent',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.J52HistoryCollectionIT'): {
+        'nativeAdmissionPreservesPinnedHistoryWhileRawVersionEvictionIgnoresPins',
+        'finiteTtlExpiresWallClockCellsAndImmediatelyHidesRevisionTimestampsInBothLayouts',
+        'unfencedLatePutCanReappearAfterItsDeleteMarkerIsCompacted',
         'activeReadPinPreventsDeletionUntilReleaseInBothLayouts',
         'enumeratesEveryKeyWithBucketLocalExclusiveResumePoints',
         'boundsKeyEnumerationToOneDurableBucketInBothLayouts',
@@ -813,6 +816,9 @@ def _validate_j52(task: dict[str, object], repo: Path) -> None:
         "mtls-ordinary-user-compact-denied-before-control-write",
         "result-query-page-pin-blocks-physical-completion-in-both-layouts",
         "cancelled-older-compact-does-not-overwrite-newer-operation",
+        "native-capacity-admission-and-raw-pinned-version-eviction",
+        "finite-ttl-wall-clock-and-revision-timestamp-expiry",
+        "actual-major-compaction-active-hfiles-and-late-put-guards",
     }
     scenarios = task.get("scenarios", [])
     if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
