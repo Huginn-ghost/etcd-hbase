@@ -66,6 +66,7 @@ import org.junit.jupiter.api.Test;
 class HBaseSystemRecordClosureIT {
   private static final byte[] FAMILY = {'s'};
   private static final int SALT_BUCKETS = 1;
+  private static final int PREPARATION_CANDIDATES = 20;
   private static final HashSaltStrategy SALT = new HashSaltStrategy(
       new io.etcdhbase.spi.salt.SaltProfile(HashSaltStrategy.STRATEGY_ID, 1, SALT_BUCKETS, 2));
   private static final String RECORD_CATEGORIES = String.join(",",
@@ -118,7 +119,7 @@ class HBaseSystemRecordClosureIT {
     var invocationId = InvocationId.create();
     long epoch = authority.owner().epoch();
     var candidates = new java.util.ArrayList<PreparedCandidate>();
-    for (int index = 1; index <= 5; index++) {
+    for (int index = 1; index <= PREPARATION_CANDIDATES; index++) {
       var record = StoredRecord.live(ByteKey.copyOf(new byte[] {(byte) index}),
           new StorageMetadata(2, 2, 1, 0, StorageMetadata.State.LIVE, 1), new byte[] {1});
       candidates.add(new PreparedCandidate(transaction, epoch, 0, 1, record));
@@ -126,14 +127,15 @@ class HBaseSystemRecordClosureIT {
     var leaf = ManifestPage.create(transaction, 0, candidates.stream()
         .map(candidate -> ManifestCandidateReference.from(candidate,
             store.bucket(SystemRecordType.CANDIDATE, candidate.systemIdentity()))).toList());
-    var root = ManifestRoot.create(transaction, epoch, 0, 1, 5, 5, Optional.of(leaf.reference()));
+    var root = ManifestRoot.create(transaction, epoch, 0, 1, candidates.size(), candidates.size(),
+        Optional.of(leaf.reference()));
     var binding = InvocationBinding.begin(invocationId, AUTHORIZATION_DIGEST, AUTHORIZATION_DIGEST,
         transaction, epoch, 0, 1).seal(root.systemIdentity());
     var invocationIdentity = ByteKey.copyOf(invocationId.bytes());
     create(store, SystemRecordType.INVOCATION, invocationIdentity, InvocationMessages.encode(binding), scope);
     create(store, SystemRecordType.MANIFEST, root.systemIdentity(), root, scope);
     create(store, SystemRecordType.MANIFEST, leaf.systemIdentity(), ManifestMessages.encode(leaf), scope);
-    for (var candidate : candidates.subList(0, 4)) {
+    for (var candidate : candidates.subList(0, candidates.size() - 1)) {
       create(store, SystemRecordType.CANDIDATE, candidate.systemIdentity(), ManifestMessages.encode(candidate), scope);
     }
     SystemRecordGcTestFixture.prepareExpiredResultWindow(store, invocationIdentity, permit, scope);
