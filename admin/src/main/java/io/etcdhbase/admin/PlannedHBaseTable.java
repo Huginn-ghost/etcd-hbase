@@ -24,6 +24,8 @@ import org.apache.hadoop.hbase.util.Bytes;
 
 /** Maps a prototype table candidate to its owned descriptor and initial region boundaries. */
 record PlannedHBaseTable(TableDescriptor descriptor, byte[][] splitKeys) {
+  static final Durability INITIAL_DURABILITY = Durability.SYNC_WAL;
+
   PlannedHBaseTable {
     splitKeys = copyKeys(splitKeys);
   }
@@ -39,7 +41,7 @@ record PlannedHBaseTable(TableDescriptor descriptor, byte[][] splitKeys) {
         table.splitKeysHex().stream().map(HexFormat.of()::parseHex).toArray(byte[][]::new);
     var descriptor =
         TableDescriptorBuilder.newBuilder(TableName.valueOf(plan.namespace(), table.tableName()))
-            .setDurability(Durability.SYNC_WAL)
+            .setDurability(INITIAL_DURABILITY)
             .setRegionReplication(1)
             .setValue("etcdhbase.m0.table-group-id", plan.tableGroupId())
             .setValue("etcdhbase.m0.backend-cluster-id", clusterId)

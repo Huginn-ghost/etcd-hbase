@@ -4,6 +4,8 @@ import static io.etcdhbase.admin.HBaseOperationAwaiter.OPERATION_TIMEOUT;
 import static io.etcdhbase.admin.HBaseOperationAwaiter.await;
 import static io.etcdhbase.spi.identity.BackendIdentityProvider.DEVELOPMENT_NO_AUTH_PROVIDER_ID;
 
+import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.admin.config.BootstrapPlanInputLoader;
 import io.etcdhbase.admin.config.DevelopmentHBaseConfiguration;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
@@ -17,6 +19,8 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -25,7 +29,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import org.apache.hadoop.security.UserGroupInformation;
 
-/** Explicitly plans or initializes a fresh local-development M3 table group. */
+/** Plans or initializes an M3 table group; planning can also render a J55 bootstrap summary. */
 public final class M3InitializeTablesCommand {
   private M3InitializeTablesCommand() {}
 
@@ -79,7 +83,15 @@ public final class M3InitializeTablesCommand {
         && !fingerprint.equals(command.options().confirmation())) {
       throw new IllegalArgumentException("confirmation does not match the M3 plan and pin registry");
     }
-    return new PreparedPlan(command, plan, fingerprint);
+    BootstrapPlan bootstrapPlan = null;
+    if (command.bootstrapInput() != null) {
+      BootstrapPlanInput bootstrapInput;
+      try (var input = Files.newInputStream(command.bootstrapInput())) {
+        bootstrapInput = new BootstrapPlanInputLoader().load(input);
+      }
+      bootstrapPlan = BootstrapPlan.create(plan, command.pins(), bootstrapInput);
+    }
+    return new PreparedPlan(command, plan, fingerprint, bootstrapPlan);
   }
 
   private static void renderPlan(PreparedPlan prepared, PrintStream output) {
@@ -102,6 +114,13 @@ public final class M3InitializeTablesCommand {
     output.printf("pin_registry: %d:%d:%d%n", pins.shardCount(),
         pins.slotsPerShard(), pins.leaseMillis());
     output.println("confirmation_fingerprint: " + prepared.fingerprint());
+    if (prepared.bootstrapPlan() != null) {
+      output.println("bootstrap_plan_summary_json: " + prepared.bootstrapPlan().canonicalSummary());
+      output.println("bootstrap_plan_digest: " + prepared.bootstrapPlan().digest());
+      output.println(
+          "bootstrap_operation_id_candidate: "
+              + prepared.bootstrapPlan().operationIdCandidate());
+    }
     output.println("backend_contacted: false");
   }
 
@@ -143,24 +162,44 @@ public final class M3InitializeTablesCommand {
     if (args == null) throw new IllegalArgumentException("missing initialization options");
     var filtered = new ArrayList<String>();
     String pinRegistry = null;
+    Path bootstrapInput = null;
     for (int index = 0; index < args.length; index++) {
       if ("--pin-registry".equals(args[index])) {
         if (pinRegistry != null || ++index >= args.length || args[index] == null) {
           throw new IllegalArgumentException("provide exactly one pin registry");
         }
         pinRegistry = args[index];
+      } else if ("--bootstrap-input".equals(args[index])) {
+        if (bootstrapInput != null || ++index >= args.length || args[index] == null) {
+          throw new IllegalArgumentException("provide exactly one bootstrap input");
+        }
+        bootstrapInput = bootstrapInputPath(args[index]);
       } else {
         filtered.add(args[index]);
       }
     }
     var options = InitializationOptions.parse(filtered.toArray(String[]::new));
+    if (bootstrapInput != null && options.action() != InitializationOptions.Action.PLAN) {
+      throw new IllegalArgumentException("bootstrap input is accepted only by init plan");
+    }
     if (pinRegistry == null || !pinRegistry.matches("[0-9]{1,3}:[0-9]{1,3}:[0-9]{1,6}")) {
       throw new IllegalArgumentException("provide --pin-registry SHARDS:SLOTS:LEASE_MS");
     }
     String[] values = pinRegistry.split(":", -1);
     var pins = new SnapshotPinConfiguration(Integer.parseInt(values[0]), Integer.parseInt(values[1]),
         Duration.ofMillis(Integer.parseInt(values[2])));
-    return new CommandOptions(options, pins);
+    return new CommandOptions(options, pins, bootstrapInput);
+  }
+
+  private static Path bootstrapInputPath(String value) {
+    if (value.isBlank() || value.length() > 4096) {
+      throw new IllegalArgumentException("provide --bootstrap-input PATH");
+    }
+    try {
+      return Path.of(value);
+    } catch (InvalidPathException invalid) {
+      throw new IllegalArgumentException("invalid bootstrap input path");
+    }
   }
 
   private static String fingerprint(M3TableGroupPlan plan, SnapshotPinConfiguration pins) {
@@ -194,9 +233,14 @@ public final class M3InitializeTablesCommand {
     }
   }
 
-  private record CommandOptions(InitializationOptions options, SnapshotPinConfiguration pins) {}
+  private record CommandOptions(
+      InitializationOptions options, SnapshotPinConfiguration pins, Path bootstrapInput) {}
 
-  private record PreparedPlan(CommandOptions command, M3TableGroupPlan plan, String fingerprint) {}
+  private record PreparedPlan(
+      CommandOptions command,
+      M3TableGroupPlan plan,
+      String fingerprint,
+      BootstrapPlan bootstrapPlan) {}
 
   private static final class MissingIdentityInputException extends Exception {
     private static final long serialVersionUID = 1L;
