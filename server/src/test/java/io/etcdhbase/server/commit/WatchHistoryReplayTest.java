@@ -287,7 +287,7 @@ class WatchHistoryReplayTest {
       WatchHistoryReplay.OpenResult result = opening.join();
       assertEquals(4, result.compactRevision());
       assertTrue(result.replay().isEmpty(), "compacted history has no replay cursor");
-      verify(fixture.pins, org.mockito.Mockito.never()).registerProtection(any(), any());
+      verify(fixture.pins, org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
       watchAccount.close();
       assertNoBudgetLeaks(fixture.budgets);
     }
@@ -498,7 +498,7 @@ class WatchHistoryReplayTest {
     var fixture = new ReplayFixture();
     var stages = new ArrayList<RequestMetrics.WatchReplayOpenResourceFailureStage>();
     var regularScopes = new ArrayList<RequestScope>();
-    when(fixture.pins.registerProtection(any(EventHistoryPinManager.Requirement.class),
+    when(fixture.pins.registerRevisionProtection(any(EventHistoryPinManager.Requirement.class),
         any(RequestScope.class))).thenAnswer(invocation -> {
           for (int index = 0; index < 11; index++) {
             RequestScope regularScope = RequestScope.withoutDeadline();
@@ -535,7 +535,7 @@ class WatchHistoryReplayTest {
       throws Exception {
     var fixture = new ReplayFixture();
     CommitState compacted = compactedState(fixture.state, 4);
-    when(fixture.pins.registerProtection(any(EventHistoryPinManager.Requirement.class),
+    when(fixture.pins.registerRevisionProtection(any(EventHistoryPinManager.Requirement.class),
         any(RequestScope.class))).thenReturn(CompletableFuture.failedFuture(
             new io.etcdhbase.core.commit.SnapshotPinManager.RegistrationFloorExceeded()));
     when(fixture.selected.readPublishedState(any(RequestScope.class),
@@ -550,7 +550,7 @@ class WatchHistoryReplayTest {
 
       assertEquals(4, result.compactRevision());
       assertTrue(result.replay().isEmpty(), "the rejected pin cannot authorize a replay");
-      verify(fixture.pins).registerProtection(any(EventHistoryPinManager.Requirement.class), any());
+      verify(fixture.pins).registerRevisionProtection(any(EventHistoryPinManager.Requirement.class), any());
       watchAccount.close();
       assertNoBudgetLeaks(fixture.budgets);
     }
@@ -575,7 +575,7 @@ class WatchHistoryReplayTest {
               AUTHORIZATION, fixture.pins, fixture.selected, fixture.budgets, watchAccount).join());
 
       assertTrue(failure.getCause() instanceof SelectedSequenceReader.MissingFinalizedRevisionIndex);
-      verify(fixture.pins, org.mockito.Mockito.never()).registerProtection(any(), any());
+      verify(fixture.pins, org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
       watchAccount.close();
       assertNoBudgetLeaks(fixture.budgets);
     }
@@ -598,7 +598,7 @@ class WatchHistoryReplayTest {
 
       assertSame(permissionFailure, failure.getCause());
       verify(fixture.selected, org.mockito.Mockito.never()).readPublishedState(any(), any());
-      verify(fixture.pins, org.mockito.Mockito.never()).registerProtection(any(), any());
+      verify(fixture.pins, org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
       watchAccount.close();
       assertNoBudgetLeaks(fixture.budgets);
     }
@@ -617,7 +617,7 @@ class WatchHistoryReplayTest {
         var fixture = new ReplayFixture();
         BackendFailure checkFailure = new BackendFailure(category);
         if (openingFailure instanceof SnapshotPinManager.RegistrationFloorExceeded) {
-          when(fixture.pins.registerProtection(
+          when(fixture.pins.registerRevisionProtection(
               any(EventHistoryPinManager.Requirement.class), any(RequestScope.class)))
               .thenReturn(CompletableFuture.failedFuture(openingFailure));
         } else {
@@ -642,10 +642,10 @@ class WatchHistoryReplayTest {
           assertTrue(List.of(checkFailure.getSuppressed()).contains(openingFailure),
               "the original opening failure remains available as suppressed context");
           if (openingFailure instanceof SnapshotPinManager.RegistrationFloorExceeded) {
-            verify(fixture.pins).registerProtection(
+            verify(fixture.pins).registerRevisionProtection(
                 any(EventHistoryPinManager.Requirement.class), any());
           } else {
-            verify(fixture.pins, org.mockito.Mockito.never()).registerProtection(any(), any());
+            verify(fixture.pins, org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
           }
           watchAccount.close();
           assertNoBudgetLeaks(fixture.budgets);
@@ -781,7 +781,7 @@ class WatchHistoryReplayTest {
       assertEquals(4, cancelled.getCompactRevision());
       assertEquals("", cancelled.getCancelReason());
       assertEquals(null, transportFailure.get());
-      verify(fixture.pins, org.mockito.Mockito.never()).registerProtection(any(), any());
+      verify(fixture.pins, org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
       verify(live).close();
       stream.close();
       assertNoBudgetLeaks(fixture.budgets);
@@ -831,7 +831,7 @@ class WatchHistoryReplayTest {
           () -> opening.toCompletableFuture().join());
       streamScope.cleanupCompletion().toCompletableFuture().join();
       org.mockito.Mockito.verify(fixture.pins,
-          org.mockito.Mockito.never()).registerProtection(any(), any());
+          org.mockito.Mockito.never()).registerRevisionProtection(any(), any());
       verify(fixture.selected, org.mockito.Mockito.never()).readPublishedState(any(), any());
       assertNoBudgetLeaks(fixture.budgets);
     }
@@ -1171,7 +1171,7 @@ class WatchHistoryReplayTest {
       selectedBySequence = Map.of(
           4L, selected(3, 4, events.get(4L)),
           6L, selected(4, 6, events.get(6L)));
-      when(pins.registerProtection(any(EventHistoryPinManager.Requirement.class),
+      when(pins.registerRevisionProtection(any(EventHistoryPinManager.Requirement.class),
           any(RequestScope.class))).thenReturn(CompletableFuture.completedFuture(protection));
       doAnswer(invocation -> {
         pin.close();

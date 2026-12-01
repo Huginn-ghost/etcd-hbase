@@ -132,7 +132,7 @@ final class WatchHistoryReplay implements AutoCloseable {
     try {
       started = pinScope.startIfOpen(() -> {
         try {
-          pins.registerProtection(requirement, pinScope).whenComplete((registered, failure) -> {
+          pins.registerRevisionProtection(requirement, pinScope).whenComplete((registered, failure) -> {
             if (failure == null) result.complete(registered);
             else result.completeExceptionally(unwrap(failure));
           });

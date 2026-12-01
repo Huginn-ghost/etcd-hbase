@@ -355,7 +355,7 @@ final class WatchGateway {
       }
 
       try {
-        start = tailer.subscribeWithCheckpoint(range, account,
+        start = tailer.subscribeBeforeBarrier(range, account,
             WatchEventBatchEncoder.MAX_PENDING_EVENTS_PER_WATCH, maximumPendingRevisionBytes,
             request.getStartRevision());
       } catch (BackendFailure | RuntimeException | Error failure) {
@@ -502,7 +502,7 @@ final class WatchGateway {
                 state.publishedSequence())));
       }
       if (request.getStartRevision() <= 0) {
-        subscription.requireRevisionAtLeast(nextRevision(revision));
+        subscription.finishOpening(nextRevision(revision));
         return CompletableFuture.completedFuture(new WatchStream.OpenedWatch(revision,
             state.publishedSequence(),
             state.compactRevision() == 0 ? -1 : state.compactRevision(),
@@ -512,6 +512,7 @@ final class WatchGateway {
       }
       if (request.getStartRevision() <= revision) {
         if (historyPins == null) {
+          subscription.finishOpening(request.getStartRevision());
           return CompletableFuture.completedFuture(new WatchStream.OpenedWatch(revision,
               state.publishedSequence(),
               state.compactRevision() == 0 ? -1 : state.compactRevision(),
@@ -519,7 +520,7 @@ final class WatchGateway {
                   stateMemoryCleanup, null, null,
                   state.publishedSequence())));
         }
-        subscription.requireRevisionAtLeast(nextRevision(revision));
+        subscription.finishOpening(nextRevision(revision));
         var barrierSnapshot = snapshot.orElseThrow(WatchGateway::unavailable);
         CompletionStage<WatchHistoryReplay.OpenResult> replayOpen;
         try {
@@ -543,6 +544,7 @@ final class WatchGateway {
                     result.cleanup().orElse(null), result.sequence()),
                 result.replay().isPresent()));
       }
+      subscription.finishOpening(request.getStartRevision());
       return CompletableFuture.completedFuture(new WatchStream.OpenedWatch(revision,
           state.publishedSequence(),
           state.compactRevision() == 0 ? -1 : state.compactRevision(),

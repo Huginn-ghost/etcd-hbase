@@ -2,9 +2,9 @@
 
 ## 1. 用途与当前状态
 
-本文供 J52 实现者和 reviewer 核对协议边界、真实授权以及验证证据。[PR #76](https://github.com/Reidddddd/etcd-hbase/pull/76)承接已合并的 #75，新增验收仅涉及测试、测试登记和文档；不改变生产权限、GC floor、事件保留或物理完成条件。
+本文供 J52 实现者和 reviewer 核对协议边界、真实授权以及验证证据。[PR #76](https://github.com/Reidddddd/etcd-hbase/pull/76)承接已合并的 #75，新增协议/授权验收，并修正验收揭露的 Compact 边界回放准入与 idle tailer 恢复问题；不改变生产权限、GC floor 推进、删除许可或物理完成条件。
 
-当前已 rebase 到 #74、#75 合并后的上游 main，仅保留本任务的独立增量。与 main 重叠的 Compact capability 初始化及分页记录统计复用现有 helper，原有拒绝用例和本任务新增授权用例均保留。当前版本未在本地编译或运行测试，等待其实际 head/base 的 GitHub CI；不能将旧候选的部分通过记录视为本版本完成验收。
+当前已 rebase 到 #74、#75 合并后的上游 main，包含本任务的验收及针对 Watch 4/0 触发机制的修复，执行结果仍待新 head CI。与 main 重叠的 Compact capability 初始化及分页记录统计复用现有 helper，原有拒绝用例和本任务新增授权用例均保留。当前版本未在本地编译或运行测试，等待其实际 head/base 的 GitHub CI；不能将旧候选的部分通过记录视为本版本完成验收。
 
 ## 2. Go 协议边界
 
@@ -45,4 +45,4 @@ J52 清单、Maven profile、报告校验器及防遗漏检查均登记 Go/Java 
 
 旧候选的作者记录另外报告：Go/Java HISTORY 的 Watch 4、5、0 失败，NATIVE 当时未执行；跨副本物理等待和 owner 接管超时。这些历史失败仍未 clear，当前未将它们改成期望错误或 skip，也未把它们归为已解决。源码中，系统回收可推进 event sequence floor，而历史 Watch 以对应 revision 的旧 sequence 注册 pin，两者冲突时可出现 `RegistrationFloorExceeded`；这提供 Watch 4、5 的待核实机制，完整因果链及 Watch 0 仍需当前 CI 的实际证据。
 
-当前修缮只整理验收职责、补强断言和双布局执行覆盖，没有修改生产 floor 或掩盖上述失败。生产契约修正与验收通过分别记账；在缺陷及当前门禁 clear 前，不能批准本 PR 或宣称 J52 验收完成。目标环境权限、长期负载和 HFile 空间回收也不由这些短期验收覆盖。
+当前已针对上述触发机制修正事件读取：按 revision 的事件 pin 不请求旧辅助 sequence 历史，实际事件 sequence 继续用于证明核验；tailer 从 Compact C 的索引恢复，只跳过已压缩前缀，保留 C，并核对现有订阅及创建屏障的并发切换。legacy backfill 的双维度准入、生产 floor、GC 完成条件和原生协议断言保持不变。新增回归覆盖 sequence floor 越过合法事件、idle 恢复保留 C、新 Watch 创建竞争及旧订阅不能静默丢事件，并登记为 J52 必选项。尚未执行本地测试或获得新 head 的 CI，不将源码修复直接记为上述失败已 clear。生产契约修正与验收通过分别记账；在缺陷及当前门禁 clear 前，不能批准本 PR 或宣称 J52 验收完成。目标环境权限、长期负载和 HFile 空间回收也不由这些短期验收覆盖。

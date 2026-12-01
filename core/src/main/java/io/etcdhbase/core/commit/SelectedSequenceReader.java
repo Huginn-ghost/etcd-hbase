@@ -50,17 +50,19 @@ public final class SelectedSequenceReader {
     }
   }
 
-  /** The metadata-only sequence prefix through which the reader proved no KV event is missing. */
-  public record ReadAhead(long metadataThroughSequence, Optional<Selected> nextEvent) {
+  /** Verified prefix before the next retained event; revision advances only across Compact. */
+  public record ReadAhead(long sequenceThrough, long revisionThrough,
+      Optional<Selected> nextEvent) {
     public ReadAhead {
       Objects.requireNonNull(nextEvent, "nextEvent");
-      if (metadataThroughSequence < 0) {
-        throw new IllegalArgumentException("metadata sequence watermark must be non-negative");
+      if (sequenceThrough < 0 || revisionThrough <= 0) {
+        throw new IllegalArgumentException("invalid retained event prefix checkpoint");
       }
       nextEvent.ifPresent(selected -> {
-        if (selected.decision().sequence() != Math.addExact(metadataThroughSequence, 1)
+        if (selected.decision().sequence() != Math.addExact(sequenceThrough, 1)
+            || selected.decision().baseRevision() != revisionThrough
             || !selected.decision().containsKeyChanges()) {
-          throw new IllegalArgumentException("event decision does not follow the metadata watermark");
+          throw new IllegalArgumentException("event decision does not follow the retained prefix checkpoint");
         }
       });
     }
@@ -124,6 +126,7 @@ public final class SelectedSequenceReader {
    * Finds the next event-bearing decision without reading every intervening metadata-only sequence.
    * An unchanged authoritative revision proves that the selected prefix contains no KV events;
    * otherwise the complete revision index must locate the next event before the prefix is skipped.
+   * A cursor behind Compact resumes at C; the consumer must reject skipping any still-required prefix.
    */
   public CompletableFuture<ReadAhead> openNext(long completedSequence, long completedRevision,
       ByteKey authorizationDigest, RequestScope scope, ManifestCatalog.ProofReadBudget budget) {
@@ -188,7 +191,13 @@ public final class SelectedSequenceReader {
       long completedRevision, ByteKey authorizationDigest, RequestScope scope,
       ManifestCatalog.ProofReadBudget budget) {
     try {
-      validateControl(state, completedRevision, Optional.empty());
+      // An idle live tailer can lag behind Compact. Only its already-compacted prefix may
+      // be skipped; the retained event at C is still read and authenticated through its index.
+      long retainedBaseRevision = Math.max(completedRevision, state.compactRevision() - 1);
+      validateControl(state, retainedBaseRevision, Optional.empty());
+      if (retainedBaseRevision > completedRevision) {
+        return openNextEvent(completedSequence, retainedBaseRevision, authorizationDigest, scope, budget);
+      }
       if (state.publishedSequence() < completedSequence
           || state.publishedRevision() < completedRevision) {
         throw new IllegalStateException("event tailer cursor is ahead of the control barrier");
@@ -197,14 +206,14 @@ public final class SelectedSequenceReader {
         if (state.publishedRevision() != completedRevision) {
           throw new IllegalStateException("event tailer revision differs at an equal sequence");
         }
-        return CompletableFuture.completedFuture(new ReadAhead(completedSequence, Optional.empty()));
+        return CompletableFuture.completedFuture(new ReadAhead(completedSequence, completedRevision, Optional.empty()));
       }
       if (state.publishedRevision() == completedRevision) {
         if (state.publication().filter(PublicationSlot::containsKeyChanges).isPresent()) {
           throw new IllegalStateException("control revision hides a selected KV change");
         }
         return CompletableFuture.completedFuture(
-            new ReadAhead(state.publishedSequence(), Optional.empty()));
+            new ReadAhead(state.publishedSequence(), completedRevision, Optional.empty()));
       }
       return openNextEvent(completedSequence, completedRevision, authorizationDigest, scope, budget);
     } catch (RuntimeException failure) {
@@ -219,7 +228,7 @@ public final class SelectedSequenceReader {
     long minimumSequence = Math.addExact(completedSequence, 1);
     var requirement = new EventHistoryPinManager.Requirement(nextRevision, minimumSequence,
         authorizationDigest, Optional.empty(), Optional.empty());
-    return withPin(requirement, scope, (protectedCursor, pin) -> protectedCursor.renew()
+    return withPin(requirement, scope, true, (protectedCursor, pin) -> protectedCursor.renew()
         .thenCompose(ignored -> readControl(scope, budget))
         .thenCompose(current -> {
           validateControl(current, completedRevision, Optional.empty());
@@ -236,7 +245,7 @@ public final class SelectedSequenceReader {
                   || !selected.decision().containsKeyChanges()) {
                 throw new IllegalStateException("selected next event differs from its locator");
               }
-              return new ReadAhead(located.sequence() - 1, Optional.of(selected));
+              return new ReadAhead(located.sequence() - 1, completedRevision, Optional.of(selected));
             })));
   }
 
@@ -307,17 +316,18 @@ public final class SelectedSequenceReader {
     }
     var requirement = new EventHistoryPinManager.Requirement(nextRevision(baseRevision), sequence,
         authorizationDigest, Optional.empty(), Optional.empty());
-    return withPin(requirement, scope, (protectedCursor, pin) ->
+    return withPin(requirement, scope, legacy.isEmpty(), (protectedCursor, pin) ->
         read(sequence, baseRevision, protectedCursor, pin, requirement, scope, budget, legacy,
             Optional.empty(), true));
   }
 
   private <T> CompletableFuture<T> withPin(EventHistoryPinManager.Requirement requirement,
-      RequestScope scope,
+      RequestScope scope, boolean revisionOnly,
       BiFunction<ProtectedEventCursor, EventHistoryPinManager.Pin, CompletableFuture<T>> operation) {
     var output = new CompletableFuture<T>();
     output.whenComplete((ignored, failure) -> { if (output.isCancelled()) scope.cancel(); });
-    pins.register(requirement, scope).whenComplete((pin, failure) -> {
+    var registration = revisionOnly ? pins.registerRevision(requirement, scope) : pins.register(requirement, scope);
+    registration.whenComplete((pin, failure) -> {
       if (failure != null) {
         output.completeExceptionally(failure);
         return;

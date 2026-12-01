@@ -120,7 +120,7 @@ class WatchGatewayTest {
         subscriptionCloses.incrementAndGet();
         return null;
       }).when(subscription).close();
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenAnswer(invocation -> {
             watchAccount.set(invocation.getArgument(1));
@@ -135,7 +135,7 @@ class WatchGatewayTest {
       EventHistoryPinManager.Protection protection =
           mock(EventHistoryPinManager.Protection.class);
       var pinReleases = new AtomicInteger();
-      when(historyPins.registerProtection(any(EventHistoryPinManager.Requirement.class),
+      when(historyPins.registerRevisionProtection(any(EventHistoryPinManager.Requirement.class),
           any(RequestScope.class))).thenReturn(CompletableFuture.completedFuture(protection));
       when(protection.renew(any(RequestScope.class)))
           .thenReturn(CompletableFuture.completedFuture(null));
@@ -317,7 +317,7 @@ class WatchGatewayTest {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
       when(subscription.termination()).thenReturn(Optional.of(tailerTermination));
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 0));
       var budgets = budgets();
@@ -338,7 +338,7 @@ class WatchGatewayTest {
       var metrics = new RequestMetrics();
       var gateway = gateway(startup, budgets, RESPONSE_BYTES, control(12, 0), metrics);
       var failure = new IllegalStateException("tailer rejected subscription");
-      doThrow(failure).when(tailer).subscribeWithCheckpoint(
+      doThrow(failure).when(tailer).subscribeBeforeBarrier(
           any(KeyRange.class), any(BudgetManager.Account.class), anyInt(), anyLong(), anyLong());
 
       assertSame(failure, assertThrows(IllegalStateException.class,
@@ -402,7 +402,7 @@ class WatchGatewayTest {
       var metrics = new RequestMetrics();
       var gateway = gateway(startup, budgets, RESPONSE_BYTES, control(12, 0), metrics);
       var failure = new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
-      doThrow(failure).when(tailer).subscribeWithCheckpoint(
+      doThrow(failure).when(tailer).subscribeBeforeBarrier(
           any(KeyRange.class), any(BudgetManager.Account.class), anyInt(), anyLong(), anyLong());
 
       assertSame(failure, assertThrows(BackendFailure.class,
@@ -421,7 +421,7 @@ class WatchGatewayTest {
     try (var startup = RequestScope.withoutDeadline(); var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 1));
       var budgets = budgets();
@@ -455,7 +455,7 @@ class WatchGatewayTest {
           reserved, Map.of(TABLE_GROUP, reserved));
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 1));
       var selected = mock(SelectedSequenceReader.class);
@@ -492,7 +492,7 @@ class WatchGatewayTest {
       var budgets = budgets();
       var gateway = gateway(startup, budgets);
       var failure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
-      doThrow(failure).when(tailer).subscribeWithCheckpoint(
+      doThrow(failure).when(tailer).subscribeBeforeBarrier(
           any(KeyRange.class), any(BudgetManager.Account.class), anyInt(), anyLong(), anyLong());
 
       assertSame(failure, assertThrows(BackendFailure.class,
@@ -656,7 +656,7 @@ class WatchGatewayTest {
       var gateway = gateway(startup, budgets, RESPONSE_BYTES, control);
       var cleanupFailure = new IllegalStateException("subscription cleanup failed");
       doThrow(cleanupFailure).when(subscription).close();
-      when(tailer.subscribeWithCheckpoint(
+      when(tailer.subscribeBeforeBarrier(
           any(KeyRange.class), any(BudgetManager.Account.class), anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 1));
 
@@ -676,7 +676,7 @@ class WatchGatewayTest {
          var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 0));
       byte[] lower = new byte[1_024];
@@ -699,7 +699,7 @@ class WatchGatewayTest {
       BackendFailure rejected = assertThrows(BackendFailure.class,
           () -> subscribe(tooSmall, rejectedTailer, scope, range));
       assertEquals(BackendFailure.Category.RESOURCE_LIMIT, rejected.category());
-      verify(rejectedTailer, never()).subscribeWithCheckpoint(any(KeyRange.class),
+      verify(rejectedTailer, never()).subscribeBeforeBarrier(any(KeyRange.class),
           any(BudgetManager.Account.class), anyInt(), anyLong(), anyLong());
       assertReleased(smallBudgets);
     }
@@ -711,7 +711,7 @@ class WatchGatewayTest {
          var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 3, 12));
       var gateway = gateway(startup, budgets());
@@ -720,7 +720,7 @@ class WatchGatewayTest {
       WatchStream.OpenedWatch opened = subscribe(gateway, tailer, scope, KeyRange.all(), request);
 
       assertEquals(12, opened.revision());
-      verify(tailer).subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      verify(tailer).subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           eq(WatchEventBatchEncoder.MAX_PENDING_EVENTS_PER_WATCH), eq((long) RESPONSE_BYTES), eq(15L));
       opened.subscription().close();
     }
@@ -767,7 +767,7 @@ class WatchGatewayTest {
                 events.stream().mapToLong(PreparedEvent::retainedBytes).sum(), 1, 0))));
         when(source.openNext(eq(3L), eq(4L), eq(authorizationDigest), eq(readScope), any()))
             .thenReturn(CompletableFuture.completedFuture(
-                new SelectedSequenceReader.ReadAhead(3, Optional.of(selected))));
+                new SelectedSequenceReader.ReadAhead(3, selected.decision().baseRevision(), Optional.of(selected))));
         AtomicLong nextEvent = new AtomicLong();
         when(cursor.next(any(ManifestCatalog.ProofReadBudget.class))).thenAnswer(ignored -> {
           long index = nextEvent.getAndIncrement();
@@ -851,7 +851,7 @@ class WatchGatewayTest {
       var tailer = openTailer();
       when(tailer.completedRevision()).thenReturn(3L);
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 2, 3));
       var control = mock(CommitControlStore.class);
@@ -878,7 +878,7 @@ class WatchGatewayTest {
          var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 3, 4));
       var budgets = budgetsWithMemory(2_048);
@@ -890,7 +890,7 @@ class WatchGatewayTest {
       assertEquals(4, opened.revision());
       assertEquals(2, opened.compactRevision());
       assertEquals(512, budgets.snapshot().allocatedBytes());
-      verify(tailer).subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      verify(tailer).subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           eq(WatchEventBatchEncoder.MAX_PENDING_EVENTS_PER_WATCH), eq(1L), eq(-2L));
 
       opened.subscription().close();
@@ -907,7 +907,7 @@ class WatchGatewayTest {
          var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 0));
       var budgets = budgets();
@@ -932,7 +932,7 @@ class WatchGatewayTest {
     try (var startup = RequestScope.withoutDeadline(); var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var sharedSubscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), eq(3L)))
           .thenReturn(new SharedEventTailer.SubscriptionStart(sharedSubscription, 4, 5));
       var budgets = budgets();
@@ -974,7 +974,7 @@ class WatchGatewayTest {
       when(sharedSubscription.poll()).thenAnswer(ignored -> Optional.ofNullable(queued.pollFirst()));
       when(sharedSubscription.termination()).thenReturn(Optional.empty());
       doAnswer(invocation -> null).when(sharedSubscription).requireRevisionAtLeast(anyLong());
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(sharedSubscription, 2, 3));
 
@@ -990,7 +990,7 @@ class WatchGatewayTest {
       assertFalse(opening.toCompletableFuture().isDone(),
           "the create cannot publish before the authoritative barrier read completes");
       var order = inOrder(tailer, control);
-      order.verify(tailer).subscribeWithCheckpoint(any(KeyRange.class),
+      order.verify(tailer).subscribeBeforeBarrier(any(KeyRange.class),
           any(BudgetManager.Account.class), eq(WatchEventBatchEncoder.MAX_PENDING_EVENTS_PER_WATCH),
           eq((long) RESPONSE_BYTES), eq(startRevision));
       order.verify(control).read(scope);
@@ -1026,7 +1026,7 @@ class WatchGatewayTest {
       PreparedEvent event = event();
       when(sharedDelivery.revision()).thenReturn(4L);
       when(sharedDelivery.event()).thenReturn(event);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong())).thenAnswer(invocation -> {
             BudgetManager.Account account = invocation.getArgument(1);
             memory.set(account.tryRetain(BudgetManager.Memory.OUTPUT, event.retainedBytes()).orElseThrow());
@@ -1072,7 +1072,7 @@ class WatchGatewayTest {
          var scope = RequestScope.withoutDeadline()) {
       var tailer = openTailer();
       var subscription = mock(SharedEventTailer.Subscription.class);
-      when(tailer.subscribeWithCheckpoint(any(KeyRange.class), any(BudgetManager.Account.class),
+      when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(subscription, 0, 0));
       var barrier = new CompletableFuture<Optional<ControlSnapshot>>();
@@ -1130,7 +1130,7 @@ class WatchGatewayTest {
     var source = mock(SelectedSequenceReader.class);
     when(source.openNext(anyLong(), anyLong(), any(ByteKey.class), any(RequestScope.class),
         any(ManifestCatalog.ProofReadBudget.class))).thenReturn(CompletableFuture.completedFuture(
-            new SelectedSequenceReader.ReadAhead(0, Optional.of(selected))));
+            new SelectedSequenceReader.ReadAhead(0, selected.decision().baseRevision(), Optional.of(selected))));
     return new SharedEventTailer(source, ByteKey.copyOf(new byte[32]), memory,
         0, 10, 4, 4, 1L << 20);
   }

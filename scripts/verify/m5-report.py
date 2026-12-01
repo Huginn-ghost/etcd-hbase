@@ -795,6 +795,20 @@ J52_REQUIRED_TESTS = {
         'cancelledRequestDoesNotSendAResponse',
     },
 
+    ("core", "surefire", "io.etcdhbase.core.commit.SealedEventCursorTest"): {
+        "retainedRevisionPinIgnoresMetadataFloorButStillRejectsCompactedHistory",
+        "idleTailerResumesAtCompactBoundaryWithoutDiscardingItsRetainedEvent",
+        "tailerCannotSilentlySkipHistoryRequiredByAnExistingSubscription",
+    },
+    ("server", "surefire", "io.etcdhbase.server.commit.WatchHistoryReplayTest"): {
+        "replaysInclusiveStartInRevisionAndOrdinalOrder",
+        "replayToLiveHandoffDropsTheWholeBarrierSequenceWithoutGapsOrDuplicates",
+        "registrationFloorRejectionAfterIndexLookupUsesCommittedCompactBoundary",
+    },
+    ("server", "surefire", "io.etcdhbase.server.commit.WatchGatewayTest"): {
+        "cancellingStreamRemovesInstalledTailerSubscriptionBeforeBarrierReadCompletes",
+        "passesInclusiveStartRevisionToTailerSoEarlierEventsDoNotConsumeWatchBudget",
+    },
 }
 
 
