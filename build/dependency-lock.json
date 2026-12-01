@@ -138,12 +138,13 @@
       "bom": "io.grpc:grpc-bom:1.84.1",
       "embeddedNettyVersion": "4.2.16.Final",
       "artifacts": {
+        "grpc-inprocess": "7c94fb96471cf3359b4ca49f214f50c20b82107c2bbbc690e11be6db4c6b6d5b",
         "grpc-netty-shaded": "ea5087ea5e63f36571a6a82c73e824a0d24634218dde8dd88b0cedbce67b9c5a",
         "grpc-protobuf": "bc9b0d511eba849d85a80bd35590d2981fc9f0db7a687b79e1851a8e7dc2d34d",
         "grpc-stub": "005473c94328005f2ea17e111e771bc47113c7ac1a33c63dd9cac78aae800014"
       },
       "repository": "https://repo.maven.apache.org/maven2",
-      "reason": "Use the project-published Java implementation and shaded server transport."
+      "reason": "Use the project-published Java implementation and shaded server transport; keep RPC conformance tests on the in-process transport."
     },
     "protobuf": {
       "javaCoordinate": "com.google.protobuf:protobuf-java:4.36.2",
