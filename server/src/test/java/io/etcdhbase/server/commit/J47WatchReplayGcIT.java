@@ -155,6 +155,14 @@ class J47WatchReplayGcIT {
           assertTrue(eventReadStarted.await(30, TimeUnit.SECONDS),
               "the selected HBase event cursor reaches the deterministic read gate");
           assertFalse(collectIfSafe(environment, binding, retention, eventIdentity, 5, 5));
+          var protectedBoundary = eventPins.readBoundary(setupScope).join();
+          assertEquals(eventDecision.revision(), protectedBoundary.safeRevision());
+          assertEquals(7, protectedBoundary.safeSequence(),
+              "revision-only replay protection does not retain unrelated metadata history");
+          assertTrue(protectedBoundary.protections().stream().anyMatch(protection ->
+              protection.requiredRevision() == eventDecision.revision()
+                  && protection.requiredSequence() == Long.MAX_VALUE),
+              "the replay must retain its revision while sequence collection can advance");
           assertTrue(records.read(SystemRecordType.EVENT, eventIdentity, setupScope).join().isPresent(),
               "the event needed by replay remains physically present while its replay pin is active");
           state.set(controlState(binding, 8, 7, 6, 6));
@@ -214,7 +222,7 @@ class J47WatchReplayGcIT {
           }
         }
         var released = eventPins.readBoundary(setupScope).join();
-        assertFalse(released.protections().stream().anyMatch(protection -> protection.requiredSequence() == 5),
+        assertTrue(released.protections().isEmpty(),
             "settled replay releases its durable event-history pins");
 
         assertTrue(collectIfSafe(environment, binding, retention, eventIdentity, 5, 5));
