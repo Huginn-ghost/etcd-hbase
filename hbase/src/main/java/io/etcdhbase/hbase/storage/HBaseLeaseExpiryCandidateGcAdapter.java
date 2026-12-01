@@ -7,6 +7,7 @@ import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlanner;
@@ -27,18 +28,35 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
   static final int MAX_PAGE_ENTRIES = 64;
   static final long MAX_PAGE_BYTES = 1L << 20;
 
-  /** Cursor output is safe to persist only through the last confirmed tombstone or retirement. */
-  record PageResult(Optional<ByteKey> nextAfterIdentity, boolean windowComplete,
+  /**
+   * The completion flag applies only to the requested bucket within the expiry window.
+   * Cursor output is safe to persist only through the last confirmed tombstone or retirement.
+   */
+  record PageResult(Optional<ByteKey> nextAfterIdentity, boolean bucketComplete,
       int confirmedRetirements, Optional<LeaseExpiryCandidateGcPlanner.Assessment> deferred,
       boolean retirementUnconfirmed) {
     PageResult {
       Objects.requireNonNull(nextAfterIdentity, "nextAfterIdentity");
       Objects.requireNonNull(deferred, "deferred");
       if (confirmedRetirements < 0 || deferred.isPresent() && retirementUnconfirmed
-          || windowComplete && (deferred.isPresent() || retirementUnconfirmed)) {
+          || bucketComplete && (deferred.isPresent() || retirementUnconfirmed)) {
         throw new IllegalArgumentException("invalid Lease expiry GC page result");
       }
     }
+  }
+
+  /** Exact storage cost for the scan page, delivered before its records are processed. */
+  record ScanCost(long physicalRows, long encodedBytes, long scanRpcCalls) {
+    ScanCost {
+      if (physicalRows < 0 || encodedBytes < 0 || scanRpcCalls < 1) {
+        throw new IllegalArgumentException("invalid Lease expiry GC scan cost");
+      }
+    }
+  }
+
+  @FunctionalInterface
+  interface PageBudget {
+    void charge(ScanCost cost) throws BackendFailure;
   }
 
   private final HBaseSystemRecordStore records;
@@ -49,10 +67,11 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
 
   CompletableFuture<PageResult> processWindow(int bucket,
       LeaseExpiryCandidateGcPlanner.ExpiryWindow window, Optional<ByteKey> afterIdentity,
-      int maximumEntries, long maximumBytes, SystemRecordRetirement.Permit permit,
-      RequestScope scope) {
+      int maximumEntries, long maximumBytes, PageBudget pageBudget,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
     Objects.requireNonNull(window, "window");
     Objects.requireNonNull(afterIdentity, "afterIdentity");
+    Objects.requireNonNull(pageBudget, "pageBudget");
     Objects.requireNonNull(permit, "permit");
     Objects.requireNonNull(scope, "scope");
     if (bucket < 0 || bucket >= records.bucketCount()
@@ -103,8 +122,17 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
             }
             return records.scanExpiryWindow(bucket, window.startInclusive(),
                 window.stopExclusive(), afterIdentity, maximumEntries, maximumBytes, scope)
-                .thenCompose(page -> processEntries(page, bucket, window, control, checkpoint,
-                    permit, protections, scope, 0, 0, afterIdentity));
+                .thenCompose(page -> {
+                  ScanCost cost = new ScanCost(page.physicalRows(), page.encodedBytes(),
+                      page.scanRpcCalls());
+                  try {
+                    pageBudget.charge(cost);
+                  } catch (BackendFailure failure) {
+                    return CompletableFuture.failedFuture(failure);
+                  }
+                  return processEntries(page, bucket, window, control, checkpoint,
+                      permit, protections, scope, 0, 0, afterIdentity);
+                });
           }));
     });
   }
