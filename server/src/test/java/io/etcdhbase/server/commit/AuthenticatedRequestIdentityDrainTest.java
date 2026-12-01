@@ -13,6 +13,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.auth.AuthSession;
+import io.etcdhbase.core.auth.AuthSessionBorrow;
+import io.etcdhbase.core.auth.AuthSessionRuntimeLease;
 import io.etcdhbase.core.auth.AuthSessionStore;
 import io.etcdhbase.core.auth.AuthSlot;
 import io.etcdhbase.core.auth.AuthToken;
@@ -49,7 +51,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.junit.jupiter.api.Test;
 
@@ -77,6 +81,61 @@ class AuthenticatedRequestIdentityDrainTest {
     var identities = new ProviderSessionIdentityManager(
         new ProviderFactory(firstProvider, nextProvider), router, SCOPE, PROVIDER_ID, 1);
     var store = mock(AuthSessionStore.class);
+    var runtimeLease = new AtomicReference<AuthSessionRuntimeLease>();
+    var borrowsById = new ConcurrentHashMap<ByteKey, AuthSessionBorrow>();
+    when(store.createRuntimeLeaseIfAbsent(any(AuthSessionRuntimeLease.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          AuthSessionRuntimeLease created = invocation.getArgument(0);
+          return CompletableFuture.completedFuture(runtimeLease.compareAndSet(null, created));
+        });
+    when(store.readRuntimeLease(any(ByteKey.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          ByteKey requestedRuntimeInstanceId = invocation.getArgument(0);
+          AuthSessionRuntimeLease current = runtimeLease.get();
+          Optional<AuthSessionRuntimeLease> found = current != null
+              && current.runtimeInstanceId().equals(requestedRuntimeInstanceId)
+              ? Optional.of(current) : Optional.empty();
+          return CompletableFuture.completedFuture(found);
+        });
+    when(store.createBorrowIfAbsent(any(AuthSessionBorrow.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          AuthSessionBorrow borrow = invocation.getArgument(0);
+          return CompletableFuture.completedFuture(
+              borrowsById.putIfAbsent(borrow.borrowId(), borrow) == null);
+        });
+    when(store.readBorrow(any(ByteKey.class), any(ByteKey.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          ByteKey tokenDigest = invocation.getArgument(0);
+          ByteKey borrowId = invocation.getArgument(1);
+          AuthSessionBorrow current = borrowsById.get(borrowId);
+          Optional<AuthSessionBorrow> found = current != null
+              && current.tokenDigest().equals(tokenDigest)
+              ? Optional.of(current) : Optional.empty();
+          return CompletableFuture.completedFuture(found);
+        });
+    when(store.compareAndSetBorrow(any(AuthSessionBorrow.class), any(AuthSessionBorrow.class),
+        any(RequestScope.class))).thenAnswer(invocation -> {
+          AuthSessionBorrow observed = invocation.getArgument(0);
+          AuthSessionBorrow replacement = invocation.getArgument(1);
+          boolean admitted = observed.state() == AuthSessionBorrow.State.PENDING
+              && replacement.equals(observed.admitted())
+              && borrowsById.replace(observed.borrowId(), observed, replacement);
+          return CompletableFuture.completedFuture(admitted);
+        });
+    when(store.deletePendingBorrowIfUnchanged(any(AuthSessionBorrow.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          AuthSessionBorrow observed = invocation.getArgument(0);
+          boolean deleted = observed.state() == AuthSessionBorrow.State.PENDING
+              && borrowsById.remove(observed.borrowId(), observed);
+          return CompletableFuture.completedFuture(deleted);
+        });
+    when(store.releaseBorrowIfUnchanged(any(AuthSessionBorrow.class), any(RequestScope.class)))
+        .thenAnswer(invocation -> {
+          AuthSessionBorrow observed = invocation.getArgument(0);
+          boolean released = observed.state() == AuthSessionBorrow.State.ACTIVE
+              && borrowsById.remove(observed.borrowId(), observed);
+          return CompletableFuture.completedFuture(released);
+        });
     var protector = mock(CredentialEnvelopeProtector.class);
     var deployment = new AuthDeploymentFixture(store, TRUST_DOMAIN, PROVIDER_ID, SCOPE,
         DATASET_DIGEST, Clock.fixed(NOW, ZoneOffset.UTC));
