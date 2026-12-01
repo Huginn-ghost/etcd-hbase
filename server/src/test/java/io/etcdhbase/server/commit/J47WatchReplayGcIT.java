@@ -154,7 +154,7 @@ class J47WatchReplayGcIT {
           assertTrue(replay.poll().isEmpty(), "the first poll schedules the bounded historical read");
           assertTrue(eventReadStarted.await(30, TimeUnit.SECONDS),
               "the selected HBase event cursor reaches the deterministic read gate");
-          assertFalse(collectIfSafe(environment, binding, retention, eventIdentity, 5));
+          assertFalse(collectIfSafe(environment, binding, retention, eventIdentity, 5, 5));
           assertTrue(records.read(SystemRecordType.EVENT, eventIdentity, setupScope).join().isPresent(),
               "the event needed by replay remains physically present while its replay pin is active");
           state.set(controlState(binding, 8, 7, 6, 6));
@@ -217,7 +217,7 @@ class J47WatchReplayGcIT {
         assertFalse(released.protections().stream().anyMatch(protection -> protection.requiredSequence() == 5),
             "settled replay releases its durable event-history pins");
 
-        assertTrue(collectIfSafe(environment, binding, retention, eventIdentity, 5));
+        assertTrue(collectIfSafe(environment, binding, retention, eventIdentity, 5, 5));
         assertTrue(records.read(SystemRecordType.EVENT, eventIdentity, setupScope).join().isEmpty(),
             "the controlled collector physically removes the event after replay releases protection");
       }
@@ -347,7 +347,7 @@ class J47WatchReplayGcIT {
   }
 
   private static boolean collectIfSafe(MiniClusterFixture environment, SystemTableBinding binding,
-      EventHistoryRetention retention, ByteKey identity, long sequence) throws Exception {
+      EventHistoryRetention retention, ByteKey identity, long revision, long sequence) throws Exception {
     var limits = new BudgetManager.Limits(2, 2, 2, 2, 2, 1_000_000, 256L << 20);
     var budgets = new BudgetManager(limits, Map.of(TABLE_GROUP, limits), limits);
     RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30));
@@ -357,9 +357,11 @@ class J47WatchReplayGcIT {
              new BudgetManager.ReadLimits(1000, 8L << 30, 1000, 1000, 1000))) {
       var boundary = retention.advance(6, 7, AUTHORIZATION, scope,
           new ManifestCatalog.ProofReadBudget(scope, account, 100, 8L << 30)).join();
-      if (boundary.safeSequence() <= sequence || boundary.protections().stream()
-          .anyMatch(protection -> protection.requiredSequence() <= sequence
-              || protection.rootIdentity().filter(identity::equals).isPresent())) {
+      if (boundary.safeRevision() <= revision || boundary.safeSequence() <= sequence
+          || boundary.protections().stream()
+              .anyMatch(protection -> protection.requiredRevision() <= revision
+                  || protection.requiredSequence() > 0 && protection.requiredSequence() <= sequence
+                  || protection.rootIdentity().filter(identity::equals).isPresent())) {
         return false;
       }
       environment.connection().getTable(binding.table())
