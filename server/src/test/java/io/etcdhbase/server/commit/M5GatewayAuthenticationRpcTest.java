@@ -406,7 +406,10 @@ class M5GatewayAuthenticationRpcTest {
   }
 
   private static BudgetManager budgets() {
-    var limits = new BudgetManager.Limits(2, 0, 2, 2, 2, 0, 4L << 20);
+    // Admit the invalid-token sequence and later requests while asynchronous request-scope
+    // cleanup releases earlier permits. The read executor below supplies the intended
+    // RESOURCE_EXHAUSTED result.
+    var limits = new BudgetManager.Limits(16, 0, 2, 2, 2, 0, 4L << 20);
     return new BudgetManager(limits, Map.of(TABLE_GROUP, limits), limits);
   }
 

@@ -80,8 +80,11 @@ class AuthManagementWireTest {
   @Test
   void configuredAuthServiceRejectsEveryUnsupportedManagementMethodOverWire() throws Exception {
     var listener = new RuntimeConfiguration.Listener("j51-auth", "127.0.0.1", 0, "group");
-    var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 3_000, 1_048_576,
-        2_097_152, 4, 0);
+    // Admit the entire two-call-per-method matrix even if asynchronous request-scope cleanup
+    // has not released earlier permits yet.
+    int maxConcurrentRequests = UNSUPPORTED_METHODS.size() * 2;
+    var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, maxConcurrentRequests, 3_000,
+        1_048_576, 2_097_152, 4, 0);
     var authenticateCalled = new AtomicBoolean();
     var auth = new AuthService((request, observer) -> authenticateCalled.set(true));
     try (Bootstrap bootstrap = Bootstrap.startConfigured(listener, budgets, new KvService(),
