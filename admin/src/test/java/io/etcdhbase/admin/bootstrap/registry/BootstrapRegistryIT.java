@@ -1,0 +1,989 @@
+package io.etcdhbase.admin.bootstrap.registry;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.admin.BootstrapPlan;
+import io.etcdhbase.admin.M3TableGroupPlan;
+import io.etcdhbase.admin.TableGroupPlanFactory;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.admin.config.InitializationConfigurationLoader;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.hbase.identity.KerberosUserContext;
+import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.CheckAndMutate;
+import org.apache.hadoop.hbase.client.CheckAndMutateResult;
+import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
+import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.Put;
+import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.hbase.security.AccessDeniedException;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.access.UserPermission;
+import org.apache.hadoop.hbase.util.Bytes;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
+
+/** Exercises registry CAS, exact recovery, descriptor validation and ACLs on real HBase servers. */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Timeout(300)
+class BootstrapRegistryIT {
+  private static final ObjectMapper JSON = new ObjectMapper();
+  private static final byte[] FAMILY = Bytes.toBytes("b");
+  private static final byte[] QUALIFIER = Bytes.toBytes("r");
+  private static final byte[] DATA_FAMILY = Bytes.toBytes("d");
+  private static final byte[] DATA_QUALIFIER = Bytes.toBytes("value");
+  private static final byte[] DATA_ROW = Bytes.toBytes("registry-scope-probe");
+  private static final byte[] DATA_VALUE = Bytes.toBytes("runtime-data-only");
+
+  private final Set<TableName> ownedTables = new LinkedHashSet<>();
+  private TemporaryHBaseClusterProcess cluster;
+  private Configuration clusterConfiguration;
+  private String realm;
+  private KerberosUserContext descriptorUser;
+  private KerberosUserContext registryWriterUser;
+  private KerberosUserContext dataUser;
+  private Connection descriptorConnection;
+  private Connection registryWriterConnection;
+  private Connection dataConnection;
+
+  @BeforeAll
+  void startSecureMiniClusterAndAuthenticateSeparatedIdentities() throws Exception {
+    cluster = TemporaryHBaseClusterProcess.startSecure();
+    clusterConfiguration = cluster.clientConfiguration();
+    clusterConfiguration.setInt("hbase.client.retries.number", 1);
+    clusterConfiguration.setInt("hbase.rpc.timeout", 5000);
+    clusterConfiguration.setInt("hbase.client.operation.timeout", 15_000);
+    clusterConfiguration.setInt("hbase.client.meta.operation.timeout", 15_000);
+    realm = clusterConfiguration.get("etcdhbase.test.security.realm");
+
+    descriptorUser =
+        KerberosUserContext.fromKeytab(
+            "admin@" + realm,
+            Path.of(clusterConfiguration.get("etcdhbase.test.security.admin.keytab")));
+    registryWriterUser =
+        KerberosUserContext.fromKeytab(
+            "keytab-user@" + realm,
+            Path.of(clusterConfiguration.get("etcdhbase.test.security.user.keytab")));
+    dataUser =
+        KerberosUserContext.fromTicketCache(
+            "alice@" + realm,
+            Path.of(clusterConfiguration.get("etcdhbase.test.security.ticket.cache")));
+
+    descriptorConnection =
+        ConnectionFactory.createConnection(clusterConfiguration, descriptorUser.user());
+    registryWriterConnection =
+        ConnectionFactory.createConnection(clusterConfiguration, registryWriterUser.user());
+    dataConnection = ConnectionFactory.createConnection(clusterConfiguration, dataUser.user());
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      assertEquals("kerberos", clusterConfiguration.get("hbase.security.authentication"));
+      assertTrue(clusterConfiguration.getBoolean("hbase.security.authorization", false));
+      assertTrue(admin.getClusterMetrics().getHBaseVersion() != null);
+    }
+  }
+
+  @AfterEach
+  void removeOnlyTablesCreatedByThisTest() throws Exception {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      for (TableName table : ownedTables) {
+        if (admin.tableExists(table)) {
+          if (admin.isTableEnabled(table)) {
+            admin.disableTable(table);
+          }
+          admin.deleteTable(table);
+        }
+      }
+    }
+    ownedTables.clear();
+  }
+
+  @AfterAll
+  void closeIdentitiesAndStopMiniCluster() throws Exception {
+    Exception failure = null;
+    for (AutoCloseable resource :
+        new AutoCloseable[] {
+          dataConnection,
+          registryWriterConnection,
+          descriptorConnection,
+          dataUser,
+          registryWriterUser,
+          descriptorUser
+        }) {
+      if (resource == null) {
+        continue;
+      }
+      try {
+        resource.close();
+      } catch (Exception closeFailure) {
+        if (failure == null) {
+          failure = closeFailure;
+        } else {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+    }
+    try {
+      if (cluster != null) {
+        cluster.close();
+      }
+    } catch (Exception closeFailure) {
+      if (failure == null) {
+        failure = closeFailure;
+      } else {
+        failure.addSuppressed(closeFailure);
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  @Test
+  void missingPreProvisionedTableFailsClosedWithoutCreatingIt() throws Exception {
+    TableName table = registryTableName();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    Set<TableName> before = tableNames();
+
+    HBaseBootstrapRegistryStore.RegistryException failure =
+        assertThrows(
+            HBaseBootstrapRegistryStore.RegistryException.class,
+            () -> openStore(table, context, registryWriterConnection));
+
+    assertEquals(
+        HBaseBootstrapRegistryStore.RegistryException.Reason.TABLE_MISSING, failure.reason());
+    assertFalse(tableExists(table));
+    assertEquals(before, tableNames());
+    System.out.println(
+        "j55-mini-cluster registry=missing fail-closed=true ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void everyRequiredDescriptorPropertyIsCheckedWithoutChangingTheTable() throws Exception {
+    List<DescriptorCase> invalidDescriptors =
+        List.of(
+            new DescriptorCase("family", "x", 1, HConstants.FOREVER, Durability.SYNC_WAL, false),
+            new DescriptorCase(
+                "max-versions", "b", 2, HConstants.FOREVER, Durability.SYNC_WAL, false),
+            new DescriptorCase("ttl", "b", 1, 3600, Durability.SYNC_WAL, false),
+            new DescriptorCase(
+                "durability", "b", 1, HConstants.FOREVER, Durability.ASYNC_WAL, false),
+            new DescriptorCase(
+                "extra-family", "b", 1, HConstants.FOREVER, Durability.SYNC_WAL, true));
+
+    for (DescriptorCase invalid : invalidDescriptors) {
+      TableName table = registryTableName();
+      createTable(
+          table,
+          descriptor(
+              table,
+              invalid.family(),
+              invalid.maxVersions(),
+              invalid.ttlSeconds(),
+              invalid.durability(),
+              invalid.extraFamily()));
+      TableDescriptor beforeDescriptor = descriptor(table);
+      Set<TableName> beforeTables = tableNames();
+      PlanContext context = planContext(uniqueNamespace(), 2);
+
+      HBaseBootstrapRegistryStore.RegistryException failure =
+          assertThrows(
+              HBaseBootstrapRegistryStore.RegistryException.class,
+              () -> openStore(table, context, registryWriterConnection),
+              invalid.label());
+
+      assertEquals(
+          HBaseBootstrapRegistryStore.RegistryException.Reason.DESCRIPTOR_MISMATCH,
+          failure.reason());
+      assertEquals(beforeDescriptor, descriptor(table), invalid.label());
+      assertEquals(beforeTables, tableNames(), invalid.label());
+    }
+    System.out.println(
+        "j55-mini-cluster descriptor=family,maxVersions,ttl,durability exact=true "
+            + "ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void registryWriterMustHaveBothCellPermissions() throws Exception {
+    List<List<Permission.Action>> insufficientGrants =
+        List.of(
+            List.of(),
+            List.of(Permission.Action.READ),
+            List.of(Permission.Action.WRITE));
+
+    for (List<Permission.Action> actions : insufficientGrants) {
+      TableName table = registryTableName();
+      createTable(
+          table, descriptor(table, "b", 1, HConstants.FOREVER, Durability.SYNC_WAL, false));
+      if (!actions.isEmpty()) {
+        grantAndAwait("keytab-user", registryPermission(table, actions));
+      }
+      PlanContext context = planContext(uniqueNamespace(), 2);
+      BootstrapRegistryRecord requested = record(table, context);
+      TableDescriptor beforeDescriptor = descriptor(table);
+      Set<TableName> beforeTables = tableNames();
+
+      HBaseBootstrapRegistryStore.RegistryException failure =
+          assertThrows(
+              HBaseBootstrapRegistryStore.RegistryException.class,
+              () -> openStore(table, context, registryWriterConnection));
+
+      assertEquals(
+          HBaseBootstrapRegistryStore.RegistryException.Reason.INSUFFICIENT_WRITER_PERMISSION,
+          failure.reason());
+      assertEquals(Optional.empty(), registryRow(table, requested.key()));
+      assertEquals(beforeDescriptor, descriptor(table));
+      assertEquals(beforeTables, tableNames());
+    }
+    System.out.println(
+        "j55-mini-cluster writer-permission=missing-cell-read-or-write "
+            + "fail-closed=true ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void registryWriterCannotHaveBroaderCellScopeOrTablePrivileges() throws Exception {
+    List<PermissionGrant> broaderGrants =
+        List.of(
+            new PermissionGrant(
+                "table-read", table -> tablePermission(table, Permission.Action.READ)),
+            new PermissionGrant(
+                "table-write", table -> tablePermission(table, Permission.Action.WRITE)),
+            new PermissionGrant(
+                "family-read", table -> familyPermission(table, Permission.Action.READ)),
+            new PermissionGrant(
+                "family-write", table -> familyPermission(table, Permission.Action.WRITE)),
+            new PermissionGrant(
+                "other-cell-read",
+                table -> cellPermission(table, Bytes.toBytes("other"), Permission.Action.READ)),
+            new PermissionGrant(
+                "other-cell-write",
+                table -> cellPermission(table, Bytes.toBytes("other"), Permission.Action.WRITE)),
+            new PermissionGrant(
+                "table-admin", table -> tablePermission(table, Permission.Action.ADMIN)),
+            new PermissionGrant(
+                "table-create", table -> tablePermission(table, Permission.Action.CREATE)),
+            new PermissionGrant(
+                "table-exec", table -> tablePermission(table, Permission.Action.EXEC)));
+
+    for (PermissionGrant broaderGrant : broaderGrants) {
+      TableName table = registryTableName();
+      createTable(
+          table, descriptor(table, "b", 1, HConstants.FOREVER, Durability.SYNC_WAL, false));
+      grantAndAwait("keytab-user", registryPermission(table));
+      grantAndAwait("keytab-user", broaderGrant.permission().apply(table));
+      PlanContext context = planContext(uniqueNamespace(), 2);
+      BootstrapRegistryRecord requested = record(table, context);
+      TableDescriptor beforeDescriptor = descriptor(table);
+      Set<TableName> beforeTables = tableNames();
+
+      HBaseBootstrapRegistryStore.RegistryException failure =
+          assertThrows(
+              HBaseBootstrapRegistryStore.RegistryException.class,
+              () -> openStore(table, context, registryWriterConnection),
+              broaderGrant.name());
+
+      assertEquals(
+          HBaseBootstrapRegistryStore.RegistryException.Reason.INVALID_WRITER_SCOPE,
+          failure.reason(),
+          broaderGrant.name());
+      assertEquals(Optional.empty(), registryRow(table, requested.key()), broaderGrant.name());
+      assertEquals(beforeDescriptor, descriptor(table), broaderGrant.name());
+      assertEquals(beforeTables, tableNames(), broaderGrant.name());
+    }
+    System.out.println(
+        "j55-mini-cluster writer-scope=cell-b:r-only "
+            + "broader-cell-or-table-privilege=rejected ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void retryReturnsTheOperationIdPersistedByTheWinningClaim() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(table, context);
+    String persistedId = "bootstrap-authority-v1-" + UUID.randomUUID();
+    BootstrapRegistryRecord persisted =
+        new BootstrapRegistryRecord(
+            requested.recordVersion(),
+            requested.targetBinding(),
+            requested.plan(),
+            persistedId,
+            requested.phase(),
+            requested.registryTableContract());
+    writeRegistryRecord(table, persisted);
+
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+    HBaseBootstrapRegistryStore.Claim claim = store.claim(requested);
+
+    assertNotEquals(requested.operationId(), persistedId);
+    assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, claim.decision());
+    assertEquals(persisted, claim.storedRecord());
+    assertEquals(persistedId, claim.storedRecord().operationId());
+    assertEquals(Optional.of(persisted), store.read(requested.key()));
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster retry=same-plan operationId=read-from-persisted-row "
+            + "ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void concurrentSamePlanClaimsPersistOneOperationAndReuseIt() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(table, context);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+    int contenders = 8;
+    CountDownLatch ready = new CountDownLatch(contenders);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<HBaseBootstrapRegistryStore.Claim>> claims = new ArrayList<>();
+
+    try (ExecutorService executor = Executors.newFixedThreadPool(contenders)) {
+      for (int contender = 0; contender < contenders; contender++) {
+        claims.add(
+            executor.submit(
+                () -> {
+                  ready.countDown();
+                  if (!start.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("same-plan claim barrier timed out");
+                  }
+                  return store.claim(requested);
+                }));
+      }
+      boolean allReady = ready.await(10, TimeUnit.SECONDS);
+      start.countDown();
+      assertTrue(allReady);
+
+      List<HBaseBootstrapRegistryStore.Claim> results = new ArrayList<>();
+      for (Future<HBaseBootstrapRegistryStore.Claim> claim : claims) {
+        results.add(claim.get(30, TimeUnit.SECONDS));
+      }
+      assertEquals(
+          1,
+          results.stream()
+              .filter(result -> result.decision() == BootstrapRegistryDecision.NEW)
+              .count());
+      assertEquals(
+          contenders - 1,
+          results.stream()
+              .filter(result -> result.decision() == BootstrapRegistryDecision.REUSE_EXISTING)
+              .count());
+      for (HBaseBootstrapRegistryStore.Claim result : results) {
+        assertEquals(requested, result.storedRecord());
+        assertEquals(requested.operationId(), result.storedRecord().operationId());
+      }
+    }
+
+    assertEquals(Optional.of(requested), store.read(requested.key()));
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster concurrency=same-plan contenders="
+            + contenders
+            + " single-claim=true operationId-reused=true ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void concurrentDifferentPlansCannotStealTheSameTargetKey() throws Exception {
+    TableName table = provisionRegistryTable();
+    String namespace = uniqueNamespace();
+    PlanContext firstContext = planContext(namespace, 2);
+    PlanContext secondContext = planContext(namespace, 3);
+    assertEquals(firstContext.target(), secondContext.target());
+    assertNotEquals(firstContext.plan().digest(), secondContext.plan().digest());
+    BootstrapRegistryRecord first = record(table, firstContext);
+    BootstrapRegistryRecord second = record(table, secondContext);
+    HBaseBootstrapRegistryStore store = openStore(table, firstContext, registryWriterConnection);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch start = new CountDownLatch(1);
+    try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      Future<Attempt> firstAttempt =
+          executor.submit(() -> simultaneousAttempt(store, first, ready, start));
+      Future<Attempt> secondAttempt =
+          executor.submit(() -> simultaneousAttempt(store, second, ready, start));
+      boolean allReady = ready.await(10, TimeUnit.SECONDS);
+      start.countDown();
+      assertTrue(allReady);
+      Attempt firstResult = firstAttempt.get(30, TimeUnit.SECONDS);
+      Attempt secondResult = secondAttempt.get(30, TimeUnit.SECONDS);
+
+      assertEquals(
+          1,
+          List.of(firstResult, secondResult).stream().filter(Attempt::conflict).count());
+      assertEquals(
+          1,
+          List.of(firstResult, secondResult).stream().filter(Attempt::accepted).count());
+      BootstrapRegistryRecord persisted = store.read(first.key()).orElseThrow();
+      assertTrue(persisted.equals(first) || persisted.equals(second));
+      assertEquals(BootstrapRegistryPhase.NEW, persisted.phase());
+    }
+
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster concurrency=different-plans one-winner=true "
+            + "conflicting-plan-rejected=true ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void acceptedCasWithClientVisibleUnknownRecoversByStrongReadOfSameRow() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(table, context);
+    AtomicBoolean injectedAfterAcceptedMutation = new AtomicBoolean();
+    AtomicReference<byte[]> readRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> readConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore.TableProvider tableProvider =
+        name ->
+            injectClientVisibleUnknown(
+                registryWriterConnection.getTable(name),
+                injectedAfterAcceptedMutation,
+                readRow,
+                readConsistency);
+    HBaseBootstrapRegistryStore store =
+        openStore(table, context, registryWriterConnection, tableProvider);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+
+    HBaseBootstrapRegistryStore.Claim result = store.claim(requested);
+
+    assertTrue(injectedAfterAcceptedMutation.get());
+    assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, result.decision());
+    assertEquals(requested, result.storedRecord());
+    assertEquals(requested.operationId(), result.storedRecord().operationId());
+    assertEquals(BootstrapRegistryPhase.NEW, result.storedRecord().phase());
+    assertArrayEquals(requested.key().rowKeyBytes(), readRow.get());
+    assertEquals(org.apache.hadoop.hbase.client.Consistency.STRONG, readConsistency.get());
+    assertEquals(Optional.of(requested), store.read(requested.key()));
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster unknown-result=injected-client-visible-after-accepted-CAS"
+            + " recovery=strong-read-same-row real-server-ack-loss=not-simulated "
+            + "ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void unknownCasWithDifferentPersistedOperationIdFailsClosed() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(table, context);
+    String persistedId = "bootstrap-authority-v1-" + UUID.randomUUID();
+    BootstrapRegistryRecord persisted =
+        new BootstrapRegistryRecord(
+            requested.recordVersion(),
+            requested.targetBinding(),
+            requested.plan(),
+            persistedId,
+            requested.phase(),
+            requested.registryTableContract());
+    AtomicBoolean injectedUnknown = new AtomicBoolean();
+    AtomicReference<byte[]> readRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> readConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore.TableProvider tableProvider =
+        name ->
+            injectUnknownWithPersistedRecord(
+                registryWriterConnection.getTable(name),
+                persisted,
+                injectedUnknown,
+                readRow,
+                readConsistency);
+    HBaseBootstrapRegistryStore store =
+        openStore(table, context, registryWriterConnection, tableProvider);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+
+    HBaseBootstrapRegistryStore.RegistryException failure =
+        assertThrows(
+            HBaseBootstrapRegistryStore.RegistryException.class,
+            () -> store.claim(requested));
+
+    assertTrue(injectedUnknown.get());
+    assertEquals(HBaseBootstrapRegistryStore.RegistryException.Reason.CONFLICT, failure.reason());
+    assertArrayEquals(requested.key().rowKeyBytes(), readRow.get());
+    assertEquals(org.apache.hadoop.hbase.client.Consistency.STRONG, readConsistency.get());
+    assertEquals(Optional.of(persisted), store.read(requested.key()));
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster unknown-result=mismatched-persisted-id recovery=fail-closed "
+            + "strong-read=same-row real-server-ack-loss=not-simulated status=passed");
+  }
+
+  @Test
+  void dataIdentityCanWriteItsTargetButCannotReadWriteOrEscalateOnRegistry() throws Exception {
+    TableName registryTable = provisionRegistryTable();
+    TableName targetTable = TableName.valueOf("j55_target_" + token());
+    createTable(
+        targetTable,
+        TableDescriptorBuilder.newBuilder(targetTable)
+            .setColumnFamily(ColumnFamilyDescriptorBuilder.of(DATA_FAMILY))
+            .setDurability(Durability.SYNC_WAL)
+            .build());
+    grantAndAwait(
+        "alice",
+        Permission.newBuilder(targetTable)
+            .withFamily(DATA_FAMILY)
+            .withQualifier(DATA_QUALIFIER)
+            .withActions(Permission.Action.READ, Permission.Action.WRITE)
+            .build());
+
+    try (Table target = dataConnection.getTable(targetTable)) {
+      target.put(new Put(DATA_ROW).addColumn(DATA_FAMILY, DATA_QUALIFIER, DATA_VALUE));
+      assertArrayEquals(
+          DATA_VALUE,
+          target
+              .get(new Get(DATA_ROW).addColumn(DATA_FAMILY, DATA_QUALIFIER))
+              .getValue(DATA_FAMILY, DATA_QUALIFIER));
+    }
+
+    IOException writerDeniedTargetRead;
+    IOException writerDeniedTargetWrite;
+    try (Table target = registryWriterConnection.getTable(targetTable)) {
+      writerDeniedTargetRead =
+          assertThrows(
+              IOException.class,
+              () -> target.get(new Get(DATA_ROW).addColumn(DATA_FAMILY, DATA_QUALIFIER)));
+      writerDeniedTargetWrite =
+          assertThrows(
+              IOException.class,
+              () ->
+                  target.put(
+                      new Put(DATA_ROW)
+                          .addColumn(
+                              DATA_FAMILY,
+                              DATA_QUALIFIER,
+                              Bytes.toBytes("registry-writer-must-not-write"))));
+    }
+    assertTrue(containsAccessDenied(writerDeniedTargetRead));
+    assertTrue(containsAccessDenied(writerDeniedTargetWrite));
+
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(registryTable, context);
+    TableDescriptor registryDescriptor = descriptor(registryTable);
+    TableDescriptor targetDescriptor = descriptor(targetTable);
+    Set<TableName> beforeTables = tableNames();
+    HBaseBootstrapRegistryStore.RegistryException failure =
+        assertThrows(
+            HBaseBootstrapRegistryStore.RegistryException.class,
+            () -> openStore(registryTable, context, dataConnection));
+    assertEquals(
+        HBaseBootstrapRegistryStore.RegistryException.Reason.INSUFFICIENT_WRITER_PERMISSION,
+        failure.reason());
+
+    IOException deniedRead;
+    IOException deniedWrite;
+    try (Table registry = dataConnection.getTable(registryTable)) {
+      deniedRead =
+          assertThrows(
+              IOException.class,
+              () ->
+                  registry.get(
+                      new Get(requested.key().rowKeyBytes()).addColumn(FAMILY, QUALIFIER)));
+      deniedWrite =
+          assertThrows(
+              IOException.class,
+              () ->
+                  registry.put(
+                      new Put(requested.key().rowKeyBytes())
+                          .addColumn(
+                              FAMILY,
+                              QUALIFIER,
+                              new BootstrapRegistryRecordCodec().encode(requested))));
+    }
+    assertTrue(containsAccessDenied(deniedRead));
+    assertTrue(containsAccessDenied(deniedWrite));
+    try (Admin writerAdmin = registryWriterConnection.getAdmin()) {
+      IOException deniedDdl =
+          assertThrows(IOException.class, () -> writerAdmin.disableTable(registryTable));
+      assertTrue(containsAccessDenied(deniedDdl));
+    }
+
+    assertTrue(tableExists(registryTable));
+    assertTrue(registryRow(registryTable, requested.key()).isEmpty());
+    assertTrue(tableExists(targetTable));
+    assertEquals(registryDescriptor, descriptor(registryTable));
+    assertEquals(targetDescriptor, descriptor(targetTable));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster acl=cell-scoped-registry-writer data-identity-target-write=true"
+            + " registry-write-denied=true writer-ddl-denied=true status=passed");
+  }
+
+  private Attempt simultaneousAttempt(
+      HBaseBootstrapRegistryStore store,
+      BootstrapRegistryRecord requested,
+      CountDownLatch ready,
+      CountDownLatch start)
+      throws Exception {
+    ready.countDown();
+    if (!start.await(10, TimeUnit.SECONDS)) {
+      throw new IllegalStateException("different-plan claim barrier timed out");
+    }
+    try {
+      return new Attempt(store.claim(requested), false);
+    } catch (HBaseBootstrapRegistryStore.RegistryException conflict) {
+      if (conflict.reason() != HBaseBootstrapRegistryStore.RegistryException.Reason.CONFLICT) {
+        throw conflict;
+      }
+      return new Attempt(null, true);
+    }
+  }
+
+  private HBaseBootstrapRegistryStore openStore(
+      TableName table, PlanContext context, Connection writer) throws IOException {
+    return openStore(table, context, writer, writer::getTable);
+  }
+
+  private HBaseBootstrapRegistryStore openStore(
+      TableName table,
+      PlanContext context,
+      Connection writer,
+      HBaseBootstrapRegistryStore.TableProvider tableProvider)
+      throws IOException {
+    try (Admin descriptorReader = descriptorConnection.getAdmin()) {
+      return HBaseBootstrapRegistryStore.open(
+          descriptorReader,
+          writer,
+          registryConfiguration(table),
+          context.target(),
+          tableProvider);
+    }
+  }
+
+  private TableName provisionRegistryTable() throws Exception {
+    TableName table = registryTableName();
+    createTable(
+        table, descriptor(table, "b", 1, HConstants.FOREVER, Durability.SYNC_WAL, false));
+    grantAndAwait("keytab-user", registryPermission(table));
+    return table;
+  }
+
+  private void createTable(TableName table, TableDescriptor descriptor) throws IOException {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      admin.createTable(descriptor);
+    }
+    ownedTables.add(table);
+  }
+
+  private void grantAndAwait(String user, Permission permission) throws Exception {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      admin.grant(new UserPermission(user, permission), false);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (System.nanoTime() < deadline) {
+        if (List.of(true).equals(admin.hasUserPermissions(user, List.of(permission)))) {
+          return;
+        }
+        Thread.sleep(50);
+      }
+    }
+    throw new IllegalStateException("MiniCluster ACL grant did not become visible");
+  }
+
+  private void writeRegistryRecord(TableName table, BootstrapRegistryRecord record)
+      throws IOException {
+    try (Table registry = descriptorConnection.getTable(table)) {
+      registry.put(
+          new Put(record.key().rowKeyBytes())
+              .addColumn(FAMILY, QUALIFIER, new BootstrapRegistryRecordCodec().encode(record))
+              .setDurability(Durability.SYNC_WAL));
+    }
+  }
+
+  private Optional<BootstrapRegistryRecord> registryRow(
+      TableName table, BootstrapRegistryKey key) throws IOException {
+    try (Table registry = descriptorConnection.getTable(table)) {
+      byte[] encoded =
+          registry
+              .get(
+                  new Get(key.rowKeyBytes())
+                      .addColumn(FAMILY, QUALIFIER)
+                      .setConsistency(org.apache.hadoop.hbase.client.Consistency.STRONG))
+              .getValue(FAMILY, QUALIFIER);
+      return encoded == null
+          ? Optional.empty()
+          : Optional.of(new BootstrapRegistryRecordCodec().decode(encoded));
+    }
+  }
+
+  private Set<TableName> tableNames() throws IOException {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      return Set.copyOf(Arrays.asList(admin.listTableNames()));
+    }
+  }
+
+  private boolean tableExists(TableName table) throws IOException {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      return admin.tableExists(table);
+    }
+  }
+
+  private TableDescriptor descriptor(TableName table) throws IOException {
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      return admin.getDescriptor(table);
+    }
+  }
+
+  private Permission registryPermission(TableName table) {
+    return registryPermission(table, Permission.Action.READ, Permission.Action.WRITE);
+  }
+
+  private Permission registryPermission(TableName table, List<Permission.Action> actions) {
+    return registryPermission(table, actions.toArray(Permission.Action[]::new));
+  }
+
+  private Permission registryPermission(TableName table, Permission.Action... actions) {
+    return cellPermission(table, QUALIFIER, actions);
+  }
+
+  private static Permission cellPermission(
+      TableName table, byte[] qualifier, Permission.Action... actions) {
+    return Permission.newBuilder(table)
+        .withFamily(FAMILY)
+        .withQualifier(qualifier)
+        .withActions(actions)
+        .build();
+  }
+
+  private static Permission tablePermission(TableName table, Permission.Action... actions) {
+    return Permission.newBuilder(table).withActions(actions).build();
+  }
+
+  private static Permission familyPermission(TableName table, Permission.Action... actions) {
+    return Permission.newBuilder(table).withFamily(FAMILY).withActions(actions).build();
+  }
+
+  private BootstrapRegistryConfiguration registryConfiguration(TableName table) {
+    return new BootstrapRegistryConfiguration(
+        "registry-admin",
+        table.getNameAsString(),
+        "secret://test/registry-writer",
+        "env://TARGET_DDL_ADMIN");
+  }
+
+  private PlanContext planContext(String namespace, int pinShards) throws Exception {
+    Path example = Path.of("..", "config", "examples", "j05", "native-cell-versions.json");
+    ObjectNode tree = (ObjectNode) JSON.readTree(Files.readAllBytes(example));
+    ObjectNode profile = (ObjectNode) tree.withArray("hbase_profiles").get(0);
+    profile.put("id", "target-data");
+    profile.put("namespace", namespace);
+    ObjectNode tableGroup = (ObjectNode) tree.withArray("table_groups").get(0);
+    tableGroup.put("hbase_profile_id", "target-data");
+    ((ObjectNode) tableGroup.get("system_table"))
+        .withArray("record_categories")
+        .add("RESULT");
+    profile.put("quorum", clusterConfiguration.get("hbase.zookeeper.quorum"));
+    profile.put(
+        "client_port",
+        clusterConfiguration.getInt("hbase.zookeeper.property.clientPort", -1));
+    var configuration =
+        new InitializationConfigurationLoader()
+            .load(new ByteArrayInputStream(JSON.writeValueAsBytes(tree)));
+    var source = TableGroupPlanFactory.create(configuration, "local", null);
+    long generation = 7;
+    BootstrapPlan plan =
+        BootstrapPlan.create(
+            M3TableGroupPlan.from(source),
+            new SnapshotPinConfiguration(pinShards, 16, Duration.ofMillis(60_000)),
+            new BootstrapPlanInput(1, UUID.randomUUID().toString(), generation));
+    BootstrapTargetBinding target =
+        new BootstrapTargetBinding(
+            source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), generation);
+    return new PlanContext(plan, target);
+  }
+
+  private BootstrapRegistryRecord record(TableName table, PlanContext context) {
+    return BootstrapRegistryRecord.newRegistration(
+        registryConfiguration(table), context.target(), context.plan());
+  }
+
+  private TableDescriptor descriptor(
+      TableName table,
+      String family,
+      int maxVersions,
+      int ttlSeconds,
+      Durability durability,
+      boolean extraFamily) {
+    TableDescriptorBuilder builder =
+        TableDescriptorBuilder.newBuilder(table)
+            .setColumnFamily(columnFamily(family, maxVersions, ttlSeconds))
+            .setDurability(durability);
+    if (extraFamily) {
+      builder.setColumnFamily(ColumnFamilyDescriptorBuilder.of("extra"));
+    }
+    return builder.build();
+  }
+
+  private static org.apache.hadoop.hbase.client.ColumnFamilyDescriptor columnFamily(
+      String family, int maxVersions, int ttlSeconds) {
+    return ColumnFamilyDescriptorBuilder.newBuilder(Bytes.toBytes(family))
+        .setMaxVersions(maxVersions)
+        .setTimeToLive(ttlSeconds)
+        .build();
+  }
+
+  private TableName registryTableName() {
+    return TableName.valueOf("j55_registry_" + token());
+  }
+
+  private static String uniqueNamespace() {
+    return "j55_data_" + token();
+  }
+
+  private static String token() {
+    return UUID.randomUUID().toString().replace("-", "");
+  }
+
+  private static Table injectUnknownWithPersistedRecord(
+      Table delegate,
+      BootstrapRegistryRecord persisted,
+      AtomicBoolean injectedUnknown,
+      AtomicReference<byte[]> readRow,
+      AtomicReference<org.apache.hadoop.hbase.client.Consistency> readConsistency) {
+    return (Table)
+        Proxy.newProxyInstance(
+            Table.class.getClassLoader(),
+            new Class<?>[] {Table.class},
+            (proxy, method, arguments) -> {
+              if (method.getName().equals("get")
+                  && arguments != null
+                  && arguments.length == 1
+                  && arguments[0] instanceof Get get) {
+                readRow.set(get.getRow().clone());
+                readConsistency.set(get.getConsistency());
+              }
+              if (method.getName().equals("checkAndMutate")
+                  && arguments != null
+                  && arguments.length == 1
+                  && arguments[0] instanceof CheckAndMutate
+                  && !injectedUnknown.get()) {
+                delegate.put(
+                    new Put(persisted.key().rowKeyBytes())
+                        .addColumn(
+                            FAMILY,
+                            QUALIFIER,
+                            new BootstrapRegistryRecordCodec().encode(persisted))
+                        .setDurability(Durability.SYNC_WAL));
+                injectedUnknown.set(true);
+                throw new IOException(
+                    "injected unknown outcome with a different persisted operation ID");
+              }
+              return invoke(delegate, method, arguments);
+            });
+  }
+
+  private static Table injectClientVisibleUnknown(
+      Table delegate,
+      AtomicBoolean injectedAfterAcceptedMutation,
+      AtomicReference<byte[]> readRow,
+      AtomicReference<org.apache.hadoop.hbase.client.Consistency> readConsistency) {
+    return (Table)
+        Proxy.newProxyInstance(
+            Table.class.getClassLoader(),
+            new Class<?>[] {Table.class},
+            (proxy, method, arguments) -> {
+              if (method.getName().equals("get")
+                  && arguments != null
+                  && arguments.length == 1
+                  && arguments[0] instanceof Get get) {
+                readRow.set(get.getRow().clone());
+                readConsistency.set(get.getConsistency());
+              }
+              Object result = invoke(delegate, method, arguments);
+              if (method.getName().equals("checkAndMutate")
+                  && arguments != null
+                  && arguments.length == 1
+                  && arguments[0] instanceof CheckAndMutate
+                  && result instanceof CheckAndMutateResult mutation
+                  && mutation.isSuccess()
+                  && injectedAfterAcceptedMutation.compareAndSet(false, true)) {
+                throw new IOException(
+                    "injected client-visible UNKNOWN after MiniCluster accepted the CAS");
+              }
+              return result;
+            });
+  }
+
+  private static Object invoke(Table delegate, java.lang.reflect.Method method, Object[] arguments)
+      throws Throwable {
+    try {
+      return method.invoke(delegate, arguments);
+    } catch (InvocationTargetException failure) {
+      throw failure.getCause();
+    }
+  }
+
+  private static boolean containsAccessDenied(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof AccessDeniedException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private record PlanContext(BootstrapPlan plan, BootstrapTargetBinding target) {}
+
+  private record DescriptorCase(
+      String label,
+      String family,
+      int maxVersions,
+      int ttlSeconds,
+      Durability durability,
+      boolean extraFamily) {}
+
+  private record Attempt(HBaseBootstrapRegistryStore.Claim claim, boolean conflict) {
+    private boolean accepted() {
+      return claim != null;
+    }
+  }
+
+  private record PermissionGrant(String name, Function<TableName, Permission> permission) {}
+}
