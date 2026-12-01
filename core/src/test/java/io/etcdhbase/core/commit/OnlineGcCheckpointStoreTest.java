@@ -3,6 +3,7 @@ package io.etcdhbase.core.commit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -37,6 +38,36 @@ class OnlineGcCheckpointStoreTest {
       var completed = online.read(GROUP, SystemRecordClosure.Domain.INVOCATION, 0, scope).join().orElseThrow();
       assertTrue(completed.completion().covers(16, 20));
       assertTrue(physical.read(GROUP, SystemRecordClosure.Domain.INVOCATION, 0, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void onlyOnlineNamespaceAcceptsPreparationProofProgress() {
+    var records = new MemoryRecords();
+    var online = new OnlineGcCheckpointStore(records);
+    var physical = new GcCheckpointStore(records);
+    var proof = new SystemRecordClosure.Proof(ByteKey.copyOf(new byte[] {9}),
+        ByteKey.copyOf(new byte[32]), SystemRecordClosure.ProofStage.PREPARATION_CANDIDATE,
+        0, Optional.empty(), 0, 0);
+    var page = new SystemRecordClosure.Page(SystemRecordClosure.Domain.INVOCATION,
+        1, 0, Optional.empty(), false, 0, Optional.of(proof));
+
+    try (var scope = scope()) {
+      var onlineFencing = claim(online, proposal(2), scope);
+      assertTrue(online.advance(onlineFencing, page(true, Optional.empty()), scope).join());
+      var onlineHeld = claim(online, proposal(2), scope);
+      assertTrue(online.advance(onlineHeld, page, scope).join());
+      assertEquals(Optional.of(proof), online.read(GROUP, SystemRecordClosure.Domain.INVOCATION,
+          0, scope).join().orElseThrow().proof());
+
+      var physicalFencing = assertInstanceOf(GcCheckpointStore.Held.class,
+          physical.claim(proposal(2), scope).join());
+      assertTrue(physical.advance(physicalFencing, page(true, Optional.empty()), scope).join());
+      var physicalHeld = assertInstanceOf(GcCheckpointStore.Held.class,
+          physical.claim(proposal(2), scope).join());
+      assertThrows(IllegalArgumentException.class, () -> physical.advance(physicalHeld, page, scope));
+      assertTrue(physical.read(GROUP, SystemRecordClosure.Domain.INVOCATION, 0, scope)
+          .join().orElseThrow().proof().isEmpty());
     }
   }
 

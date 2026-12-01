@@ -23,9 +23,10 @@ python3 scripts/verify/test_j53_1_report.py
 scripts/dev/mvn21.sh -B -ntp -pl server -am clean test \
   -Dtest=PreparationGcCycleTest,GcCycleDispatcherTest \
   -Dsurefire.failIfNoSpecifiedTests=false
-scripts/dev/mvn21.sh -B -ntp -pl hbase -am verify -Pm5-j52-public -DforkCount=1 \
+J53_IT_METHODS='HBaseSystemRecordClosureIT#unselectedSealedGraphResumesAndRetainsMissingChildren+closedLegacyInvocationReprovesItsPreparationBeforeRetirement+onlineClosureReclaimsLargeResultPagesAfterWindowAndKeepsInvocationFence,HBaseSystemRecordRetirementIT#onlineCheckpointRecoversUnknownAckAndFencesTheOldWorkerOnTakeover+lostRetirementAcknowledgementRequiresMatchingStrongTombstoneReadback'
+scripts/dev/mvn21.sh -B -ntp -pl hbase -am clean verify -Pm5-j52-public -DforkCount=1 \
   -Dtest=PreparationGcCycleTest,GcCycleDispatcherTest \
   -Dsurefire.failIfNoSpecifiedTests=false \
-  -Dit.test=HBaseSystemRecordClosureIT#unselectedSealedGraphResumesAndRetainsMissingChildren+closedLegacyInvocationReprovesItsPreparationBeforeRetirement \
+  -Dit.test="$J53_IT_METHODS" \
   -Dfailsafe.failIfNoSpecifiedTests=false
 python3 scripts/verify/j53_1_report.py

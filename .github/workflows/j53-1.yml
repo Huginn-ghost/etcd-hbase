@@ -67,5 +67,6 @@ jobs:
             server/target/surefire-reports/TEST-io.etcdhbase.server.commit.PreparationGcCycleTest.xml
             server/target/surefire-reports/TEST-io.etcdhbase.server.commit.GcCycleDispatcherTest.xml
             hbase/target/failsafe-reports/TEST-io.etcdhbase.hbase.storage.HBaseSystemRecordClosureIT.xml
+            hbase/target/failsafe-reports/TEST-io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT.xml
           if-no-files-found: warn
           retention-days: 14

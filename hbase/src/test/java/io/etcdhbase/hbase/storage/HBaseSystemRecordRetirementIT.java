@@ -65,6 +65,11 @@ class HBaseSystemRecordRetirementIT {
       "LEASE_EXPIRY_CHECKPOINT");
   private static final ByteKey AUTHORIZATION_DIGEST = ByteKey.copyOf(new byte[32]);
 
+  private record OnlineCheckpointFixture(SystemTableBinding table, HBaseSystemRecordStore records,
+      SystemRecordGcTestFixture.Authority authority, ByteKey identity, ByteKey value, int bucket,
+      SystemRecordClosure.Domain domain, OnlineGcCheckpointStore checkpoints, Faults faults,
+      HBaseSystemRecordStore delayedRecords) {}
+
   @Test
   void selectedPublicationStopsRetirementBeforeAnyMutation() throws Exception {
     try (var environment = M1TestEnvironment.start(1);
@@ -388,80 +393,106 @@ class HBaseSystemRecordRetirementIT {
     try (var environment = M1TestEnvironment.start(1);
         var scope = RequestScope.withTimeout(Duration.ofMinutes(3));
         var successorScope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
-      var table = createRetirementCapableSystemTable(environment);
-      var store = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
-      var authority = SystemRecordGcTestFixture.prepare(store, scope);
-      var root = ManifestRoot.create(TransactionId.create(), 1, 0, 1, 0, 0, Optional.empty());
-      var identity = root.systemIdentity();
-      var value = ByteKey.copyOf(ManifestMessages.encode(root));
-      assertEquals(SystemRecordStore.CreateResult.CREATED,
-          store.createIfAbsent(SystemRecordType.MANIFEST, identity, value, scope).join());
-      int bucket = store.bucket(SystemRecordType.MANIFEST, identity);
-      var domain = SystemRecordClosure.Domain.MANIFEST;
-      var checkpoints = new OnlineGcCheckpointStore(store);
-      var faults = new Faults(environment.connection());
-      var delayed = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
-
-      var unknownScope = RequestScope.withTimeout(Duration.ofMinutes(1));
-      try {
-        var permit = authority.authorize(unknownScope);
-        var proposed = GcCheckpoint.start(table.tableGroupId(), domain, authority.owner().epoch(),
-            bucket, table.saltProfile().bucketCount(), permit);
-        var delayedCheckpoints = new OnlineGcCheckpointStore(delayed);
-        var held = (GcCheckpointStore.Held) delayedCheckpoints.claim(proposed, unknownScope).join();
-        var fence = new HBaseSystemRecordClosure(store).fence(domain, bucket, Optional.empty(),
-            16, permit, unknownScope).join();
-        assertTrue(fence.exhausted());
-        faults.loseFenceAcknowledgement.set(true);
-        var failure = assertThrows(CompletionException.class,
-            () -> delayedCheckpoints.advance(held, fence, unknownScope).join());
-        assertEquals(BackendFailure.Category.UNKNOWN,
-            assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(failure)).category());
-        assertTrue(faults.fenceWriteApplied.get(), "checkpoint CAS committed before its acknowledgement was lost");
-      } finally {
-        unknownScope.close();
-        unknownScope.cleanupOutcomeCompletion().toCompletableFuture().get(20, TimeUnit.SECONDS);
-        unknownScope.physicalProducersCompletion().handle((ignored, failure) -> null).toCompletableFuture()
-            .get(20, TimeUnit.SECONDS);
-      }
-
-      var permit = authority.authorize(scope);
-      var proposed = GcCheckpoint.start(table.tableGroupId(), domain, authority.owner().epoch(),
-          bucket, table.saltProfile().bucketCount(), permit);
-      var oldHeld = (GcCheckpointStore.Held) checkpoints.claim(proposed, scope).join();
-      assertEquals(GcCheckpoint.Phase.SCANNING, oldHeld.checkpoint().phase());
-      assertEquals(1, oldHeld.checkpoint().completedPages(), "readback recovered the committed fence page");
-      faults.gateNext.set(true);
-      var oldCollection = new HBaseSystemRecordClosure(delayed).collectOnline(domain, bucket,
-          Optional.empty(), Optional.empty(), 16, permit, scope);
-      try {
-        faults.mutationReached.get(20, TimeUnit.SECONDS);
-        var observed = authority.control().read(successorScope).join().orElseThrow();
-        long takeover = observed.state().ownerLeaseDeadlineEpochMillis() + 1;
-        assertTrue(authority.control().compareAndSet(observed,
-            observed.state().claimOwner("successor", takeover, takeover + 180_000), successorScope).join());
-        var successor = new CommitOwnerService.OwnerToken("successor", observed.state().ownerEpoch() + 1);
-        var nextAuthority = new SystemRecordGcTestFixture.Authority(authority.control(), authority.coordinator(),
-            authority.retention(), successor, authority.pins(), authority.eventPins());
-        var nextPermit = nextAuthority.authorize(successorScope);
-        var nextProposal = GcCheckpoint.start(table.tableGroupId(), domain, successor.epoch(),
-            bucket, table.saltProfile().bucketCount(), nextPermit);
-        var nextHeld = (GcCheckpointStore.Held) checkpoints.claim(nextProposal, successorScope).join();
-        assertEquals(GcCheckpoint.Phase.FENCING, nextHeld.checkpoint().phase());
-        var fence = new HBaseSystemRecordClosure(store).fence(domain, bucket, Optional.empty(),
-            16, nextPermit, successorScope).join();
-        assertTrue(checkpoints.advance(nextHeld, fence, successorScope).join());
-        faults.resume.complete(null);
-        var oldPage = oldCollection.get(20, TimeUnit.SECONDS);
-        assertEquals(0, oldPage.retired());
-        assertFalse(checkpoints.advance(oldHeld, oldPage, scope).join());
-        assertEquals(Optional.of(value), store.read(SystemRecordType.MANIFEST, identity, successorScope).join());
-        assertEquals(1, new HBaseSystemRecordClosure(store).collectOnline(domain, bucket,
-            Optional.empty(), Optional.empty(), 16, nextPermit, successorScope).join().retired());
-      } finally {
-        faults.resume.complete(null);
-      }
+      var fixture = prepareOnlineCheckpointFixture(environment, scope);
+      var oldHeld = recoverCheckpointAfterUnknownFenceAcknowledgement(fixture, scope);
+      assertOldWorkerFencedAfterTakeover(fixture, oldHeld, scope, successorScope);
     }
+  }
+
+  private static OnlineCheckpointFixture prepareOnlineCheckpointFixture(
+      M1TestEnvironment environment, RequestScope scope) throws Exception {
+    var table = createRetirementCapableSystemTable(environment);
+    var records = HBaseSystemRecordStore.open(environment.factory(), environment.identity(), table, scope).join();
+    var authority = SystemRecordGcTestFixture.prepare(records, scope);
+    var root = ManifestRoot.create(TransactionId.create(), 1, 0, 1, 0, 0, Optional.empty());
+    var identity = root.systemIdentity();
+    var value = ByteKey.copyOf(ManifestMessages.encode(root));
+    assertEquals(SystemRecordStore.CreateResult.CREATED,
+        records.createIfAbsent(SystemRecordType.MANIFEST, identity, value, scope).join());
+    int bucket = records.bucket(SystemRecordType.MANIFEST, identity);
+    var domain = SystemRecordClosure.Domain.MANIFEST;
+    var checkpoints = new OnlineGcCheckpointStore(records);
+    var faults = new Faults(environment.connection());
+    var delayedRecords = HBaseSystemRecordStore.open(faults, environment.identity(), table, scope).join();
+    return new OnlineCheckpointFixture(table, records, authority, identity, value, bucket,
+        domain, checkpoints, faults, delayedRecords);
+  }
+
+  private static GcCheckpointStore.Held recoverCheckpointAfterUnknownFenceAcknowledgement(
+      OnlineCheckpointFixture fixture, RequestScope scope) throws Exception {
+    var unknownScope = RequestScope.withTimeout(Duration.ofMinutes(1));
+    try {
+      var permit = fixture.authority().authorize(unknownScope);
+      var proposed = checkpointProposal(fixture, fixture.authority().owner().epoch(), permit);
+      var delayedCheckpoints = new OnlineGcCheckpointStore(fixture.delayedRecords());
+      var held = (GcCheckpointStore.Held) delayedCheckpoints.claim(proposed, unknownScope).join();
+      var fence = new HBaseSystemRecordClosure(fixture.records()).fence(fixture.domain(), fixture.bucket(),
+          Optional.empty(), 16, permit, unknownScope).join();
+      assertTrue(fence.exhausted());
+      fixture.faults().loseFenceAcknowledgement.set(true);
+      var failure = assertThrows(CompletionException.class,
+          () -> delayedCheckpoints.advance(held, fence, unknownScope).join());
+      assertEquals(BackendFailure.Category.UNKNOWN,
+          assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(failure)).category());
+      assertTrue(fixture.faults().fenceWriteApplied.get(),
+          "checkpoint CAS committed before its acknowledgement was lost");
+    } finally {
+      unknownScope.close();
+      unknownScope.cleanupOutcomeCompletion().toCompletableFuture().get(20, TimeUnit.SECONDS);
+      unknownScope.physicalProducersCompletion().handle((ignored, failure) -> null).toCompletableFuture()
+          .get(20, TimeUnit.SECONDS);
+    }
+
+    var permit = fixture.authority().authorize(scope);
+    var proposed = checkpointProposal(fixture, fixture.authority().owner().epoch(), permit);
+    var held = (GcCheckpointStore.Held) fixture.checkpoints().claim(proposed, scope).join();
+    assertEquals(GcCheckpoint.Phase.SCANNING, held.checkpoint().phase());
+    assertEquals(1, held.checkpoint().completedPages(), "readback recovered the committed fence page");
+    return held;
+  }
+
+  private static void assertOldWorkerFencedAfterTakeover(OnlineCheckpointFixture fixture,
+      GcCheckpointStore.Held oldHeld, RequestScope scope, RequestScope successorScope) throws Exception {
+    var permit = fixture.authority().authorize(scope);
+    fixture.faults().gateNext.set(true);
+    var oldCollection = new HBaseSystemRecordClosure(fixture.delayedRecords()).collectOnline(
+        fixture.domain(), fixture.bucket(), Optional.empty(), Optional.empty(), 16, permit, scope);
+    try {
+      fixture.faults().mutationReached.get(20, TimeUnit.SECONDS);
+      var observed = fixture.authority().control().read(successorScope).join().orElseThrow();
+      long takeover = observed.state().ownerLeaseDeadlineEpochMillis() + 1;
+      assertTrue(fixture.authority().control().compareAndSet(observed,
+          observed.state().claimOwner("successor", takeover, takeover + 180_000), successorScope).join());
+      var successor = new CommitOwnerService.OwnerToken("successor", observed.state().ownerEpoch() + 1);
+      var nextAuthority = new SystemRecordGcTestFixture.Authority(fixture.authority().control(),
+          fixture.authority().coordinator(), fixture.authority().retention(), successor,
+          fixture.authority().pins(), fixture.authority().eventPins());
+      var nextPermit = nextAuthority.authorize(successorScope);
+      var nextProposal = checkpointProposal(fixture, successor.epoch(), nextPermit);
+      var nextHeld = (GcCheckpointStore.Held) fixture.checkpoints().claim(nextProposal, successorScope).join();
+      assertEquals(GcCheckpoint.Phase.FENCING, nextHeld.checkpoint().phase());
+      var fence = new HBaseSystemRecordClosure(fixture.records()).fence(fixture.domain(), fixture.bucket(),
+          Optional.empty(), 16, nextPermit, successorScope).join();
+      assertTrue(fixture.checkpoints().advance(nextHeld, fence, successorScope).join());
+
+      fixture.faults().resume.complete(null);
+      var oldPage = oldCollection.get(20, TimeUnit.SECONDS);
+      assertEquals(0, oldPage.retired());
+      assertFalse(fixture.checkpoints().advance(oldHeld, oldPage, scope).join());
+      assertEquals(Optional.of(fixture.value()), fixture.records().read(
+          SystemRecordType.MANIFEST, fixture.identity(), successorScope).join());
+      assertEquals(1, new HBaseSystemRecordClosure(fixture.records()).collectOnline(
+          fixture.domain(), fixture.bucket(), Optional.empty(), Optional.empty(),
+          16, nextPermit, successorScope).join().retired());
+    } finally {
+      fixture.faults().resume.complete(null);
+    }
+  }
+
+  private static GcCheckpoint checkpointProposal(OnlineCheckpointFixture fixture, long ownerEpoch,
+      SystemRecordRetirement.Permit permit) {
+    return GcCheckpoint.start(fixture.table().tableGroupId(), fixture.domain(), ownerEpoch,
+        fixture.bucket(), fixture.table().saltProfile().bucketCount(), permit);
   }
 
   @Test

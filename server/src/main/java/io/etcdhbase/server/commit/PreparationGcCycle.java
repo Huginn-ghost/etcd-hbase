@@ -200,9 +200,9 @@ final class PreparationGcCycle {
       return checkpoints.advance(collected.acquired(), collected.page(), scope).thenApply(updated -> {
         if (!updated) return Outcome.IDLE;
         metrics.recordGcPage(collected.page().examined(), collected.page().retired());
-        var next = collected.acquired().checkpoint().phase() == GcCheckpoint.Phase.SCANNING
-            && collected.page().exhausted() ? nextShard() : Outcome.PROGRESSED;
-        return next;
+        var next = nextShard();
+        return collected.acquired().checkpoint().phase() == GcCheckpoint.Phase.SCANNING
+            && collected.page().exhausted() ? next : Outcome.PROGRESSED;
       });
     });
   }

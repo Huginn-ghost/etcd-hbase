@@ -180,8 +180,10 @@ class StableSummaryGateTest(unittest.TestCase):
     def test_j53_1_gate_is_selected_and_required_by_the_stable_summary(self):
         paths = (
             "scripts/verify/j53_1.sh",
+            ".github/workflows/j53-1.yml",
             "server/src/test/java/io/etcdhbase/server/commit/PreparationGcCycleTest.java",
             "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordClosureIT.java",
+            "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordRetirementIT.java",
         )
         for path in paths:
             with self.subTest(path=path):

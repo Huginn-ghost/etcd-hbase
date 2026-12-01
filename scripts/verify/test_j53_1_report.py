@@ -43,10 +43,10 @@ class J53ReportValidationTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.directory.cleanup()
 
-    def test_requires_all_gc_scheduling_and_hbase_closure_reports(self) -> None:
+    def test_requires_all_gc_scheduling_and_hbase_closure_and_retirement_reports(self) -> None:
         reports = J53_REPORT.verify_reports(self.root)
-        self.assertEqual(3, len(reports))
-        self.assertEqual(11, sum(report.tests for report in reports))
+        self.assertEqual(4, len(reports))
+        self.assertEqual(15, sum(report.tests for report in reports))
 
     def test_missing_report_fails_closed(self) -> None:
         required = J53_REPORT.REQUIRED_REPORTS[-1]

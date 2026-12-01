@@ -39,6 +39,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -201,6 +202,74 @@ class PreparationGcCycleTest {
         eq(Optional.empty()), eq(Optional.empty()), eq(1), same(permit), any());
     verify(closure).fence(eq(SystemRecordClosure.Domain.EVENT_INDEX), eq(0),
         eq(Optional.empty()), eq(1), same(permit), any());
+  }
+
+  @Test
+  void proofContinuationYieldsToOtherShardsAndResumesAfterRotation() {
+    selected();
+    var permit = permit();
+    authorize(permit);
+    int buckets = 2;
+    var initial = scanningCheckpoint(permit, SystemRecordClosure.Domain.INVOCATION, 0, buckets);
+    var proof = new SystemRecordClosure.Proof(KEY, ByteKey.copyOf(new byte[32]),
+        SystemRecordClosure.ProofStage.PREPARATION_CANDIDATE, 0, Optional.empty(), 0, 0);
+    var resumed = new GcCheckpoint(initial.tableGroupId(), initial.domain(), initial.maintenanceEpoch(),
+        initial.bucket(), initial.bucketCount(), initial.plan(), new GcCheckpoint.Position(Optional.of(KEY)),
+        GcCheckpoint.Position.start(), GcCheckpoint.Phase.SCANNING, 2, 0, false, 0,
+        GcCheckpoint.Completion.none(), Optional.of(proof));
+    var persisted = new AtomicReference<>(initial);
+    var invocationPages = new AtomicInteger();
+    when(checkpoints.read(anyString(), any(), anyInt(), any())).thenAnswer(call -> {
+      var domain = call.getArgument(1, SystemRecordClosure.Domain.class);
+      int bucket = call.getArgument(2, Integer.class);
+      return CompletableFuture.completedFuture(domain == SystemRecordClosure.Domain.INVOCATION && bucket == 0
+          ? Optional.of(persisted.get()) : Optional.empty());
+    });
+    when(checkpoints.claim(any(), any())).thenAnswer(call -> {
+      var proposed = call.getArgument(0, GcCheckpoint.class);
+      var checkpoint = proposed.domain() == SystemRecordClosure.Domain.INVOCATION && proposed.bucket() == 0
+          ? persisted.get() : proposed;
+      return CompletableFuture.completedFuture(new GcCheckpointStore.Held(checkpoint, checkpoint.encode()));
+    });
+    when(closure.fence(any(), anyInt(), any(), anyInt(), same(permit), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(new SystemRecordClosure.Page(
+            call.getArgument(0, SystemRecordClosure.Domain.class), 1, 0, Optional.of(KEY), true, 0)));
+    when(closure.collectOnline(any(), anyInt(), any(), any(), anyInt(), same(permit), any()))
+        .thenAnswer(call -> {
+          var domain = call.getArgument(0, SystemRecordClosure.Domain.class);
+          int bucket = call.getArgument(1, Integer.class);
+          if (domain == SystemRecordClosure.Domain.INVOCATION && bucket == 0
+              && invocationPages.getAndIncrement() == 0) {
+            return CompletableFuture.completedFuture(new SystemRecordClosure.Page(domain, 1, 0,
+                Optional.of(KEY), false, 0, Optional.of(proof)));
+          }
+          return CompletableFuture.completedFuture(new SystemRecordClosure.Page(
+              domain, 1, 0, Optional.of(KEY), true, 0));
+        });
+    when(checkpoints.advance(any(), any(), any())).thenAnswer(call -> {
+      var acquired = call.getArgument(0, GcCheckpointStore.Held.class);
+      var page = call.getArgument(1, SystemRecordClosure.Page.class);
+      if (acquired.checkpoint().domain() == SystemRecordClosure.Domain.INVOCATION
+          && acquired.checkpoint().bucket() == 0 && page.proof().isPresent()) {
+        persisted.set(resumed);
+      }
+      return CompletableFuture.completedFuture(true);
+    });
+    var cycle = cycle(budgets(256L << 20), buckets);
+
+    for (int tick = 0; tick < 64 && invocationPages.get() < 2; tick++) {
+      try (var scope = scope()) {
+        cycle.run(scope).join();
+      }
+    }
+
+    assertEquals(2, invocationPages.get());
+    verify(closure).fence(eq(SystemRecordClosure.Domain.INVOCATION), eq(1), eq(Optional.empty()),
+        eq(1), same(permit), any());
+    verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),
+        eq(Optional.empty()), eq(Optional.empty()), eq(1), same(permit), any());
+    verify(closure).collectOnline(eq(SystemRecordClosure.Domain.INVOCATION), eq(0),
+        eq(Optional.of(KEY)), eq(Optional.of(proof)), eq(1), same(permit), any());
   }
 
   @Test

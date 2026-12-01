@@ -40,6 +40,7 @@ REQUIRED_REPORTS = (
             "scanningUsesTheOnlineClosureAndAdvancesItsOnlineCheckpoint",
             "completedOnlineSweepIsRevisitedEvenWhenCompactBoundsAreUnchanged",
             "onlineDomainSequenceAdvancesIndependentlyOfCompactCompletionDomains",
+            "proofContinuationYieldsToOtherShardsAndResumesAfterRotation",
             "ownerChangeDuringDrainCannotAdvanceTheOnlineCheckpoint",
             "changedDurableOwnerPreventsCheckpointAdvanceEvenWhenLocalTokenIsUnchanged",
         }),
@@ -57,6 +58,15 @@ REQUIRED_REPORTS = (
         frozenset({
             "unselectedSealedGraphResumesAndRetainsMissingChildren",
             "closedLegacyInvocationReprovesItsPreparationBeforeRetirement",
+            "onlineClosureReclaimsLargeResultPagesAfterWindowAndKeepsInvocationFence",
+        }),
+    ),
+    RequiredReport(
+        "hbase/target/failsafe-reports/TEST-io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT.xml",
+        "io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT",
+        frozenset({
+            "onlineCheckpointRecoversUnknownAckAndFencesTheOldWorkerOnTakeover",
+            "lostRetirementAcknowledgementRequiresMatchingStrongTombstoneReadback",
         }),
     ),
 )

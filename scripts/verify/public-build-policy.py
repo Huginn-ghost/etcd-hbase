@@ -22,18 +22,18 @@ MAVEN_CONSUMER_WORKFLOWS = {
     name: f".github/workflows/{name}.yml"
     for name in (
         "j03", "j04", "j05", "j06", "j07", "j08", "j10", "j11",
-        "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5",
+        "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
     )
 }
 INDEPENDENT_CI_WORKFLOWS = {"j09": ".github/workflows/j09.yml"}
 CI_WORKFLOW_CALLS = {**MAVEN_CONSUMER_WORKFLOWS, **INDEPENDENT_CI_WORKFLOWS}
 CI_WORKFLOW_CALL_ORDER = (
     "j03", "j04", "j05", "j06", "j07", "j08", "j09", "j10",
-    "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5",
+    "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
 MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 3})
-MAVEN_VALIDATION_JOB_COUNT = 30
+MAVEN_VALIDATION_JOB_COUNT = 31
 
 # Keep CI Action pins outside the Maven dependency lock so they do not invalidate its cache key.
 
