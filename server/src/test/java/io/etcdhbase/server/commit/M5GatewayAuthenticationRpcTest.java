@@ -17,6 +17,13 @@ import etcdserverpb.LeaseGrpc;
 import etcdserverpb.Rpc;
 import io.etcdhbase.core.auth.AuthToken;
 import io.etcdhbase.core.auth.AuthSession;
+import io.etcdhbase.core.auth.AuthSessionBorrow;
+import io.etcdhbase.core.auth.AuthSessionBorrowPage;
+import io.etcdhbase.core.auth.AuthSessionGcCheckpoint;
+import io.etcdhbase.core.auth.AuthSessionPage;
+import io.etcdhbase.core.auth.AuthSessionRetirementTodo;
+import io.etcdhbase.core.auth.AuthSessionRuntimeLease;
+import io.etcdhbase.core.auth.AuthSessionScanCursor;
 import io.etcdhbase.core.auth.AuthSessionStore;
 import io.etcdhbase.core.auth.AuthSlot;
 import io.etcdhbase.core.auth.CredentialEnvelopeProtector;
@@ -589,8 +596,14 @@ class M5GatewayAuthenticationRpcTest {
     private final AuthDeploymentFixture deployment = new AuthDeploymentFixture(
         this, "milvus", PROVIDER, AUTH_SCOPE, DATASET, Clock.systemUTC());
     private final Map<ByteKey, AuthSession> sessions = new HashMap<>();
+    private final Map<BorrowKey, AuthSessionBorrow> borrows = new HashMap<>();
+    private final Map<ByteKey, AuthSessionRetirementTodo> retirementTodos = new HashMap<>();
     private final Map<Integer, AuthSlot> slots = new HashMap<>();
     private final Map<ByteKey, SubjectAuthority> authorities = new HashMap<>();
+    private final Map<ByteKey, AuthSessionRuntimeLease> runtimeLeases = new HashMap<>();
+    private AuthSessionGcCheckpoint sessionGcCheckpoint;
+
+    private record BorrowKey(ByteKey tokenDigest, ByteKey borrowId) {}
 
     @Override
     public synchronized CompletionStage<Optional<AuthSession>> readSession(
@@ -620,6 +633,216 @@ class M5GatewayAuthenticationRpcTest {
       }
       sessions.put(observed.tokenDigest(), replacement);
       return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Optional<AuthSessionBorrow>> readBorrow(
+        ByteKey tokenDigest, ByteKey borrowId, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(
+          borrows.get(new BorrowKey(tokenDigest, borrowId))));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> createBorrowIfAbsent(
+        AuthSessionBorrow borrow, RequestScope scope) {
+      BorrowKey key = new BorrowKey(borrow.tokenDigest(), borrow.borrowId());
+      if (borrows.containsKey(key)) return CompletableFuture.completedFuture(false);
+      borrows.put(key, borrow);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> compareAndSetBorrow(
+        AuthSessionBorrow observed, AuthSessionBorrow replacement, RequestScope scope) {
+      BorrowKey key = new BorrowKey(observed.tokenDigest(), observed.borrowId());
+      if (observed.state() != AuthSessionBorrow.State.PENDING
+          || !replacement.equals(observed.admitted()) || !observed.equals(borrows.get(key))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      borrows.put(key, replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> deletePendingBorrowIfUnchanged(
+        AuthSessionBorrow observed, RequestScope scope) {
+      if (observed.state() != AuthSessionBorrow.State.PENDING) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "only pending borrows can be deleted without a drain proof"));
+      }
+      return CompletableFuture.completedFuture(borrows.remove(
+          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> releaseBorrowIfUnchanged(
+        AuthSessionBorrow observed, RequestScope scope) {
+      if (observed.state() != AuthSessionBorrow.State.ACTIVE) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "only active borrows can be released after drain"));
+      }
+      return CompletableFuture.completedFuture(borrows.remove(
+          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> deleteActiveBorrowIfRuntimeFenced(
+        AuthSessionBorrow observed, AuthSessionRuntimeLease runtimeFence, RequestScope scope) {
+      if (observed.state() != AuthSessionBorrow.State.ACTIVE
+          || runtimeFence.state() != AuthSessionRuntimeLease.State.FENCED
+          || !observed.runtimeInstanceId().equals(runtimeFence.runtimeInstanceId())) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "active borrow deletion requires its runtime fence"));
+      }
+      if (!runtimeFence.equals(runtimeLeases.get(runtimeFence.runtimeInstanceId()))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      return CompletableFuture.completedFuture(borrows.remove(
+          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
+    }
+
+    @Override
+    public synchronized CompletionStage<Optional<AuthSessionRuntimeLease>> readRuntimeLease(
+        ByteKey runtimeInstanceId, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(runtimeLeases.get(runtimeInstanceId)));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> createRuntimeLeaseIfAbsent(
+        AuthSessionRuntimeLease lease, RequestScope scope) {
+      if (lease.state() != AuthSessionRuntimeLease.State.ACTIVE || lease.generation() != 1) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "initial runtime lease must be active at generation one"));
+      }
+      if (runtimeLeases.containsKey(lease.runtimeInstanceId())) {
+        return CompletableFuture.completedFuture(false);
+      }
+      runtimeLeases.put(lease.runtimeInstanceId(), lease);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> compareAndSetRuntimeLease(
+        AuthSessionRuntimeLease observed, AuthSessionRuntimeLease replacement, RequestScope scope) {
+      if (!observed.allowsReplacement(replacement)) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "invalid runtime lease transition"));
+      }
+      if (!observed.equals(runtimeLeases.get(observed.runtimeInstanceId()))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      runtimeLeases.put(observed.runtimeInstanceId(), replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<AuthSessionBorrowPage> scanBorrows(
+        ByteKey tokenDigest, Optional<ByteKey> afterBorrowId, int maximumRows,
+        long maximumBytes, RequestScope scope) {
+      List<AuthSessionBorrow> candidates = borrows.values().stream()
+          .filter(borrow -> borrow.tokenDigest().equals(tokenDigest))
+          .filter(borrow -> afterBorrowId.isEmpty()
+              || borrow.borrowId().compareTo(afterBorrowId.orElseThrow()) > 0)
+          .sorted(java.util.Comparator.comparing(AuthSessionBorrow::borrowId))
+          .toList();
+      int count = boundedCount(candidates.size(), maximumRows, maximumBytes, 128L);
+      List<AuthSessionBorrow> page = candidates.subList(0, count);
+      boolean exhausted = count == candidates.size();
+      Optional<ByteKey> lastBorrowId = page.isEmpty() ? Optional.empty()
+          : Optional.of(page.get(page.size() - 1).borrowId());
+      return CompletableFuture.completedFuture(new AuthSessionBorrowPage(page, lastBorrowId,
+          exhausted, 128L * count, count + (exhausted ? 0 : 1), 1));
+    }
+
+    @Override
+    public synchronized CompletionStage<AuthSessionPage> scanSessions(
+        AuthSessionScanCursor cursor, int maximumRows, long maximumBytes, RequestScope scope) {
+      if (cursor.afterTokenDigest().isPresent()
+          && sessionBucket(cursor.afterTokenDigest().orElseThrow()) != cursor.bucket()) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "session cursor digest belongs to another bucket"));
+      }
+      List<AuthSession> candidates = sessions.values().stream()
+          .filter(session -> sessionBucket(session.tokenDigest()) == cursor.bucket())
+          .filter(session -> cursor.afterTokenDigest().isEmpty()
+              || session.tokenDigest().compareTo(cursor.afterTokenDigest().orElseThrow()) > 0)
+          .sorted(java.util.Comparator.comparing(AuthSession::tokenDigest))
+          .toList();
+      int count = boundedCount(candidates.size(), maximumRows, maximumBytes, 512L);
+      List<AuthSession> page = candidates.subList(0, count);
+      boolean hasMore = count < candidates.size();
+      AuthSessionScanCursor nextCursor;
+      boolean cycleCompleted = false;
+      if (hasMore) {
+        nextCursor = new AuthSessionScanCursor(cursor.bucket(),
+            Optional.of(page.get(page.size() - 1).tokenDigest()));
+      } else if (cursor.bucket() == 65_535) {
+        nextCursor = AuthSessionScanCursor.firstBucket();
+        cycleCompleted = true;
+      } else {
+        nextCursor = new AuthSessionScanCursor(cursor.bucket() + 1, Optional.empty());
+      }
+      return CompletableFuture.completedFuture(new AuthSessionPage(page, nextCursor,
+          cycleCompleted, 512L * count, count + (hasMore ? 1 : 0), 1));
+    }
+
+    @Override
+    public synchronized CompletionStage<Optional<AuthSessionGcCheckpoint>>
+        readSessionGcCheckpoint(RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(sessionGcCheckpoint));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> createSessionGcCheckpointIfAbsent(
+        AuthSessionGcCheckpoint checkpoint, RequestScope scope) {
+      if (sessionGcCheckpoint != null) return CompletableFuture.completedFuture(false);
+      sessionGcCheckpoint = checkpoint;
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> compareAndSetSessionGcCheckpoint(
+        AuthSessionGcCheckpoint observed, AuthSessionGcCheckpoint replacement, RequestScope scope) {
+      if (!observed.equals(sessionGcCheckpoint) || !observed.allowsReplacement(replacement)) {
+        return CompletableFuture.completedFuture(false);
+      }
+      sessionGcCheckpoint = replacement;
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Optional<AuthSessionRetirementTodo>>
+        readSessionRetirementTodo(ByteKey tokenDigest, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(retirementTodos.get(tokenDigest)));
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> createSessionRetirementTodoIfAbsent(
+        AuthSessionRetirementTodo todo, RequestScope scope) {
+      if (retirementTodos.containsKey(todo.tokenDigest())) return CompletableFuture.completedFuture(false);
+      retirementTodos.put(todo.tokenDigest(), todo);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> compareAndSetSessionRetirementTodo(
+        AuthSessionRetirementTodo observed, AuthSessionRetirementTodo replacement,
+        RequestScope scope) {
+      if (!observed.equals(retirementTodos.get(observed.tokenDigest()))
+          || !observed.allowsReplacement(replacement)) return CompletableFuture.completedFuture(false);
+      retirementTodos.put(observed.tokenDigest(), replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public synchronized CompletionStage<Boolean> deleteSessionRetirementTodoIfUnchanged(
+        AuthSessionRetirementTodo observed, RequestScope scope) {
+      if (observed.phase() != AuthSessionRetirementTodo.Phase.TOMBSTONED) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "retirement todo must be tombstoned before deletion"));
+      }
+      return CompletableFuture.completedFuture(
+          retirementTodos.remove(observed.tokenDigest(), observed));
     }
 
     @Override
@@ -671,6 +894,22 @@ class M5GatewayAuthenticationRpcTest {
       }
       authorities.put(observed.subjectDigest(), replacement);
       return CompletableFuture.completedFuture(true);
+    }
+
+    private static int sessionBucket(ByteKey digest) {
+      byte[] bytes = digest.bytes();
+      return (Byte.toUnsignedInt(bytes[0]) << 8) | Byte.toUnsignedInt(bytes[1]);
+    }
+
+    private static int boundedCount(int rowCount, int maximumRows, long maximumBytes,
+        long estimatedRowBytes) {
+      if (maximumRows < 1 || maximumBytes < 1 || estimatedRowBytes < 1) {
+        throw new IllegalArgumentException("scan bounds must be positive");
+      }
+      if (rowCount == 0) return 0;
+      long maximumByBytes = maximumBytes / estimatedRowBytes;
+      if (maximumByBytes < 1) throw new IllegalArgumentException("scan row exceeds byte bound");
+      return (int) Math.min(rowCount, Math.min(maximumRows, maximumByBytes));
     }
   }
 }

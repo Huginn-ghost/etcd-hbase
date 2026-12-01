@@ -54,7 +54,7 @@ class AuthMessagesTest {
         () -> AuthMessages.decodeSession(withUnknownField));
 
     AuthProtos.AuthSessionRecord unsupported = AuthProtos.AuthSessionRecord.parseFrom(encoded)
-        .toBuilder().setFormatVersion(AuthMessages.FORMAT_VERSION + 1).build();
+        .toBuilder().setFormatVersion(99).build();
     assertThrows(IllegalArgumentException.class,
         () -> AuthMessages.decodeSession(unsupported.toByteArray()));
     assertThrows(IllegalArgumentException.class,

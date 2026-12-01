@@ -111,7 +111,16 @@
         "revokedAuthorityRejectsAnOtherwiseActiveToken",
         "activationIsDiscardedWhenAuthorityChangesBeforeIdentityIsPublished",
         "activationFailureDoesNotReleaseOrCloseAnotherProviderOwnedContext",
-        "cancelledRequestReleasesIdentityThatActivatesLate"
+        "cancelledRequestReleasesIdentityThatActivatesLate",
+        "expiredSessionRetirementFollowsAConcurrentTerminalRevocation",
+        "expiredSessionWaitsForAnActiveBorrowToDrainBeforeTombstoning",
+        "expiredLegacySessionWithoutBorrowsCanReleaseItsSlot",
+        "unexpiredSessionDoesNotCreateRetirementTodo",
+        "persistedRuntimeFenceWaitResumesAndCompletesRetirement",
+        "tombstonesDoNotStarveLaterSessionsWhenTheRetirementBudgetIsReached",
+        "expiredRuntimeLeaseFencesAndReclaimsItsActiveBorrow",
+        "latePendingBorrowIsRevisitedAfterTheSessionTombstone",
+        "nullActivationResultReleasesItsDurableBorrow"
       ]
     },
     {
