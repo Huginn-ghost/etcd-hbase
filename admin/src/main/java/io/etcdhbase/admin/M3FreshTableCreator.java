@@ -1,5 +1,8 @@
 package io.etcdhbase.admin;
 
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import java.util.ArrayList;
@@ -12,7 +15,7 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.util.Bytes;
 
-/** Creates only new M3 tables; an existing or ambiguous table is never adopted. */
+/** Creates fresh M3 tables and resumes bootstrap tables only for the exact registered operation. */
 final class M3FreshTableCreator {
   private static final String STORAGE_ATTRIBUTE_PREFIX = "etcdhbase.storage.";
 
@@ -60,6 +63,91 @@ final class M3FreshTableCreator {
     }
   }
 
+  /**
+   * Creates or resumes only tables carrying the exact persisted bootstrap operation identity.
+   * Existing tables are never altered or deleted; the caller advances the registry only after
+   * this method has verified the complete empty table group.
+   */
+  static List<TableName> createBootstrap(
+      M3TableGroupPlan plan, BootstrapRegistryRecord operation, TableGroupAdmin admin)
+      throws Exception {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(operation, "operation");
+    Objects.requireNonNull(admin, "admin");
+    requireTargetMatches(plan, operation.targetBinding());
+
+    String clusterId = admin.clusterId();
+    if (clusterId == null || clusterId.isBlank()) {
+      throw new IllegalStateException("backend cluster identity is unavailable");
+    }
+    List<PlannedHBaseTable> planned =
+        plan.source().tables().stream()
+            .map(
+                table ->
+                    planned(plan, table, clusterId, operation))
+            .toList();
+
+    boolean tablesCreated = operation.phase() == BootstrapRegistryPhase.TABLES_CREATED;
+    ensureBootstrapNamespace(plan.source().namespace(), tablesCreated, admin);
+    List<TableName> existingNames = admin.listTableNames(plan.source().namespace());
+    verifyNamespaceScope(plan, existingNames);
+    List<PlannedHBaseTable> existing =
+        planned.stream()
+            .filter(table -> existingNames.contains(table.descriptor().getTableName()))
+            .toList();
+    for (PlannedHBaseTable table : existing) {
+      verifyBootstrapTable(table, admin);
+    }
+
+    if (tablesCreated) {
+      if (existing.size() != planned.size()) {
+        throw bootstrapConflict("TABLES_CREATED operation is missing a registered table");
+      }
+      return planned.stream().map(table -> table.descriptor().getTableName()).toList();
+    }
+
+    List<TableName> verifiedTables = new ArrayList<>();
+    existing.stream()
+        .map(table -> table.descriptor().getTableName())
+        .forEach(verifiedTables::add);
+    for (PlannedHBaseTable table : planned) {
+      TableName name = table.descriptor().getTableName();
+      if (existingNames.contains(name)) {
+        continue;
+      }
+      try {
+        admin.createTable(table.descriptor(), table.splitKeys());
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new PartialBootstrapCreationException(verifiedTables, interrupted);
+      } catch (Exception unknownCreateResult) {
+        try {
+          if (!admin.listTableNames(plan.source().namespace()).contains(name)) {
+            throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
+          }
+          verifyBootstrapTable(table, admin);
+          verifiedTables.add(name);
+          continue;
+        } catch (BootstrapConflictException conflict) {
+          conflict.addSuppressed(unknownCreateResult);
+          throw conflict;
+        } catch (PartialBootstrapCreationException unresolved) {
+          throw unresolved;
+        } catch (Exception readbackFailure) {
+          unknownCreateResult.addSuppressed(readbackFailure);
+          throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
+        }
+      }
+      verifyBootstrapTable(table, admin);
+      verifiedTables.add(name);
+    }
+
+    for (PlannedHBaseTable table : planned) {
+      verifyBootstrapTable(table, admin);
+    }
+    return planned.stream().map(table -> table.descriptor().getTableName()).toList();
+  }
+
   private static void ensureNamespace(String namespace, TableGroupAdmin admin) throws Exception {
     if (admin.listNamespaces().contains(namespace)) return;
     try {
@@ -88,10 +176,129 @@ final class M3FreshTableCreator {
     return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
   }
 
+  private static PlannedHBaseTable planned(
+      M3TableGroupPlan plan,
+      TableSchemaCandidate table,
+      String clusterId,
+      BootstrapRegistryRecord operation) {
+    PlannedHBaseTable base =
+        PlannedHBaseTable.fromBootstrap(plan.source(), table, clusterId, operation);
+    TableName name = base.descriptor().getTableName();
+    var binding =
+        name.equals(plan.primary().table())
+            ? plan.primary()
+            : plan.current().filter(value -> value.table().equals(name)).orElse(null);
+    if (binding == null) {
+      if (!name.equals(plan.system().table())) {
+        throw new IllegalArgumentException("unexpected M3 table");
+      }
+      return base;
+    }
+    var descriptor = org.apache.hadoop.hbase.client.TableDescriptorBuilder.newBuilder(base.descriptor());
+    binding
+        .descriptor()
+        .getValues()
+        .forEach(
+            (key, value) -> {
+              if (Bytes.toString(key.copyBytes()).startsWith(STORAGE_ATTRIBUTE_PREFIX)) {
+                descriptor.setValue(key, value);
+              }
+            });
+    return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
+  }
+
+  private static void requireTargetMatches(
+      M3TableGroupPlan plan, BootstrapTargetBinding target) {
+    if (!target.targetProfileId().equals(plan.source().hbaseProfile().id())
+        || !target.namespace().equals(plan.source().namespace())
+        || !target.tableGroupId().equals(plan.source().tableGroupId())) {
+      throw bootstrapConflict("bootstrap registry target does not match the M3 table group");
+    }
+  }
+
+  private static void ensureBootstrapNamespace(
+      String namespace, boolean tablesCreated, TableGroupAdmin admin) throws Exception {
+    if (admin.listNamespaces().contains(namespace)) {
+      return;
+    }
+    if (tablesCreated) {
+      throw bootstrapConflict("TABLES_CREATED operation namespace is missing");
+    }
+    try {
+      admin.createNamespace(namespace);
+    } catch (NamespaceExistException concurrent) {
+      // Recheck before proceeding; a concurrent namespace creator is harmless.
+    } catch (Exception unknownCreateResult) {
+      try {
+        if (admin.listNamespaces().contains(namespace)) {
+          return;
+        }
+      } catch (Exception readbackFailure) {
+        unknownCreateResult.addSuppressed(readbackFailure);
+      }
+      throw new PartialBootstrapCreationException(List.of(), unknownCreateResult);
+    }
+    if (!admin.listNamespaces().contains(namespace)) {
+      throw new PartialBootstrapCreationException(
+          List.of(), new IllegalStateException("bootstrap namespace is not visible after creation"));
+    }
+  }
+
+  private static void verifyNamespaceScope(
+      M3TableGroupPlan plan, List<TableName> actual) {
+    Set<TableName> permitted =
+        plan.source().configuredNamespaceTableNames().stream()
+            .map(name -> TableName.valueOf(plan.source().namespace(), name))
+            .collect(Collectors.toUnmodifiableSet());
+    if (actual.stream().anyMatch(name -> !permitted.contains(name))) {
+      throw bootstrapConflict("namespace contains a table outside the bootstrap plan");
+    }
+  }
+
+  private static void verifyBootstrapTable(PlannedHBaseTable expected, TableGroupAdmin admin)
+      throws Exception {
+    TableName name = expected.descriptor().getTableName();
+    if (!expected.matches(admin.getDescriptor(name))) {
+      throw bootstrapConflict("existing bootstrap table does not match the registered operation");
+    }
+    if (!expected.matchesInitialRegions(admin.getRegions(name))) {
+      throw bootstrapConflict("existing bootstrap table has different initial regions");
+    }
+    if (!admin.isEmpty(name)) {
+      throw bootstrapConflict("bootstrap table contains data before TABLES_CREATED");
+    }
+  }
+
+  private static BootstrapConflictException bootstrapConflict(String message) {
+    return new BootstrapConflictException(message);
+  }
+
   record FreshTables(List<TableName> tables, String planFingerprint) {
     FreshTables {
       tables = List.copyOf(tables);
       Objects.requireNonNull(planFingerprint, "planFingerprint");
+    }
+  }
+
+  static final class BootstrapConflictException extends IllegalArgumentException {
+    private static final long serialVersionUID = 1L;
+
+    private BootstrapConflictException(String message) {
+      super(message);
+    }
+  }
+
+  static final class PartialBootstrapCreationException extends Exception {
+    private static final long serialVersionUID = 1L;
+    private final List<TableName> verifiedTables;
+
+    private PartialBootstrapCreationException(List<TableName> verifiedTables, Throwable cause) {
+      super("bootstrap table creation is incomplete or its outcome is unknown", cause);
+      this.verifiedTables = List.copyOf(verifiedTables);
+    }
+
+    List<TableName> verifiedTables() {
+      return verifiedTables;
     }
   }
 

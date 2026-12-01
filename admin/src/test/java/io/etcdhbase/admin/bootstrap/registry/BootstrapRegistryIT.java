@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.admin.BootstrapPlan;
+import io.etcdhbase.admin.M3TableGroupInitializer;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
@@ -31,18 +32,22 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.AsyncAdmin;
+import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.CheckAndMutate;
 import org.apache.hadoop.hbase.client.CheckAndMutateResult;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
@@ -520,6 +525,333 @@ class BootstrapRegistryIT {
   }
 
   @Test
+  void claimCannotPersistTablesCreatedWithoutVerifiedTableCreation() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    BootstrapRegistryRecord forged = record(table, context).markTablesCreated();
+    Set<TableName> beforeTables = tableNames();
+
+    assertThrows(IllegalArgumentException.class, () -> store.claim(forged));
+
+    assertTrue(store.read(forged.key()).isEmpty());
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster forged-initial-phase=TABLES_CREATED rejected=true "
+            + "registry-write=false ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void tablesCreatedPhaseUsesExactCasAndRecoversUnknownAcknowledgement() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(table, context);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    BootstrapRegistryRecord claimed = store.claim(requested).storedRecord();
+    AtomicBoolean injectedAfterAcceptedMutation = new AtomicBoolean();
+    AtomicReference<byte[]> readRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> readConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore.TableProvider tableProvider =
+        name ->
+            injectClientVisibleUnknown(
+                registryWriterConnection.getTable(name),
+                injectedAfterAcceptedMutation,
+                readRow,
+                readConsistency);
+    HBaseBootstrapRegistryStore transitionStore =
+        openStore(table, context, registryWriterConnection, tableProvider);
+    TableDescriptor beforeDescriptor = descriptor(table);
+    Set<TableName> beforeTables = tableNames();
+
+    BootstrapRegistryRecord advanced = transitionStore.markTablesCreated(claimed);
+
+    assertTrue(injectedAfterAcceptedMutation.get());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, advanced.phase());
+    assertEquals(claimed.operationId(), advanced.operationId());
+    assertArrayEquals(requested.key().rowKeyBytes(), readRow.get());
+    assertEquals(org.apache.hadoop.hbase.client.Consistency.STRONG, readConsistency.get());
+    assertEquals(Optional.of(advanced), store.read(requested.key()));
+    assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, store.claim(requested).decision());
+    assertEquals(advanced, store.markTablesCreated(advanced));
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED exact-CAS=true "
+            + "unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
+  }
+
+  @Test
+  void bootstrapUsesTheDedicatedDdlReferenceAndStopsAtTablesCreated() throws Exception {
+    TableName table = provisionRegistryTable();
+    String namespace = uniqueNamespace();
+    PlanContext context = planContext(namespace, 2);
+    BootstrapRegistryConfiguration configuration = registryConfiguration(table);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    AtomicReference<String> credentialReference = new AtomicReference<>();
+    AtomicReference<M3TableGroupInitializer.BootstrapTargetProfile> targetProfile =
+        new AtomicReference<>();
+    AtomicInteger opens = new AtomicInteger();
+    M3TableGroupInitializer.TargetTableDdlConnectionProvider targetConnections =
+        (reference, profile) -> {
+          credentialReference.set(reference);
+          targetProfile.set(profile);
+          opens.incrementAndGet();
+          return CompletableFuture.completedFuture(
+              ConnectionFactory.createAsyncConnection(clusterConfiguration, descriptorUser.user())
+                  .get(30, TimeUnit.SECONDS));
+        };
+
+    M3TableGroupInitializer.BootstrapTablesResult created =
+        M3TableGroupInitializer.bootstrapTables(
+            context.tableGroupPlan(),
+            context.pinConfiguration(),
+            context.input(),
+            context.plan().digest(),
+            configuration,
+            store,
+            targetConnections);
+
+    BootstrapRegistryRecord persisted =
+        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
+    assertEquals(configuration.targetTableDdlCredentialReference(), credentialReference.get());
+    assertEquals("target-data", targetProfile.get().id());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, created.phase());
+    assertEquals(persisted.operationId(), created.operationId());
+    assertEquals(context.plan().digest(), created.planDigest());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, persisted.phase());
+    assertEquals(context.tableGroupPlan().source().tables().size(), created.tables().size());
+    ownedTables.addAll(created.tables());
+
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      for (TableName target : created.tables()) {
+        TableDescriptor descriptor = admin.getDescriptor(target);
+        assertEquals(created.operationId(), descriptor.getValue("etcdhbase.bootstrap.operation-id"));
+        assertEquals(created.planDigest(), descriptor.getValue("etcdhbase.bootstrap.plan-digest"));
+        assertEquals("7", descriptor.getValue("etcdhbase.bootstrap.generation"));
+      }
+    }
+    try (Table system = descriptorConnection.getTable(context.tableGroupPlan().system().table())) {
+      assertTrue(system.get(new Get(context.tableGroupPlan().system().controlRow())).isEmpty());
+    }
+
+    M3TableGroupInitializer.BootstrapTablesResult resumed =
+        M3TableGroupInitializer.bootstrapTables(
+            context.tableGroupPlan(),
+            context.pinConfiguration(),
+            context.input(),
+            context.plan().digest(),
+            configuration,
+            store,
+            targetConnections);
+    assertEquals(created.operationId(), resumed.operationId());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
+    assertEquals(2, opens.get());
+
+    PlanContext changedPlan = planContext(namespace, 3);
+    assertThrows(
+        HBaseBootstrapRegistryStore.RegistryException.class,
+        () ->
+            M3TableGroupInitializer.bootstrapTables(
+                changedPlan.tableGroupPlan(),
+                changedPlan.pinConfiguration(),
+                changedPlan.input(),
+                changedPlan.plan().digest(),
+                configuration,
+                store,
+                targetConnections));
+    assertEquals(2, opens.get(), "a conflicting plan must fail before target DDL access");
+    assertEquals(
+        BootstrapRegistryPhase.TABLES_CREATED,
+        store.read(persisted.key()).orElseThrow().phase());
+    System.out.println(
+        "j55-mini-cluster bootstrap=separate-target-ddl-ref tables=exact-empty "
+            + "resume=same-operation different-plan=no-ddl terminal=TABLES_CREATED status=passed");
+  }
+
+  @Test
+  void bootstrapRecoversWhenMiniClusterCreatesTableButClientSeesUnknownResult() throws Exception {
+    TableName table = provisionRegistryTable();
+    String namespace = uniqueNamespace();
+    PlanContext context = planContext(namespace, 2);
+    BootstrapRegistryConfiguration configuration = registryConfiguration(table);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    AtomicBoolean unknownCreateResultInjected = new AtomicBoolean();
+    AtomicBoolean tableListReadBackAfterUnknown = new AtomicBoolean();
+    AtomicInteger opens = new AtomicInteger();
+    context.tableGroupPlan().source().tables().stream()
+        .map(candidate -> TableName.valueOf(namespace, candidate.tableName()))
+        .forEach(ownedTables::add);
+    M3TableGroupInitializer.TargetTableDdlConnectionProvider targetConnections =
+        (reference, profile) -> {
+          assertEquals(configuration.targetTableDdlCredentialReference(), reference);
+          assertEquals("target-data", profile.id());
+          opens.incrementAndGet();
+          AsyncConnection connection =
+              ConnectionFactory.createAsyncConnection(clusterConfiguration, descriptorUser.user())
+                  .get(30, TimeUnit.SECONDS);
+          return CompletableFuture.completedFuture(
+              injectCreateTableUnknownResult(
+                  connection, unknownCreateResultInjected, tableListReadBackAfterUnknown));
+        };
+
+    M3TableGroupInitializer.BootstrapTablesResult created =
+        M3TableGroupInitializer.bootstrapTables(
+            context.tableGroupPlan(),
+            context.pinConfiguration(),
+            context.input(),
+            context.plan().digest(),
+            configuration,
+            store,
+            targetConnections);
+
+    BootstrapRegistryRecord persisted =
+        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
+    assertTrue(unknownCreateResultInjected.get(), "MiniCluster must accept the create first");
+    assertTrue(tableListReadBackAfterUnknown.get(), "the ambiguous result must be read back");
+    assertEquals(1, opens.get());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, created.phase());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, persisted.phase());
+    assertEquals(persisted.operationId(), created.operationId());
+    assertEquals(context.plan().digest(), created.planDigest());
+    assertEquals(context.tableGroupPlan().source().tables().size(), created.tables().size());
+    for (TableName target : created.tables()) {
+      assertTrue(tableExists(target));
+      TableDescriptor descriptor = descriptor(target);
+      assertEquals(created.operationId(), descriptor.getValue("etcdhbase.bootstrap.operation-id"));
+      assertEquals(created.planDigest(), descriptor.getValue("etcdhbase.bootstrap.plan-digest"));
+      assertEquals("7", descriptor.getValue("etcdhbase.bootstrap.generation"));
+    }
+    try (Table system = descriptorConnection.getTable(context.tableGroupPlan().system().table())) {
+      assertTrue(system.get(new Get(context.tableGroupPlan().system().controlRow())).isEmpty());
+    }
+    System.out.println(
+        "j55-mini-cluster table-create=accepted-client-visible-unknown "
+            + "recovery=descriptor-and-emptiness-readback terminal=TABLES_CREATED "
+            + "real-server-ack-loss=not-simulated status=passed");
+  }
+
+  @Test
+  void bootstrapResumesAfterMiniClusterHasOnlyTheFirstTable() throws Exception {
+    TableName table = provisionRegistryTable();
+    String namespace = uniqueNamespace();
+    PlanContext context = planContext(namespace, 2);
+    BootstrapRegistryConfiguration configuration = registryConfiguration(table);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    List<TableName> plannedTables =
+        context.tableGroupPlan().source().tables().stream()
+            .map(candidate -> TableName.valueOf(namespace, candidate.tableName()))
+            .toList();
+    assertTrue(plannedTables.size() > 1, "the fixture must exercise a partial table group");
+    ownedTables.addAll(plannedTables);
+    AtomicInteger targetOpens = new AtomicInteger();
+    AtomicInteger tableCreateAttempts = new AtomicInteger();
+    M3TableGroupInitializer.TargetTableDdlConnectionProvider targetConnections =
+        (reference, profile) -> {
+          assertEquals(configuration.targetTableDdlCredentialReference(), reference);
+          AsyncConnection connection =
+              ConnectionFactory.createAsyncConnection(clusterConfiguration, descriptorUser.user())
+                  .get(30, TimeUnit.SECONDS);
+          if (targetOpens.incrementAndGet() == 1) {
+            connection = failOnSecondTableCreate(connection, tableCreateAttempts);
+          }
+          return CompletableFuture.completedFuture(connection);
+        };
+
+    M3TableGroupInitializer.BootstrapTableCreationException partial =
+        assertThrows(
+            M3TableGroupInitializer.BootstrapTableCreationException.class,
+            () ->
+                M3TableGroupInitializer.bootstrapTables(
+                    context.tableGroupPlan(),
+                    context.pinConfiguration(),
+                    context.input(),
+                    context.plan().digest(),
+                    configuration,
+                    store,
+                    targetConnections));
+
+    BootstrapRegistryRecord claimed =
+        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
+    assertEquals(List.of(plannedTables.get(0)), partial.verifiedTables());
+    assertEquals(2, tableCreateAttempts.get());
+    assertEquals(BootstrapRegistryPhase.NEW, claimed.phase());
+    assertEquals(context.plan().digest(), partial.planDigest());
+    assertTrue(tableExists(plannedTables.get(0)));
+    for (TableName notYetCreated : plannedTables.subList(1, plannedTables.size())) {
+      assertFalse(tableExists(notYetCreated));
+    }
+
+    M3TableGroupInitializer.BootstrapTablesResult resumed =
+        M3TableGroupInitializer.bootstrapTables(
+            context.tableGroupPlan(),
+            context.pinConfiguration(),
+            context.input(),
+            context.plan().digest(),
+            configuration,
+            store,
+            targetConnections);
+
+    BootstrapRegistryRecord completed =
+        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
+    assertEquals(2, targetOpens.get());
+    assertEquals(claimed.operationId(), resumed.operationId());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, completed.phase());
+    assertEquals(plannedTables.size(), resumed.tables().size());
+    for (TableName target : resumed.tables()) {
+      assertTrue(tableExists(target));
+      TableDescriptor descriptor = descriptor(target);
+      assertEquals(resumed.operationId(), descriptor.getValue("etcdhbase.bootstrap.operation-id"));
+      assertEquals(resumed.planDigest(), descriptor.getValue("etcdhbase.bootstrap.plan-digest"));
+    }
+    try (Table system = descriptorConnection.getTable(context.tableGroupPlan().system().table())) {
+      assertTrue(system.get(new Get(context.tableGroupPlan().system().controlRow())).isEmpty());
+    }
+    System.out.println(
+        "j55-mini-cluster partial-create=first-table-only registry=NEW "
+            + "resume=same-operation terminal=TABLES_CREATED status=passed");
+  }
+
+  @Test
+  void runtimeDataIdentityCannotCreateBootstrapTables() throws Exception {
+    TableName table = provisionRegistryTable();
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryConfiguration configuration = registryConfiguration(table);
+    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    Set<TableName> beforeTables = tableNames();
+    M3TableGroupInitializer.TargetTableDdlConnectionProvider dataIdentity =
+        (reference, profile) -> {
+          assertEquals(configuration.targetTableDdlCredentialReference(), reference);
+          return CompletableFuture.completedFuture(
+              ConnectionFactory.createAsyncConnection(clusterConfiguration, dataUser.user())
+                  .get(30, TimeUnit.SECONDS));
+        };
+
+    Exception failure =
+        assertThrows(
+            Exception.class,
+            () ->
+                M3TableGroupInitializer.bootstrapTables(
+                    context.tableGroupPlan(),
+                    context.pinConfiguration(),
+                    context.input(),
+                    context.plan().digest(),
+                    configuration,
+                    store,
+                    dataIdentity));
+
+    assertTrue(containsAccessDenied(failure), failure.toString());
+    assertEquals(beforeTables, tableNames());
+    assertEquals(
+        BootstrapRegistryPhase.NEW,
+        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow().phase());
+    System.out.println(
+        "j55-mini-cluster runtime-data-identity=ddl-denied target-tables=unchanged "
+            + "registry-phase=NEW status=passed");
+  }
+
+  @Test
   void unknownCasWithDifferentPersistedOperationIdFailsClosed() throws Exception {
     TableName table = provisionRegistryTable();
     PlanContext context = planContext(uniqueNamespace(), 2);
@@ -862,16 +1194,16 @@ class BootstrapRegistryIT {
         new InitializationConfigurationLoader()
             .load(new ByteArrayInputStream(JSON.writeValueAsBytes(tree)));
     var source = TableGroupPlanFactory.create(configuration, "local", null);
+    M3TableGroupPlan tableGroupPlan = M3TableGroupPlan.from(source);
+    SnapshotPinConfiguration pins =
+        new SnapshotPinConfiguration(pinShards, 16, Duration.ofMillis(60_000));
+    BootstrapPlanInput input = new BootstrapPlanInput(1, UUID.randomUUID().toString(), 7);
     long generation = 7;
-    BootstrapPlan plan =
-        BootstrapPlan.create(
-            M3TableGroupPlan.from(source),
-            new SnapshotPinConfiguration(pinShards, 16, Duration.ofMillis(60_000)),
-            new BootstrapPlanInput(1, UUID.randomUUID().toString(), generation));
+    BootstrapPlan plan = BootstrapPlan.create(tableGroupPlan, pins, input);
     BootstrapTargetBinding target =
         new BootstrapTargetBinding(
             source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), generation);
-    return new PlanContext(plan, target);
+    return new PlanContext(plan, target, tableGroupPlan, pins, input);
   }
 
   private BootstrapRegistryRecord record(TableName table, PlanContext context) {
@@ -954,6 +1286,82 @@ class BootstrapRegistryIT {
             });
   }
 
+  private static AsyncConnection injectCreateTableUnknownResult(
+      AsyncConnection delegate,
+      AtomicBoolean unknownResultInjected,
+      AtomicBoolean tableListReadBackAfterUnknown) {
+    var delegateAdmin = delegate.getAdmin();
+    AsyncAdmin admin =
+        (AsyncAdmin)
+            Proxy.newProxyInstance(
+                AsyncAdmin.class.getClassLoader(),
+                new Class<?>[] {AsyncAdmin.class},
+                (proxy, method, arguments) -> {
+                  Object result = invoke(delegateAdmin, method, arguments);
+                  if (method.getName().equals("createTable")
+                      && arguments != null
+                      && arguments.length == 2
+                      && arguments[0] instanceof TableDescriptor
+                      && arguments[1] instanceof byte[][]
+                      && !unknownResultInjected.get()) {
+                    if (!(result instanceof CompletableFuture<?> createResult)) {
+                      throw new IllegalStateException(
+                          "AsyncAdmin.createTable did not return a future");
+                    }
+                    return createResult.thenCompose(
+                        ignored -> {
+                          unknownResultInjected.set(true);
+                          return CompletableFuture.failedFuture(
+                              new IOException(
+                                  "injected UNKNOWN after MiniCluster accepted createTable"));
+                        });
+                  }
+                  if (method.getName().equals("listTableNamesByNamespace")
+                      && unknownResultInjected.get()) {
+                    tableListReadBackAfterUnknown.set(true);
+                  }
+                  return result;
+                });
+    return withAdmin(delegate, admin);
+  }
+
+  private static AsyncConnection failOnSecondTableCreate(
+      AsyncConnection delegate, AtomicInteger tableCreateAttempts) {
+    var delegateAdmin = delegate.getAdmin();
+    AsyncAdmin admin =
+        (AsyncAdmin)
+            Proxy.newProxyInstance(
+                AsyncAdmin.class.getClassLoader(),
+                new Class<?>[] {AsyncAdmin.class},
+                (proxy, method, arguments) -> {
+                  if (method.getName().equals("createTable")
+                      && arguments != null
+                      && arguments.length == 2
+                      && arguments[0] instanceof TableDescriptor
+                      && arguments[1] instanceof byte[][]
+                      && tableCreateAttempts.incrementAndGet() == 2) {
+                    return CompletableFuture.failedFuture(
+                        new IOException("injected failure before the second table create"));
+                  }
+                  return invoke(delegateAdmin, method, arguments);
+                });
+    return withAdmin(delegate, admin);
+  }
+
+  private static AsyncConnection withAdmin(AsyncConnection delegate, AsyncAdmin admin) {
+    return (AsyncConnection)
+        Proxy.newProxyInstance(
+            AsyncConnection.class.getClassLoader(),
+            new Class<?>[] {AsyncConnection.class},
+            (proxy, method, arguments) -> {
+              if (method.getName().equals("getAdmin")
+                  && (arguments == null || arguments.length == 0)) {
+                return admin;
+              }
+              return invoke(delegate, method, arguments);
+            });
+  }
+
   private static Table injectClientVisibleUnknown(
       Table delegate,
       AtomicBoolean injectedAfterAcceptedMutation,
@@ -986,7 +1394,7 @@ class BootstrapRegistryIT {
             });
   }
 
-  private static Object invoke(Table delegate, java.lang.reflect.Method method, Object[] arguments)
+  private static Object invoke(Object delegate, java.lang.reflect.Method method, Object[] arguments)
       throws Throwable {
     try {
       return method.invoke(delegate, arguments);
@@ -1004,7 +1412,12 @@ class BootstrapRegistryIT {
     return false;
   }
 
-  private record PlanContext(BootstrapPlan plan, BootstrapTargetBinding target) {}
+  private record PlanContext(
+      BootstrapPlan plan,
+      BootstrapTargetBinding target,
+      M3TableGroupPlan tableGroupPlan,
+      SnapshotPinConfiguration pinConfiguration,
+      BootstrapPlanInput input) {}
 
   private record DescriptorCase(
       String label,

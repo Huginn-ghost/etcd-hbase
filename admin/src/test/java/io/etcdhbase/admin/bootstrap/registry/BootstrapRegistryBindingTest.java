@@ -1,5 +1,6 @@
 package io.etcdhbase.admin.bootstrap.registry;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -180,6 +181,14 @@ class BootstrapRegistryBindingTest {
                 "bootstrap_registry",
                 "secret://admin/shared",
                 "secret://admin/shared"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> configuration.requireSeparateFromRuntimeDataIdentity("secret://admin/registry-writer"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> configuration.requireSeparateFromRuntimeDataIdentity("env://TARGET_DDL_ADMIN"));
+    assertDoesNotThrow(
+        () -> configuration.requireSeparateFromRuntimeDataIdentity("secret://runtime/data"));
   }
 
   @Test
@@ -202,6 +211,10 @@ class BootstrapRegistryBindingTest {
     String json = new String(encoded, StandardCharsets.UTF_8);
 
     assertEquals(record, codec.decode(encoded));
+    BootstrapRegistryRecord tablesCreated = record.markTablesCreated();
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tablesCreated.phase());
+    assertEquals(record.operationId(), tablesCreated.operationId());
+    assertEquals(tablesCreated, codec.decode(codec.encode(tablesCreated)));
     assertEquals(context.plan().operationIdCandidate(), record.operationId());
     String persistedId = changeLastHexCharacter(record.operationId());
     BootstrapRegistryRecord persistedRecord =
@@ -429,6 +442,11 @@ class BootstrapRegistryBindingTest {
     assertEquals(
         BootstrapRegistryDecision.REUSE_EXISTING,
         BootstrapRegistryDecision.classify(Optional.of(stored), samePlan));
+    BootstrapRegistryRecord tablesCreated = stored.markTablesCreated();
+    assertEquals(
+        BootstrapRegistryDecision.REUSE_EXISTING,
+        BootstrapRegistryDecision.classify(Optional.of(tablesCreated), samePlan));
+    assertEquals(stored.operationId(), tablesCreated.operationId());
     String persistedId = changeLastHexCharacter(stored.operationId());
     BootstrapRegistryRecord storedWithPersistedId =
         new BootstrapRegistryRecord(

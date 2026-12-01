@@ -4,7 +4,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -57,12 +63,95 @@ class M3FreshTableCreatorTest {
     assertEquals(1, admin.creates);
   }
 
+  @Test
+  void bootstrapReadsBackAnUnknownCreateAndContinuesOnlyForTheSameOperation() throws Exception {
+    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var operation = registration(plan, 2);
+    var admin = new MemoryAdmin();
+    admin.failAfterFirstBootstrapCreate = true;
+
+    List<TableName> created = M3FreshTableCreator.createBootstrap(plan, operation, admin);
+
+    assertEquals(plan.source().tables().size(), created.size());
+    assertEquals(plan.source().tables().size(), admin.creates);
+    for (TableName table : created) {
+      TableDescriptor descriptor = admin.descriptors.get(table);
+      assertEquals(operation.operationId(), descriptor.getValue("etcdhbase.bootstrap.operation-id"));
+      assertEquals(operation.plan().digest(), descriptor.getValue("etcdhbase.bootstrap.plan-digest"));
+      assertEquals("7", descriptor.getValue("etcdhbase.bootstrap.generation"));
+    }
+    assertEquals(
+        created,
+        M3FreshTableCreator.createBootstrap(plan, operation.markTablesCreated(), admin));
+    assertEquals(plan.source().tables().size(), admin.creates);
+  }
+
+  @Test
+  void bootstrapResumesAnExactPartialGroupAfterDescriptorReadbackWasUnavailable() throws Exception {
+    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var operation = registration(plan, 2);
+    var admin = new MemoryAdmin();
+    admin.failAfterFirstBootstrapCreate = true;
+    admin.failNextDescriptorRead = true;
+
+    var failure =
+        assertThrows(
+            M3FreshTableCreator.PartialBootstrapCreationException.class,
+            () -> M3FreshTableCreator.createBootstrap(plan, operation, admin));
+
+    assertTrue(failure.verifiedTables().isEmpty());
+    assertEquals(1, admin.creates);
+    assertEquals(1, admin.descriptors.size());
+    List<TableName> resumed = M3FreshTableCreator.createBootstrap(plan, operation, admin);
+    assertEquals(plan.source().tables().size(), resumed.size());
+    assertEquals(plan.source().tables().size(), admin.creates);
+  }
+
+  @Test
+  void bootstrapRejectsAConflictingPlanWithoutChangingExistingDescriptors() throws Exception {
+    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("native-cell-versions.json", true));
+    var original = registration(plan, 2);
+    var changed = registration(plan, 3);
+    var admin = new MemoryAdmin();
+    M3FreshTableCreator.createBootstrap(plan, original, admin);
+    Map<TableName, TableDescriptor> before = Map.copyOf(admin.descriptors);
+    int creates = admin.creates;
+
+    assertThrows(
+        M3FreshTableCreator.BootstrapConflictException.class,
+        () -> M3FreshTableCreator.createBootstrap(plan, changed, admin));
+
+    assertEquals(before, admin.descriptors);
+    assertEquals(creates, admin.creates);
+  }
+
+  private static BootstrapRegistryRecord registration(M3TableGroupPlan plan, int pinShards) {
+    var pins = new SnapshotPinConfiguration(pinShards, 16, Duration.ofMillis(60_000));
+    var input = new BootstrapPlanInput(1, "bootstrap-request", 7);
+    var bootstrap = io.etcdhbase.admin.BootstrapPlan.create(plan, pins, input);
+    var target =
+        new BootstrapTargetBinding(
+            plan.source().hbaseProfile().id(),
+            plan.source().namespace(),
+            plan.source().tableGroupId(),
+            input.generation());
+    var configuration =
+        new BootstrapRegistryConfiguration(
+            "registry-admin",
+            "bootstrap_registry",
+            "secret://admin/registry-writer",
+            "env://TARGET_DDL_ADMIN");
+    return BootstrapRegistryRecord.newRegistration(configuration, target, bootstrap);
+  }
+
   private static final class MemoryAdmin implements TableGroupAdmin {
     private final Set<String> namespaces = new HashSet<>();
     private final Map<TableName, TableDescriptor> descriptors = new HashMap<>();
     private final Map<TableName, List<RegionInfo>> regions = new HashMap<>();
     private int creates;
     private boolean failAfterFirstCreate;
+    private boolean failAfterFirstBootstrapCreate;
+    private boolean failNextDescriptorRead;
 
     @Override public String clusterId() { return "fixture-cluster"; }
     @Override public List<String> listNamespaces() { return List.copyOf(namespaces); }
@@ -71,7 +160,13 @@ class M3FreshTableCreatorTest {
       return descriptors.keySet().stream()
           .filter(table -> table.getNamespaceAsString().equals(namespace)).sorted().toList();
     }
-    @Override public TableDescriptor getDescriptor(TableName table) { return descriptors.get(table); }
+    @Override public TableDescriptor getDescriptor(TableName table) throws Exception {
+      if (failNextDescriptorRead) {
+        failNextDescriptorRead = false;
+        throw new IOException("fixture could not read a newly created table descriptor");
+      }
+      return descriptors.get(table);
+    }
     @Override public List<RegionInfo> getRegions(TableName table) { return regions.get(table); }
     @Override public boolean isEmpty(TableName table) { return true; }
     @Override public void createTable(TableDescriptor descriptor, byte[][] splits) throws Exception {
@@ -90,6 +185,10 @@ class M3FreshTableCreatorTest {
       }
       regions.put(table, List.copyOf(created));
       if (failAfterFirstCreate) throw new IOException("fixture lost create acknowledgement");
+      if (failAfterFirstBootstrapCreate) {
+        failAfterFirstBootstrapCreate = false;
+        throw new IOException("fixture lost bootstrap create acknowledgement");
+      }
     }
   }
 }
