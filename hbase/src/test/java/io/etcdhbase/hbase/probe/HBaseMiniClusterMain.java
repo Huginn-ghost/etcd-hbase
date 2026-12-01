@@ -16,12 +16,16 @@ public final class HBaseMiniClusterMain {
   private HBaseMiniClusterMain() {}
 
   public static void main(String[] args) throws Exception {
-    if (args.length < 3 || args.length > 5) {
+    if (args.length < 3 || args.length > 6) {
       throw new IllegalArgumentException(
           "expected configuration, readiness, failure files, optional simple/kerberos profile"
-              + " and region-server count");
+              + ", region-server count, and quota-enabled flag");
     }
-    int regionServers = validateRegionServerCount(args.length == 5 ? Integer.parseInt(args[4]) : 1);
+    int regionServers = validateRegionServerCount(args.length >= 5 ? Integer.parseInt(args[4]) : 1);
+    boolean spaceQuotasEnabled = args.length == 6;
+    if (spaceQuotasEnabled && !args[5].equals("quota-enabled")) {
+      throw new IllegalArgumentException("unknown temporary HBase quota profile");
+    }
 
     Configuration configuration = HBaseConfiguration.create();
     configuration.setInt("hbase.master.info.port", -1);
@@ -37,6 +41,7 @@ public final class HBaseMiniClusterMain {
     configuration.set("hbase.regionserver.ipc.address", "127.0.0.1");
     configuration.set(
         "hbase.client.registry.impl", "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
+    if (spaceQuotasEnabled) enableSpaceQuotaTestSupport(configuration);
     TemporaryKerberosSecurity security = null;
     if (args.length >= 4) {
       if (!args[3].equals("kerberos") && !args[3].equals("simple")) {
@@ -175,5 +180,21 @@ public final class HBaseMiniClusterMain {
       throw new IllegalArgumentException("temporary cluster requires 1..4 region servers");
     }
     return count;
+  }
+
+  private static void enableSpaceQuotaTestSupport(Configuration configuration) {
+    // Match HBase 2.6.6's SpaceQuotaHelperForTests so quota policy and usage refresh promptly.
+    configuration.setBoolean("hbase.quota.enabled", true);
+    configuration.setInt("hbase.regionserver.quotas.fs.utilization.chore.delay", 1_000);
+    configuration.setInt("hbase.regionserver.quotas.fs.utilization.chore.period", 1_000);
+    configuration.setInt("hbase.master.quotas.observer.chore.delay", 1_000);
+    configuration.setInt("hbase.master.quotas.observer.chore.period", 1_000);
+    configuration.setInt("hbase.regionserver.quotas.policy.refresher.chore.delay", 1_000);
+    configuration.setInt("hbase.regionserver.quotas.policy.refresher.chore.period", 1_000);
+    configuration.setInt("hbase.master.quotas.snapshot.chore.delay", 1_000);
+    configuration.setInt("hbase.master.quotas.snapshot.chore.period", 1_000);
+    configuration.setInt("hbase.regionserver.quotas.region.size.reporting.chore.delay", 1_000);
+    configuration.setInt("hbase.regionserver.quotas.region.size.reporting.chore.period", 1_000);
+    configuration.setInt("hbase.hfile.compaction.discharger.interval", 5_000);
   }
 }

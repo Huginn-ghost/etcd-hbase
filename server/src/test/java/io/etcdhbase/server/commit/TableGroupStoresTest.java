@@ -2,6 +2,9 @@ package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -9,8 +12,10 @@ import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.membership.MaintenanceAlarmService;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.io.ByteArrayInputStream;
@@ -29,6 +34,17 @@ import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.junit.jupiter.api.Test;
 
 class TableGroupStoresTest {
+  @Test
+  void onlyCreatesAlarmWriterWhenSystemRecordCapabilityIsAdvertised() {
+    var records = mock(HBaseSystemRecordStore.class);
+    when(records.supportsMaintenanceAlarms()).thenReturn(false);
+    assertTrue(TableGroupStores.maintenanceAlarmWriter(records).isEmpty());
+
+    when(records.supportsMaintenanceAlarms()).thenReturn(true);
+    assertInstanceOf(MaintenanceAlarmService.class,
+        TableGroupStores.maintenanceAlarmWriter(records).orElseThrow());
+  }
+
   @Test
   void rejectsWrongProvisioningPlanAndBackendClusterBeforeOpeningData() throws Exception {
     var plan = plan();

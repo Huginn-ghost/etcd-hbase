@@ -1,14 +1,27 @@
 package io.etcdhbase.hbase.storage;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.PreparedCandidate;
+import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.membership.MaintenanceAlarm;
+import io.etcdhbase.core.membership.MaintenanceAlarmWriter;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.storage.StorageMetadata;
+import io.etcdhbase.core.storage.StoredRecord;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.codec.RowFenceMessages;
 import io.etcdhbase.hbase.codec.StorageMessages;
@@ -21,20 +34,83 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.AsyncAdmin;
 import org.apache.hadoop.hbase.client.AsyncConnection;
+import org.apache.hadoop.hbase.client.AsyncTable;
+import org.apache.hadoop.hbase.client.AsyncTableBuilder;
+import org.apache.hadoop.hbase.client.CheckAndMutate;
+import org.apache.hadoop.hbase.client.CheckAndMutateResult;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
 import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.ipc.RemoteException;
 import org.junit.jupiter.api.Test;
 
 class HBaseMaterializationStoreTest {
   private static final String PLAN = "a".repeat(64);
+
+  @Test
+  void actualMaterializationWriteRecordsNospaceForExactRemoteQuotaFailure() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var table = mock(AsyncTable.class);
+    doReturn(CompletableFuture.completedFuture(Result.EMPTY_RESULT))
+        .when(table).get(any(Get.class));
+    var remoteFailure = new RemoteException(
+        "org.apache.hadoop.hbase.quotas.SpaceLimitingException", "quota rejected the write");
+    doReturn(CompletableFuture.<CheckAndMutateResult>failedFuture(remoteFailure))
+        .when(table).checkAndMutate(any(CheckAndMutate.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+    MaintenanceAlarmWriter writer = (alarm, scope) -> {
+      recorded.set(alarm);
+      return CompletableFuture.completedFuture(alarm);
+    };
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, writer, table, scope);
+      var candidate = candidate();
+      var failure = assertThrows(CompletionException.class,
+          () -> store.applySelected(decision(candidate), candidate, scope).join());
+      var backendFailure = assertInstanceOf(BackendFailure.class, failure.getCause());
+      assertEquals(BackendFailure.Category.UNAVAILABLE, backendFailure.category());
+      assertSame(remoteFailure, backendFailure.getCause());
+    }
+
+    assertEquals(MaintenanceAlarm.Type.NOSPACE, recorded.get().type());
+  }
+
+  @Test
+  void actualNativeRowValidationRecordsCorruptForPersistedQualifierMismatch() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var table = mock(AsyncTable.class);
+    var corruptRow = Result.create(List.of(new KeyValue(new byte[] {1}, new byte[] {'d'},
+        new byte[] {'x'}, 1L, new byte[] {1})));
+    doReturn(CompletableFuture.completedFuture(corruptRow)).when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+    MaintenanceAlarmWriter writer = (alarm, scope) -> {
+      recorded.set(alarm);
+      return CompletableFuture.completedFuture(alarm);
+    };
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, writer, table, scope);
+      var failure = assertThrows(CompletionException.class,
+          () -> store.preflight(candidate(), scope).join());
+      assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+    }
+
+    assertEquals(MaintenanceAlarm.Type.CORRUPT, recorded.get().type());
+  }
 
   @Test
   void rejectsInvalidStorageDescriptorDuringTableGroupStartup() {
@@ -147,6 +223,46 @@ class HBaseMaterializationStoreTest {
         .setValue("etcdhbase.m0.salt-profile-id", "salt-a")
         .setValue("etcdhbase.m0.schema-version", "1")
         .build();
+  }
+
+  private static HBaseMaterializationStore openWithAlarmWriter(HashSaltStrategy salt,
+      StorageTableBinding primary, MaintenanceAlarmWriter writer, AsyncTable<?> table,
+      RequestScope scope) {
+    var system = new SystemTableBinding(TableName.valueOf("group_system"), new byte[] {'s'},
+        "group-a", "salt-a", salt);
+    var identity = new AuthorizedBackendIdentity("provider", "subject", "context",
+        new AuthenticationScope("group-a", "profile-a"), Set.of("group-a"), 0);
+    TableDescriptor systemTable = system.withMaintenanceAlarmCapability(
+        ownedDescriptor(systemDescriptor(system, salt)));
+    TableDescriptor primaryTable = ownedDescriptor(primary.descriptor());
+    var connection = mock(AsyncConnection.class);
+    var admin = mock(AsyncAdmin.class);
+    var factory = mock(HBaseConnectionFactory.class);
+    AsyncTableBuilder<?> builder = mock(AsyncTableBuilder.class, RETURNS_SELF);
+    doReturn(CompletableFuture.completedFuture(connection)).when(factory).connectionFor(identity);
+    doReturn(admin).when(connection).getAdmin();
+    doReturn(CompletableFuture.completedFuture(systemTable)).when(admin).getDescriptor(system.table());
+    doReturn(CompletableFuture.completedFuture(primaryTable)).when(admin).getDescriptor(primary.table());
+    doReturn(builder).when(connection).getTableBuilder(primary.table());
+    doReturn(table).when(builder).build();
+    return HBaseMaterializationStore.openForTableGroup(factory, identity, system, primary,
+        Optional.empty(), Optional.of(writer), scope).join();
+  }
+
+  private static PreparedCandidate candidate() {
+    var transaction = TransactionId.create();
+    var key = ByteKey.copyOf(new byte[] {7});
+    byte[] value = {9};
+    var record = StoredRecord.live(key,
+        new StorageMetadata(1, 2, 1, 0, StorageMetadata.State.LIVE, value.length), value);
+    return new PreparedCandidate(transaction, 1, 0, 1, record);
+  }
+
+  private static CommitDecision decision(PreparedCandidate candidate) {
+    return new CommitDecision(candidate.transactionId(), InvocationId.create(),
+        candidate.baseSequence() + 1, candidate.baseRevision(),
+        candidate.record().metadata().modificationRevision(), ByteKey.copyOf(new byte[] {1}),
+        candidate.contentDigest(), true);
   }
 
   private static TableDescriptor historyLayout(TableDescriptor descriptor) {

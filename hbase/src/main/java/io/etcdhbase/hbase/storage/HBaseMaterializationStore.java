@@ -5,6 +5,7 @@ import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.MaterializationStore;
 import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.membership.MaintenanceAlarmWriter;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StorageMetadata;
 import io.etcdhbase.core.storage.StoredRecord;
@@ -50,13 +51,16 @@ public final class HBaseMaterializationStore implements MaterializationStore {
   private final AsyncConnection connection;
   private final StorageTableBinding primary;
   private final Optional<StorageTableBinding> current;
+  private final Optional<MaintenanceAlarmWriter> maintenanceAlarms;
   private final int nativeVersionLimit;
 
   private HBaseMaterializationStore(AsyncConnection connection, StorageTableBinding primary,
-      Optional<StorageTableBinding> current, int nativeVersionLimit) {
+      Optional<StorageTableBinding> current, Optional<MaintenanceAlarmWriter> maintenanceAlarms,
+      int nativeVersionLimit) {
     this.connection = connection;
     this.primary = primary;
     this.current = current;
+    this.maintenanceAlarms = Objects.requireNonNull(maintenanceAlarms, "maintenanceAlarms");
     this.nativeVersionLimit = nativeVersionLimit;
   }
 
@@ -67,7 +71,7 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       StorageTableBinding primary,
       Optional<StorageTableBinding> current,
       RequestScope scope) {
-    return open(factory, identity, Optional.empty(), primary, current, scope);
+    return open(factory, identity, Optional.empty(), primary, current, Optional.empty(), scope);
   }
 
   /** Opens only data tables provisioned as part of the supplied system-table group. */
@@ -78,13 +82,26 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       StorageTableBinding primary,
       Optional<StorageTableBinding> current,
       RequestScope scope) {
+    return openForTableGroup(factory, identity, system, primary, current, Optional.empty(), scope);
+  }
+
+  /** Opens a provisioned group and reports only verified materialization alarms when supported. */
+  public static CompletableFuture<HBaseMaterializationStore> openForTableGroup(
+      HBaseConnectionFactory factory,
+      AuthorizedBackendIdentity identity,
+      SystemTableBinding system,
+      StorageTableBinding primary,
+      Optional<StorageTableBinding> current,
+      Optional<MaintenanceAlarmWriter> maintenanceAlarms,
+      RequestScope scope) {
     Objects.requireNonNull(identity, "identity");
     Objects.requireNonNull(system, "system");
+    Objects.requireNonNull(maintenanceAlarms, "maintenanceAlarms");
     if (!identity.scope().tableGroupId().equals(system.tableGroupId())
         || !identity.allowedTableGroupIds().contains(system.tableGroupId())) {
       return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION));
     }
-    return open(factory, identity, Optional.of(system), primary, current, scope);
+    return open(factory, identity, Optional.of(system), primary, current, maintenanceAlarms, scope);
   }
 
   private static CompletableFuture<HBaseMaterializationStore> open(
@@ -93,9 +110,11 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       Optional<SystemTableBinding> system,
       StorageTableBinding primary,
       Optional<StorageTableBinding> current,
+      Optional<MaintenanceAlarmWriter> maintenanceAlarms,
       RequestScope scope) {
     Objects.requireNonNull(primary, "primary");
     Objects.requireNonNull(current, "current");
+    Objects.requireNonNull(maintenanceAlarms, "maintenanceAlarms");
     boolean history = primary.layout() == StorageTableBinding.Layout.HISTORY;
     boolean nativeLayout = primary.layout() == StorageTableBinding.Layout.NATIVE;
     if (!history && !nativeLayout
@@ -131,7 +150,8 @@ public final class HBaseMaterializationStore implements MaterializationStore {
         if (nativeLayout && (versions < 2 || versions > MAX_NATIVE_VERSIONS)) {
           throw new IllegalArgumentException("native version limit is outside the bounded M2 range");
         }
-        return new HBaseMaterializationStore(connection, primary, current, versions);
+        return new HBaseMaterializationStore(
+            connection, primary, current, maintenanceAlarms, versions);
       });
     }).exceptionallyCompose(failure -> CompletableFuture.failedFuture(HBaseFailures.classify(failure)));
   }
@@ -224,32 +244,35 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     if (attempt >= MAX_CAS_ATTEMPTS) return resourceLimit();
     StorageTableBinding history = primary;
     byte[] row = history.codec().encode(candidate.record().key(), decision.revision());
-    return readRow(history, row, 1, scope).thenCompose(result -> {
-      Optional<ObservedFence> observed = observedFence(history, row, result,
-          RowFenceMessages.RowKind.HISTORY);
-      if (observed.isPresent()) {
-        RowFenceMessages.Fence fence = observed.orElseThrow().fence();
-        if (!sameFence(fence, decision, candidate)) {
-          throw new CompletionException(new IllegalStateException("history row is fenced by another version"));
-        }
-        // observedFence validates the stored bytes against the fence; sameFence binds that
-        // validated result to the selected candidate without copying and hashing cells again.
-        return CompletableFuture.completedFuture(MaterializationStore.ApplyResult.ALREADY_APPLIED);
-      }
-      return readValidatedFence(current.orElseThrow(),
-          current.orElseThrow().codec().encode(candidate.record().key(), decision.revision()),
-          RowFenceMessages.RowKind.CURRENT, scope).thenCompose(currentFence -> {
-            if (currentFence.filter(value -> value.fence().appliedSequence() >= decision.sequence()).isPresent()) {
-              throw new CompletionException(new IllegalStateException(
-                  "selected history row is missing behind an equal or newer current fence"));
+    return readRow(history, row, 1, scope).thenCompose(result ->
+        MaterializationAlarmSignals.observeIntegrity(
+            () -> observedFence(history, row, result, RowFenceMessages.RowKind.HISTORY),
+            row, maintenanceAlarms, scope).thenCompose(observed -> {
+          if (observed.isPresent()) {
+            RowFenceMessages.Fence fence = observed.orElseThrow().fence();
+            if (!sameFence(fence, decision, candidate)) {
+              throw new CompletionException(
+                  new IllegalStateException("history row is fenced by another version"));
             }
-            return mutateRow(history, row, Optional.empty(), HISTORY_GUARD,
-                RowFenceMessages.RowKind.HISTORY, decision, candidate, 0, scope)
-                .thenCompose(updated -> updated
-                    ? CompletableFuture.completedFuture(MaterializationStore.ApplyResult.APPLIED)
-                    : applyHistory(decision, candidate, scope, attempt + 1));
-          });
-    });
+            // observedFence validates the stored bytes against the fence; sameFence binds that
+            // validated result to the selected candidate without copying and hashing cells again.
+            return CompletableFuture.completedFuture(MaterializationStore.ApplyResult.ALREADY_APPLIED);
+          }
+          return readValidatedFence(current.orElseThrow(),
+              current.orElseThrow().codec().encode(candidate.record().key(), decision.revision()),
+              RowFenceMessages.RowKind.CURRENT, scope).thenCompose(currentFence -> {
+                if (currentFence.filter(value -> value.fence().appliedSequence()
+                    >= decision.sequence()).isPresent()) {
+                  throw new CompletionException(new IllegalStateException(
+                      "selected history row is missing behind an equal or newer current fence"));
+                }
+                return mutateRow(history, row, Optional.empty(), HISTORY_GUARD,
+                    RowFenceMessages.RowKind.HISTORY, decision, candidate, 0, scope)
+                    .thenCompose(updated -> updated
+                        ? CompletableFuture.completedFuture(MaterializationStore.ApplyResult.APPLIED)
+                        : applyHistory(decision, candidate, scope, attempt + 1));
+              });
+        }));
   }
 
   private CompletableFuture<MaterializationStore.ApplyResult> applyCurrent(
@@ -257,29 +280,32 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     if (attempt >= MAX_CAS_ATTEMPTS) return resourceLimit();
     StorageTableBinding binding = current.orElseThrow();
     byte[] row = binding.codec().encode(candidate.record().key(), decision.revision());
-    return readRow(binding, row, 1, scope).thenCompose(result -> {
-      Optional<ObservedFence> observed = observedFence(binding, row, result,
-          RowFenceMessages.RowKind.CURRENT);
-      if (observed.isPresent()) {
-        RowFenceMessages.Fence fence = observed.orElseThrow().fence();
-        if (fence.appliedSequence() > decision.sequence()) {
-          return CompletableFuture.completedFuture(MaterializationStore.ApplyResult.CURRENT_SUPERSEDED);
-        }
-        if (fence.appliedSequence() == decision.sequence()) {
-          if (!sameFence(fence, decision, candidate)) {
-            throw new CompletionException(new IllegalStateException("current row sequence conflicts"));
+    return readRow(binding, row, 1, scope).thenCompose(result ->
+        MaterializationAlarmSignals.observeIntegrity(
+            () -> observedFence(binding, row, result, RowFenceMessages.RowKind.CURRENT),
+            row, maintenanceAlarms, scope).thenCompose(observed -> {
+          if (observed.isPresent()) {
+            RowFenceMessages.Fence fence = observed.orElseThrow().fence();
+            if (fence.appliedSequence() > decision.sequence()) {
+              return CompletableFuture.completedFuture(
+                  MaterializationStore.ApplyResult.CURRENT_SUPERSEDED);
+            }
+            if (fence.appliedSequence() == decision.sequence()) {
+              if (!sameFence(fence, decision, candidate)) {
+                throw new CompletionException(
+                    new IllegalStateException("current row sequence conflicts"));
+              }
+              return CompletableFuture.completedFuture(MaterializationStore.ApplyResult.ALREADY_APPLIED);
+            }
           }
-          return CompletableFuture.completedFuture(MaterializationStore.ApplyResult.ALREADY_APPLIED);
-        }
-      }
-      Optional<byte[]> expected = observed.map(value -> value.encoded().clone());
-      return mutateRow(binding, row, expected, CURRENT_FENCE,
-          RowFenceMessages.RowKind.CURRENT, decision, candidate,
-          observed.map(value -> value.fence().maintenanceGeneration()).orElse(0L), scope)
-          .thenCompose(updated -> updated
-              ? CompletableFuture.completedFuture(MaterializationStore.ApplyResult.APPLIED)
-              : applyCurrent(decision, candidate, scope, attempt + 1));
-    });
+          Optional<byte[]> expected = observed.map(value -> value.encoded().clone());
+          return mutateRow(binding, row, expected, CURRENT_FENCE,
+              RowFenceMessages.RowKind.CURRENT, decision, candidate,
+              observed.map(value -> value.fence().maintenanceGeneration()).orElse(0L), scope)
+              .thenCompose(updated -> updated
+                  ? CompletableFuture.completedFuture(MaterializationStore.ApplyResult.APPLIED)
+                  : applyCurrent(decision, candidate, scope, attempt + 1));
+        }));
   }
 
   private CompletableFuture<MaterializationStore.ApplyResult> applyNative(
@@ -322,17 +348,21 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     } catch (IOException failure) {
       return CompletableFuture.failedFuture(HBaseFailures.classify(failure));
     }
-    return readVersions.thenCompose(result -> {
-      Optional<ObservedFence> observed = observedNativeFence(result);
-      if (observed.isEmpty()) {
-        return CompletableFuture.completedFuture(new NativeRowState(result, Optional.empty()));
-      }
-      ObservedFence fence = observed.orElseThrow();
-      return readNativeVersion(row, fence.fence().revision(), scope).thenApply(latest -> {
-        verifyFenceData(primary, row, latest, fence.fence());
-        return new NativeRowState(result, observed);
-      });
-    });
+    return readVersions.thenCompose(result ->
+        MaterializationAlarmSignals.observeIntegrity(
+            () -> observedNativeFence(result), row, maintenanceAlarms, scope)
+            .thenCompose(observed -> {
+              if (observed.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                    new NativeRowState(result, Optional.empty()));
+              }
+              ObservedFence fence = observed.orElseThrow();
+              return readNativeVersion(row, fence.fence().revision(), scope).thenCompose(latest ->
+                  MaterializationAlarmSignals.observeIntegrity(() -> {
+                    verifyFenceData(primary, row, latest, fence.fence());
+                    return new NativeRowState(result, observed);
+                  }, row, maintenanceAlarms, scope));
+            }));
   }
 
   CompletableFuture<Result> readNativeVersion(byte[] row, long revision, RequestScope scope) {
@@ -352,50 +382,75 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     validateQualifiers(primary, versions, RowFenceMessages.RowKind.NATIVE);
     List<Cell> metadataVersions = cells(versions, METADATA);
     List<Cell> fenceVersions = cells(versions, CURRENT_FENCE);
-    if (metadataVersions.size() != fenceVersions.size()) {
-      throw new IllegalArgumentException("native metadata and fence versions are not aligned");
+    Cell guard = latestCell(versions, CURRENT_FENCE);
+    byte[] encoded = guard == null ? null
+        : MaterializationAlarmSignals.persistedDecode(() -> copyFence(guard));
+    RowFenceMessages.Fence fence = encoded == null ? null
+        : MaterializationAlarmSignals.persistedDecode(() -> RowFenceMessages.decode(encoded));
+    if (fence != null) {
+      if (fence.rowKind() != RowFenceMessages.RowKind.NATIVE) {
+        throw MaterializationAlarmSignals.corrupt("native row fence kind differs from its layout");
+      }
+      // A retired fence is a durable refusal, not evidence that the stored row is corrupt.
+      requirePresent(fence);
     }
-    Map<Long, Cell> metadataByTimestamp = metadataVersions.stream()
-        .collect(java.util.stream.Collectors.toMap(Cell::getTimestamp, cell -> cell));
+    if (metadataVersions.size() != fenceVersions.size()) {
+      throw MaterializationAlarmSignals.corrupt(
+          "native metadata and fence versions are not aligned");
+    }
+    Map<Long, Cell> metadataByTimestamp = new java.util.HashMap<>();
+    for (Cell metadata : metadataVersions) {
+      if (metadataByTimestamp.put(metadata.getTimestamp(), metadata) != null) {
+        throw MaterializationAlarmSignals.corrupt(
+            "native metadata versions contain a duplicate timestamp");
+      }
+    }
     long previousSequence = 0;
     for (Cell fenceCell : fenceVersions.stream()
         .sorted(java.util.Comparator.comparingLong(Cell::getTimestamp)).toList()) {
-      RowFenceMessages.Fence versionFence = RowFenceMessages.decode(copyFence(fenceCell));
+      RowFenceMessages.Fence versionFence;
+      if (fenceCell == guard) {
+        versionFence = fence;
+      } else {
+        byte[] encodedFence = MaterializationAlarmSignals.persistedDecode(
+            () -> copyFence(fenceCell));
+        versionFence = MaterializationAlarmSignals.persistedDecode(
+            () -> RowFenceMessages.decode(encodedFence));
+      }
       Cell metadata = metadataByTimestamp.get(fenceCell.getTimestamp());
       if (metadata == null || versionFence.rowKind() != RowFenceMessages.RowKind.NATIVE
           || versionFence.state() != RowFenceMessages.State.PRESENT
-          || versionFence.revision() != RevisionTimestamp.revision(fenceCell.getTimestamp())
+          || versionFence.revision() != MaterializationAlarmSignals.persistedDecode(
+              () -> RevisionTimestamp.revision(fenceCell.getTimestamp()))
           || versionFence.appliedSequence() <= previousSequence
-          || StorageMessages.decodeMetadata(copyMetadata(metadata)).modificationRevision()
-              != versionFence.revision()) {
-        throw new IllegalArgumentException("native version fence does not match its metadata version");
+          || decodePersistedMetadata(metadata).modificationRevision() != versionFence.revision()) {
+        throw MaterializationAlarmSignals.corrupt(
+            "native version fence does not match its metadata version");
       }
       previousSequence = versionFence.appliedSequence();
     }
-    Cell guard = latestCell(versions, CURRENT_FENCE);
     if (guard == null) {
       if (!metadataVersions.isEmpty() || !cells(versions, VALUE).isEmpty()) {
-        throw new IllegalArgumentException("native row data is missing its durable fence");
+        throw MaterializationAlarmSignals.corrupt("native row data is missing its durable fence");
       }
       return Optional.empty();
     }
-    byte[] encoded = copyFence(guard);
-    RowFenceMessages.Fence fence = RowFenceMessages.decode(encoded);
-    if (fence.rowKind() != RowFenceMessages.RowKind.NATIVE) {
-      throw new IllegalArgumentException("native row fence kind differs from its layout");
-    }
-    requirePresent(fence);
-    long timestamp = RevisionTimestamp.timestamp(fence.revision());
+    long timestamp = MaterializationAlarmSignals.persistedDecode(
+        () -> RevisionTimestamp.timestamp(fence.revision()));
     Cell timestampFence = cellAt(versions, CURRENT_FENCE, timestamp);
-    if (timestampFence == null || !Arrays.equals(copyFence(timestampFence), encoded)) {
-      throw new IllegalArgumentException("latest native fence differs from its retained version");
+    if (timestampFence == null || !Arrays.equals(
+        MaterializationAlarmSignals.persistedDecode(() -> copyFence(timestampFence)), encoded)) {
+      throw MaterializationAlarmSignals.corrupt(
+          "latest native fence differs from its retained version");
     }
     return Optional.of(new ObservedFence(fence, encoded));
   }
 
   private CompletableFuture<Optional<ObservedFence>> readValidatedFence(
       StorageTableBinding binding, byte[] row, RowFenceMessages.RowKind kind, RequestScope scope) {
-    return readRow(binding, row, 1, scope).thenApply(result -> observedFence(binding, row, result, kind));
+    return readRow(binding, row, 1, scope).thenCompose(result ->
+        MaterializationAlarmSignals.observeIntegrity(
+            () -> observedFence(binding, row, result, kind), row, maintenanceAlarms, scope));
   }
 
   Optional<ObservedFence> observedFence(
@@ -406,14 +461,15 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     Cell guard = latestCell(result, guardQualifier);
     if (guard == null) {
       if (!cells(result, METADATA).isEmpty() || !cells(result, VALUE).isEmpty()) {
-        throw new IllegalArgumentException("M2 row data is missing its durable fence");
+        throw MaterializationAlarmSignals.corrupt("M2 row data is missing its durable fence");
       }
       return Optional.empty();
     }
-    byte[] encoded = copyFence(guard);
-    RowFenceMessages.Fence fence = RowFenceMessages.decode(encoded);
+    byte[] encoded = MaterializationAlarmSignals.persistedDecode(() -> copyFence(guard));
+    RowFenceMessages.Fence fence = MaterializationAlarmSignals.persistedDecode(
+        () -> RowFenceMessages.decode(encoded));
     if (fence.rowKind() != expectedKind) {
-      throw new IllegalArgumentException("row fence kind does not match its table layout");
+      throw MaterializationAlarmSignals.corrupt("row fence kind does not match its table layout");
     }
     requirePresent(fence);
     verifyFenceData(binding, row, result, fence);
@@ -422,37 +478,51 @@ public final class HBaseMaterializationStore implements MaterializationStore {
 
   private void verifyFenceData(StorageTableBinding binding, byte[] row, Result result,
       RowFenceMessages.Fence fence) {
-    long timestamp = RevisionTimestamp.timestamp(fence.revision());
+    long timestamp = MaterializationAlarmSignals.persistedDecode(
+        () -> RevisionTimestamp.timestamp(fence.revision()));
     Cell guard = cellAt(result, guardQualifier(fence.rowKind()), timestamp);
-    if (guard == null || !Arrays.equals(copyFence(guard), RowFenceMessages.encode(fence))) {
-      throw new IllegalArgumentException("row fence is missing from its revision timestamp");
+    if (guard == null || !Arrays.equals(MaterializationAlarmSignals.persistedDecode(
+        () -> copyFence(guard)), RowFenceMessages.encode(fence))) {
+      throw MaterializationAlarmSignals.corrupt("row fence is missing from its revision timestamp");
     }
     Cell metadata = cellAt(result, METADATA, timestamp);
-    if (metadata == null) throw new IllegalArgumentException("row fence points to missing metadata");
-    byte[] encodedMetadata = copyMetadata(metadata);
-    StorageMetadata storageMetadata = StorageMessages.decodeMetadata(encodedMetadata);
+    if (metadata == null) {
+      throw MaterializationAlarmSignals.corrupt("row fence points to missing metadata");
+    }
+    byte[] encodedMetadata = MaterializationAlarmSignals.persistedDecode(
+        () -> copyMetadata(metadata));
+    StorageMetadata storageMetadata = MaterializationAlarmSignals.persistedDecode(
+        () -> StorageMessages.decodeMetadata(encodedMetadata));
     if (storageMetadata.modificationRevision() != fence.revision()) {
-      throw new IllegalArgumentException("row fence revision differs from stored metadata");
+      throw MaterializationAlarmSignals.corrupt("row fence revision differs from stored metadata");
     }
     var decodedRow = binding.codec().decode(row);
     if (decodedRow.revision().isPresent()
         && decodedRow.revision().getAsLong() != fence.revision()) {
-      throw new IllegalArgumentException("history row revision differs from its row fence");
+      throw MaterializationAlarmSignals.corrupt(
+          "history row revision differs from its row fence");
     }
     ByteKey key = decodedRow.key();
     Optional<byte[]> value = Optional.empty();
     if (storageMetadata.state() == StorageMetadata.State.LIVE) {
       Cell valueCell = cellAt(result, VALUE, timestamp);
-      if (valueCell == null) throw new IllegalArgumentException("fenced live row is missing its value");
-      value = Optional.of(copyValuePayload(valueCell));
+      if (valueCell == null) {
+        throw MaterializationAlarmSignals.corrupt("fenced live row is missing its value");
+      }
+      value = Optional.of(MaterializationAlarmSignals.persistedDecode(
+          () -> copyValuePayload(valueCell)));
     } else if (cellAt(result, VALUE, timestamp) != null) {
-      throw new IllegalArgumentException("fenced tombstone contains a value at its revision");
+      throw MaterializationAlarmSignals.corrupt(
+          "fenced tombstone contains a value at its revision");
     }
-    StoredRecord record = StorageMessages.decode(key, encodedMetadata, value);
-    PreparedCandidate reconstructed = new PreparedCandidate(fence.transactionId(), fence.ownerEpoch(),
-        fence.baseSequence(), fence.revision() - 1, record);
+    Optional<byte[]> valueSnapshot = value;
+    StoredRecord record = MaterializationAlarmSignals.persistedDecode(
+        () -> StorageMessages.decode(key, encodedMetadata, valueSnapshot));
+    PreparedCandidate reconstructed = MaterializationAlarmSignals.persistedDecode(
+        () -> new PreparedCandidate(fence.transactionId(), fence.ownerEpoch(), fence.baseSequence(),
+            fence.revision() - 1, record));
     if (!reconstructed.contentDigest().equals(fence.contentDigest())) {
-      throw new IllegalArgumentException("row fence content digest differs from stored data");
+      throw MaterializationAlarmSignals.corrupt("row fence content digest differs from stored data");
     }
   }
 
@@ -480,7 +550,9 @@ public final class HBaseMaterializationStore implements MaterializationStore {
         condition.ifNotExists(family, guardQualifier);
       }
       return execute(scope, binding, table -> table.checkAndMutate(condition.build(mutations)))
-          .thenApply(result -> result.isSuccess());
+          .thenApply(result -> result.isSuccess())
+          .exceptionallyCompose(failure -> MaterializationAlarmSignals.propagateWriteFailure(
+              failure, row, maintenanceAlarms, scope));
     } catch (IOException failure) {
       return CompletableFuture.failedFuture(HBaseFailures.classify(failure));
     }
@@ -580,13 +652,19 @@ public final class HBaseMaterializationStore implements MaterializationStore {
     byte[] guard = guardQualifier(kind);
     for (Cell cell : row.rawCells()) {
       if (!CellUtil.matchingFamily(cell, family)) {
-        throw new IllegalArgumentException("M2 row contains an unexpected column family");
+        throw MaterializationAlarmSignals.corrupt("M2 row contains an unexpected column family");
       }
       if (!matchesQualifier(cell, METADATA) && !matchesQualifier(cell, VALUE)
           && !matchesQualifier(cell, guard)) {
-        throw new IllegalArgumentException("M2 row contains an unknown qualifier");
+        throw MaterializationAlarmSignals.corrupt("M2 row contains an unknown qualifier");
       }
     }
+  }
+
+  private static StorageMetadata decodePersistedMetadata(Cell cell) {
+    byte[] encoded = MaterializationAlarmSignals.persistedDecode(() -> copyMetadata(cell));
+    return MaterializationAlarmSignals.persistedDecode(
+        () -> StorageMessages.decodeMetadata(encoded));
   }
 
   private static MaterializationStore.ApplyResult combine(
