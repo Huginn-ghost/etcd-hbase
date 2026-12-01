@@ -1,0 +1,86 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J53",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j53-public",
+  "maven_reactor": "server",
+  "maven_profiles": [
+    {
+      "module": "hbase",
+      "id": "m5-j53-public"
+    }
+  ],
+  "backend_adapters": [
+    "minicluster-simple"
+  ],
+  "layouts": [
+    "system-record-hbase"
+  ],
+  "scenarios": [
+    "closed-window-finalized-sequence-and-owner-fences",
+    "lease-renewal-and-protected-view-retention",
+    "scan-row-byte-budget-is-admitted-before-scan",
+    "operation-budget-stops-before-each-hbase-operation",
+    "protected-view-fanout-is-deduplicated-and-bounded",
+    "durable-tombstone-confirmation-and-cursor-recovery"
+  ],
+  "tests": [
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlannerTest",
+      "methods": [
+        "matchingActiveLeaseCandidateIsNeverRetiredByIndexGc",
+        "renewalMakesOldCandidateRetirableOnlyAfterProtectionAndClosureEvidence",
+        "absentRevokedOrReusedLeaseCanRetireOnlyTheCandidateAfterAllFences",
+        "pendingWorkUnfinalizedStateOrFutureOwnerCheckpointRetainsCandidate",
+        "checkpointFromPreviousOwnerCanBeResumedAfterOwnershipChanges",
+        "checkpointReadBarrierMustIncludeCandidateSequence",
+        "referencedOrUnfinalizedProtectedViewRetainsCandidate",
+        "openOrUnscannedExpiryWindowAndInconsistentCurrentVersionAreRetained",
+        "candidateVersionAheadOfAuthorityIsNotTreatedAsStale",
+        "rejectsEvidenceForAnotherLeaseOrWindow"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.request.RequestScopeTest",
+      "methods": [
+        "storageOperationGateAdmitsBeforeStartAndOnlyCountsStartedOperations",
+        "scanRpcStartsAreReportedOnlyAfterAdmission",
+        "operationGateChildUsesItsOwnDeadlineCappedByTheParent"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.SystemRecordRetirementPermitTest",
+      "methods": [
+        "permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT",
+      "methods": [
+        "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
+        "openExpiryWindowRetainsAStaleCandidate",
+        "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",
+        "scanBudgetIsReservedBeforeScanAndExhaustionLeavesTheCursorUnchanged",
+        "protectedViewFanoutIsDeduplicatedAndBounded",
+        "operationBudgetStopsAfterLastConfirmedCandidateAndFreshBudgetResumes",
+        "operationBudgetStopsBeforeRetirementAndBeforeTombstoneConfirmation",
+        "candidateBeyondFinalizedSequenceIsRetained",
+        "protectedEventViewRetainsTheLeaseVersionThatReferencesItsCandidate",
+        "staleOwnerCannotAdvanceOrRetireAnExpiryCandidate",
+        "checkpointWithAnotherBucketLayoutFailsClosed",
+        "unscannedEmptyPageCannotCompleteAnExpiryWindow",
+        "selectedPublicationBlocksLeaseExpiryGcBeforeScanning",
+        "restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone"
+      ]
+    }
+  ]
+}

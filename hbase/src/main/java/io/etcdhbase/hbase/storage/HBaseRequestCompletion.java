@@ -12,6 +12,11 @@ import java.util.function.Supplier;
 
 /** Separates a request's cancellable result from the HBase producer's actual completion. */
 final class HBaseRequestCompletion {
+  /** Signals that bounded internal work was stopped before this storage operation was started. */
+  static final class StorageOperationBudgetExceeded extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
   private HBaseRequestCompletion() {}
 
   static <T> CompletableFuture<T> startRequest(
@@ -54,10 +59,9 @@ final class HBaseRequestCompletion {
             ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED)),
         actualCompletion);
     AtomicReference<CompletableFuture<T>> producerReference = new AtomicReference<>();
-    boolean started;
+    RequestScope.StorageOperationStart start;
     try {
-      started = scope.startIfOpen(() -> {
-        scope.recordStorageOperation(logicalRequestPayloadBytes);
+      start = scope.startStorageOperationIfOpen(logicalRequestPayloadBytes, () -> {
         producerReference.set(Objects.requireNonNull(startProducer.get(), "producer"));
       });
     } catch (Exception failure) {
@@ -72,7 +76,13 @@ final class HBaseRequestCompletion {
       closeRegistration(registration, request);
       throw fatal;
     }
-    if (!started) {
+    if (start == RequestScope.StorageOperationStart.BUDGET_EXHAUSTED) {
+      request.completeExceptionally(new StorageOperationBudgetExceeded());
+      actualCompletion.complete(null);
+      closeRegistration(registration, request);
+      return request;
+    }
+    if (start == RequestScope.StorageOperationStart.CLOSED) {
       request.completeExceptionally(new BackendFailure(scope.isDeadlineExceeded()
           ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
       actualCompletion.complete(null);

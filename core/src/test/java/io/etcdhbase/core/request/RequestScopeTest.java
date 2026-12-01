@@ -34,6 +34,73 @@ class RequestScopeTest {
   }
 
   @Test
+  void storageOperationGateAdmitsBeforeStartAndOnlyCountsStartedOperations() {
+    RequestScope parent = RequestScope.withoutDeadline();
+    AtomicInteger admissionAttempts = new AtomicInteger();
+    RequestScope bounded = parent.childWithStorageOperationGate(
+        ignored -> admissionAttempts.incrementAndGet() == 1);
+    AtomicInteger starts = new AtomicInteger();
+
+    assertEquals(RequestScope.StorageOperationStart.STARTED,
+        bounded.startStorageOperationIfOpen(11, starts::incrementAndGet));
+    assertEquals(RequestScope.StorageOperationStart.BUDGET_EXHAUSTED,
+        bounded.startStorageOperationIfOpen(13, starts::incrementAndGet));
+
+    assertEquals(2, admissionAttempts.get());
+    assertEquals(1, starts.get(), "a rejected operation must not invoke its starter");
+    assertEquals(new RequestScope.StorageCostSnapshot(1, 11), parent.storageCostSnapshot());
+    assertThrows(IllegalStateException.class,
+        () -> bounded.childWithStorageOperationGate(ignored -> true));
+  }
+
+  @Test
+  void scanRpcStartsAreReportedOnlyAfterAdmission() {
+    AtomicInteger attempts = new AtomicInteger();
+    AtomicInteger scanStarts = new AtomicInteger();
+    RequestScope.StorageOperationGate gate = new RequestScope.StorageOperationGate() {
+      @Override
+      public boolean tryStart(long logicalRequestPayloadBytes) {
+        return attempts.incrementAndGet() == 1;
+      }
+
+      @Override
+      public void onScanRpcStarted() {
+        scanStarts.incrementAndGet();
+      }
+    };
+    RequestScope scope = RequestScope.withoutDeadline().childWithStorageOperationGate(gate);
+
+    assertEquals(RequestScope.StorageOperationStart.STARTED,
+        scope.startStorageOperationIfOpen(0, scope::recordScanRpcStarted));
+    assertEquals(RequestScope.StorageOperationStart.BUDGET_EXHAUSTED,
+        scope.startStorageOperationIfOpen(0, scope::recordScanRpcStarted));
+
+    assertEquals(1, scanStarts.get());
+    scope.close();
+  }
+
+  @Test
+  void operationGateChildUsesItsOwnDeadlineCappedByTheParent() {
+    AtomicLong now = new AtomicLong(1);
+    RequestScope parent = RequestScope.withTimeoutNanos(1_000, now::get);
+    AtomicInteger starts = new AtomicInteger();
+    RequestScope page = parent.childWithTimeoutAndStorageOperationGate(10,
+        ignored -> true);
+
+    assertTrue(page.isDirectChildOf(parent));
+    assertEquals(10, page.remainingDeadlineNanos());
+    now.addAndGet(10);
+
+    assertEquals(RequestScope.StorageOperationStart.CLOSED,
+        page.startStorageOperationIfOpen(0, starts::incrementAndGet));
+    assertEquals(0, starts.get(), "an expired page must not start another storage operation");
+    assertTrue(parent.remainingDeadlineNanos() > 0,
+        "expiring the page deadline must not expire its parent");
+    page.close();
+    parent.close();
+  }
+
+  @Test
   void serviceContinuationSharesStorageAccountingButNotCancellation() {
     RequestScope requestScope = RequestScope.withoutDeadline();
     RequestScope serviceScope = requestScope.forkWithTimeout(Duration.ofSeconds(1));

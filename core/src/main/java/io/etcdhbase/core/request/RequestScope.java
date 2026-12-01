@@ -20,6 +20,18 @@ import java.util.function.LongSupplier;
 
 /** Owns request resources; stopping new work and completing cleanup are separate transitions. */
 public final class RequestScope implements AutoCloseable {
+  /** A per-operation admission check used by bounded internal storage work. */
+  @FunctionalInterface
+  public interface StorageOperationGate {
+    boolean tryStart(long logicalRequestPayloadBytes);
+
+    /** Records a scan RPC only after its initial start or continuation was admitted. */
+    default void onScanRpcStarted() { }
+  }
+
+  /** Result of attempting to start one storage operation under this scope. */
+  public enum StorageOperationStart { STARTED, CLOSED, BUDGET_EXHAUSTED }
+
   /** Logical backend-call cost measured at the storage adapter boundary. */
   public record StorageCostSnapshot(long logicalOperations, long logicalRequestPayloadBytes) {
     public StorageCostSnapshot {
@@ -56,6 +68,8 @@ public final class RequestScope implements AutoCloseable {
   private final boolean hasDeadline;
   private final long deadlineNanos;
   private final LongSupplier nanoTime;
+  private final StorageOperationGate storageOperationGate;
+  private final RequestScope parentScope;
   private final Object lock = new Object();
   private final Deque<AutoCloseable> cleanupOrder = new ArrayDeque<>();
   private final Set<AutoCloseable> registrations =
@@ -107,7 +121,33 @@ public final class RequestScope implements AutoCloseable {
     long now = nanoTime.getAsLong();
     long parentRemaining = hasDeadline ? Math.max(0, deadlineNanos - now) : Long.MAX_VALUE;
     return new RequestScope(true, now + Math.min(maximumTimeoutNanos, parentRemaining),
-        nanoTime, storageCostLedger);
+        nanoTime, storageCostLedger, storageOperationGate, this);
+  }
+
+  /** Creates a directly derived child with its own capped deadline and operation gate. */
+  public RequestScope childWithTimeoutAndStorageOperationGate(long maximumTimeoutNanos,
+      StorageOperationGate operationGate) {
+    if (maximumTimeoutNanos < 0) {
+      throw new IllegalArgumentException("timeout must not be negative");
+    }
+    Objects.requireNonNull(operationGate, "operationGate");
+    if (storageOperationGate != null) {
+      throw new IllegalStateException("a storage-operation gate is already attached to this scope");
+    }
+    long now = nanoTime.getAsLong();
+    long parentRemaining = hasDeadline ? Math.max(0, deadlineNanos - now) : Long.MAX_VALUE;
+    return new RequestScope(true, now + Math.min(maximumTimeoutNanos, parentRemaining),
+        nanoTime, storageCostLedger, operationGate, this);
+  }
+
+  /** Creates a child with the same deadline and a request-local storage-operation gate. */
+  public RequestScope childWithStorageOperationGate(StorageOperationGate operationGate) {
+    Objects.requireNonNull(operationGate, "operationGate");
+    if (storageOperationGate != null) {
+      throw new IllegalStateException("a storage-operation gate is already attached to this scope");
+    }
+    return new RequestScope(hasDeadline, deadlineNanos, nanoTime, storageCostLedger,
+        operationGate, this);
   }
 
   /**
@@ -123,7 +163,8 @@ public final class RequestScope implements AutoCloseable {
     } catch (ArithmeticException overflow) {
       timeoutNanos = Long.MAX_VALUE;
     }
-    return new RequestScope(true, deadline(timeoutNanos, nanoTime), nanoTime, storageCostLedger);
+    return new RequestScope(true, deadline(timeoutNanos, nanoTime), nanoTime, storageCostLedger,
+        storageOperationGate, null);
   }
 
   RequestScope(long timeoutNanos, LongSupplier nanoTime) {
@@ -131,15 +172,28 @@ public final class RequestScope implements AutoCloseable {
   }
 
   private RequestScope(boolean hasDeadline, long deadlineNanos, LongSupplier nanoTime) {
-    this(hasDeadline, deadlineNanos, nanoTime, new StorageCostLedger());
+    this(hasDeadline, deadlineNanos, nanoTime, new StorageCostLedger(), null);
   }
 
   private RequestScope(boolean hasDeadline, long deadlineNanos, LongSupplier nanoTime,
-      StorageCostLedger storageCostLedger) {
+      StorageCostLedger storageCostLedger, StorageOperationGate storageOperationGate) {
+    this(hasDeadline, deadlineNanos, nanoTime, storageCostLedger, storageOperationGate, null);
+  }
+
+  private RequestScope(boolean hasDeadline, long deadlineNanos, LongSupplier nanoTime,
+      StorageCostLedger storageCostLedger, StorageOperationGate storageOperationGate,
+      RequestScope parentScope) {
     this.hasDeadline = hasDeadline;
     this.deadlineNanos = deadlineNanos;
     this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     this.storageCostLedger = Objects.requireNonNull(storageCostLedger, "storageCostLedger");
+    this.storageOperationGate = storageOperationGate;
+    this.parentScope = parentScope;
+  }
+
+  /** True only for a child created directly from {@code parent}. */
+  public boolean isDirectChildOf(RequestScope parent) {
+    return parentScope == Objects.requireNonNull(parent, "parent");
   }
 
   public long remainingDeadlineNanos() {
@@ -152,6 +206,11 @@ public final class RequestScope implements AutoCloseable {
 
   public boolean hasDeadline() {
     return hasDeadline;
+  }
+
+  /** True when each HBase storage operation must pass through this scope's admission gate. */
+  public boolean hasStorageOperationGate() {
+    return storageOperationGate != null;
   }
 
   public boolean isCancelled() {
@@ -190,6 +249,35 @@ public final class RequestScope implements AutoCloseable {
       throw new IllegalArgumentException("storage request payload bytes must not be negative");
     }
     storageCostLedger.record(logicalRequestPayloadBytes);
+  }
+
+  /**
+   * Checks the scope and any operation gate, records the attempt, then transfers ownership to the
+   * backend producer. A rejected budget attempt never invokes the starter.
+   */
+  public StorageOperationStart startStorageOperationIfOpen(long logicalRequestPayloadBytes,
+      Runnable starter) {
+    if (logicalRequestPayloadBytes < 0) {
+      throw new IllegalArgumentException("storage request payload bytes must not be negative");
+    }
+    Objects.requireNonNull(starter, "starter");
+    synchronized (lock) {
+      if (closed || isDeadlineExceeded()) return StorageOperationStart.CLOSED;
+      if (storageOperationGate != null
+          && !storageOperationGate.tryStart(logicalRequestPayloadBytes)) {
+        return StorageOperationStart.BUDGET_EXHAUSTED;
+      }
+      storageCostLedger.record(logicalRequestPayloadBytes);
+      starter.run();
+      return StorageOperationStart.STARTED;
+    }
+  }
+
+  /** Records a scan start after its storage-operation gate has admitted it. */
+  public void recordScanRpcStarted() {
+    synchronized (lock) {
+      if (storageOperationGate != null) storageOperationGate.onScanRpcStarted();
+    }
   }
 
   public StorageCostSnapshot storageCostSnapshot() {

@@ -95,6 +95,22 @@ public final class SystemRecordRetirement {
           targetRevision, targetSequence, authority, protections, scope);
     }
 
+    /**
+     * Binds the same authority and bounds to a directly derived request scope. This permits a
+     * bounded page to share its operation gate with retirement internals without moving the
+     * capability to an unrelated request.
+     */
+    public Permit deriveForChildScope(RequestScope childScope) {
+      Objects.requireNonNull(childScope, "childScope");
+      requireUsable(profile, scope);
+      if (!childScope.isDirectChildOf(scope) || childScope.isClosed()
+          || childScope.isDeadlineExceeded()) {
+        throw new IllegalArgumentException("retirement permit requires an active child request scope");
+      }
+      return new Permit(profile, registryIdentity, operationId, generation, safeRevision,
+          safeSequence, targetRevision, targetSequence, authority, protections, childScope);
+    }
+
     /** Fails closed once the permit's scope closed, expired, or targets another profile. */
     public void requireUsable(ByteKey expectedProfile, RequestScope executionScope) {
       if (!profile.equals(expectedProfile) || scope != executionScope || scope.isClosed()

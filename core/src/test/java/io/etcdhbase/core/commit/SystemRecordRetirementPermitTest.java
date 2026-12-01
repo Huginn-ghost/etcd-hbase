@@ -100,6 +100,29 @@ class SystemRecordRetirementPermitTest {
   }
 
   @Test
+  void permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope() {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      var permit = permit(PROFILE, REGISTRY, InvocationId.create(), 3, 7, 5, scope);
+      var pageScope = scope.childWithStorageOperationGate(ignored -> true);
+      var pagePermit = permit.deriveForChildScope(pageScope);
+
+      pagePermit.requireUsable(PROFILE, pageScope);
+      assertEquals(permit.authority(), pagePermit.authority());
+      assertEquals(permit.protections(), pagePermit.protections());
+      assertEquals(permit.safeSequence(), pagePermit.safeSequence());
+      assertThrows(IllegalStateException.class, () -> permit.requireUsable(PROFILE, pageScope));
+
+      try (var unrelatedScope = RequestScope.withTimeout(Duration.ofSeconds(1))) {
+        var unrelatedChild = unrelatedScope.childWithStorageOperationGate(ignored -> true);
+        assertThrows(IllegalArgumentException.class,
+            () -> permit.deriveForChildScope(unrelatedChild));
+        unrelatedChild.close();
+      }
+      pageScope.close();
+    }
+  }
+
+  @Test
   void permitFailsClosedForAnotherProfileScopeOrAfterItsScopeCloses() {
     RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(5));
     var permit = permit(

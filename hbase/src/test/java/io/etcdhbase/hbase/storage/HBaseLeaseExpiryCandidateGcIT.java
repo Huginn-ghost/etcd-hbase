@@ -11,6 +11,7 @@ import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.PublicationSlot;
+import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
@@ -39,7 +40,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.AsyncConnection;
@@ -103,7 +103,9 @@ final class HBaseLeaseExpiryCandidateGcIT {
       CompletableFuture<HBaseLeaseExpiryCandidateGcAdapter.PageResult> pass =
           new HBaseLeaseExpiryCandidateGcAdapter(delayedRecords).processWindow(bucket, WINDOW,
               Optional.empty(), HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
-              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {}, permit, scope);
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+              new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(scope.remainingDeadlineNanos()),
+              permit, scope);
       try {
         faults.retirementReached.get(60, TimeUnit.SECONDS);
 
@@ -190,7 +192,7 @@ final class HBaseLeaseExpiryCandidateGcIT {
   }
 
   @Test
-  void pageBudgetReceivesExactScanCostAndCanRejectBeforeCandidateRetirement() throws Exception {
+  void scanBudgetIsReservedBeforeScanAndExhaustionLeavesTheCursorUnchanged() throws Exception {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
       Fixture fixture = fixture(scope);
       ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
@@ -198,24 +200,212 @@ final class HBaseLeaseExpiryCandidateGcIT {
           WINDOW.stopExclusive());
       SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
       int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
-      var observedCost = new AtomicReference<HBaseLeaseExpiryCandidateGcAdapter.ScanCost>();
-      BackendFailure budgetFailure = new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
       var adapter = new HBaseLeaseExpiryCandidateGcAdapter(fixture.records());
+      var budget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos(),
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_STORAGE_OPERATIONS,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_REQUEST_PAYLOAD_BYTES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES);
 
-      assertThrows(CompletionException.class, () -> adapter.processWindow(bucket, WINDOW,
+      var result = adapter.processWindow(bucket, WINDOW,
           Optional.empty(), HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
-          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {
-            observedCost.set(cost);
-            throw budgetFailure;
-          }, permit, scope).join());
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, budget, permit, scope).join();
 
-      assertEquals(new HBaseLeaseExpiryCandidateGcAdapter.ScanCost(1,
-          candidate.length() + new ExpiryCandidateRecord(1).encode().length(), 1),
-          observedCost.get());
+      assertTrue(result.budgetExhausted());
+      assertEquals(Optional.empty(), result.nextAfterIdentity());
+      assertFalse(result.bucketComplete());
+      var budgetState = budget.snapshot();
+      assertTrue(budgetState.startedOperations() > 0,
+          "authority and checkpoint checks should run before scan reservation");
+      assertEquals(0, budgetState.scanPhysicalRows());
+      assertEquals(0, budgetState.scanEncodedBytes());
+      assertEquals(0, budgetState.scanRpcCalls(), "the rejected expiry-window scan must not start");
       assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
           candidate, scope).join().isPresent(), "budget rejection must precede retirement");
       assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
           candidate, scope).join().isEmpty());
+    }
+  }
+
+  @Test
+  void protectedViewFanoutIsDeduplicatedAndBounded() {
+    var protections = new java.util.ArrayList<SnapshotGcBoundary.Protection>();
+    for (long sequence = 1;
+        sequence <= HBaseLeaseExpiryCandidateGcAdapter.MAX_PROTECTED_VIEW_SEQUENCES;
+        sequence++) {
+      protections.add(protection(sequence));
+    }
+    protections.add(protection(1));
+
+    assertEquals(HBaseLeaseExpiryCandidateGcAdapter.MAX_PROTECTED_VIEW_SEQUENCES,
+        HBaseLeaseExpiryCandidateGcAdapter.protectedViewSequences(protections).size());
+
+    protections.add(protection(HBaseLeaseExpiryCandidateGcAdapter.MAX_PROTECTED_VIEW_SEQUENCES + 1L));
+    assertThrows(HBaseRequestCompletion.StorageOperationBudgetExceeded.class,
+        () -> HBaseLeaseExpiryCandidateGcAdapter.protectedViewSequences(protections));
+  }
+
+  @Test
+  void operationBudgetStopsAfterLastConfirmedCandidateAndFreshBudgetResumes() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+      var adapter = new HBaseLeaseExpiryCandidateGcAdapter(fixture.records());
+
+      ByteKey firstCandidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      int targetBucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, firstCandidate);
+      long secondLeaseId = LEASE_ID + 1;
+      while (fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE,
+          new ExpiryCandidateIdentity(OLD_DEADLINE, secondLeaseId, INCARNATION, 0).encode())
+          != targetBucket) {
+        secondLeaseId++;
+      }
+      ByteKey secondCandidate = putCandidate(fixture, secondLeaseId, OLD_DEADLINE, 0, 1, scope);
+
+      long calibrationLeaseId = secondLeaseId + 1;
+      ByteKey calibrationCandidate = new ExpiryCandidateIdentity(OLD_DEADLINE,
+          calibrationLeaseId, INCARNATION, 0).encode();
+      while (fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, calibrationCandidate)
+          == targetBucket) {
+        calibrationLeaseId++;
+        calibrationCandidate = new ExpiryCandidateIdentity(OLD_DEADLINE,
+            calibrationLeaseId, INCARNATION, 0).encode();
+      }
+      calibrationCandidate = putCandidate(fixture, calibrationLeaseId, OLD_DEADLINE, 0, 1, scope);
+      int calibrationBucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE,
+          calibrationCandidate);
+
+      var calibrationBudget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos());
+      var calibration = adapter.processWindow(calibrationBucket, WINDOW, Optional.empty(),
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, calibrationBudget, permit, scope).join();
+      assertTrue(calibration.bucketComplete());
+      assertEquals(1, calibration.confirmedRetirements());
+      int oneCandidateOperations = calibrationBudget.snapshot().startedOperations();
+
+      var limitedBudget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos(), oneCandidateOperations + 1,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_REQUEST_PAYLOAD_BYTES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES + 1,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES);
+      var firstPage = adapter.processWindow(targetBucket, WINDOW, Optional.empty(),
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, limitedBudget, permit, scope).join();
+
+      assertTrue(firstPage.budgetExhausted());
+      assertEquals(1, firstPage.confirmedRetirements());
+      assertEquals(Optional.of(firstCandidate), firstPage.nextAfterIdentity());
+      assertFalse(firstPage.bucketComplete());
+      var limitedState = limitedBudget.snapshot();
+      assertEquals(2, limitedState.scanPhysicalRows());
+      assertTrue(limitedState.scanRpcCalls() > 0);
+      assertTrue(limitedState.startedScanRpcCalls() >= limitedState.scanRpcCalls());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          firstCandidate, scope).join().isEmpty());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          firstCandidate, scope).join().isPresent());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          secondCandidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          secondCandidate, scope).join().isEmpty());
+
+      var resumed = process(fixture.records(), secondCandidate,
+          firstPage.nextAfterIdentity(), permit, scope);
+
+      assertTrue(resumed.bucketComplete());
+      assertEquals(Optional.of(secondCandidate), resumed.nextAfterIdentity());
+      assertEquals(1, resumed.confirmedRetirements());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          secondCandidate, scope).join().isEmpty());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          secondCandidate, scope).join().isPresent());
+    }
+  }
+
+  @Test
+  void operationBudgetStopsBeforeRetirementAndBeforeTombstoneConfirmation() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(scope);
+      putCheckpoint(fixture, scope, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      SystemRecordRetirement.Permit permit = fixture.authority().authorize(scope);
+      var adapter = new HBaseLeaseExpiryCandidateGcAdapter(fixture.records());
+
+      ByteKey calibration = putCandidate(fixture, OLD_DEADLINE, 0, 1, scope);
+      int calibrationBucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE,
+          calibration);
+      var calibrationBudget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos());
+      var calibrationPage = adapter.processWindow(calibrationBucket, WINDOW, Optional.empty(),
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, calibrationBudget, permit, scope).join();
+      assertTrue(calibrationPage.bucketComplete());
+      int oneCandidateOperations = calibrationBudget.snapshot().startedOperations();
+
+      ByteKey unstartedCandidate = putCandidateInBucket(fixture,
+          (calibrationBucket + 1) % BUCKETS, 2_000, scope);
+      int unstartedBucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE,
+          unstartedCandidate);
+      var beforeRetirementBudget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos(), oneCandidateOperations - 2,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_REQUEST_PAYLOAD_BYTES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES + 1,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES);
+      var beforeRetirement = adapter.processWindow(unstartedBucket, WINDOW, Optional.empty(),
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+          beforeRetirementBudget, permit, scope).join();
+
+      assertTrue(beforeRetirement.budgetExhausted());
+      assertTrue(beforeRetirement.nextAfterIdentity().isEmpty());
+      assertTrue(beforeRetirementBudget.snapshot().scanRpcCalls() > 0,
+          "the page scan should finish before the operation budget stops retirement");
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          unstartedCandidate, scope).join().isPresent());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          unstartedCandidate, scope).join().isEmpty());
+      assertTrue(process(fixture.records(), unstartedCandidate,
+          beforeRetirement.nextAfterIdentity(), permit, scope).bucketComplete());
+
+      ByteKey uncertainCandidate = putCandidateInBucket(fixture,
+          (calibrationBucket + 2) % BUCKETS, 4_000, scope);
+      int uncertainBucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE,
+          uncertainCandidate);
+      var faults = new RetirementFaults(environment.connection());
+      faults.loseNextRetirementAcknowledgement.set(true);
+      HBaseSystemRecordStore faultedRecords = HBaseSystemRecordStore.open(
+          faults, environment.identity(), fixture.binding(), scope).join();
+      var afterRetirementBudget = new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(
+          scope.remainingDeadlineNanos(), oneCandidateOperations - 1,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_REQUEST_PAYLOAD_BYTES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES + 1,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES);
+      var afterRetirement = new HBaseLeaseExpiryCandidateGcAdapter(faultedRecords)
+          .processWindow(uncertainBucket, WINDOW, Optional.empty(),
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+              afterRetirementBudget, permit, scope).join();
+
+      assertTrue(afterRetirement.budgetExhausted());
+      assertTrue(afterRetirement.retirementUnconfirmed());
+      assertTrue(afterRetirement.nextAfterIdentity().isEmpty());
+      assertTrue(afterRetirementBudget.snapshot().scanRpcCalls() > 0);
+      assertFalse(faults.loseNextRetirementAcknowledgement.get());
+      assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
+          uncertainCandidate, scope).join().isEmpty());
+      assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
+          uncertainCandidate, scope).join().isPresent());
+
+      var resumed = process(fixture.records(), uncertainCandidate,
+          afterRetirement.nextAfterIdentity(), permit, scope);
+
+      assertTrue(resumed.bucketComplete());
+      assertEquals(Optional.of(uncertainCandidate), resumed.nextAfterIdentity());
+      assertFalse(resumed.retirementUnconfirmed());
     }
   }
 
@@ -386,7 +576,8 @@ final class HBaseLeaseExpiryCandidateGcIT {
       var readbackFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
       org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readbackFailure))
           .when(unavailableReadbackRecords)
-          .readTombstone(SystemRecordType.EXPIRY_CANDIDATE, candidate, scope);
+          .readTombstone(SystemRecordType.EXPIRY_CANDIDATE, candidate,
+              org.mockito.ArgumentMatchers.any(RequestScope.class));
       int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
 
       // A lost mutation acknowledgement is normally resolved by a strong tombstone readback.
@@ -395,7 +586,9 @@ final class HBaseLeaseExpiryCandidateGcIT {
           () -> new HBaseLeaseExpiryCandidateGcAdapter(unavailableReadbackRecords)
               .processWindow(bucket, WINDOW, Optional.empty(),
                   HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
-                  HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {}, permit, scope)
+                  HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+                  new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(scope.remainingDeadlineNanos()),
+                  permit, scope)
               .join());
       assertEquals(BackendFailure.Category.UNAVAILABLE,
           assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(unavailable))
@@ -484,13 +677,34 @@ final class HBaseLeaseExpiryCandidateGcIT {
     return identity;
   }
 
+  private static ByteKey putCandidateInBucket(Fixture fixture, int bucket,
+      long firstLeaseId, RequestScope scope) {
+    long leaseIdLimit = firstLeaseId + BUCKETS * 32L;
+    for (long leaseId = firstLeaseId; leaseId < leaseIdLimit; leaseId++) {
+      ByteKey identity = new ExpiryCandidateIdentity(OLD_DEADLINE, leaseId, INCARNATION, 0).encode();
+      if (fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, identity) == bucket) {
+        return putCandidate(fixture, leaseId, OLD_DEADLINE, 0, 1, scope);
+      }
+    }
+    throw new AssertionError("could not find an expiry candidate in bucket " + bucket);
+  }
+
+  private static SnapshotGcBoundary.Protection protection(long sequence) {
+    byte[] pinId = java.nio.ByteBuffer.allocate(2 * Long.BYTES)
+        .putLong(0).putLong(sequence).array();
+    return new SnapshotGcBoundary.Protection(0, Math.toIntExact(sequence), 1,
+        ByteKey.copyOf(pinId), 1, sequence, Optional.empty(), Optional.empty(), Optional.empty());
+  }
+
   private static HBaseLeaseExpiryCandidateGcAdapter.PageResult process(
       HBaseSystemRecordStore records, ByteKey candidateIdentity, Optional<ByteKey> afterIdentity,
       SystemRecordRetirement.Permit permit, RequestScope scope) {
     int bucket = records.bucket(SystemRecordType.EXPIRY_CANDIDATE, candidateIdentity);
     return new HBaseLeaseExpiryCandidateGcAdapter(records).processWindow(bucket, WINDOW,
         afterIdentity, HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
-        HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {}, permit, scope).join();
+        HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+        new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(scope.remainingDeadlineNanos()),
+        permit, scope).join();
   }
 
   private record Fixture(SystemTableBinding binding, HBaseSystemRecordStore records,

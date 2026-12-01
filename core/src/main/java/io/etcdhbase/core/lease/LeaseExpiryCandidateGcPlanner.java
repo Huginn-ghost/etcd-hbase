@@ -119,13 +119,9 @@ public final class LeaseExpiryCandidateGcPlanner {
       return new Assessment(Decision.RETAIN,
           Reason.CHECKPOINT_PROTECTED_SEQUENCE_PRECEDES_CANDIDATE);
     }
-    if (candidateWindow.stopExclusive()
-        > LeaseExpiryCheckpoint.closedWindowStopExclusive(
-            expiryCheckpoint.trustedTimeLowerEpochMillis())) {
-      return new Assessment(Decision.RETAIN, Reason.EXPIRY_WINDOW_NOT_CLOSED);
-    }
-    if (expiryCheckpoint.position().windowStartInclusive() < candidateWindow.stopExclusive()) {
-      return new Assessment(Decision.RETAIN, Reason.EXPIRY_WINDOW_NOT_SCANNED);
+    Optional<Reason> windowBlock = windowProgressBlockReason(expiryCheckpoint, candidateWindow);
+    if (windowBlock.isPresent()) {
+      return new Assessment(Decision.RETAIN, windowBlock.orElseThrow());
     }
     if (protectedViews.stream().anyMatch(view -> view.requiredSequence() > finalizedSequence)) {
       return new Assessment(Decision.RETAIN, Reason.PROTECTED_VIEW_NOT_FINALIZED);
@@ -137,6 +133,32 @@ public final class LeaseExpiryCandidateGcPlanner {
       return new Assessment(Decision.RETAIN, Reason.SNAPSHOT_PROTECTED);
     }
     return new Assessment(Decision.CANDIDATE_ONLY_RETIRABLE, staleReason);
+  }
+
+  /** Shared pre-scan and per-candidate checks for owner, finalization and closed-window progress. */
+  public static Optional<Reason> windowBlockReason(LeaseExpiryCheckpoint checkpoint,
+      ExpiryWindow window, long currentOwnerEpoch, long finalizedSequence) {
+    Objects.requireNonNull(checkpoint, "checkpoint");
+    Objects.requireNonNull(window, "window");
+    if (currentOwnerEpoch <= 0 || finalizedSequence < 0) {
+      throw new IllegalArgumentException("invalid Lease expiry GC window evidence");
+    }
+    if (checkpoint.ownerEpoch() > currentOwnerEpoch) return Optional.of(Reason.OWNER_EPOCH_CHANGED);
+    if (checkpoint.sequence() > finalizedSequence) return Optional.of(Reason.CHECKPOINT_NOT_FINALIZED);
+    return windowProgressBlockReason(checkpoint, window);
+  }
+
+  /** Closed-time and completed-scan checks shared by the planner after candidate barriers. */
+  private static Optional<Reason> windowProgressBlockReason(LeaseExpiryCheckpoint checkpoint,
+      ExpiryWindow window) {
+    if (window.stopExclusive() > LeaseExpiryCheckpoint.closedWindowStopExclusive(
+        checkpoint.trustedTimeLowerEpochMillis())) {
+      return Optional.of(Reason.EXPIRY_WINDOW_NOT_CLOSED);
+    }
+    if (checkpoint.position().windowStartInclusive() < window.stopExclusive()) {
+      return Optional.of(Reason.EXPIRY_WINDOW_NOT_SCANNED);
+    }
+    return Optional.empty();
   }
 
   private static Reason staleReason(ExpiryCandidateIdentity candidate,

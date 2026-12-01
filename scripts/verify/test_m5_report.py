@@ -110,6 +110,52 @@ class M5ReportTest(unittest.TestCase):
                         m5_report._validate_task(task, path, repo)
 
 
+    def test_j53_cannot_omit_page_budget_or_adapter_recovery_coverage(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J53.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        m5_report._validate_task(original, path, repo)
+
+        for field in ("backend_adapters", "layouts", "scenarios"):
+            for omitted in original[field]:
+                task = json.loads(json.dumps(original))
+                task[field].remove(omitted)
+                with self.subTest(field=field, missing=omitted):
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_task(task, path, repo)
+
+        for (_module, _kind, class_name), methods in m5_report.J53_REQUIRED_TESTS.items():
+            for method in methods:
+                task = json.loads(json.dumps(original))
+                suite = next(test for test in task["tests"]
+                             if test["class"] == class_name)
+                if len(suite["methods"]) == 1:
+                    task["tests"].remove(suite)
+                else:
+                    suite["methods"].remove(method)
+                with self.subTest(class_name=class_name, missing=method):
+                    with self.assertRaisesRegex(m5_report.ReportError,
+                                                "required test methods are missing"):
+                        m5_report._validate_task(task, path, repo)
+
+
+    def test_j53_profile_cannot_skip_or_omit_the_real_adapter_integration_suite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            pom = repo / "hbase/pom.xml"
+            pom.parent.mkdir(parents=True)
+            original = (Path(__file__).parents[2] / "hbase/pom.xml").read_text(encoding="utf-8")
+            pom.write_text(original, encoding="utf-8")
+            m5_report._validate_maven_profile(repo, "hbase", "m5-j53-public")
+            for invalid in (
+                    original.replace("<skipITs>false</skipITs>", "<skipITs>true</skipITs>"),
+                    original.replace("**/HBaseLeaseExpiryCandidateGcIT.java", "**/MissingIT.java")):
+                with self.subTest(profile=invalid):
+                    pom.write_text(invalid, encoding="utf-8")
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_maven_profile(repo, "hbase", "m5-j53-public")
+
+
     def test_registry_uses_repository_root_for_maven_profiles(self) -> None:
         registered = m5_report._validate_registry(self.registry)
         self.assertEqual({"J50"}, set(registered))
@@ -360,7 +406,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)

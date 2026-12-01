@@ -8,6 +8,7 @@ import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlanner;
@@ -22,11 +23,15 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /** Retires only stale expiry-index rows after the J43 and J52 evidence is re-read. */
 final class HBaseLeaseExpiryCandidateGcAdapter {
   static final int MAX_PAGE_ENTRIES = 64;
   static final long MAX_PAGE_BYTES = 1L << 20;
+  static final int MAX_PAGE_STORAGE_OPERATIONS = 4_096;
+  static final long MAX_PAGE_REQUEST_PAYLOAD_BYTES = 1L << 20;
+  static final int MAX_PROTECTED_VIEW_SEQUENCES = 128;
 
   /**
    * The completion flag applies only to the requested bucket within the expiry window.
@@ -34,18 +39,18 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
    */
   record PageResult(Optional<ByteKey> nextAfterIdentity, boolean bucketComplete,
       int confirmedRetirements, Optional<LeaseExpiryCandidateGcPlanner.Assessment> deferred,
-      boolean retirementUnconfirmed) {
+      boolean retirementUnconfirmed, boolean budgetExhausted) {
     PageResult {
       Objects.requireNonNull(nextAfterIdentity, "nextAfterIdentity");
       Objects.requireNonNull(deferred, "deferred");
       if (confirmedRetirements < 0 || deferred.isPresent() && retirementUnconfirmed
-          || bucketComplete && (deferred.isPresent() || retirementUnconfirmed)) {
+          || bucketComplete && (deferred.isPresent() || retirementUnconfirmed || budgetExhausted)) {
         throw new IllegalArgumentException("invalid Lease expiry GC page result");
       }
     }
   }
 
-  /** Exact storage cost for the scan page, delivered before its records are processed. */
+  /** Exact observed cost for a bounded expiry-window scan. */
   record ScanCost(long physicalRows, long encodedBytes, long scanRpcCalls) {
     ScanCost {
       if (physicalRows < 0 || encodedBytes < 0 || scanRpcCalls < 1) {
@@ -54,9 +59,154 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
     }
   }
 
-  @FunctionalInterface
-  interface PageBudget {
-    void charge(ScanCost cost) throws BackendFailure;
+  record BudgetSnapshot(int startedOperations, long requestPayloadBytes, long scanPhysicalRows,
+      long scanEncodedBytes, long scanRpcCalls, long startedScanRpcCalls, boolean exhausted) {}
+
+  /**
+   * One page-wide admission budget. Every HBase operation start, including scan continuations,
+   * consumes it; the bounded scan also reserves its maximum row and result-byte cost before start.
+   * The required duration is applied to a child request scope and capped by its parent deadline.
+   */
+  static class PageBudget implements RequestScope.StorageOperationGate {
+    private final long maximumDurationNanos;
+    private final int maximumStorageOperations;
+    private final long maximumRequestPayloadBytes;
+    private final int maximumScanRows;
+    private final long maximumScanBytes;
+    private int startedOperations;
+    private long requestPayloadBytes;
+    private int scanRowsReserved;
+    private long scanBytesReserved;
+    private int scanRowsUsed;
+    private long scanBytesUsed;
+    private long scanRpcCalls;
+    private long startedScanRpcCalls;
+    private boolean exhausted;
+
+    PageBudget(long maximumDurationNanos) {
+      this(maximumDurationNanos, MAX_PAGE_STORAGE_OPERATIONS,
+          MAX_PAGE_REQUEST_PAYLOAD_BYTES, MAX_PAGE_ENTRIES + 1, MAX_PAGE_BYTES);
+    }
+
+    PageBudget(long maximumDurationNanos, int maximumStorageOperations,
+        long maximumRequestPayloadBytes, int maximumScanRows, long maximumScanBytes) {
+      if (maximumDurationNanos <= 0 || maximumDurationNanos == Long.MAX_VALUE
+          || maximumStorageOperations < 0 || maximumRequestPayloadBytes < 0
+          || maximumScanRows < 0 || maximumScanBytes < 0) {
+        throw new IllegalArgumentException("invalid Lease expiry GC page budget");
+      }
+      this.maximumDurationNanos = maximumDurationNanos;
+      this.maximumStorageOperations = maximumStorageOperations;
+      this.maximumRequestPayloadBytes = maximumRequestPayloadBytes;
+      this.maximumScanRows = maximumScanRows;
+      this.maximumScanBytes = maximumScanBytes;
+    }
+
+    long maximumDurationNanos() {
+      return maximumDurationNanos;
+    }
+
+    @Override
+    public synchronized boolean tryStart(long logicalRequestPayloadBytes) {
+      if (logicalRequestPayloadBytes < 0) {
+        throw new IllegalArgumentException("storage request payload bytes must not be negative");
+      }
+      if (exhausted || startedOperations >= maximumStorageOperations
+          || logicalRequestPayloadBytes > maximumRequestPayloadBytes - requestPayloadBytes) {
+        exhausted = true;
+        return false;
+      }
+      startedOperations++;
+      requestPayloadBytes += logicalRequestPayloadBytes;
+      return true;
+    }
+
+    synchronized Optional<ScanReservation> reserveScan(int maximumEntries, long maximumBytes) {
+      int reservedRows = Math.addExact(maximumEntries, 1);
+      if (exhausted || reservedRows > maximumScanRows - scanRowsUsed - scanRowsReserved
+          || maximumBytes > maximumScanBytes - scanBytesUsed - scanBytesReserved) {
+        exhausted = true;
+        return Optional.empty();
+      }
+      scanRowsReserved += reservedRows;
+      scanBytesReserved += maximumBytes;
+      return Optional.of(new ScanReservation(this, reservedRows, maximumBytes,
+          startedScanRpcCalls));
+    }
+
+    @Override
+    public synchronized void onScanRpcStarted() {
+      startedScanRpcCalls = Math.addExact(startedScanRpcCalls, 1);
+    }
+
+    private synchronized void completeScan(ScanReservation reservation, ScanCost cost) {
+      reservation.requireOwner(this);
+      if (reservation.settled) throw new IllegalStateException("scan reservation was already settled");
+      if (cost.physicalRows() > reservation.reservedRows
+          || cost.encodedBytes() > reservation.reservedBytes) {
+        throw new IllegalStateException("expiry scan exceeded its admitted page budget");
+      }
+      long admittedScanRpcCalls = startedScanRpcCalls - reservation.startedScanRpcCalls;
+      if (cost.scanRpcCalls() != admittedScanRpcCalls) {
+        throw new IllegalStateException("expiry scan RPC count differs from admitted scan starts");
+      }
+      scanRowsReserved -= reservation.reservedRows;
+      scanBytesReserved -= reservation.reservedBytes;
+      scanRowsUsed = Math.addExact(scanRowsUsed, Math.toIntExact(cost.physicalRows()));
+      scanBytesUsed = Math.addExact(scanBytesUsed, cost.encodedBytes());
+      scanRpcCalls = Math.addExact(scanRpcCalls, cost.scanRpcCalls());
+      reservation.settled = true;
+    }
+
+    private synchronized void releaseScan(ScanReservation reservation) {
+      reservation.requireOwner(this);
+      if (reservation.settled) return;
+      scanRowsReserved -= reservation.reservedRows;
+      scanBytesReserved -= reservation.reservedBytes;
+      reservation.settled = true;
+    }
+
+    synchronized void exhaust() {
+      exhausted = true;
+    }
+
+    synchronized boolean isExhausted() {
+      return exhausted;
+    }
+
+    synchronized BudgetSnapshot snapshot() {
+      return new BudgetSnapshot(startedOperations, requestPayloadBytes, scanRowsUsed,
+          scanBytesUsed, scanRpcCalls, startedScanRpcCalls, exhausted);
+    }
+  }
+
+  private static final class ScanReservation implements AutoCloseable {
+    private final PageBudget owner;
+    private final int reservedRows;
+    private final long reservedBytes;
+    private final long startedScanRpcCalls;
+    private boolean settled;
+
+    private ScanReservation(PageBudget owner, int reservedRows, long reservedBytes,
+        long startedScanRpcCalls) {
+      this.owner = owner;
+      this.reservedRows = reservedRows;
+      this.reservedBytes = reservedBytes;
+      this.startedScanRpcCalls = startedScanRpcCalls;
+    }
+
+    void complete(ScanCost cost) {
+      owner.completeScan(this, cost);
+    }
+
+    private void requireOwner(PageBudget expected) {
+      if (owner != expected) throw new IllegalArgumentException("foreign scan reservation");
+    }
+
+    @Override
+    public void close() {
+      owner.releaseScan(this);
+    }
   }
 
   private final HBaseSystemRecordStore records;
@@ -81,11 +231,44 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
           new IllegalArgumentException("Lease expiry GC page is outside its bounds"));
     }
 
+    final RequestScope pageScope;
+    final SystemRecordRetirement.Permit pagePermit;
     try {
       permit.requireUsable(records.profileFingerprint(), scope);
+      pageScope = scope.childWithTimeoutAndStorageOperationGate(
+          pageBudget.maximumDurationNanos(), pageBudget);
+      pagePermit = permit.deriveForChildScope(pageScope);
     } catch (RuntimeException failure) {
       return CompletableFuture.failedFuture(failure);
     }
+    var pageCleanup = scope.registerScopedCleanup(pageScope, pageScope.physicalProducersCompletion());
+    CompletableFuture<PageResult> work;
+    try {
+      work = processWindow(pagePermit, pageScope, bucket, window, afterIdentity,
+          maximumEntries, maximumBytes, pageBudget);
+    } catch (RuntimeException failure) {
+      work = CompletableFuture.failedFuture(failure);
+    }
+    return work.exceptionallyCompose(failure -> {
+      if (isStorageBudgetExceeded(failure)) {
+        pageBudget.exhaust();
+        return CompletableFuture.completedFuture(budgetResult(afterIdentity, 0, false));
+      }
+      return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(failure));
+    }).whenComplete((ignored, failure) -> {
+      try {
+        pageCleanup.close();
+      } catch (Exception cleanupFailure) {
+        if (failure != null) failure.addSuppressed(cleanupFailure);
+        else throw new CompletionException(cleanupFailure);
+      }
+    });
+  }
+
+  private CompletableFuture<PageResult> processWindow(SystemRecordRetirement.Permit permit,
+      RequestScope scope, int bucket, LeaseExpiryCandidateGcPlanner.ExpiryWindow window,
+      Optional<ByteKey> afterIdentity, int maximumEntries, long maximumBytes,
+      PageBudget pageBudget) {
     return records.controlStore().read(scope).thenCompose(found -> {
       CommitState control = found.orElseThrow(
           () -> new IllegalStateException("missing Lease expiry GC control state")).state();
@@ -104,7 +287,7 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
         return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
             Optional.of(new LeaseExpiryCandidateGcPlanner.Assessment(
                 LeaseExpiryCandidateGcPlanner.Decision.RETAIN,
-                LeaseExpiryCandidateGcPlanner.Reason.PENDING_LEASE_WORK)), false));
+                LeaseExpiryCandidateGcPlanner.Reason.PENDING_LEASE_WORK)), false, false));
       }
       if (permit.safeSequence() > control.finalizedSequence()) {
         return CompletableFuture.failedFuture(new IllegalStateException(
@@ -118,20 +301,28 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
                 control.finalizedSequence());
             if (windowBlock.isPresent()) {
               return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
-                  windowBlock, false));
+                  windowBlock, false, false));
             }
+            Optional<ScanReservation> reservation = pageBudget.reserveScan(maximumEntries,
+                maximumBytes);
+            if (reservation.isEmpty()) {
+              return CompletableFuture.completedFuture(budgetResult(afterIdentity, 0, false));
+            }
+            ScanReservation scanReservation = reservation.orElseThrow();
             return records.scanExpiryWindow(bucket, window.startInclusive(),
-                window.stopExclusive(), afterIdentity, maximumEntries, maximumBytes, scope)
+                    window.stopExclusive(), afterIdentity, maximumEntries, maximumBytes, scope)
                 .thenCompose(page -> {
                   ScanCost cost = new ScanCost(page.physicalRows(), page.encodedBytes(),
                       page.scanRpcCalls());
-                  try {
-                    pageBudget.charge(cost);
-                  } catch (BackendFailure failure) {
-                    return CompletableFuture.failedFuture(failure);
+                  scanReservation.complete(cost);
+                  if (pageBudget.isExhausted()) {
+                    return CompletableFuture.completedFuture(
+                        budgetResult(afterIdentity, 0, false));
                   }
                   return processEntries(page, bucket, window, control, checkpoint,
-                      permit, protections, scope, 0, 0, afterIdentity);
+                      permit, protections, scope, 0, 0, afterIdentity, pageBudget);
+                }).whenComplete((ignored, failure) -> {
+                  if (failure != null) scanReservation.close();
                 });
           }));
     });
@@ -174,10 +365,13 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
   private CompletableFuture<List<LeaseExpiryCandidateGcPlanner.ProtectedView>> readProtectedViews(
       ExpiryCandidateIdentity candidate, ExpiryCandidateRecord candidateRecord,
       long finalizedSequence, List<SnapshotGcBoundary.Protection> protections,
-      RequestScope scope) {
-    var sequences = new LinkedHashSet<Long>();
-    for (SnapshotGcBoundary.Protection protection : protections) {
-      sequences.add(protection.requiredSequence());
+      PageBudget pageBudget, RequestScope scope) {
+    final List<Long> sequences;
+    try {
+      sequences = protectedViewSequences(protections);
+    } catch (HBaseRequestCompletion.StorageOperationBudgetExceeded failure) {
+      pageBudget.exhaust();
+      return CompletableFuture.failedFuture(failure);
     }
     var views = new ArrayList<LeaseExpiryCandidateGcPlanner.ProtectedView>(sequences.size());
     CompletableFuture<Void> pending = CompletableFuture.completedFuture(null);
@@ -193,16 +387,28 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
     return pending.thenApply(ignored -> List.copyOf(views));
   }
 
+  static List<Long> protectedViewSequences(List<SnapshotGcBoundary.Protection> protections) {
+    var sequences = new LinkedHashSet<Long>();
+    for (SnapshotGcBoundary.Protection protection : protections) {
+      if (sequences.add(protection.requiredSequence())
+          && sequences.size() > MAX_PROTECTED_VIEW_SEQUENCES) {
+        throw new HBaseRequestCompletion.StorageOperationBudgetExceeded();
+      }
+    }
+    return List.copyOf(sequences);
+  }
+
   private CompletableFuture<PageResult> processEntries(SystemRecordPage page, int bucket,
       LeaseExpiryCandidateGcPlanner.ExpiryWindow window, CommitState control,
       LeaseExpiryCheckpoint checkpoint, SystemRecordRetirement.Permit permit,
       List<SnapshotGcBoundary.Protection> protections, RequestScope scope, int index,
-      int confirmedRetirements, Optional<ByteKey> lastConfirmedIdentity) {
+      int confirmedRetirements, Optional<ByteKey> lastConfirmedIdentity,
+      PageBudget pageBudget) {
     if (index == page.entries().size()) {
       Optional<ByteKey> next = page.lastIdentity().isPresent()
           ? page.lastIdentity() : lastConfirmedIdentity;
       return CompletableFuture.completedFuture(new PageResult(next, page.exhausted(),
-          confirmedRetirements, Optional.empty(), false));
+          confirmedRetirements, Optional.empty(), false, false));
     }
 
     SystemRecordEntry entry = page.entries().get(index);
@@ -213,7 +419,8 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
           new IllegalStateException("Lease expiry page contains a candidate from another bucket"));
     }
     return readLease(candidate.leaseId(), control.finalizedSequence(), scope).thenCompose(lease ->
-        readProtectedViews(candidate, candidateRecord, control.finalizedSequence(), protections, scope)
+        readProtectedViews(candidate, candidateRecord, control.finalizedSequence(), protections,
+            pageBudget, scope)
             .thenCompose(views -> {
               var assessment = LeaseExpiryCandidateGcPlanner.assess(candidate, candidateRecord,
                   lease, checkpoint, window, control.ownerEpoch(), control.finalizedSequence(),
@@ -223,18 +430,45 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
                   false);
               if (!assessment.mayRetireCandidateOnly()) {
                 return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity,
-                    false, confirmedRetirements, Optional.of(assessment), false));
+                    false, confirmedRetirements, Optional.of(assessment), false, false));
               }
-              return retireExact(entry, permit, scope).thenCompose(confirmed -> {
+              return retireExact(entry, permit, scope).handle((confirmed, failure) -> {
+                if (failure != null) {
+                  if (isStorageBudgetExceeded(failure)) {
+                    pageBudget.exhaust();
+                    return CompletableFuture.completedFuture(
+                        budgetResult(lastConfirmedIdentity, confirmedRetirements, true));
+                  }
+                  return CompletableFuture.<PageResult>failedFuture(
+                      CompletionFailures.unwrapCompletion(failure));
+                }
                 if (!confirmed) {
                   return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity,
-                      false, confirmedRetirements, Optional.empty(), true));
+                      false, confirmedRetirements, Optional.empty(), true, false));
                 }
-                return processEntries(page, bucket, window, control,
-                    checkpoint, permit, protections, scope, index + 1,
-                    confirmedRetirements + 1, Optional.of(entry.identity()));
-              });
-            }));
+                return processEntries(page, bucket, window, control, checkpoint, permit,
+                    protections, scope, index + 1, confirmedRetirements + 1,
+                    Optional.of(entry.identity()), pageBudget);
+              }).thenCompose(result -> result);
+            })).exceptionallyCompose(failure -> {
+              if (isStorageBudgetExceeded(failure)) {
+                pageBudget.exhaust();
+                return CompletableFuture.completedFuture(
+                    budgetResult(lastConfirmedIdentity, confirmedRetirements, false));
+              }
+              return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(failure));
+            });
+  }
+
+  private static boolean isStorageBudgetExceeded(Throwable failure) {
+    return CompletionFailures.unwrapCompletion(failure)
+        instanceof HBaseRequestCompletion.StorageOperationBudgetExceeded;
+  }
+
+  private static PageResult budgetResult(Optional<ByteKey> lastConfirmedIdentity,
+      int confirmedRetirements, boolean retirementUnconfirmed) {
+    return new PageResult(lastConfirmedIdentity, false, confirmedRetirements,
+        Optional.empty(), retirementUnconfirmed, true);
   }
 
   private CompletableFuture<Boolean> retireExact(SystemRecordEntry entry,
@@ -264,26 +498,9 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
   private static Optional<LeaseExpiryCandidateGcPlanner.Assessment> assessWindow(
       LeaseExpiryCheckpoint checkpoint, LeaseExpiryCandidateGcPlanner.ExpiryWindow window,
       long currentOwnerEpoch, long finalizedSequence) {
-    if (checkpoint.ownerEpoch() > currentOwnerEpoch) {
-      return retained(LeaseExpiryCandidateGcPlanner.Reason.OWNER_EPOCH_CHANGED);
-    }
-    if (checkpoint.sequence() > finalizedSequence) {
-      return retained(LeaseExpiryCandidateGcPlanner.Reason.CHECKPOINT_NOT_FINALIZED);
-    }
-    if (window.stopExclusive() > LeaseExpiryCheckpoint.closedWindowStopExclusive(
-        checkpoint.trustedTimeLowerEpochMillis())) {
-      return retained(LeaseExpiryCandidateGcPlanner.Reason.EXPIRY_WINDOW_NOT_CLOSED);
-    }
-    if (checkpoint.position().windowStartInclusive() < window.stopExclusive()) {
-      return retained(LeaseExpiryCandidateGcPlanner.Reason.EXPIRY_WINDOW_NOT_SCANNED);
-    }
-    return Optional.empty();
-  }
-
-  private static Optional<LeaseExpiryCandidateGcPlanner.Assessment> retained(
-      LeaseExpiryCandidateGcPlanner.Reason reason) {
-    return Optional.of(new LeaseExpiryCandidateGcPlanner.Assessment(
-        LeaseExpiryCandidateGcPlanner.Decision.RETAIN, reason));
+    return LeaseExpiryCandidateGcPlanner.windowBlockReason(checkpoint, window,
+        currentOwnerEpoch, finalizedSequence).map(reason -> new LeaseExpiryCandidateGcPlanner.Assessment(
+            LeaseExpiryCandidateGcPlanner.Decision.RETAIN, reason));
   }
 
   private static boolean references(LeaseState state, ExpiryCandidateIdentity candidate,
