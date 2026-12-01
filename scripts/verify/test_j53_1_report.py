@@ -46,7 +46,7 @@ class J53ReportValidationTest(unittest.TestCase):
     def test_requires_all_gc_scheduling_and_hbase_closure_and_retirement_reports(self) -> None:
         reports = J53_REPORT.verify_reports(self.root)
         self.assertEqual(4, len(reports))
-        self.assertEqual(15, sum(report.tests for report in reports))
+        self.assertEqual(16, sum(report.tests for report in reports))
 
     def test_missing_report_fails_closed(self) -> None:
         required = J53_REPORT.REQUIRED_REPORTS[-1]

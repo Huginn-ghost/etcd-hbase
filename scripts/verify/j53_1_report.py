@@ -40,6 +40,7 @@ REQUIRED_REPORTS = (
             "scanningUsesTheOnlineClosureAndAdvancesItsOnlineCheckpoint",
             "completedOnlineSweepIsRevisitedEvenWhenCompactBoundsAreUnchanged",
             "onlineDomainSequenceAdvancesIndependentlyOfCompactCompletionDomains",
+            "partialOnlineShardGetsABoundedPageBurstBeforeRotating",
             "proofContinuationYieldsToOtherShardsAndResumesAfterRotation",
             "ownerChangeDuringDrainCannotAdvanceTheOnlineCheckpoint",
             "changedDurableOwnerPreventsCheckpointAdvanceEvenWhenLocalTokenIsUnchanged",
@@ -49,7 +50,7 @@ REQUIRED_REPORTS = (
         "server/target/surefire-reports/TEST-io.etcdhbase.server.commit.GcCycleDispatcherTest.xml",
         "io.etcdhbase.server.commit.GcCycleDispatcherTest",
         frozenset({
-            "alternatesOneBoundedCyclePerWorkerTickEvenWhenOneCycleBacklogs",
+            "prioritizesPhysicalProgressAndStillSchedulesOnlineGcWhenPhysicalBacklogs",
         }),
     ),
     RequiredReport(
