@@ -90,6 +90,30 @@ class SystemTableBindingTest {
   }
 
   @Test
+  void maintenanceAlarmCapabilityRequiresItsCategoryAndKnownFormat() {
+    var legacy = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
+        Durability.SYNC_WAL, HConstants.FOREVER, 1);
+    assertFalse(BINDING.supportsMaintenanceAlarms(legacy));
+
+    var compact = BINDING.withCompactionCapability(legacy);
+    var enabled = BINDING.withMaintenanceAlarmCapability(compact);
+    assertTrue(BINDING.supportsMaintenanceAlarms(enabled));
+    assertTrue(enabled.getValue("etcdhbase.m0.record-categories").contains("COMPACTION"));
+    assertTrue(enabled.getValue("etcdhbase.m0.record-categories").contains("MAINTENANCE_ALARM"));
+    assertEquals("1", enabled.getValue("etcdhbase.m5.maintenance-alarm-format"));
+
+    var missingCategory = TableDescriptorBuilder.newBuilder(legacy)
+        .setValue("etcdhbase.m5.maintenance-alarm-format", "1").build();
+    assertFalse(BINDING.supportsMaintenanceAlarms(missingCategory));
+
+    var unknownFormat = TableDescriptorBuilder.newBuilder(legacy)
+        .setValue("etcdhbase.m5.maintenance-alarm-format", "2").build();
+    assertFalse(BINDING.supportsMaintenanceAlarms(unknownFormat));
+    assertThrows(IllegalStateException.class,
+        () -> BINDING.withMaintenanceAlarmCapability(unknownFormat));
+  }
+
+  @Test
   void gcFencingRequiresAnExplicitDurableIsolatedFamily() {
     var base = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
         Durability.SYNC_WAL, HConstants.FOREVER, 1);
