@@ -2,6 +2,7 @@ package io.etcdhbase.hbase.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,6 +16,7 @@ import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlanner;
@@ -380,12 +382,24 @@ final class HBaseLeaseExpiryCandidateGcIT {
       faults.loseNextRetirementAcknowledgement.set(true);
       HBaseSystemRecordStore ackLostRecords = HBaseSystemRecordStore.open(
           faults, environment.identity(), fixture.binding(), scope).join();
+      var unavailableReadbackRecords = org.mockito.Mockito.spy(ackLostRecords);
+      var readbackFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
+      org.mockito.Mockito.doReturn(CompletableFuture.failedFuture(readbackFailure))
+          .when(unavailableReadbackRecords)
+          .readTombstone(SystemRecordType.EXPIRY_CANDIDATE, candidate, scope);
       int bucket = fixture.records().bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
 
-      assertThrows(CompletionException.class, () -> new HBaseLeaseExpiryCandidateGcAdapter(
-          ackLostRecords).processWindow(bucket, WINDOW, Optional.empty(),
-              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
-              HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {}, permit, scope).join());
+      // A lost mutation acknowledgement is normally resolved by a strong tombstone readback.
+      // Make that proof unavailable once to exercise restart after an unresolved retirement.
+      var unavailable = assertThrows(CompletionException.class,
+          () -> new HBaseLeaseExpiryCandidateGcAdapter(unavailableReadbackRecords)
+              .processWindow(bucket, WINDOW, Optional.empty(),
+                  HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+                  HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES, cost -> {}, permit, scope)
+              .join());
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, CompletionFailures.unwrapCompletion(unavailable))
+              .category());
       assertFalse(faults.loseNextRetirementAcknowledgement.get(),
           "the retirement mutation must lose its acknowledgement after HBase applies it");
       assertTrue(fixture.records().read(SystemRecordType.EXPIRY_CANDIDATE,
@@ -393,7 +407,9 @@ final class HBaseLeaseExpiryCandidateGcIT {
       assertTrue(fixture.records().readTombstone(SystemRecordType.EXPIRY_CANDIDATE,
           candidate, scope).join().isPresent());
 
-      var resumed = process(fixture.records(), candidate, Optional.empty(), permit, scope);
+      HBaseSystemRecordStore restartedRecords = HBaseSystemRecordStore.open(
+          environment.factory(), environment.identity(), fixture.binding(), scope).join();
+      var resumed = process(restartedRecords, candidate, Optional.empty(), permit, scope);
 
       assertTrue(resumed.bucketComplete());
       assertEquals(Optional.of(candidate), resumed.nextAfterIdentity());
