@@ -944,7 +944,7 @@ class WatchGatewayTest {
       assertEquals(5, opened.revision());
       assertEquals(4, opened.compactRevision());
       assertFalse(opened.historicalReplaySupported());
-      verify(sharedSubscription, never()).requireRevisionAtLeast(anyLong());
+      verify(sharedSubscription, never()).finishOpening(anyLong());
       opened.subscription().close();
       verify(sharedSubscription).close();
       assertReleased(budgets);
@@ -973,7 +973,7 @@ class WatchGatewayTest {
       when(eventAfterBarrier.event()).thenReturn(event(5));
       when(sharedSubscription.poll()).thenAnswer(ignored -> Optional.ofNullable(queued.pollFirst()));
       when(sharedSubscription.termination()).thenReturn(Optional.empty());
-      doAnswer(invocation -> null).when(sharedSubscription).requireRevisionAtLeast(anyLong());
+      doAnswer(invocation -> null).when(sharedSubscription).finishOpening(anyLong());
       when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(sharedSubscription, 2, 3));
@@ -1001,7 +1001,7 @@ class WatchGatewayTest {
       assertEquals(4, opened.revision());
       assertEquals(2, opened.compactRevision(), "compact boundary comes from the same control snapshot");
       assertEquals(4, opened.barrierSequence(), "the handoff captures the selected sequence too");
-      verify(sharedSubscription).requireRevisionAtLeast(5L);
+      verify(sharedSubscription).finishOpening(5L);
       try (var delivery = opened.subscription().poll().orElseThrow()) {
         assertEquals(5, delivery.revision(), "B+1 is retained after raising the floor");
       }

@@ -1181,6 +1181,8 @@ class SealedEventCursorTest {
           return;
         }
         verifyRetainedTailerSteps(tailer, watch, minimumRevision, readScope, readMemory);
+        assertTrue(readScope.isClosed(), "publishing a complete revision releases its producer scope");
+        verifyNextMetadataCycle(fixture, tailer);
       }
       assertTrue(pins.readBoundary(setup).join().protections().isEmpty());
     }
@@ -1189,14 +1191,14 @@ class SealedEventCursorTest {
   private void verifyRetainedTailerSteps(SharedEventTailer tailer, SharedEventTailer.Subscription watch,
       long minimumRevision, RequestScope scope, BudgetManager.Account account) {
     for (var expected : List.of(SharedEventTailer.Step.OPENED, SharedEventTailer.Step.BUFFERED,
-        SharedEventTailer.Step.BUFFERED, SharedEventTailer.Step.PUBLISHED, SharedEventTailer.Step.METADATA)) {
+        SharedEventTailer.Step.BUFFERED, SharedEventTailer.Step.PUBLISHED)) {
       assertEquals(expected, tailer.step(scope,
           new ManifestCatalog.ProofReadBudget(scope, account, 16, 1024L << 20)).join());
       if (expected == SharedEventTailer.Step.OPENED) watch.finishOpening(minimumRevision);
     }
     assertFalse(tailer.isClosed());
     assertEquals(11, tailer.completedRevision());
-    assertEquals(20, tailer.completedSequence());
+    assertEquals(3, tailer.completedSequence());
     if (minimumRevision > 11) {
       assertTrue(watch.poll().isEmpty(), "a new live Watch must not receive old retained history");
       return;
@@ -1205,6 +1207,18 @@ class SealedEventCursorTest {
       assertEquals(11, first.revision());
       assertEquals(0, first.event().ordinal());
       assertEquals(1, second.event().ordinal());
+    }
+  }
+
+  private void verifyNextMetadataCycle(Fixture fixture, SharedEventTailer tailer) throws Exception {
+    // EventTailerCycle returns after PUBLISHED; its next cycle owns a new scope and account.
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var account = fixture.account(scope)) {
+      assertEquals(SharedEventTailer.Step.METADATA, tailer.step(scope,
+          new ManifestCatalog.ProofReadBudget(scope, account, 16, 1024L << 20)).join());
+      assertFalse(tailer.isClosed());
+      assertEquals(11, tailer.completedRevision());
+      assertEquals(20, tailer.completedSequence());
     }
   }
 
