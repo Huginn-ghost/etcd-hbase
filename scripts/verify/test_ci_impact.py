@@ -177,6 +177,39 @@ class StableSummaryGateTest(unittest.TestCase):
                 statuses["m5"] = result
                 self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
 
+    def test_j53_1_gate_is_selected_and_required_by_the_stable_summary(self):
+        paths = (
+            "scripts/verify/j53_1.sh",
+            "server/src/test/java/io/etcdhbase/server/commit/PreparationGcCycleTest.java",
+            "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordClosureIT.java",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertTrue(selection["full"])
+                self.assertIn("j53-1", selection["groups"])
+        self.assertIn("j53-1", CI_IMPACT.MAVEN_GROUPS)
+
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("  j53-1:", workflow)
+        self.assertIn("uses: ./.github/workflows/j53-1.yml", workflow)
+        self.assertIn("contains(fromJSON(needs.plan.outputs.groups), 'j53-1')", workflow)
+        self.assertIn("      - j53-1\n", workflow)
+        self.assertIn("RESULT_J53_1: ${{ needs.j53-1.result }}", workflow)
+
+        selection = {"groups": ["j53-1"], "maven": True, "docs": False}
+        statuses = {
+            "maven-dependencies": "success",
+            "docs-validation": "skipped",
+            **{group: ("success" if group == "j53-1" else "skipped")
+               for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+        for result in ("skipped", "failure", ""):
+            with self.subTest(result=result):
+                statuses["j53-1"] = result
+                self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
     def test_failed_plan_or_maven_preparation_cannot_pass(self):
         selection = {"groups": ["j03"], "maven": True, "docs": False}
         statuses = {
