@@ -21,7 +21,9 @@ import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
+import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.grpc.EtcdAuthTokenMetadata;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
@@ -31,6 +33,7 @@ import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.hbase.storage.AuthControlBinding;
 import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration.OwnerPeer;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
@@ -61,6 +64,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -116,10 +120,18 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.KEEP_ALIVE_ACL);
   }
 
-  private enum Scenario { BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL }
+  @Test
+  void ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork() throws Exception {
+    exerciseAuthenticatedRuntimes(Scenario.COMPACT_REJECTION);
+  }
+
+  private enum Scenario { BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
     boolean publicTestLease = scenario == Scenario.WATCH_ACL || scenario == Scenario.KEEP_ALIVE_ACL;
+    boolean compactRejection = scenario == Scenario.COMPACT_REJECTION;
+    int ownerLeaseMs = compactRejection ? 600_000 : OWNER_LEASE_MS;
+    int heartbeatMs = compactRejection ? 180_000 : HEARTBEAT_MS;
     Path repositoryRoot = WireProcesses.repositoryRoot();
     try (var cluster = TemporaryHBaseClusterProcess.startSecure();
          var apiCertificate = TestTlsCertificate.createWithDnsSans(
@@ -140,9 +152,12 @@ class M5AuthenticateGatewayProcessIT {
           repositoryRoot, namespace, hbase.getInt("hbase.zookeeper.property.clientPort", -1));
       M3TableGroupPlan plan = M3TableGroupPlan.from(
           TableGroupPlanFactory.create(initialization, TABLE_GROUP, null));
-      M3RuntimeConfiguration bootstrapActivation = activation("51");
+      M3RuntimeConfiguration bootstrapActivation = activation("51", ownerLeaseMs, heartbeatMs);
       var clusters = initializeTableGroup(
           hbase, plan, adminPrincipal, adminKeytab, bootstrapActivation);
+      if (compactRejection) {
+        enableCompactCapabilities(hbase, plan, adminPrincipal, adminKeytab);
+      }
       String hbaseClusterId = clusters.hbaseClusterId();
       grantUserDataAccess(hbase, plan, adminPrincipal, adminKeytab);
       initializeAuthControl(hbase, plan, adminPrincipal, adminKeytab);
@@ -168,11 +183,11 @@ class M5AuthenticateGatewayProcessIT {
           new OwnerPeer(OWNER_B, "127.0.0.1", ownerBPort, OWNER_B),
           new OwnerPeer(OWNER_C, "127.0.0.1", ownerCPort, OWNER_C));
       Path activationA = writeActivation(repositoryRoot, OWNER_A, "51", ownerAPort,
-          ownerACertificate, trustedPeers, peers, publicTestLease);
+          ownerACertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
       Path activationB = writeActivation(repositoryRoot, OWNER_B, "52", ownerBPort,
-          ownerBCertificate, trustedPeers, peers, publicTestLease);
+          ownerBCertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
       Path activationC = writeActivation(repositoryRoot, OWNER_C, "53", ownerCPort,
-          ownerCCertificate, trustedPeers, peers, publicTestLease);
+          ownerCCertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
 
       ProcessNode processA = null;
       ProcessNode processB = null;
@@ -213,7 +228,12 @@ class M5AuthenticateGatewayProcessIT {
             verifyKeepAliveAclRemoval(hbase, plan, adminPrincipal, adminKeytab,
                 processA.port(), processB.port(), apiCertificate.certificate(), token);
           }
+          if (compactRejection) {
+            verifyOrdinaryUserCompactRejection(processB.port(), apiCertificate.certificate(), token,
+                ownerControl);
+          }
 
+          if (compactRejection) return;
           // Stop the standby first so it cannot take over while A releases its owner lease.
           processB.close();
           processA.close();
@@ -601,11 +621,47 @@ class M5AuthenticateGatewayProcessIT {
       try (var request = RequestScope.withTimeout(Duration.ofSeconds(60))) {
         var control = HBaseCommitControlStore.open(provider, identity, plan.system(), request)
             .get(60, TimeUnit.SECONDS);
-        return new OwnerControlReader(provider, control);
+        var records = HBaseSystemRecordStore.open(provider, identity, plan.system(), request)
+            .get(60, TimeUnit.SECONDS);
+        return new OwnerControlReader(provider, control, records, plan.system().saltProfile().bucketCount());
       }
     } catch (Exception | Error failure) {
       provider.close();
       throw failure;
+    }
+  }
+
+  private static void verifyOrdinaryUserCompactRejection(int standbyPort, Path apiCertificate,
+      String token, OwnerControlReader ownerControl) throws Exception {
+    ManagedChannel channel = tlsChannel(standbyPort, apiCertificate);
+    try {
+      KVGrpc.KVBlockingStub alice = authenticatedKv(channel, token);
+      CommitState before = ownerControl.read();
+      int compactionRecordsBefore = ownerControl.countRecords(SystemRecordType.COMPACTION);
+      assertEquals(0, before.compactRevision(), "the fresh group has no prior Compact selection");
+      assertEquals(0, compactionRecordsBefore, "the fresh group has no prior Compact receipt");
+
+      StatusRuntimeException denied = assertThrows(StatusRuntimeException.class,
+          () -> alice.withDeadlineAfter(60, TimeUnit.SECONDS).compact(
+              Rpc.CompactionRequest.newBuilder().setRevision(before.publishedRevision())
+                  .setPhysical(true).build()));
+      assertEquals(Status.Code.PERMISSION_DENIED, denied.getStatus().getCode(),
+          "Alice has table data permissions but does not have management ADMIN permission");
+
+      CommitState after = ownerControl.read();
+      assertSameOwner(before, after, "after Alice's denied Compact through B");
+      assertEquals(before.stateVersion(), after.stateVersion(),
+          "the denied request must not write the owner control row");
+      assertEquals(before.publishedSequence(), after.publishedSequence());
+      assertEquals(before.publishedRevision(), after.publishedRevision());
+      assertEquals(before.authorizationBarrierGeneration(), after.authorizationBarrierGeneration());
+      assertEquals(before.compactRevision(), after.compactRevision());
+      assertEquals(before.compactOperationId(), after.compactOperationId());
+      assertEquals(before.physicalCompactionSummary(), after.physicalCompactionSummary());
+      assertEquals(compactionRecordsBefore, ownerControl.countRecords(SystemRecordType.COMPACTION),
+          "the owner must not create a durable COMPACTION operation for Alice");
+    } finally {
+      closeChannel(channel);
     }
   }
 
@@ -673,6 +729,18 @@ class M5AuthenticateGatewayProcessIT {
     }
     return new InitializationConfigurationLoader().load(
         new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
+  }
+
+  private static void enableCompactCapabilities(Configuration configuration, M3TableGroupPlan plan,
+      String adminPrincipal, Path adminKeytab) throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(adminPrincipal, adminKeytab);
+         var connection = ConnectionFactory.createAsyncConnection(configuration, operator.user())
+             .get(60, TimeUnit.SECONDS)) {
+      var admin = connection.getAdmin();
+      var system = admin.getDescriptor(plan.system().table()).get(30, TimeUnit.SECONDS);
+      admin.modifyTable(plan.system().withGcFencingCapability(
+          plan.system().withCompactionCapability(system))).get(30, TimeUnit.SECONDS);
+    }
   }
 
   private static InitializedClusters initializeTableGroup(Configuration configuration, M3TableGroupPlan plan,
@@ -819,13 +887,20 @@ class M5AuthenticateGatewayProcessIT {
   private Path writeActivation(Path repositoryRoot, String instanceId, String memberId,
       int ownerPort, TestTlsCertificate certificate, Path trustedPeers,
       List<OwnerPeer> peers, boolean publicTestLease) throws Exception {
+    return writeActivation(repositoryRoot, instanceId, memberId, ownerPort, certificate,
+        trustedPeers, peers, publicTestLease, OWNER_LEASE_MS, HEARTBEAT_MS);
+  }
+
+  private Path writeActivation(Path repositoryRoot, String instanceId, String memberId,
+      int ownerPort, TestTlsCertificate certificate, Path trustedPeers,
+      List<OwnerPeer> peers, boolean publicTestLease, int ownerLeaseMs, int heartbeatMs) throws Exception {
     ObjectMapper mapper = new ObjectMapper();
     ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
         repositoryRoot.resolve(publicTestLease
             ? "config/examples/m4/activation.json" : "config/examples/m3/activation.json")));
     tree.put("member_id", memberId)
-        .put("owner_lease_ms", OWNER_LEASE_MS)
-        .put("heartbeat_ms", HEARTBEAT_MS)
+        .put("owner_lease_ms", ownerLeaseMs)
+        .put("heartbeat_ms", heartbeatMs)
         .put("startup_timeout_ms", 90_000)
         .put("shutdown_timeout_ms", 30_000)
         .put("owner_instance_id", instanceId);
@@ -955,7 +1030,11 @@ class M5AuthenticateGatewayProcessIT {
   }
 
   private static M3RuntimeConfiguration activation(String memberId) {
-    return new M3RuntimeConfiguration(memberId, OWNER_LEASE_MS, HEARTBEAT_MS,
+    return activation(memberId, OWNER_LEASE_MS, HEARTBEAT_MS);
+  }
+
+  private static M3RuntimeConfiguration activation(String memberId, int ownerLeaseMs, int heartbeatMs) {
+    return new M3RuntimeConfiguration(memberId, ownerLeaseMs, heartbeatMs,
         90_000, 30_000, 512L << 20, 1_572_864, 2, 16, 60_000);
   }
 
@@ -992,17 +1071,38 @@ class M5AuthenticateGatewayProcessIT {
   private static final class OwnerControlReader implements AutoCloseable {
     private final HBaseBackendIdentityProvider provider;
     private final HBaseCommitControlStore control;
+    private final HBaseSystemRecordStore records;
+    private final int buckets;
 
     private OwnerControlReader(HBaseBackendIdentityProvider provider,
-        HBaseCommitControlStore control) {
+        HBaseCommitControlStore control, HBaseSystemRecordStore records, int buckets) {
       this.provider = provider;
       this.control = control;
+      this.records = records;
+      this.buckets = buckets;
     }
 
     CommitState read() throws Exception {
       try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
         return control.read(scope).get(30, TimeUnit.SECONDS)
             .orElseThrow(() -> new IllegalStateException("M3 owner control row is missing")).state();
+      }
+    }
+
+    int countRecords(SystemRecordType type) throws Exception {
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+        int count = 0;
+        for (int bucket = 0; bucket < buckets; bucket++) {
+          Optional<ByteKey> after = Optional.empty();
+          while (true) {
+            var page = records.scanBucket(type, bucket, after, 128, 1L << 20, scope)
+                .get(30, TimeUnit.SECONDS);
+            count = Math.addExact(count, page.entries().size());
+            if (page.exhausted()) break;
+            after = page.lastIdentity();
+          }
+        }
+        return count;
       }
     }
 

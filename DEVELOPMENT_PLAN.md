@@ -938,11 +938,11 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
     - [ ] **J52.2** M5 完整回收：依赖 J26/J27/J47，交付 Compact、事件/决定与历史安全 GC，覆盖活跃读和 Watch 竞争。
       - [x] **J52.2a** 结果窗口：运行时有界关闭、在途结果查询持久保护及不可重放绑定；状态=已合并（PR #71）；当前组合版本的集成验证由 J52.2c 记录；分支=`codex/j52-result-window`。
       - [x] **J52.2b** 系统记录完成证明：持久记录目标范围内的精确删除、引用解除及保护排空；状态=已合并（PR #72）；分支=`codex/j52-system-completion`；J52.2a 已合并。格式 4 绑定两个注册表，持久保存有界引用证明游标，覆盖 auxiliary 与 Lease 版本基线，并区分 pending、EOF 和正代次完成回执；完整 RPC 等待由 J52.2c 接入。
-      - [ ] **J52.2c** 完整物理完成等待：组合 KV 与系统记录完成证明，实现完整 `physical=true` 契约；状态=已 rebase 最新 main，当前版本待 CI 和正式 review；分支=`codex/j52-full-physical`；[PR #73](https://github.com/Reidddddd/etcd-hbase/pull/73)，J52.2a、J52.2b 已合并。
-      - [ ] **J52.2d** 跨副本 Compact：转发至当前 owner，覆盖接管、取消及身份校验；独立 PR。
+      - [x] **J52.2c** 完整物理完成等待：组合 KV 与系统记录完成证明，实现完整 `physical=true` 契约；状态=已合并（PR #73）；合并前 CI 和正式 review 通过；分支=`codex/j52-full-physical`；[PR #73](https://github.com/Reidddddd/etcd-hbase/pull/73)，J52.2a、J52.2b 已合并。
+      - [ ] **J52.2d** 跨副本 Compact：转发至当前 owner，覆盖接管、取消及身份校验；状态=已衔接 J52.2c 合并后的 main，待当前版本 CI 和正式复审；分支=`codex/j52-compact-forwarding`；[PR #74](https://github.com/Reidddddd/etcd-hbase/pull/74)。
       - 交付顺序：J52.2a → J52.2b → J52.2c → J52.2d → J52.1 实验补齐，每项独立 PR；正式 review 与目标环境验收分别记录。
   - 验证层次：L1 内核/生命周期 + L2 协议；运行/制品另记工程验收。
-  - 跟踪：状态=进行中；负责人=Codex；完成日期=—；PR/commit=当前 J52 开发分支；验证报告=[逻辑压缩与存储回收边界](docs/maintenance/j52-compaction-storage.md)；评审人/结论=待正式评审。逻辑 Compact 网关、两布局 KV 持久分页回收与目标完成等待，以及系统记录闭包与持久分片调度已有实现；J52.2c 按相同 operation/generation 核验 KV 与全部系统记录域的逐桶持久完成回执，并通过当前 owner 的控制行 fencing CAS 发布有界汇总；等待器只消费该汇总，支持核验后的后继操作覆盖；缺少事件运行时无法建立完整证明时返回 UNAVAILABLE，详见设计 §6.1 和维护说明。结果窗口运行时保护与关闭由 J52.2a 实现，系统记录分域完成回执由 J52.2b 实现，已分别通过 PR #71/#72 合并；完整物理等待组合由 J52.2c 实现，待当前版本 CI 和正式 review；跨副本转发和目标环境验收仍未交付。
+  - 跟踪：状态=进行中；负责人=Codex；完成日期=—；PR/commit=当前 J52 开发分支；验证报告=[逻辑压缩与存储回收边界](docs/maintenance/j52-compaction-storage.md)；评审人/结论=待正式评审。逻辑 Compact 网关、两布局 KV 持久分页回收与目标完成等待，以及系统记录闭包与持久分片调度已有实现；J52.2c 按相同 operation/generation 核验 KV 与全部系统记录域的逐桶持久完成回执，并通过当前 owner 的控制行 fencing CAS 发布有界汇总；等待器只消费该汇总，支持核验后的后继操作覆盖；缺少事件运行时无法建立完整证明时返回 UNAVAILABLE，详见设计 §6.1 和维护说明。结果窗口运行时保护与关闭由 J52.2a 实现，系统记录分域完成回执由 J52.2b 实现，已分别通过 PR #71/#72 合并；完整物理等待组合已通过 PR #73 合并；跨副本转发由 J52.2d 实现，待 PR #74 当前版本 CI 和正式复审；真实目标环境验收仍未完成。
 
 - [ ] **J53｜陈旧准备、Lease 索引 GC 与检查点**
   - 依赖：J43/J52。

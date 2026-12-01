@@ -37,7 +37,11 @@
     "cancelled-rpc-owner-process-death-and-logical-only-resume",
     "durable-system-domain-completion-and-drained-checkpoint",
     "complete-kv-and-system-receipts-with-event-pin-blocking",
-    "bounded-proof-prefix-and-canonical-result-directory"
+    "bounded-proof-prefix-and-canonical-result-directory",
+    "mtls-compact-forwarding-owner-takeover-and-drained-identity",
+    "mtls-ordinary-user-compact-denied-before-control-write",
+    "result-query-page-pin-blocks-physical-completion-in-both-layouts",
+    "cancelled-older-compact-does-not-overwrite-newer-operation"
   ],
   "tests": [
     {
@@ -487,7 +491,8 @@
         "sessionRevokedBeforeSelectionCannotAdvanceControl",
         "cancellationRetainsUserBorrowUntilLateConnectionDrains",
         "cancellationRetainsUserBorrowUntilLatePermissionRpcDrains",
-        "rpcMetadataSelectsTheRequestSessionInsteadOfTheBackgroundIdentity"
+        "rpcMetadataSelectsTheRequestSessionInsteadOfTheBackgroundIdentity",
+        "forwardedCompactResolvesTheSessionAndRechecksUserAdminBeforeBothWrites"
       ]
     },
     {
@@ -543,7 +548,17 @@
         "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
         "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts",
         "eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts",
-        "kvOnlyRuntimeCannotReportFullPhysicalCompletion"
+        "resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts",
+        "kvOnlyRuntimeCannotReportFullPhysicalCompletion",
+        "standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+      "methods": [
+        "ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork"
       ]
     },
     {
@@ -565,7 +580,8 @@
         "repeatedCompactIsReportedAsCompactedRatherThanSucceeding",
         "futureCompactIsRejectedWithoutAdvancingTheBoundary",
         "missingOwnerFailsClosedWithoutAttemptingAControlWrite",
-        "cancelledRequestDoesNotSendAResponse"
+        "cancelledRequestDoesNotSendAResponse",
+        "nonOwnerForwardsOutsideTheLocalLaneAndWaitsForItsOwnReceipts"
       ]
     },
     {
@@ -727,6 +743,27 @@
       "methods": [
         "historyProducersAndCleanupDrainBeforeSummaryWorkStarts",
         "failedHistoryCleanupCannotStartSummaryWork"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.CompactForwarderTest",
+      "methods": [
+        "boundedCommandPreservesNegativeZeroAndPhysicalWithoutProtoUnknownFields",
+        "returnedOperationMustMatchInvocationRequestAuthorizationProfileRevisionAndTerminalStage",
+        "unknownSendOutcomeNeverAllocatesAnotherAttempt",
+        "logicalReceiptWaitsForPhysicalDrainAndCannotHideCleanupFailure"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.CompactOwnerLaneTest",
+      "methods": [
+        "compactUsesItsOwnOperationReceiptAndNeverCreatesAnInvocationBinding",
+        "peerContextGroupHopAndEpochAreCheckedBeforeSelection",
+        "queuedCompactRechecksOwnerAndCancellationCannotDispatchIt"
       ]
     }
   ]

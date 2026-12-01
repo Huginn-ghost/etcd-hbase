@@ -17,7 +17,7 @@ final class PhysicalGcMaintenanceCycle {
 
   CompletableFuture<Outcome> run(RequestScope scope) {
     if (summary.isEmpty()) return history.run(scope);
-    var page = new GcPageScope(scope);
+    var page = new DrainingRequestScope(scope);
     CompletableFuture<Outcome> work;
     try { work = history.run(page.scope()); }
     catch (RuntimeException | Error failure) { work = CompletableFuture.failedFuture(failure); }

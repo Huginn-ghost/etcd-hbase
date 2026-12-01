@@ -37,6 +37,7 @@
                 <include>**/GcCheckpointCycleIT.java</include>
                 <include>**/J52PhysicalCompactIT.java</include>
                 <include>**/M3RuntimeIT.java</include>
+                <include>**/M5AuthenticateGatewayProcessIT.java</include>
               </includes>
               <reuseForks>false</reuseForks>
             </configuration>

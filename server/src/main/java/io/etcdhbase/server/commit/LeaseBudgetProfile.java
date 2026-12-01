@@ -29,8 +29,12 @@ public final class LeaseBudgetProfile {
       8192, 8192, ManifestCatalog.maximumProofReadPageBytes(), 8192, 0);
   static final BudgetManager.ReadLimits EVENT_TAILER_READ_LIMITS =
       new BudgetManager.ReadLimits(1_000_000, 512L << 20, 4096, 512, 4096);
+  static final int MAX_EXPIRY_IDLE_PROBE_BUCKETS = 16;
+  static final long MAX_EXPIRY_IDLE_PROBE_BYTES = 4L << 10;
+  // Each probe can see one row and one lookahead. At most one scan retains capacity at a time.
   public static final BudgetManager.ReadLimits EXPIRY_WORKER_READ_LIMITS =
-      new BudgetManager.ReadLimits(16, 1L << 20, 4, 4, 16);
+      new BudgetManager.ReadLimits(1 + 2L * MAX_EXPIRY_IDLE_PROBE_BUCKETS, 1L << 20,
+          1 + 2L * MAX_EXPIRY_IDLE_PROBE_BUCKETS, 1L + MAX_EXPIRY_IDLE_PROBE_BUCKETS, 16);
   static final BudgetManager.Work EXPIRY_CONTROL_READ_WORK =
       new BudgetManager.Work(0, 1, 0, 0, 0);
   static final BudgetManager.Work EXPIRY_CHECKPOINT_SCAN_WORK = BudgetManager.Work.scan();

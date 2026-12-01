@@ -4,6 +4,7 @@ import io.etcdhbase.core.commit.CompactionOperation;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.EventIndexBackfillCheckpoint;
+import io.etcdhbase.core.commit.GcPublicationInFlightException;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
@@ -63,9 +64,8 @@ final class SystemRecordGcAuthority {
   }
 
   /** A transient selected publication stops new retirement without invalidating earlier work. */
-  static final class PublicationInFlight extends IllegalStateException {
+  static final class PublicationInFlight extends GcPublicationInFlightException {
     private static final long serialVersionUID = 1L;
-    PublicationInFlight() { super("GC waits for the selected publication to finalize"); }
   }
 
   private static void requireOperation(CompactionOperation operation, CommitState state,

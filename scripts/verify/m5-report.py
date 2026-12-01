@@ -400,6 +400,17 @@ J52_REQUIRED_TESTS = {
         'metadataOnlyDecisionSharesItsPreparedResultWindowRatherThanBlockingThePreviousRevision',
         'keyChangingAndTerminalDecisionsKeepTheirActualPublicationBounds',
     },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.CompactForwarderTest'): {
+        'logicalReceiptWaitsForPhysicalDrainAndCannotHideCleanupFailure',
+        'boundedCommandPreservesNegativeZeroAndPhysicalWithoutProtoUnknownFields',
+        'returnedOperationMustMatchInvocationRequestAuthorizationProfileRevisionAndTerminalStage',
+        'unknownSendOutcomeNeverAllocatesAnotherAttempt',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.CompactOwnerLaneTest'): {
+        'compactUsesItsOwnOperationReceiptAndNeverCreatesAnInvocationBinding',
+        'peerContextGroupHopAndEpochAreCheckedBeforeSelection',
+        'queuedCompactRechecksOwnerAndCancellationCannotDispatchIt',
+    },
     ('core', 'surefire', 'io.etcdhbase.core.commit.InvocationResultResolverTest'): {
         'closedWindowHasAnExplicitFailureForEveryResolutionEntryPoint',
         'longAndUnboundedRequestDeadlinesCanRegisterExactResultProtection',
@@ -665,6 +676,7 @@ J52_REQUIRED_TESTS = {
         'payloadReaderKeepsTheBaseLayoutAndRejectsInlineFences',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.CompactGatewayAuthorizationTest'): {
+        'forwardedCompactResolvesTheSessionAndRechecksUserAdminBeforeBothWrites',
         'missingAndInvalidTokensCannotCreateOperationsOrAdvanceControl',
         'revokedSessionIsRejectedBeforeCreatingAnOperation',
         'ordinaryUserCannotCompactEvenWhenPhysicalCollectionIsUnavailable',
@@ -748,13 +760,19 @@ J52_REQUIRED_TESTS = {
         'shutdownRejectsWaitersAndPreventsQueuedPollsFromStartingStorageWork',
     },
     ('server', 'failsafe', 'io.etcdhbase.server.J52PhysicalCompactIT'): {
+        'standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts',
         'kvOnlyRuntimeCannotReportFullPhysicalCompletion',
         'eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts',
+        'resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts',
         'zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts',
         'physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts',
         'cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration',
     },
+    ('server', 'failsafe', 'io.etcdhbase.server.M5AuthenticateGatewayProcessIT'): {
+        'ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork',
+    },
     ('server', 'surefire', 'io.etcdhbase.server.commit.CompactGatewayTest'): {
+        'nonOwnerForwardsOutsideTheLocalLaneAndWaitsForItsOwnReceipts',
         'emptyEncodedZeroRequestCanEnterTheRealOwnerLane',
         'realLaneRejectionReturnsAnErrorInsteadOfHanging',
         'dispatchedServiceScopeCannotSendSuccessAfterTheRpcScopeIsCancelled',
@@ -791,6 +809,10 @@ def _validate_j52(task: dict[str, object], repo: Path) -> None:
         "cancelled-rpc-owner-process-death-and-logical-only-resume",
         "complete-kv-and-system-receipts-with-event-pin-blocking",
         "bounded-proof-prefix-and-canonical-result-directory",
+        "mtls-compact-forwarding-owner-takeover-and-drained-identity",
+        "mtls-ordinary-user-compact-denied-before-control-write",
+        "result-query-page-pin-blocks-physical-completion-in-both-layouts",
+        "cancelled-older-compact-does-not-overwrite-newer-operation",
     }
     scenarios = task.get("scenarios", [])
     if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
@@ -896,7 +918,10 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         ("m5-j50-public", "hbase"): {"**/HBaseAuthControlIT.java"},
         ("m5-j50-public", "server"): {"**/M5AuthProcessIT.java", "**/M5AuthenticateGatewayProcessIT.java"},
         ("m5-j51-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
-        ("m5-j52-public", "server"): {"**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java", "**/M3RuntimeIT.java"},
+        ("m5-j52-public", "server"): {
+            "**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java",
+            "**/M3RuntimeIT.java", "**/M5AuthenticateGatewayProcessIT.java",
+        },
         ("m5-j52-public", "hbase"): {
             "**/J52HistoryCollectionIT.java", "**/HBaseSystemRecordRetirementIT.java",
             "**/HBaseSystemRecordClosureIT.java", "**/InvocationWindowCloserIT.java",
@@ -1020,9 +1045,7 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         ]
     if task_id == "J52":
         run["unverified"] = [
-            "cross-replica Compact owner routing and target-environment management authorization",
-            "full-record physical=true completion beyond the KV-history-only RPC projection",
-            "runtime result-window protection and all-record protection drain/completion",
+            "production-environment management authorization and deployment-specific mTLS configuration",
             "target-environment acceptance and HFile space reclamation",
         ]
     _write_json(artifact_root / "run.json", run)

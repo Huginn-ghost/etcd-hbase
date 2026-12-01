@@ -233,12 +233,7 @@ public final class LeaseExpiryWorker {
     CompletableFuture<StepOutcome> operation;
     try {
       operation = inspectCheckpoint(token, observation, scope, account)
-          .thenCompose(status -> {
-            if (!status.shouldStep()) return CompletableFuture.completedFuture(StepOutcome.IDLE);
-            if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
-            return sendStep(token, status.checkpointSequence(), scope)
-                .thenApply(sent -> sent ? StepOutcome.PROGRESSED : StepOutcome.RETRY);
-          });
+          .thenCompose(status -> dispatchStep(token, status, scope, account));
     } catch (RuntimeException | Error failure) {
       operation = CompletableFuture.failedFuture(failure);
     }
@@ -249,6 +244,21 @@ public final class LeaseExpiryWorker {
       account.close();
       cycleDone.complete(null);
       finishAfterDrain(scope, delay);
+    });
+  }
+
+  private CompletableFuture<StepOutcome> dispatchStep(CommitOwnerService.OwnerToken token,
+      CheckpointStatus status, RequestScope scope, BudgetManager.Account account) {
+    if (!status.shouldStep()) return CompletableFuture.completedFuture(StepOutcome.IDLE);
+    if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
+    var probe = status.idleWindow()
+        .map(window -> windowMayHaveCandidates(0, window, scope, account))
+        .orElseGet(() -> CompletableFuture.completedFuture(true));
+    return probe.thenCompose(found -> {
+      if (!found) return CompletableFuture.completedFuture(StepOutcome.IDLE);
+      if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
+      return sendStep(token, status.checkpointSequence(), scope)
+          .thenApply(sent -> sent ? StepOutcome.PROGRESSED : StepOutcome.RETRY);
     });
   }
 
@@ -478,7 +488,36 @@ public final class LeaseExpiryWorker {
       return new CheckpointStatus(sequence, false);
     }
     long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(observation.nowLowerEpochMillis());
-    return new CheckpointStatus(sequence, closeStop > windowStart);
+    if (closeStop <= windowStart) return new CheckpointStatus(sequence, false);
+    var idleWindow = bucketCount <= LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BUCKETS
+        ? Optional.of(new IdleWindow(windowStart, closeStop)) : Optional.<IdleWindow>empty();
+    return new CheckpointStatus(sequence, true, idleWindow);
+  }
+
+  private CompletableFuture<Boolean> windowMayHaveCandidates(int bucket, IdleWindow window,
+      RequestScope scope, BudgetManager.Account account) {
+    if (bucket == bucketCount) return CompletableFuture.completedFuture(false);
+    long maximumBytes = LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES;
+    final ReadReservation reservation;
+    try {
+      reservation = reserveRead(account, BudgetManager.Work.scan(), maximumBytes);
+    } catch (BackendFailure failure) {
+      return CompletableFuture.failedFuture(failure);
+    }
+    return runReservedRead(reservation,
+        () -> records.scanExpiryWindow(bucket, window.start(), window.stop(), Optional.empty(), 1, maximumBytes, scope),
+        "Lease expiry idle probe").thenCompose(page -> {
+          try {
+            account.chargeInternalScanPage(page.physicalRows(), page.encodedBytes(), page.scanRpcCalls());
+            metrics.recordLeaseExpiryScan(page.physicalRows(), page.encodedBytes());
+          } catch (BackendFailure failure) {
+            return CompletableFuture.failedFuture(failure);
+          }
+          // An empty probe only defers this tick. The durable cursor stays put, so a concurrent
+          // insert is still in the next probe window and only the owner lane can advance it.
+          if (!page.entries().isEmpty() || !page.exhausted()) return CompletableFuture.completedFuture(true);
+          return windowMayHaveCandidates(bucket + 1, window, scope, account);
+        });
   }
 
   private void markCheckpointHealthy(long ownerEpoch) {
@@ -529,5 +568,10 @@ public final class LeaseExpiryWorker {
   }
 
   private enum StepOutcome { IDLE, PROGRESSED, RETRY }
-  private record CheckpointStatus(long checkpointSequence, boolean shouldStep) {}
+  private record IdleWindow(long start, long stop) {}
+  private record CheckpointStatus(long checkpointSequence, boolean shouldStep, Optional<IdleWindow> idleWindow) {
+    CheckpointStatus(long checkpointSequence, boolean shouldStep) {
+      this(checkpointSequence, shouldStep, Optional.empty());
+    }
+  }
 }

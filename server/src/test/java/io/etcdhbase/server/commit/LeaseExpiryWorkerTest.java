@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -20,9 +21,12 @@ import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordEntry;
+import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
+import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.lease.LeaseTimeObservation;
 import io.etcdhbase.core.lease.LeaseTimeSource;
@@ -35,6 +39,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -72,6 +77,14 @@ class LeaseExpiryWorkerTest {
     when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT), any(), eq(1L), any()))
         .thenReturn(CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
             LeaseExpiryCheckpoint.versionIdentity(1), checkpoint.encode()))));
+    var empty = new SystemRecordPage(List.of(), Optional.empty(), true, 0);
+    var candidate = new ExpiryCandidateIdentity(3_500, 1, 1, 1).encode();
+    var due = new SystemRecordPage(List.of(new SystemRecordEntry(candidate, new ExpiryCandidateRecord(1).encode())),
+        Optional.of(candidate), true, 64);
+    when(records.scanExpiryWindow(anyInt(), eq(1_001L), anyLong(),
+        eq(Optional.empty()), eq(1), eq(LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES), any()))
+        .thenAnswer(call -> CompletableFuture.completedFuture(
+            (long) call.getArgument(2) == 4_000 && (int) call.getArgument(0) == 3 ? due : empty));
     var relay = mock(MutationRelay.class);
     when(relay.forward(any(), any())).thenAnswer(call -> CompletableFuture.completedFuture(
         new MutationRelay.KnownResult(((MutationForwardRequest)
@@ -101,7 +114,12 @@ class LeaseExpiryWorkerTest {
       verify(relay, never()).forward(any(), any());
       now.set(2_999);
       next.run();
-      assertTrue(ticks.poll(5, TimeUnit.SECONDS) != null);
+      next = ticks.poll(5, TimeUnit.SECONDS);
+      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
+      verify(relay, never()).forward(any(), any());
+      now.set(3_999);
+      next.run();
+      assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
       verify(relay).forward(any(), any());
     } finally {
       worker.stop();

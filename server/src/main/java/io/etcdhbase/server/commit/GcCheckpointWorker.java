@@ -1,5 +1,6 @@
 package io.etcdhbase.server.commit;
 
+import io.etcdhbase.core.commit.GcPublicationInFlightException;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 final class GcCheckpointWorker {
   enum Outcome { PROGRESSED, IDLE, BACKLOG }
   private static final Logger LOG = LoggerFactory.getLogger(GcCheckpointWorker.class);
+  private static final long PUBLICATION_RETRY_MILLIS = 100;
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("gc-cleanup").start(task);
   private final Object lock = new Object();
   private final Executor executor;
@@ -139,9 +141,13 @@ final class GcCheckpointWorker {
       // Cleanup failures must also survive a later stop after a retry succeeded.
       drainFailure = append(drainFailure, releaseFailure);
       if (!running) { completeDrain(); return; }
+      Throwable cause = failure == null ? null : unwrap(failure);
+      boolean publicationInFlight = cause instanceof GcPublicationInFlightException
+          && releaseFailure == null && cause.getSuppressed().length == 0;
       if (failure != null) recordFailure(failure);
       else lastFailure = null;
-      schedule(failure != null || outcome == Outcome.BACKLOG ? 1000
+      schedule(publicationInFlight ? PUBLICATION_RETRY_MILLIS
+          : failure != null || outcome == Outcome.BACKLOG ? 1000
           : outcome == Outcome.PROGRESSED ? 20 : 1000);
     }
   }

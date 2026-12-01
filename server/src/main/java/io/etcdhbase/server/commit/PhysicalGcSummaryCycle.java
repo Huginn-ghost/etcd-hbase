@@ -72,7 +72,7 @@ final class PhysicalGcSummaryCycle {
   CompletableFuture<Outcome> run(RequestScope scope) {
     var token = owner.get();
     if (token.isEmpty()) { scan = null; return CompletableFuture.completedFuture(Outcome.IDLE); }
-    var page = new GcPageScope(scope);
+    var page = new DrainingRequestScope(scope);
     CompletableFuture<Step> work;
     try {
       GcPageAdmission.admit(budgets, group, page.scope(), MEMORY, READS);
