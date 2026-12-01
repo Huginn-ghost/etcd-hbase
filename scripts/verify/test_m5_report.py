@@ -709,6 +709,8 @@ class M5J52ReportTest(unittest.TestCase):
                 ("PhysicalGcSummaryCycleTest", "defaultZeroCountersAreNotACompletedZeroRevisionSweep"),
                 ("J52PhysicalCompactIT", "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts"),
                 ("J52PhysicalCompactIT", "resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts"),
+                ("J52PhysicalCompactIT", "pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts"),
+                ("M5AuthenticateGatewayProcessIT", "forwardedCompactRequiresActualAdminAndRejectsRevocation"),
                 ("J52HistoryCollectionIT", "boundsKeyEnumerationToOneDurableBucketInBothLayouts"),
                 ("CompactForwarderTest", "logicalReceiptWaitsForPhysicalDrainAndCannotHideCleanupFailure")):
             task = json.loads(json.dumps(original))

@@ -36,6 +36,7 @@ public final class SharedEventTailer implements AutoCloseable {
     private final long expectedSequence;
     private final long expectedRevision;
     private final long sequenceThrough;
+    private final long revisionThrough;
     private final Step step;
     private final RequestScope scope;
     private final Optional<SelectedSequenceReader.Selected> selected;
@@ -47,7 +48,7 @@ public final class SharedEventTailer implements AutoCloseable {
     private final AtomicBoolean consumed = new AtomicBoolean();
 
     private StepProposal(SharedEventTailer owner, long expectedSequence, long expectedRevision,
-        long sequenceThrough, Step step, RequestScope scope,
+        long sequenceThrough, long revisionThrough, Step step, RequestScope scope,
         Optional<SelectedSequenceReader.Selected> selected,
         ProtectedEventCursor expectedCursor, CommitDecision expectedDecision,
         ProtectedEventCursor cursor, CommitDecision decision, PreparedEvent event) {
@@ -55,6 +56,7 @@ public final class SharedEventTailer implements AutoCloseable {
       this.expectedSequence = expectedSequence;
       this.expectedRevision = expectedRevision;
       this.sequenceThrough = sequenceThrough;
+      this.revisionThrough = revisionThrough;
       this.step = step;
       this.scope = scope;
       this.selected = selected;
@@ -124,6 +126,14 @@ public final class SharedEventTailer implements AutoCloseable {
   public synchronized SubscriptionStart subscribeWithCheckpoint(KeyRange range, BudgetManager.Account account,
       int maximumEvents, long maximumBytes) throws BackendFailure {
     return subscribeWithCheckpoint(range, account, maximumEvents, maximumBytes, 0);
+  }
+
+  /** Installs before a Watch creation barrier; history replay covers that barrier's old prefix. */
+  public synchronized SubscriptionStart subscribeBeforeBarrier(KeyRange range, BudgetManager.Account account,
+      int maximumEvents, long maximumBytes, long minimumRevision) throws BackendFailure {
+    var start = subscribeWithCheckpoint(range, account, maximumEvents, maximumBytes, minimumRevision);
+    start.subscription().opening = true;
+    return start;
   }
 
   /**
@@ -303,21 +313,23 @@ public final class SharedEventTailer implements AutoCloseable {
     return source.openNext(expectedSequence, expectedRevision, authorizationDigest, scope, budget)
         .thenApply(readAhead -> readAhead.nextEvent().isEmpty()
             ? metadataProposal(expectedSequence, expectedRevision,
-                readAhead.metadataThroughSequence(), scope)
+                readAhead.sequenceThrough(), readAhead.revisionThrough(), scope)
             : selectedProposal(expectedSequence, expectedRevision,
-                readAhead.metadataThroughSequence(), scope, readAhead.nextEvent().orElseThrow()));
+                readAhead.sequenceThrough(), readAhead.revisionThrough(),
+                scope, readAhead.nextEvent().orElseThrow()));
   }
 
   private StepProposal metadataProposal(long expectedSequence, long expectedRevision,
-      long sequenceThrough, RequestScope scope) {
+      long sequenceThrough, long revisionThrough, RequestScope scope) {
     Step step = sequenceThrough == expectedSequence ? Step.WAITING : Step.METADATA;
-    return proposal(expectedSequence, expectedRevision, sequenceThrough, step, scope,
+    return proposal(expectedSequence, expectedRevision, sequenceThrough, revisionThrough, step, scope,
         Optional.empty(), null, null, null, null, null);
   }
 
   private StepProposal selectedProposal(long expectedSequence, long expectedRevision,
-      long sequenceThrough, RequestScope scope, SelectedSequenceReader.Selected selected) {
-    return proposal(expectedSequence, expectedRevision, sequenceThrough, Step.OPENED, scope,
+      long sequenceThrough, long revisionThrough, RequestScope scope,
+      SelectedSequenceReader.Selected selected) {
+    return proposal(expectedSequence, expectedRevision, sequenceThrough, revisionThrough, Step.OPENED, scope,
         Optional.of(selected), null, null, selected.events().orElseThrow(), selected.decision(), null);
   }
 
@@ -327,23 +339,24 @@ public final class SharedEventTailer implements AutoCloseable {
     return cursor.next(budget).thenCompose(found -> {
       if (found.isPresent()) {
         return CompletableFuture.completedFuture(proposal(expectedSequence, expectedRevision,
-            expectedSequence, Step.BUFFERED, scope, Optional.empty(), cursor, decision,
+            expectedSequence, expectedRevision, Step.BUFFERED, scope, Optional.empty(), cursor, decision,
             cursor, decision, found.orElseThrow()));
       }
       return CompletableFuture.completedFuture(proposal(expectedSequence, expectedRevision,
-          expectedSequence, Step.PUBLISHED, scope, Optional.empty(), cursor, decision,
+          expectedSequence, expectedRevision, Step.PUBLISHED, scope, Optional.empty(), cursor, decision,
           cursor, decision, null));
     });
   }
 
   private StepProposal proposal(long expectedSequence, long expectedRevision, long sequenceThrough,
-      Step step, RequestScope scope, Optional<SelectedSequenceReader.Selected> selected,
+      long revisionThrough, Step step, RequestScope scope, Optional<SelectedSequenceReader.Selected> selected,
       ProtectedEventCursor expectedCursor, CommitDecision expectedDecision,
       ProtectedEventCursor cursor, CommitDecision decision, PreparedEvent event) {
-    if (sequenceThrough < expectedSequence) {
-      throw new IllegalArgumentException("event tailer proposal moves its sequence backwards");
+    if (sequenceThrough < expectedSequence || revisionThrough < expectedRevision) {
+      throw new IllegalArgumentException("event tailer proposal moves its checkpoint backwards");
     }
-    return new StepProposal(this, expectedSequence, expectedRevision, sequenceThrough, step, scope,
+    return new StepProposal(this, expectedSequence, expectedRevision,
+        sequenceThrough, revisionThrough, step, scope,
         selected, expectedCursor, expectedDecision, cursor, decision, event);
   }
 
@@ -358,52 +371,69 @@ public final class SharedEventTailer implements AutoCloseable {
   private Step apply(StepProposal proposal, List<Runnable> wakeups) throws BackendFailure {
     return switch (proposal.step) {
       case WAITING -> Step.WAITING;
-      case METADATA -> {
-        if (proposal.selected.isPresent() || proposal.sequenceThrough == proposal.expectedSequence
-            || proposal.expectedCursor != null || proposal.expectedDecision != null
-            || proposal.cursor != null || proposal.decision != null || proposal.event != null) {
-          throw new java.util.concurrent.CompletionException(
-              new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-        }
-        sequence = proposal.sequenceThrough;
-        yield Step.METADATA;
-      }
-      case OPENED -> {
-        CommitDecision decision = proposal.decision;
-        requireEventAfterMetadata(decision, proposal.expectedSequence,
-            proposal.sequenceThrough, proposal.expectedRevision);
-        sequence = proposal.sequenceThrough;
-        active = proposal.selected.orElseThrow().events().orElseThrow();
-        activeScope = proposal.scope;
-        activeDecision = decision;
-        yield Step.OPENED;
-      }
-      case BUFFERED -> {
-        requireOpen();
-        PreparedEvent event = proposal.event;
-        if (buffered.size() >= maximumRevisionEvents
-            || event.retainedBytes() > maximumRevisionBytes - bufferedBytes) {
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
-        }
-        BudgetManager.Lease lease = memory.tryRetain(BudgetManager.Memory.OUTPUT, event.retainedBytes())
-            .orElseThrow(() -> new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
-        try {
-          buffered.add(new Buffered(event, lease));
-        } catch (RuntimeException | Error failure) {
-          lease.close();
-          throw failure;
-        }
-        bufferedBytes += event.retainedBytes();
-        yield Step.BUFFERED;
-      }
+      case METADATA -> applyMetadata(proposal);
+      case OPENED -> applyOpened(proposal);
+      case BUFFERED -> bufferEvent(proposal);
       case PUBLISHED -> finishRevision(proposal, wakeups);
     };
   }
 
-  private static void requireEventAfterMetadata(CommitDecision decision, long completedSequence,
-      long metadataThroughSequence, long revision) {
-    if (decision == null || metadataThroughSequence < completedSequence
-        || decision.sequence() != Math.addExact(metadataThroughSequence, 1)
+  private Step applyMetadata(StepProposal proposal) {
+    if (proposal.selected.isPresent() || proposal.sequenceThrough == proposal.expectedSequence
+        || proposal.expectedCursor != null || proposal.expectedDecision != null
+        || proposal.cursor != null || proposal.decision != null || proposal.event != null) {
+      throw new java.util.concurrent.CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    sequence = proposal.sequenceThrough;
+    revision = proposal.revisionThrough;
+    return Step.METADATA;
+  }
+
+  private Step applyOpened(StepProposal proposal) {
+    requireEventAfterPrefix(proposal.decision, proposal.expectedSequence,
+        proposal.sequenceThrough, proposal.revisionThrough);
+    requireUnneededCompactedPrefix(proposal);
+    sequence = proposal.sequenceThrough;
+    revision = proposal.revisionThrough;
+    active = proposal.selected.orElseThrow().events().orElseThrow();
+    activeScope = proposal.scope;
+    activeDecision = proposal.decision;
+    return Step.OPENED;
+  }
+
+  private Step bufferEvent(StepProposal proposal) throws BackendFailure {
+    requireOpen();
+    PreparedEvent event = proposal.event;
+    if (buffered.size() >= maximumRevisionEvents
+        || event.retainedBytes() > maximumRevisionBytes - bufferedBytes) {
+      throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+    }
+    BudgetManager.Lease lease = memory.tryRetain(BudgetManager.Memory.OUTPUT, event.retainedBytes())
+        .orElseThrow(() -> new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+    try {
+      buffered.add(new Buffered(event, lease));
+    } catch (RuntimeException | Error failure) {
+      lease.close();
+      throw failure;
+    }
+    bufferedBytes += event.retainedBytes();
+    return Step.BUFFERED;
+  }
+
+  private void requireUnneededCompactedPrefix(StepProposal proposal) {
+    if (proposal.revisionThrough == proposal.expectedRevision) return;
+    long firstRetainedRevision = nextRevision(proposal.revisionThrough);
+    if (subscriptions.stream().anyMatch(subscription -> !subscription.opening
+        && subscription.minimumRevision < firstRetainedRevision)) {
+      // Never silently discard events still required by an existing subscription.
+      throw new java.util.concurrent.CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+  }
+
+  private static void requireEventAfterPrefix(CommitDecision decision, long completedSequence,
+      long sequenceThrough, long revision) {
+    if (decision == null || sequenceThrough < completedSequence
+        || decision.sequence() != Math.addExact(sequenceThrough, 1)
         || decision.baseRevision() != revision || !decision.containsKeyChanges()) {
       throw new java.util.concurrent.CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
     }
@@ -514,6 +544,7 @@ public final class SharedEventTailer implements AutoCloseable {
     private final BudgetManager.Lease indexMemory;
     private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
     private long minimumRevision;
+    private boolean opening;
     private long pendingBytes;
     private Termination termination;
     private Runnable wakeup;
@@ -572,6 +603,14 @@ public final class SharedEventTailer implements AutoCloseable {
         }
       }
       if (notify) listener.run();
+    }
+
+    /** Transfers the creation barrier to live delivery under the same lock as publication. */
+    public void finishOpening(long revision) {
+      synchronized (SharedEventTailer.this) {
+        requireRevisionAtLeast(revision);
+        opening = false;
+      }
     }
 
     /** Raises the inclusive revision floor and releases any live events captured before the barrier. */

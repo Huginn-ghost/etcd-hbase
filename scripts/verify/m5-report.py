@@ -763,6 +763,7 @@ J52_REQUIRED_TESTS = {
         'shutdownRejectsWaitersAndPreventsQueuedPollsFromStartingStorageWork',
     },
     ('server', 'failsafe', 'io.etcdhbase.server.J52PhysicalCompactIT'): {
+        'pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts',
         'standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts',
         'kvOnlyRuntimeCannotReportFullPhysicalCompletion',
         'eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts',
@@ -773,6 +774,7 @@ J52_REQUIRED_TESTS = {
     },
     ('server', 'failsafe', 'io.etcdhbase.server.M5AuthenticateGatewayProcessIT'): {
         'ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork',
+        'forwardedCompactRequiresActualAdminAndRejectsRevocation',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.CompactGatewayTest'): {
         'nonOwnerForwardsOutsideTheLocalLaneAndWaitsForItsOwnReceipts',
@@ -793,6 +795,20 @@ J52_REQUIRED_TESTS = {
         'cancelledRequestDoesNotSendAResponse',
     },
 
+    ("core", "surefire", "io.etcdhbase.core.commit.SealedEventCursorTest"): {
+        "retainedRevisionPinIgnoresMetadataFloorButStillRejectsCompactedHistory",
+        "idleTailerResumesAtCompactBoundaryWithoutDiscardingItsRetainedEvent",
+        "tailerCannotSilentlySkipHistoryRequiredByAnExistingSubscription",
+    },
+    ("server", "surefire", "io.etcdhbase.server.commit.WatchHistoryReplayTest"): {
+        "replaysInclusiveStartInRevisionAndOrdinalOrder",
+        "replayToLiveHandoffDropsTheWholeBarrierSequenceWithoutGapsOrDuplicates",
+        "registrationFloorRejectionAfterIndexLookupUsesCommittedCompactBoundary",
+    },
+    ("server", "surefire", "io.etcdhbase.server.commit.WatchGatewayTest"): {
+        "cancellingStreamRemovesInstalledTailerSubscriptionBeforeBarrierReadCompletes",
+        "passesInclusiveStartRevisionToTailerSoEarlierEventsDoNotConsumeWatchBudget",
+    },
 }
 
 
@@ -803,6 +819,8 @@ def _validate_j52(task: dict[str, object], repo: Path) -> None:
         "logical-selection-and-unknown-outcome", "independent-pin-floors",
         "exact-kv-version-delete-and-baseline-retention", "late-materializer-new-write-and-cancellation",
         "native-v3.5.23-compact-range-watch-oracle",
+        "go-java-compact-range-watch-both-layouts",
+        "forwarded-compact-real-admin-and-revocation",
         "durable-system-retirement-and-reference-closure",
         "invocation-window-close-before-result-retirement",
         "bucket-checkpoint-restart-pin-retention-and-physical-drain",

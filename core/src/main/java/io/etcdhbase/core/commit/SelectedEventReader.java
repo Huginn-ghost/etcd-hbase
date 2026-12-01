@@ -41,7 +41,7 @@ public final class SelectedEventReader {
     result.whenComplete((ignored, failure) -> {
       if (result.isCancelled()) scope.cancel();
     });
-    pins.register(requirement, scope).whenComplete((pin, registrationFailure) -> {
+    pins.registerRevision(requirement, scope).whenComplete((pin, registrationFailure) -> {
       if (registrationFailure != null) {
         result.completeExceptionally(registrationFailure);
         return;

@@ -1,5 +1,6 @@
 package io.etcdhbase.server;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -91,6 +92,49 @@ class J52PhysicalCompactIT {
       new RuntimeConfiguration.ResourceBudgets(65_536, 8, 300_000, 4 << 20, 4 << 20, 8, 0);
   private static final ByteString KEY = ByteString.copyFromUtf8("physical-key");
   @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path artifacts;
+
+  @Test
+  void pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts() throws Exception {
+    Path root = WireProcesses.repositoryRoot();
+    try (var cluster = TemporaryHBaseClusterProcess.startSecure()) {
+      assertAll("Go Compact, Range and Watch boundaries in both layouts",
+          () -> verifyGoCompactLayout(root, cluster, "history-table.json"),
+          () -> verifyGoCompactLayout(root, cluster, "native-cell-versions.json"));
+    }
+  }
+
+  private void verifyGoCompactLayout(Path root, TemporaryHBaseClusterProcess cluster, String layout)
+      throws Exception {
+    try (var fixture = Fixture.open(cluster, layout);
+        var server = Bootstrap.startConfigured(new RuntimeConfiguration.Listener(
+            "j52-go", "127.0.0.1", 0, fixture.plan.source().tableGroupId()), RESOURCES,
+            fixture.runtime.kvService(), fixture.runtime.leaseService(), fixture.runtime.watchService(),
+            new io.etcdhbase.server.observability.RequestMetrics())) {
+      try {
+        runGoCompactScenario(root, server.boundListener().port(), layout);
+      } catch (Exception | AssertionError failure) {
+        fixture.recordCompletionProgress(failure);
+        throw failure;
+      }
+    }
+  }
+
+  private void runGoCompactScenario(Path root, int port, String layout) throws Exception {
+    Path log = artifacts.resolve(layout + "-compact-go.log");
+    var builder = new ProcessBuilder(root.resolve("scripts/dev/go-m0.sh").toString(), "test", "-v",
+        "-tags=m5compactintegration", "-count=1", "-run", "^TestM5CompactJavaInterop$", "./internal/scenario")
+        .directory(root.toFile());
+    builder.environment().put("ETCD_HBASE_J52_JAVA_ENDPOINT", "127.0.0.1:" + port);
+    WireProcesses.run(builder, log, Duration.ofMinutes(7));
+    String output = Files.readString(log);
+    assertTrue(output.contains("--- PASS: TestM5CompactJavaInterop"),
+        "Go interop must execute for " + layout + "; output:\n" + output);
+    assertFalse(output.contains("--- SKIP:"), "Go interop must not skip for " + layout);
+    for (int revision : List.of(3, 4, 5, 0, -1)) {
+      assertTrue(output.contains("--- PASS: TestM5CompactJavaInterop/watch/" + revision),
+          "missing Watch boundary " + revision + " for " + layout + "; output:\n" + output);
+    }
+  }
 
   @Test
   void kvOnlyRuntimeCannotReportFullPhysicalCompletion() throws Exception {

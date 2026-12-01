@@ -104,9 +104,23 @@ public final class EventHistoryPinManager {
    */
   public CompletableFuture<Pin> register(Requirement requirement, RequestScope scope) {
     Objects.requireNonNull(requirement, "requirement");
-    return registry.registerProtected(requirement.revision(), requirement.sequence(),
+    return register(requirement, requirement.sequence(), scope);
+  }
+
+  /**
+   * Protects indexed KV events by revision. Metadata-only sequence floors cannot compact a
+   * retained revision; legacy backfill continues to register both independent history bounds.
+   */
+  public CompletableFuture<Pin> registerRevision(Requirement requirement, RequestScope scope) {
+    Objects.requireNonNull(requirement, "requirement");
+    return register(requirement, Long.MAX_VALUE, scope);
+  }
+
+  private CompletableFuture<Pin> register(Requirement requirement, long sequence, RequestScope scope) {
+    return registry.registerProtected(requirement.revision(), sequence,
         requirement.digest(), requirement.transaction(), requirement.eventRoot().map(EventReference::identity),
-        requirement.eventRoot().map(EventReference::digest), scope).thenApply(EventPin::new);
+        requirement.eventRoot().map(EventReference::digest), scope)
+        .thenApply(pin -> new EventPin(pin, sequence == Long.MAX_VALUE));
   }
 
   /** Registers a history floor and retains the proof that identifies what the returned pin covers. */
@@ -118,13 +132,22 @@ public final class EventHistoryPinManager {
         new Protection(pin, requirement, registeredIdentity));
   }
 
-  private static SnapshotPinManager.PinRequirement pinRequirement(Requirement requirement) {
-    return new SnapshotPinManager.PinRequirement(requirement.revision(), requirement.sequence(),
+  /** A revision-only replay pin retains the actual event sequence as its reader bound. */
+  public CompletableFuture<Protection> registerRevisionProtection(
+      Requirement requirement, RequestScope scope) {
+    return registerRevision(requirement, scope).thenApply(pin ->
+        new Protection(pin, requirement, registryIdentity()));
+  }
+
+  private static SnapshotPinManager.PinRequirement pinRequirement(
+      Requirement requirement, boolean revisionOnly) {
+    return new SnapshotPinManager.PinRequirement(requirement.revision(),
+        revisionOnly ? Long.MAX_VALUE : requirement.sequence(),
         requirement.digest(), requirement.transaction(), requirement.eventRoot().map(EventReference::identity),
         requirement.eventRoot().map(EventReference::digest));
   }
 
-  private record EventPin(SnapshotPinManager.PinLease delegate) implements Pin {
+  private record EventPin(SnapshotPinManager.PinLease delegate, boolean revisionOnly) implements Pin {
     @Override public long generation() { return delegate.generation(); }
     @Override public CompletableFuture<Void> renew(RequestScope scope) { return delegate.renew(scope); }
     @Override public CompletableFuture<Void> complete(RequestScope scope) { return delegate.complete(scope); }
@@ -141,7 +164,8 @@ public final class EventHistoryPinManager {
       } catch (IllegalArgumentException failure) {
         return CompletableFuture.failedFuture(failure);
       }
-      return delegate.promoteRoot(pinRequirement(previous), pinRequirement(promoted), scope);
+      return delegate.promoteRoot(pinRequirement(previous, revisionOnly),
+          pinRequirement(promoted, revisionOnly), scope);
     }
   }
 

@@ -671,7 +671,7 @@ class SealedEventCursorTest {
         var budget = new ManifestCatalog.ProofReadBudget(scope, account, 10, 1024L << 20);
         var reader = fixture.sequenceReader(pins, pending, Optional.empty());
         var readAhead = reader.openNext(0, 10, fixture.digest, scope, budget).join();
-        assertEquals(2, readAhead.metadataThroughSequence());
+        assertEquals(2, readAhead.sequenceThrough());
         var selected = readAhead.nextEvent().orElseThrow();
         assertEquals(3, selected.decision().sequence());
         var cursor = selected.events().orElseThrow();
@@ -1006,7 +1006,7 @@ class SealedEventCursorTest {
         var budget = new ManifestCatalog.ProofReadBudget(scope, account, 8, 1024L << 20);
         var readAhead = fixture.sequenceReader(pins, noEventState, Optional.empty())
             .openNext(3, 10, fixture.digest, scope, budget).join();
-        assertEquals(100_000, readAhead.metadataThroughSequence());
+        assertEquals(100_000, readAhead.sequenceThrough());
         assertTrue(readAhead.nextEvent().isEmpty());
         assertEquals(0, fixture.decisionReads.get());
         assertEquals(0, fixture.indexReads.get());
@@ -1084,7 +1084,7 @@ class SealedEventCursorTest {
         SnapshotGcBoundary boundary = pins.readBoundary(scope).join();
         SnapshotGcBoundary.Protection protection = boundary.protections().getFirst();
         assertEquals(11, protection.requiredRevision());
-        assertEquals(3, protection.requiredSequence());
+        assertEquals(Long.MAX_VALUE, protection.requiredSequence(), "indexed event protection is revision-based");
         assertEquals(Optional.of(fixture.decision.transactionId()), protection.transactionId());
         assertEquals(Optional.of(index.events().identity()), protection.rootIdentity());
         assertEquals(Optional.of(index.events().digest()), protection.rootDigest());
@@ -1100,6 +1100,125 @@ class SealedEventCursorTest {
         cursor.close();
         cursor.releaseCompletion().toCompletableFuture().join();
       }
+    }
+  }
+
+  @Test
+  void retainedRevisionPinIgnoresMetadataFloorButStillRejectsCompactedHistory() throws Exception {
+    Fixture fixture = new Fixture();
+    try (var setup = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var scope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var account = fixture.account(scope)) {
+      var pins = EventHistoryPinManager.initializeFresh(new MemoryRecords(),
+          new SnapshotPinConfiguration(1, 4, Duration.ofMinutes(1)), Clock.systemUTC(), setup).join();
+      pins.advanceRegistrationFloors(11, 20, setup).join();
+      var requirement = new EventHistoryPinManager.Requirement(11, 3, fixture.digest,
+          Optional.empty(), Optional.empty());
+      assertThrows(CompletionException.class, () -> pins.register(requirement, scope).join());
+      var protection = pins.registerRevisionProtection(requirement, scope).join();
+      try {
+        assertEquals(20, pins.readBoundary(setup).join().safeSequence());
+        assertEquals(Long.MAX_VALUE, pins.readBoundary(setup).join().protections().getFirst().requiredSequence());
+        var reader = fixture.sequenceReader(pins, compactedState(fixture),
+            Optional.of(EventRevisionIndex.fromSelected(fixture.decision, fixture.root)));
+        var cursor = reader.openUnderProtection(3, 10, fixture.digest, protection, scope,
+            new ManifestCatalog.ProofReadBudget(scope, account, 10, 1024L << 20))
+            .join().orElseThrow().events().orElseThrow();
+        assertEquals(0, cursor.next(new ManifestCatalog.ProofReadBudget(scope, account, 3, 512L << 20))
+            .join().orElseThrow().ordinal());
+        cursor.close();
+        cursor.releaseCompletion().toCompletableFuture().join();
+      } finally {
+        protection.close();
+        protection.releaseCompletion().toCompletableFuture().join();
+      }
+      var older = new EventHistoryPinManager.Requirement(10, 3, fixture.digest,
+          Optional.empty(), Optional.empty());
+      assertThrows(CompletionException.class, () -> pins.registerRevision(older, setup).join());
+    }
+  }
+
+  @Test
+  void idleTailerResumesAtCompactBoundaryWithoutDiscardingItsRetainedEvent() throws Exception {
+    verifyTailerAfterCompaction(11, true);
+    verifyTailerAfterCompaction(12, true);
+  }
+
+  @Test
+  void tailerCannotSilentlySkipHistoryRequiredByAnExistingSubscription() throws Exception {
+    verifyTailerAfterCompaction(2, false);
+  }
+
+  private static CommitState compactedState(Fixture fixture) {
+    return CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, fixture.digest,
+        Optional.of("owner"), 1, 100, 1, 20, 11, 20, 11, Optional.empty(), 11);
+  }
+
+  private void verifyTailerAfterCompaction(long minimumRevision, boolean retained) throws Exception {
+    Fixture fixture = new Fixture();
+    try (var setup = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var tailScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var watchScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var readScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var tailMemory = fixture.account(tailScope);
+         var watchMemory = fixture.account(watchScope);
+         var readMemory = fixture.account(readScope)) {
+      var pins = EventHistoryPinManager.initializeFresh(new MemoryRecords(),
+          new SnapshotPinConfiguration(1, 4, Duration.ofMinutes(1)), Clock.systemUTC(), setup).join();
+      pins.advanceRegistrationFloors(11, 20, setup).join();
+      var source = fixture.sequenceReader(pins, compactedState(fixture),
+          Optional.of(EventRevisionIndex.fromSelected(fixture.decision, fixture.root)));
+      try (var tailer = new SharedEventTailer(source, fixture.digest, tailMemory, 0, 1, 4, 4, 8192)) {
+        var watch = retained
+            ? tailer.subscribeBeforeBarrier(KeyRange.all(), watchMemory, 4, 8192, 0).subscription()
+            : tailer.subscribeWithCheckpoint(KeyRange.all(), watchMemory, 4, 8192, minimumRevision).subscription();
+        if (!retained) {
+          assertThrows(CompletionException.class, () -> tailer.step(readScope,
+              new ManifestCatalog.ProofReadBudget(readScope, readMemory, 16, 1024L << 20)).join());
+          assertTrue(tailer.isClosed());
+          assertEquals(1, tailer.completedRevision());
+          assertTrue(watch.poll().isEmpty());
+          return;
+        }
+        verifyRetainedTailerSteps(tailer, watch, minimumRevision, readScope, readMemory);
+        assertTrue(readScope.isClosed(), "publishing a complete revision releases its producer scope");
+        verifyNextMetadataCycle(fixture, tailer);
+      }
+      assertTrue(pins.readBoundary(setup).join().protections().isEmpty());
+    }
+  }
+
+  private void verifyRetainedTailerSteps(SharedEventTailer tailer, SharedEventTailer.Subscription watch,
+      long minimumRevision, RequestScope scope, BudgetManager.Account account) {
+    for (var expected : List.of(SharedEventTailer.Step.OPENED, SharedEventTailer.Step.BUFFERED,
+        SharedEventTailer.Step.BUFFERED, SharedEventTailer.Step.PUBLISHED)) {
+      assertEquals(expected, tailer.step(scope,
+          new ManifestCatalog.ProofReadBudget(scope, account, 16, 1024L << 20)).join());
+      if (expected == SharedEventTailer.Step.OPENED) watch.finishOpening(minimumRevision);
+    }
+    assertFalse(tailer.isClosed());
+    assertEquals(11, tailer.completedRevision());
+    assertEquals(3, tailer.completedSequence());
+    if (minimumRevision > 11) {
+      assertTrue(watch.poll().isEmpty(), "a new live Watch must not receive old retained history");
+      return;
+    }
+    try (var first = watch.poll().orElseThrow(); var second = watch.poll().orElseThrow()) {
+      assertEquals(11, first.revision());
+      assertEquals(0, first.event().ordinal());
+      assertEquals(1, second.event().ordinal());
+    }
+  }
+
+  private void verifyNextMetadataCycle(Fixture fixture, SharedEventTailer tailer) throws Exception {
+    // EventTailerCycle returns after PUBLISHED; its next cycle owns a new scope and account.
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var account = fixture.account(scope)) {
+      assertEquals(SharedEventTailer.Step.METADATA, tailer.step(scope,
+          new ManifestCatalog.ProofReadBudget(scope, account, 16, 1024L << 20)).join());
+      assertFalse(tailer.isClosed());
+      assertEquals(11, tailer.completedRevision());
+      assertEquals(20, tailer.completedSequence());
     }
   }
 
@@ -1199,7 +1318,8 @@ class SealedEventCursorTest {
         assertTrue(locatorBoundary != null, "the locator index was read under a durable pin");
         assertEquals(1, locatorBoundary.protections().size());
         assertEquals(11, locatorBoundary.protections().getFirst().requiredRevision());
-        assertEquals(1, locatorBoundary.protections().getFirst().requiredSequence());
+        assertEquals(Long.MAX_VALUE, locatorBoundary.protections().getFirst().requiredSequence(),
+            "the revision pin must not require collected metadata-only sequences");
         assertEquals(1, fixture.indexReads.get(), "the located index is reused after opening the decision");
         assertEquals(SharedEventTailer.Step.BUFFERED, tailer.step(readScope,
             new ManifestCatalog.ProofReadBudget(readScope, readMemory, 3, 512L << 20)).join());

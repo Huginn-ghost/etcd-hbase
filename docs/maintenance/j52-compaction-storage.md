@@ -40,6 +40,10 @@ NATIVE 同样保留基线和更高版本。删除明确 timestamp 的 `m/v/f`，
 
 `GcCoordinator.authorizeSystemRecords` 先确认事件及 backfill 保护，再推进 KV 注册 floor。签发的不可变许可绑定 profile、两个 sealed 注册表及配置、event namespace、owner 与授权屏障、选定 Compact 操作、独立 revision/sequence 边界、确切根保护和本轮带 deadline 的 scope。普通调用方不能自行构造许可。消费端从目标 HBase 表重新读取控制行、LOGICAL 操作、实际注册表与已收尾 backfill checkpoint；缺失、损坏或身份变化均停止本页，不把原调用方提供的端口当作持久权威。
 
+事件 revision 和内部维护 sequence 的准入分开。历史 Watch 与按 revision 索引的 live 事件读取持有 revision pin；其持久 sequence 要求取 `Long.MAX_VALUE`，表示不请求旧的辅助 sequence 历史。读取器仍保存实际事件 sequence，逐次核对索引、决定、事件根及授权；根提升使用同一 pin CAS，保留确切事务/root 引用。这样维护 sequence floor 推进不会阻断仍处于 Compact 边界 C 及之后的事件。legacy backfill 继续使用原来的双维度保护，KV/辅助及结果查询的准入规则不变，不新增 pin 编码格式。
+
+空闲 live tailer 落后于 Compact 时，从强读控制行的 C 和事件索引定位 C 对应 sequence，只跳过 C 之前已压缩的前缀，保留 C 的事件。读取提案携带恢复后的 sequence/revision，由 owner lane 在应用时再次核对旧游标；已完成创建的订阅仍需要旧前缀时失败关闭，不能静默丢事件。新 Watch 在创建屏障读取前先安装订阅，屏障确定后在同一 tailer 锁内完成 minimum revision 与创建阶段的切换；屏障前排队的旧事件随之释放，避免 idle 恢复与 Watch 创建竞争导致错误关闭或重复交付。
+
 `HBaseSystemRecordClosure` 绑定实际 store 及其路由，保留 invocation 的不可重放证明。其余域按真实身份解码，检查存活 invocation、decision、事件 revision 索引、manifest root/directory/page、result directory 和 auxiliary directory/page/record 的引用；PREPARING/SEALED 事务在后续引用写出前也受保护。确切 pin 根和事务独立于两个 floor 保留。证明扫描完整分页，单条记录的引用证明到达本页预算时，在同一 shard checkpoint 保存源扫描进度；未完成证明不授权退休，也不发布完成回执。损坏、存储错误和真实请求预算不足仍使本页失败。分页沿实际 HBase 行序推进，墓碑与 lookahead 仍计入物理工作量。
 
 `InvocationResultResolver` 在读取可回收的决定、manifest 或结果前，通过同一 `SnapshotPinManager` 注册确切事务保护，再向 invocation 行 CAS 写入本次查询的随机 nonce。结果重放不依赖旧业务 KV 历史，因此 pin 的 revision/sequence 要求均取 `Long.MAX_VALUE`，只保护绑定的事务；已推进的 KV floor 不再提前阻断仍开放的结果窗口。GC 先读取绑定，再复核实际 pin：它或者观察到该事务的保护，或者因查询 nonce 改变而无法使用旧绑定完成关窗，不能仅凭注册和一次重读推断并发安全。
