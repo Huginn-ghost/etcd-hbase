@@ -25,7 +25,7 @@
 
 Watch 的两条响应必须绑定同一 watch ID。Compact 的错误同时比较 gRPC code 与原生错误消息；不以任意非成功结果替代协议身份。现有 Watch 等待仍为 5 秒，没有延长等待或改写失败预期。
 
-Java fixture 对 HISTORY、NATIVE 分别创建独立表组，真实装配 KV、Lease、Watch 服务并运行固定 Go 客户端。`assertAll` 汇总两布局结果，HISTORY 失败后仍尝试 NATIVE；每个布局的原始 Go 输出保留在独立日志中。缺 Java endpoint 的独立 Go 调用允许跳过，但 Java 验收要求进程成功、父场景及五项 Watch 子场景全部通过且无 skip，因此跳过不能形成 Java 通过证据。
+Java fixture 对 HISTORY、NATIVE 分别创建独立表组，真实装配 KV、Lease、Watch 服务并运行固定 Go 客户端。`assertAll` 汇总两布局结果，HISTORY 失败后仍尝试 NATIVE；每个布局的原始 Go 输出保留在独立日志中。Java 互通入口单独放在 `m5_compact_java_test.go`，仅在显式指定 `m5compactintegration` build tag 时编入；普通 `go test ./...` 继续执行原生场景，不选择需要外部 Java fixture 的入口。J52 的 Java fixture 必须带该 tag 执行，缺少 endpoint 直接失败；同时要求进程成功、父场景及五项 Watch 子场景全部通过且无 skip。公开 Go 门禁继续拒绝 skip，没有增加跳过例外。
 
 ## 3. 双副本 ADMIN 授权
 

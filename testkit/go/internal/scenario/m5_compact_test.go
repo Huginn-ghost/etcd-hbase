@@ -3,7 +3,6 @@ package scenario
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -26,23 +24,6 @@ func TestM5CompactPinnedNativeBoundaries(t *testing.T) {
 	}
 	defer native.close()
 	runM5CompactBoundaryScenario(t, ctx, native.client.ActiveConnection())
-}
-
-// The Java integration fixture supplies an isolated, freshly initialized endpoint.
-// A skipped invocation is never evidence for the Java target.
-func TestM5CompactJavaInterop(t *testing.T) {
-	endpoint := os.Getenv("ETCD_HBASE_J52_JAVA_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("requires the Java MiniCluster integration fixture")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	connection, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Close()
-	runM5CompactBoundaryScenario(t, ctx, connection)
 }
 
 func runM5CompactBoundaryScenario(t *testing.T, ctx context.Context, connection *grpc.ClientConn) {

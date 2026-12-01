@@ -122,7 +122,7 @@ class J52PhysicalCompactIT {
   private void runGoCompactScenario(Path root, int port, String layout) throws Exception {
     Path log = artifacts.resolve(layout + "-compact-go.log");
     var builder = new ProcessBuilder(root.resolve("scripts/dev/go-m0.sh").toString(), "test", "-v",
-        "-count=1", "-run", "^TestM5CompactJavaInterop$", "./internal/scenario")
+        "-tags=m5compactintegration", "-count=1", "-run", "^TestM5CompactJavaInterop$", "./internal/scenario")
         .directory(root.toFile());
     builder.environment().put("ETCD_HBASE_J52_JAVA_ENDPOINT", "127.0.0.1:" + port);
     WireProcesses.run(builder, log, Duration.ofMinutes(7));
