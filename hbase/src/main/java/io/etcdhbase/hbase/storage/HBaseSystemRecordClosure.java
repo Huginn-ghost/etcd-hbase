@@ -1,7 +1,11 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.InvocationBinding;
+import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.NotSelectedPreparationGcPlanner;
+import io.etcdhbase.core.commit.OnlineSystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
@@ -13,17 +17,20 @@ import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.InvocationMessages;
+import io.etcdhbase.hbase.codec.ManifestMessages;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /** Enumerates bounded retirement pages and proves the complete surviving direct reference set. */
-public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.SystemRecordClosure {
+public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure {
   private static final long MAX_SCAN_BYTES = 8L << 20;
   private final SystemRecordStore records;
   private final HBaseSystemRecordStore retirement;
   private final SystemRecordGcAuthority authority;
   private final InvocationWindowCloser windows;
+  private final NotSelectedPreparationGcPlanner invocationGcPlanner =
+      new NotSelectedPreparationGcPlanner();
   private final ByteKey profile;
   private final int bucketCount;
 
@@ -68,17 +75,35 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
   @Override
   public CompletableFuture<Page> collect(Domain domain, int bucket, Optional<ByteKey> afterIdentity,
       Optional<Proof> proof, int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    return collect(domain, bucket, afterIdentity, proof, maximumRecords, permit, scope, false);
+  }
+
+  @Override
+  public CompletableFuture<Page> collectOnline(Domain domain, int bucket, Optional<ByteKey> afterIdentity,
+      Optional<Proof> proof, int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    return collect(domain, bucket, afterIdentity, proof, maximumRecords, permit, scope, true);
+  }
+
+  private CompletableFuture<Page> collect(Domain domain, int bucket, Optional<ByteKey> afterIdentity,
+      Optional<Proof> proof, int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope,
+      boolean online) {
     validatePage(domain, bucket, afterIdentity, maximumRecords, permit, scope);
     var progress = new Progress(maximumRecords, afterIdentity, proof);
     return authority.validate(permit, scope).thenCompose(ignored ->
         discardRetiredProof(domain, progress, scope)).thenCompose(ignored ->
-        collectBucket(domain, bucket, afterIdentity, progress, permit, scope)).handle((exhausted, failure) -> {
+        collectBucket(domain, bucket, afterIdentity, progress, permit, scope, online)).handle((exhausted, failure) -> {
           if (failure == null) return new Page(domain, progress.examined, progress.retired,
               progress.lastIdentity, exhausted, progress.pending, progress.resume);
           var cause = CompletionFailures.unwrapCompletion(failure);
           if (cause instanceof SystemRecordGcAuthority.PublicationInFlight && progress.examined > 0) {
             // A publication cannot erase work already confirmed under this frozen permit.
             // Stop before the interrupted target; this prefix is never an EOF receipt.
+            return new Page(domain, progress.examined, progress.retired,
+                progress.lastIdentity, false, progress.pending, progress.resume);
+          }
+          if (cause instanceof PreparationClosureProof.PageBudgetExhausted) {
+            // Keep the exclusive cursor at the last completed invocation. The next checkpoint
+            // page retries the current row with a fresh aggregate read budget.
             return new Page(domain, progress.examined, progress.retired,
                 progress.lastIdentity, false, progress.pending, progress.resume);
           }
@@ -115,26 +140,27 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
   }
 
   private CompletableFuture<Boolean> collectBucket(Domain domain, int bucket, Optional<ByteKey> after,
-      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope) {
+      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope, boolean online) {
     requireActive(scope);
     if (progress.remainingRows == 0) return CompletableFuture.completedFuture(false);
     return records.scanBucket(domain.recordType(), bucket, after, progress.remainingRows, scanBytes(domain), scope)
-        .thenComposeAsync(page -> collectEntries(domain, page, progress, permit, scope).thenCompose(ignored -> {
+        .thenComposeAsync(page -> collectEntries(domain, page, progress, permit, scope, online).thenCompose(ignored -> {
           progress.remainingRows = Math.max(0, progress.remainingRows - Math.toIntExact(page.physicalRows()));
           page.lastIdentity().ifPresent(identity -> progress.lastIdentity = Optional.of(identity));
           return page.exhausted() ? CompletableFuture.completedFuture(true)
-              : collectBucket(domain, bucket, page.lastIdentity(), progress, permit, scope);
+              : collectBucket(domain, bucket, page.lastIdentity(), progress, permit, scope, online);
         }));
   }
 
   private CompletableFuture<Void> collectEntries(Domain domain, SystemRecordPage page,
-      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope) {
+      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope, boolean online) {
     CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
     for (var entry : page.entries()) {
       chain = chain.thenCompose(ignored -> {
         requireActive(scope);
-        var work = domain == Domain.INVOCATION ? closeWindow(entry, progress, permit, scope)
-            : collectRecord(domain, entry, progress, permit, scope);
+        var work = domain != Domain.INVOCATION ? collectRecord(domain, entry, progress, permit, scope)
+            : online ? retireClosedInvocation(entry, progress, permit, scope)
+                : closeWindow(entry, progress, permit, scope);
         return work.thenRun(() -> {
           progress.examined++;
           progress.lastIdentity = Optional.of(entry.identity());
@@ -151,25 +177,230 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
       SystemRecordRetirement.Permit permit, RequestScope scope) {
     var binding = InvocationMessages.decode(entry.value().bytes());
     SystemRecordReferences.requireIdentity(entry.identity(), ByteKey.copyOf(binding.invocationId().bytes()));
-    if (binding.state() == InvocationBinding.State.WINDOW_CLOSED
-        || binding.baseRevision() >= permit.safeRevision() - 1
+    if (binding.baseRevision() >= permit.safeRevision() - 1
         || binding.baseSequence() >= permit.safeSequence() - 1) {
       return CompletableFuture.completedFuture(null);
     }
-    return windows.close(entry.identity(), permit, scope)
-        .thenCompose(ignored -> records.read(SystemRecordType.INVOCATION, entry.identity(), scope))
-        .thenAccept(found -> {
-          var current = InvocationMessages.decode(found.orElseThrow(
-              () -> new IllegalStateException("invocation non-replay binding is missing")).bytes());
-          if (!current.sameAttempt(binding)) throw new IllegalStateException("invocation attempt changed during GC");
-          if (current.state() != InvocationBinding.State.WINDOW_CLOSED) progress.pending++;
+    CompletableFuture<Void> close = binding.state() == InvocationBinding.State.WINDOW_CLOSED
+        ? CompletableFuture.completedFuture(null)
+        : windows.close(entry.identity(), permit, scope).thenApply(ignored -> null);
+    return close.thenCompose(ignored -> records.read(SystemRecordType.INVOCATION, entry.identity(), scope))
+        .thenCompose(found -> {
+          if (found.isEmpty()) return confirmRetiredInvocation(entry.identity(), scope);
+          var value = found.orElseThrow();
+          var current = InvocationMessages.decode(value.bytes());
+          if (!current.sameAttempt(binding)) {
+            throw new IllegalStateException("invocation attempt changed during GC");
+          }
+          if (current.state() != InvocationBinding.State.WINDOW_CLOSED) {
+            progress.pending++;
+          }
+          return CompletableFuture.completedFuture(null);
         });
+  }
+
+  private CompletableFuture<Void> retireClosedInvocation(SystemRecordEntry entry, Progress progress,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    var binding = InvocationMessages.decode(entry.value().bytes());
+    SystemRecordReferences.requireIdentity(entry.identity(), ByteKey.copyOf(binding.invocationId().bytes()));
+    if (binding.baseRevision() >= permit.safeRevision() - 1
+        || binding.baseSequence() >= permit.safeSequence() - 1) {
+      return CompletableFuture.completedFuture(null);
+    }
+    if (binding.state() == InvocationBinding.State.SEALED) {
+      var outcomes = new CommitOutcomeResolver(retirement.controlStore(),
+          new HBaseCommitDecisionRepository(records));
+      return outcomes.resolve(binding, scope).thenCompose(resolution -> {
+        if (resolution.state() != CommitOutcomeResolver.State.NOT_SELECTED) {
+          return closeAndRetireInvocation(entry, binding, progress, permit, scope, Optional.empty());
+        }
+        var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity())
+            && proof.stage().preparation());
+        return new PreparationClosureProof(records, progress.preparationBudget)
+            .verify(entry, binding, saved, scope).thenCompose(proof -> {
+          if (proof.continuation().isPresent()) {
+            return CompletableFuture.failedFuture(new ClosureReferenceProof.Paused(proof.continuation().orElseThrow()));
+          }
+          progress.resume = Optional.empty();
+          if (!proof.complete()) {
+            progress.pending++;
+            return CompletableFuture.completedFuture(null);
+          }
+          return closeAndRetireInvocation(entry, binding, progress, permit, scope, proof.receipt());
+        });
+      });
+    }
+    if ((binding.state() == InvocationBinding.State.NOT_SELECTED
+        || binding.state() == InvocationBinding.State.WINDOW_CLOSED) && binding.manifestRoot().isPresent()) {
+      return retirement.readInvocationClosureEvidence(entry.identity(), scope).thenCompose(found -> {
+        if (found.isPresent()) {
+          return PreparationClosureProof.receiptMatchesBinding(
+              found.orElseThrow(), binding, records, retirement, scope).thenCompose(matches -> {
+            if (!matches) throw new IllegalStateException("closure receipt differs from the invocation root");
+            return closeAndRetireInvocation(entry, binding, progress, permit, scope, found);
+          });
+        }
+        return proveClosedPreparation(entry, binding, progress, permit, scope);
+      });
+    }
+    return closeAndRetireInvocation(entry, binding, progress, permit, scope, Optional.empty());
+  }
+
+  private CompletableFuture<Void> proveClosedPreparation(SystemRecordEntry entry, InvocationBinding binding,
+      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    var outcomes = new CommitOutcomeResolver(retirement.controlStore(),
+        new HBaseCommitDecisionRepository(records));
+    var resolved = binding.state() == InvocationBinding.State.WINDOW_CLOSED
+        ? outcomes.resolveForGc(binding, scope) : outcomes.resolve(binding, scope);
+    return resolved.thenCompose(resolution -> {
+      boolean notSelected = resolution.state() == CommitOutcomeResolver.State.NOT_SELECTED;
+      boolean selectedFinalized = resolution.state() == CommitOutcomeResolver.State.SELECTED_FINALIZED;
+      if (!notSelected && !selectedFinalized) {
+        progress.pending++;
+        return CompletableFuture.completedFuture(null);
+      }
+      var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity())
+          && proof.stage().preparation());
+      return new PreparationClosureProof(records, progress.preparationBudget)
+          .verify(entry, binding, saved, scope).thenCompose(proof -> {
+        if (proof.continuation().isPresent()) {
+          return CompletableFuture.failedFuture(new ClosureReferenceProof.Paused(proof.continuation().orElseThrow()));
+        }
+        progress.resume = Optional.empty();
+        if (!proof.complete()) {
+          // A legacy pass may have removed a descendant before a closure receipt existed.
+          progress.pending++;
+          return CompletableFuture.completedFuture(null);
+        }
+        if (selectedFinalized) {
+          return installVerifiedPreparationReceipt(entry, proof.receipt().orElseThrow(),
+              progress, permit, scope);
+        }
+        return closeAndRetireInvocation(entry, binding, progress, permit, scope, proof.receipt());
+      });
+    });
+  }
+
+  private CompletableFuture<Void> installVerifiedPreparationReceipt(SystemRecordEntry entry, ByteKey receipt,
+      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    return windows.closeVerified(entry.identity(), entry.value(), receipt, permit, scope)
+        .thenCompose(ignored -> retirement.readInvocationClosureEvidence(entry.identity(), scope))
+        .thenAccept(stored -> {
+          if (stored.isEmpty()) {
+            progress.pending++;
+          } else if (!stored.orElseThrow().equals(receipt)) {
+            throw new IllegalStateException("stored invocation closure receipt differs from verified graph");
+          }
+        });
+  }
+
+  private CompletableFuture<Void> closeAndRetireInvocation(SystemRecordEntry entry, InvocationBinding binding,
+      Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope, Optional<ByteKey> receipt) {
+    boolean rootVerified = receipt.isPresent();
+    CompletableFuture<Void> close = rootVerified
+        ? windows.closeVerified(entry.identity(), entry.value(), receipt.orElseThrow(), permit, scope)
+            .thenApply(ignored -> null)
+        : (binding.state() == InvocationBinding.State.WINDOW_CLOSED
+            ? CompletableFuture.completedFuture(null)
+            : windows.close(entry.identity(), permit, scope).thenApply(ignored -> null));
+    return close.thenCompose(ignored -> records.read(SystemRecordType.INVOCATION, entry.identity(), scope))
+        .thenCompose(found -> {
+          if (found.isEmpty()) return confirmRetiredInvocation(entry.identity(), scope).thenRun(() -> progress.retired++);
+          var value = found.orElseThrow();
+          var current = InvocationMessages.decode(value.bytes());
+          if (!current.sameAttempt(binding)) {
+            throw new IllegalStateException("invocation attempt changed during GC");
+          }
+          if (rootVerified && !current.manifestRoot().equals(binding.manifestRoot())) {
+            throw new IllegalStateException("verified manifest root changed during GC");
+          }
+          if (rootVerified) {
+            return retirement.readInvocationClosureEvidence(entry.identity(), scope).thenCompose(stored -> {
+              if (stored.isEmpty()) {
+                progress.pending++;
+                return CompletableFuture.completedFuture(null);
+              }
+              if (!stored.orElseThrow().equals(receipt.orElseThrow())) {
+                throw new IllegalStateException("stored invocation closure receipt differs from verified graph");
+              }
+              return retireWindowClosedInvocation(entry, value, current, progress, permit, scope, true);
+            });
+          }
+          return retireWindowClosedInvocation(entry, value, current, progress, permit, scope, false);
+        });
+  }
+
+  private CompletableFuture<Void> retireWindowClosedInvocation(SystemRecordEntry entry, ByteKey value,
+      InvocationBinding current, Progress progress, SystemRecordRetirement.Permit permit,
+      RequestScope scope, boolean rootVerified) {
+    if (current.state() != InvocationBinding.State.WINDOW_CLOSED) {
+      progress.pending++;
+      return CompletableFuture.completedFuture(null);
+    }
+    var outcomes = new CommitOutcomeResolver(retirement.controlStore(),
+        new HBaseCommitDecisionRepository(records));
+    return outcomes.resolveForGc(current, scope).thenCompose(resolution -> {
+      if (resolution.state() != CommitOutcomeResolver.State.NOT_SELECTED) {
+        invocationGcPlanner.plan(current, resolution, false);
+        progress.pending++;
+        return CompletableFuture.completedFuture(null);
+      }
+      boolean resumedIncomingProof = progress.resume.filter(proof -> proof.target().equals(entry.identity())
+          && !proof.stage().preparation()).isPresent();
+      var complete = rootVerified || resumedIncomingProof
+          ? CompletableFuture.completedFuture(true) : manifestRootComplete(current, scope);
+      return complete.thenCompose(rootComplete -> {
+        var plan = invocationGcPlanner.plan(current, resolution, rootComplete);
+        if (!plan.mayRetire()) {
+          progress.pending++;
+          return CompletableFuture.completedFuture(null);
+        }
+        return collectRecord(Domain.INVOCATION, new SystemRecordEntry(entry.identity(), value),
+            progress, permit, scope);
+      });
+    });
+  }
+
+  private CompletableFuture<Void> confirmRetiredInvocation(
+      ByteKey identity, RequestScope scope) {
+    return retirement.readTombstone(SystemRecordType.INVOCATION, identity, scope).thenAccept(found -> {
+      var tombstone = found.orElseThrow(
+          () -> new IllegalStateException("invocation disappeared without a replay tombstone"));
+      if (tombstone.type() != SystemRecordType.INVOCATION || !tombstone.identity().equals(identity)) {
+        throw new IllegalArgumentException("invocation tombstone does not match its row");
+      }
+    });
+  }
+
+  private CompletableFuture<Boolean> manifestRootComplete(InvocationBinding binding, RequestScope scope) {
+    var identity = binding.manifestRoot();
+    if (identity.isEmpty()) return CompletableFuture.completedFuture(true);
+    ByteKey rootIdentity = identity.orElseThrow();
+    return records.read(SystemRecordType.MANIFEST, rootIdentity, scope).thenCompose(found -> {
+      if (found.isEmpty()) {
+        // A retired root does not prove that its former descendants were complete.
+        return CompletableFuture.completedFuture(false);
+      }
+      ManifestRoot root = ManifestMessages.decodeRoot(found.orElseThrow().bytes());
+      if (!root.systemIdentity().equals(rootIdentity)
+          || !root.transactionId().equals(binding.transactionId())
+          || root.ownerEpoch() != binding.preparedOwnerEpoch()
+          || root.baseSequence() != binding.baseSequence()
+          || root.baseRevision() != binding.baseRevision()) {
+        throw new IllegalArgumentException("manifest root differs from its invocation attempt");
+      }
+      // Until a resumable descendant proof is available, only an empty root can prove its
+      // complete closure from this read. A root's presence alone is not a proof of its pages.
+      return CompletableFuture.completedFuture(root.candidateDirectory().isEmpty()
+          && root.eventDirectory().isEmpty() && root.resultReference().isEmpty()
+          && root.auxiliaryReference().isEmpty());
+    });
   }
 
   private CompletableFuture<Void> collectRecord(Domain domain, SystemRecordEntry entry, Progress progress,
       SystemRecordRetirement.Permit permit, RequestScope scope) {
     var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity()));
-    var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget);
+    var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget, retirement);
     var decoded = SystemRecordGcTarget.decode(domain.recordType(), entry);
     return proof.bounds(decoded, scope).<Void>thenCompose(target -> {
       if (target.revision() >= permit.safeRevision() || target.sequence() >= permit.safeSequence()) {
@@ -229,6 +460,8 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
 
   private static final class Progress {
     private final ClosureReferenceProof.Budget proofBudget = new ClosureReferenceProof.Budget();
+    private final PreparationClosureProof.PageBudget preparationBudget =
+        new PreparationClosureProof.PageBudget();
     private Optional<Proof> resume;
     private int remainingRows;
     private Optional<ByteKey> lastIdentity;

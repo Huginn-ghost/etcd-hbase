@@ -12,6 +12,7 @@ import io.etcdhbase.core.commit.SystemRecordRetirement.Permit;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Reason;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.SystemRecordRetirementMessages;
 import java.util.ArrayList;
@@ -76,8 +77,29 @@ final class HBaseSystemRecordGcMutations {
         replacement.length());
   }
 
+  /** Installs or checks the closure receipt in the same row CAS as the state transition. */
+  CompletableFuture<Boolean> transitionProvenInvocationWindow(ByteKey identity, ByteKey expected,
+      ByteKey replacement, ByteKey evidence, ByteKey proof, boolean install, Permit permit, RequestScope scope) {
+    InvocationWindowEvidence.decode(evidence);
+    InvocationClosureEvidence.checked(proof);
+    byte[] row = binding.row(SystemRecordType.INVOCATION, identity);
+    var put = new Put(row).setDurability(Durability.SYNC_WAL)
+        .addColumn(binding.family(), VALUE, replacement.bytes());
+    if (install) put.addColumn(SystemTableBinding.GC_FENCE_FAMILY, InvocationClosureEvidence.COLUMN,
+        InvocationClosureEvidence.TIMESTAMP, proof.bytes());
+    return updateInvocationWindow(identity, expected, Optional.of(evidence), put, permit, scope,
+        replacement.length() + proof.length(), Optional.of(proof), install);
+  }
+
   private CompletableFuture<Boolean> updateInvocationWindow(ByteKey identity, ByteKey expected,
       Optional<ByteKey> evidence, Put put, Permit permit, RequestScope scope, long mutationBytes) {
+    return updateInvocationWindow(identity, expected, evidence, put, permit, scope, mutationBytes,
+        Optional.empty(), false);
+  }
+
+  private CompletableFuture<Boolean> updateInvocationWindow(ByteKey identity, ByteKey expected,
+      Optional<ByteKey> evidence, Put put, Permit permit, RequestScope scope, long mutationBytes,
+      Optional<ByteKey> proof, boolean install) {
     var type = SystemRecordType.INVOCATION;
     var authority = new SystemRecordGcAuthority(records);
     return authority.validate(permit, scope)
@@ -97,6 +119,13 @@ final class HBaseSystemRecordGcMutations {
           window.setFilterIfMissing(evidence.isPresent());
           var condition = new FilterList(FilterList.Operator.MUST_PASS_ALL,
               records.liveValueCondition(expected.bytes()), fence, window);
+          if (proof.isPresent()) {
+            var witness = new SingleColumnValueFilter(SystemTableBinding.GC_FENCE_FAMILY,
+                InvocationClosureEvidence.COLUMN, CompareOperator.EQUAL,
+                install ? new NullComparator() : new BinaryComparator(proof.orElseThrow().bytes()));
+            witness.setFilterIfMissing(!install);
+            condition.addFilter(witness);
+          }
           var mutation = CheckAndMutate.newBuilder(row).ifMatches(condition).build(put);
           return records.execute(scope, records.logicalMutationPayloadBytes(row,
               expected.length() + mutationBytes + evidence.map(ByteKey::length).orElse(0)
@@ -167,7 +196,7 @@ final class HBaseSystemRecordGcMutations {
     var tombstone = new RetirementTombstone(type, identity, digestOf(observed), permit.generation(),
         permit.operationId(), reason, permit.safeRevision(), permit.safeSequence());
     byte[] encoded = SystemRecordRetirementMessages.encode(tombstone);
-    var retirement = retirement(row, encoded);
+    var retirement = retirement(type, row, encoded);
     var fence = new SingleColumnValueFilter(SystemTableBinding.GC_FENCE_FAMILY, SystemRecordGcFence.COLUMN,
         CompareOperator.EQUAL, new BinaryComparator(SystemRecordGcFence.from(permit).encode()));
     fence.setFilterIfMissing(true);
@@ -175,20 +204,35 @@ final class HBaseSystemRecordGcMutations {
     var mutation = CheckAndMutate.newBuilder(row).ifMatches(condition).build(retirement);
     long bytes = records.logicalMutationPayloadBytes(row,
         (long) observed.length + encoded.length + RETIRED_VALUE_GUARD.length + SystemRecordGcFence.BYTES);
-    return records.execute(scope, bytes, table -> table.checkAndMutate(mutation)).thenCompose(updated ->
-        updated.isSuccess() ? records.readTombstone(type, identity, scope).thenApply(found -> {
-          requireSameRetirement(found.orElseThrow(
-              () -> new IllegalStateException("retirement acknowledgement has no durable tombstone")), tombstone);
-          return new Outcome(true, false, 0);
-        })
-            : confirmUnapplied(type, identity, tombstone, scope));
+    return records.execute(scope, bytes, table -> table.checkAndMutate(mutation)).handle((updated, failure) -> {
+      if (failure != null) {
+        Throwable cause = CompletionFailures.unwrapCompletion(failure);
+        if (cause instanceof BackendFailure backend
+            && backend.category() == BackendFailure.Category.UNKNOWN) {
+          return confirmUnknownAcknowledgement(type, identity, tombstone, failure, scope);
+        }
+        return CompletableFuture.<Outcome>failedFuture(failure);
+      }
+      return updated.isSuccess() ? records.readTombstone(type, identity, scope).thenApply(found -> {
+        requireSameRetirement(found.orElseThrow(
+            () -> new IllegalStateException("retirement acknowledgement has no durable tombstone")), tombstone);
+        return new Outcome(true, false, 0);
+      }) : confirmUnapplied(type, identity, tombstone, scope);
+    }).thenCompose(result -> result);
   }
 
-  private RowMutations retirement(byte[] row, byte[] encoded) {
+  private RowMutations retirement(SystemRecordType type, byte[] row, byte[] encoded) {
     var mutation = new RowMutations(row);
     try {
-      mutation.add(new Delete(row).setDurability(Durability.SYNC_WAL)
-          .addColumns(binding.family(), VALUE, RETIREMENT_TIMESTAMP - 1));
+      var delete = new Delete(row).setDurability(Durability.SYNC_WAL)
+          .addColumns(binding.family(), VALUE, RETIREMENT_TIMESTAMP - 1);
+      if (type == SystemRecordType.INVOCATION) {
+        delete.addColumns(SystemTableBinding.GC_FENCE_FAMILY, InvocationWindowEvidence.COLUMN,
+            InvocationWindowEvidence.TIMESTAMP);
+        delete.addColumns(SystemTableBinding.GC_FENCE_FAMILY, InvocationClosureEvidence.COLUMN,
+            InvocationClosureEvidence.TIMESTAMP);
+      }
+      mutation.add(delete);
       mutation.add(new Put(row).setDurability(Durability.SYNC_WAL)
           .addColumn(binding.family(), VALUE, RETIREMENT_TIMESTAMP, RETIRED_VALUE_GUARD)
           .addColumn(binding.family(), TOMBSTONE, RETIREMENT_TIMESTAMP, encoded));
@@ -207,6 +251,15 @@ final class HBaseSystemRecordGcMutations {
       }
       return records.read(type, identity, scope).thenApply(current -> new Outcome(false, false,
           current.orElseThrow(() -> new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE))).length()));
+    });
+  }
+
+  private CompletableFuture<Outcome> confirmUnknownAcknowledgement(SystemRecordType type,
+      ByteKey identity, RetirementTombstone proposed, Throwable mutationFailure, RequestScope scope) {
+    return records.readTombstone(type, identity, scope).thenCompose(existing -> {
+      if (existing.isEmpty()) return CompletableFuture.failedFuture(mutationFailure);
+      requireSameRetirement(existing.orElseThrow(), proposed);
+      return CompletableFuture.completedFuture(new Outcome(false, true, 0));
     });
   }
 

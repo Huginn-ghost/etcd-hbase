@@ -595,15 +595,16 @@ class M5J52ReportTest(unittest.TestCase):
         repo = Path(__file__).parents[2]
         path = repo / "testkit/cases/m5/J52.json"
         original = json.loads(path.read_text(encoding="utf-8"))
-        required = {
-            "GcCheckpointStoreTest": "pendingPrefixSurvivesTakeoverAndCleanEofDoesNotPublishCompletion",
-            "GcCheckpointCycleTest": "failedProducerOrCleanupCannotPublishCheckpointProgress",
-            "HBaseSystemRecordClosureTest": "exactRootProtectionCountsAsPendingEvenAboveNumericFloors",
-            "HBaseSystemRecordRetirementIT": "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess",
-            "GcCheckpointCycleIT": "durableCompletionNeedsAnotherSweepAfterTheReferenceChainDrains",
-        }
+        required = (
+            ("GcCheckpointStoreTest", "pendingPrefixSurvivesTakeoverAndCleanEofDoesNotPublishCompletion"),
+            ("GcCheckpointCycleTest", "failedProducerOrCleanupCannotPublishCheckpointProgress"),
+            ("HBaseSystemRecordClosureTest", "exactRootProtectionCountsAsPendingEvenAboveNumericFloors"),
+            ("HBaseSystemRecordClosureTest", "unselectedInvocationProtectsRecordsUntilItsClosureIsProven"),
+            ("HBaseSystemRecordRetirementIT", "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess"),
+            ("GcCheckpointCycleIT", "durableCompletionNeedsAnotherSweepAfterTheReferenceChainDrains"),
+        )
         m5_report._validate_task(original, path, repo)
-        for class_name, method in required.items():
+        for class_name, method in required:
             task = json.loads(json.dumps(original))
             suite = next(test for test in task["tests"] if test["class"].endswith("." + class_name))
             suite["methods"].remove(method)
@@ -625,6 +626,11 @@ class M5J52ReportTest(unittest.TestCase):
                 'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
                 'auxiliaryDirectoryAndPageProtectTheirActualChildren',
                 'auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload',
+                'preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot',
+            ),
+            'PreparationClosurePageBudgetTest': (
+                'readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage',
+                'maximumReadByteBudgetIsSharedAcrossInvocationRoots',
             ),
             'HBaseSystemRecordClosureIT': (
                 'auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines',

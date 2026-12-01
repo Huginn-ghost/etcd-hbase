@@ -313,6 +313,7 @@
         "retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof",
         "auxiliaryDirectoryAndPageProtectTheirActualChildren",
         "auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload",
+        "preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot",
         "retainsCandidateReferencedByManifestPage",
         "retainsEventReferencedByEventPage",
         "retainsResultReferencedByManifestRoot",
@@ -321,7 +322,7 @@
         "aFullLastBucketCanStillBeExhausted",
         "preparingInvocationProtectsRecordsBeforeItsManifestIsWritten",
         "closedInvocationDoesNotRetainItsTransactionForever",
-        "unselectedInvocationDoesNotProtectAbandonedTransactionRecords",
+        "unselectedInvocationProtectsRecordsUntilItsClosureIsProven",
         "lookaheadRowsDoNotMakeTheRemainingPageBudgetNegative",
         "byteLimitedPageDoesNotEndCollectionBeforeTheContinuation",
         "newerManifestPagesUseRootOrPermanentInvocationBoundsWithoutBlockingOldCompletion",
@@ -336,6 +337,15 @@
         "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage",
         "aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation",
         "anAuthorityFailureAfterReferenceScanningCannotPublishProof"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.PreparationClosurePageBudgetTest",
+      "methods": [
+        "readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage",
+        "maximumReadByteBudgetIsSharedAcrossInvocationRoots"
       ]
     },
     {

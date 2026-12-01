@@ -192,6 +192,23 @@ public final class InvocationBinding {
         resultReference, current.resultQueryFence, queryWindowClosing || current.queryWindowClosing);
   }
 
+  /**
+   * Reconstructs a read-only outcome probe after the result window has closed.
+   *
+   * <p>A rootless closed binding may have been a no-change result or an unselected preparation.
+   * Treating it as a preparing attempt is conservative: the resolver must still observe a fenced
+   * owner or a competing durable selection before GC can remove its replay fence.
+   */
+  InvocationBinding gcResolutionProbe() {
+    if (state != State.WINDOW_CLOSED) {
+      throw new IllegalStateException("only a closed invocation can be resolved for GC");
+    }
+    State probeState = manifestRoot.isPresent() ? State.SEALED : State.PREPARING;
+    return new InvocationBinding(invocationId, requestDigest, authorizationScopeDigest,
+        transactionId, preparedOwnerEpoch, baseSequence, baseRevision, probeState,
+        manifestRoot, Optional.empty(), Optional.empty(), false);
+  }
+
   public boolean sameAttempt(InvocationBinding other) {
     Objects.requireNonNull(other, "other");
     return invocationId.equals(other.invocationId)

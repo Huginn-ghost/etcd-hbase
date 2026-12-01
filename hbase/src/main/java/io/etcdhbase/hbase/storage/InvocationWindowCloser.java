@@ -39,7 +39,7 @@ public final class InvocationWindowCloser {
   }
 
   public enum Skip {
-    UNRESOLVED, ALREADY_CLOSED, STILL_PROTECTED, ROW_CHANGED, WINDOW_RETAINED
+    UNRESOLVED, ALREADY_CLOSED, STILL_PROTECTED, ROW_CHANGED, WINDOW_RETAINED, CLOSURE_UNPROVEN
   }
 
   public sealed interface Outcome permits Closed, Retained {
@@ -55,24 +55,71 @@ public final class InvocationWindowCloser {
   /** The checkpoint worker visits RESULT separately, keeping each invocation page bounded. */
   public CompletableFuture<Outcome> close(ByteKey identity, SystemRecordRetirement.Permit permit,
       RequestScope scope) {
+    return close(identity, permit, scope, Optional.empty(), Optional.empty());
+  }
+
+  /** The caller must have checked the entire sealed graph while its invocation protected it. */
+  CompletableFuture<Outcome> closeVerified(ByteKey identity, ByteKey expected, ByteKey proof,
+      SystemRecordRetirement.Permit permit,
+      RequestScope scope) {
+    Objects.requireNonNull(expected, "expected");
+    return close(identity, permit, scope, Optional.of(InvocationClosureEvidence.checked(proof)), Optional.of(expected));
+  }
+
+  private CompletableFuture<Outcome> close(ByteKey identity, SystemRecordRetirement.Permit permit,
+      RequestScope scope, Optional<ByteKey> proof, Optional<ByteKey> expected) {
     Objects.requireNonNull(identity, "identity");
     Objects.requireNonNull(permit, "permit");
     Objects.requireNonNull(scope, "scope");
     return authority.validate(permit, scope).thenCompose(ignored ->
         records.read(SystemRecordType.INVOCATION, identity, scope)).thenCompose(found -> {
       if (found.isEmpty()) return retained(identity, Skip.ALREADY_CLOSED);
-      var binding = InvocationMessages.decode(found.orElseThrow().bytes());
-      SystemRecordReferences.requireIdentity(identity, ByteKey.copyOf(binding.invocationId().bytes()));
-      if (binding.state() == InvocationBinding.State.WINDOW_CLOSED) return retained(identity, Skip.ALREADY_CLOSED);
-      if (binding.state() == InvocationBinding.State.PREPARING) {
-        return retained(identity, Skip.UNRESOLVED);
+      if (expected.isPresent() && !expected.orElseThrow().equals(found.orElseThrow())) {
+        return retained(identity, Skip.ROW_CHANGED);
       }
-      return closeBinding(identity, binding, permit, scope);
+      ByteKey value = found.orElseThrow();
+      var binding = InvocationMessages.decode(value.bytes());
+      SystemRecordReferences.requireIdentity(identity, ByteKey.copyOf(binding.invocationId().bytes()));
+      if (binding.state() == InvocationBinding.State.WINDOW_CLOSED) {
+        return proof.isEmpty() ? retained(identity, Skip.ALREADY_CLOSED)
+            : installVerifiedReceiptOnClosed(identity, value, binding, proof.orElseThrow(), permit, scope);
+      }
+      return closeBinding(identity, binding, permit, scope, proof);
+    });
+  }
+
+  private CompletableFuture<Outcome> installVerifiedReceiptOnClosed(ByteKey identity, ByteKey value,
+      InvocationBinding binding, ByteKey proof, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    return retirement.readInvocationWindowEvidence(identity, scope).thenCompose(found -> {
+      if (found.isEmpty()) return retained(identity, Skip.WINDOW_RETAINED);
+      ByteKey evidence = found.orElseThrow();
+      var witness = InvocationWindowEvidence.decode(evidence);
+      var now = retention.time().observe();
+      if (!now.healthy() || now.nowLowerEpochMillis() < witness.notBeforeEpochMillis()) {
+        return retained(identity, Skip.WINDOW_RETAINED);
+      }
+      return authority.validate(permit, scope).thenCompose(protections -> {
+        if (protections.stream().anyMatch(protection -> protection.transactionId()
+            .filter(binding.transactionId()::equals).isPresent())) {
+          return retained(identity, Skip.STILL_PROTECTED);
+        }
+        return retirement.readInvocationClosureEvidence(identity, scope).thenCompose(existing -> {
+          if (existing.isPresent()) {
+            if (!existing.orElseThrow().equals(proof)) {
+              throw new IllegalStateException("stored invocation closure receipt differs from verified graph");
+            }
+            return CompletableFuture.completedFuture(new Closed(identity));
+          }
+          return retirement.transitionProvenInvocationWindow(identity, value, value, evidence,
+              proof, true, permit, scope).thenApply(installed -> installed
+                  ? new Closed(identity) : new Retained(identity, Skip.ROW_CHANGED));
+        });
+      });
     });
   }
 
   private CompletableFuture<Outcome> closeBinding(ByteKey identity, InvocationBinding binding,
-      SystemRecordRetirement.Permit permit, RequestScope scope) {
+      SystemRecordRetirement.Permit permit, RequestScope scope, Optional<ByteKey> proof) {
     return authority.validate(permit, scope).thenCompose(ignored -> {
       if (binding.baseRevision() >= permit.safeRevision() - 1
           || binding.baseSequence() >= permit.safeSequence() - 1) {
@@ -80,13 +127,17 @@ public final class InvocationWindowCloser {
       }
       return resolvedWindow(binding, scope).thenCompose(resolved -> {
         if (resolved.isEmpty()) return retained(identity, Skip.UNRESOLVED);
-        return closeRetainedWindow(identity, binding, resolved.orElseThrow(), permit, scope);
+        if (proof.isEmpty() && resolved.orElseThrow().state() == InvocationBinding.State.NOT_SELECTED
+            && resolved.orElseThrow().manifestRoot().isPresent()) {
+          return retained(identity, Skip.CLOSURE_UNPROVEN);
+        }
+        return closeRetainedWindow(identity, binding, resolved.orElseThrow(), proof, permit, scope);
       });
     });
   }
 
   private CompletableFuture<Outcome> closeRetainedWindow(ByteKey identity, InvocationBinding original,
-      InvocationBinding resolved, SystemRecordRetirement.Permit permit, RequestScope scope) {
+      InvocationBinding resolved, Optional<ByteKey> proof, SystemRecordRetirement.Permit permit, RequestScope scope) {
     var now = retention.time().observe();
     if (!now.healthy()) return retained(identity, Skip.WINDOW_RETAINED);
     return retirement.readInvocationWindowEvidence(identity, scope).thenCompose(found -> {
@@ -104,30 +155,56 @@ public final class InvocationWindowCloser {
       var checkedTime = retention.time().observe();
       if (!checkedTime.healthy() || checkedTime.nowLowerEpochMillis()
           < witness.orElseThrow().notBeforeEpochMillis()) return retained(identity, Skip.WINDOW_RETAINED);
-      return beginClosure(identity, original, resolved, found.orElseThrow(), permit, scope);
+      return beginClosure(identity, original, resolved, found.orElseThrow(), proof, permit, scope);
     });
   }
 
   private CompletableFuture<Outcome> beginClosure(ByteKey identity, InvocationBinding original,
-      InvocationBinding resolved, ByteKey evidence, SystemRecordRetirement.Permit permit, RequestScope scope) {
-    if (original.queryWindowClosing()) return finishClosure(identity, original, evidence, permit, scope);
+      InvocationBinding resolved, ByteKey evidence, Optional<ByteKey> proof,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    if (original.queryWindowClosing()) {
+      if (proof.isEmpty()) return finishClosure(identity, original, evidence, proof, permit, scope);
+      ByteKey receipt = proof.orElseThrow();
+      return retirement.readInvocationClosureEvidence(identity, scope).thenCompose(found -> {
+        if (found.isPresent()) {
+          if (!found.orElseThrow().equals(receipt)) {
+            throw new IllegalStateException("stored invocation closure receipt differs from verified graph");
+          }
+          return finishClosure(identity, original, evidence, proof, permit, scope);
+        }
+        ByteKey value = ByteKey.copyOf(InvocationMessages.encode(original));
+        return retirement.transitionProvenInvocationWindow(identity, value, value, evidence,
+            receipt, true, permit, scope).thenCompose(installed -> installed
+                ? finishClosure(identity, original, evidence, proof, permit, scope)
+                : retained(identity, Skip.ROW_CHANGED));
+      });
+    }
     var draining = resolved.beginQueryWindowClosure();
     // Stop admission even when existing readers are active; references remain intact while they drain.
-    return retirement.transitionInvocationWindow(identity, ByteKey.copyOf(InvocationMessages.encode(original)),
-        ByteKey.copyOf(InvocationMessages.encode(draining)), evidence, permit, scope)
-        .thenCompose(updated -> updated ? finishClosure(identity, draining, evidence, permit, scope)
+    var before = ByteKey.copyOf(InvocationMessages.encode(original));
+    var after = ByteKey.copyOf(InvocationMessages.encode(draining));
+    var transition = proof.isPresent()
+        ? retirement.transitionProvenInvocationWindow(identity, before, after, evidence,
+            proof.orElseThrow(), true, permit, scope)
+        : retirement.transitionInvocationWindow(identity, before, after, evidence, permit, scope);
+    return transition.thenCompose(updated -> updated ? finishClosure(identity, draining, evidence, proof, permit, scope)
             : retained(identity, Skip.ROW_CHANGED));
   }
 
   private CompletableFuture<Outcome> finishClosure(ByteKey identity, InvocationBinding draining,
-      ByteKey evidence, SystemRecordRetirement.Permit permit, RequestScope scope) {
+      ByteKey evidence, Optional<ByteKey> proof, SystemRecordRetirement.Permit permit, RequestScope scope) {
     return authority.validate(permit, scope).thenCompose(protections -> {
       if (protections.stream().anyMatch(protection -> protection.transactionId()
           .filter(draining.transactionId()::equals).isPresent())) {
         return retained(identity, Skip.STILL_PROTECTED);
       }
-      return retirement.transitionInvocationWindow(identity, ByteKey.copyOf(InvocationMessages.encode(draining)),
-          ByteKey.copyOf(InvocationMessages.encode(draining.closeQueryWindow())), evidence, permit, scope)
+      var before = ByteKey.copyOf(InvocationMessages.encode(draining));
+      var after = ByteKey.copyOf(InvocationMessages.encode(draining.closeQueryWindow()));
+      var transition = proof.isPresent()
+          ? retirement.transitionProvenInvocationWindow(identity, before, after, evidence,
+              proof.orElseThrow(), false, permit, scope)
+          : retirement.transitionInvocationWindow(identity, before, after, evidence, permit, scope);
+      return transition
           .thenApply(closed -> closed ? new Closed(identity) : new Retained(identity, Skip.ROW_CHANGED));
     });
   }
@@ -150,7 +227,8 @@ public final class InvocationWindowCloser {
 
   private CompletableFuture<Optional<InvocationBinding>> resolvedWindow(
       InvocationBinding binding, RequestScope scope) {
-    if (binding.state() != InvocationBinding.State.SEALED) {
+    if (binding.state() != InvocationBinding.State.SEALED
+        && binding.state() != InvocationBinding.State.PREPARING) {
       return CompletableFuture.completedFuture(Optional.of(binding));
     }
     var outcomes = new CommitOutcomeResolver(retirement.controlStore(), new HBaseCommitDecisionRepository(records));

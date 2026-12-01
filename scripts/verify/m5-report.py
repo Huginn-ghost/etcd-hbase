@@ -568,6 +568,7 @@ J52_REQUIRED_TESTS = {
         'exactRootProtectionCountsAsPendingEvenAboveNumericFloors',
         'changedRetirementOutcomeRemainsPending',
         'terminalPreparedCountersRemainAtTheNonRetireableUpperBound',
+        'preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot',
         'retainsCandidateReferencedByManifestPage',
         'retainsEventReferencedByEventPage',
         'retainsResultReferencedByManifestRoot',
@@ -576,9 +577,13 @@ J52_REQUIRED_TESTS = {
         'aFullLastBucketCanStillBeExhausted',
         'preparingInvocationProtectsRecordsBeforeItsManifestIsWritten',
         'closedInvocationDoesNotRetainItsTransactionForever',
-        'unselectedInvocationDoesNotProtectAbandonedTransactionRecords',
+        'unselectedInvocationProtectsRecordsUntilItsClosureIsProven',
         'lookaheadRowsDoNotMakeTheRemainingPageBudgetNegative',
         'byteLimitedPageDoesNotEndCollectionBeforeTheContinuation',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.PreparationClosurePageBudgetTest'): {
+        'readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage',
+        'maximumReadByteBudgetIsSharedAcrossInvocationRoots',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT'): {
         'selectedPublicationStopsRetirementBeforeAnyMutation',

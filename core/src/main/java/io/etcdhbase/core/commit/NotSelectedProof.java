@@ -21,13 +21,14 @@ public final class NotSelectedProof {
   private final long preparedOwnerEpoch;
   private final long baseSequence;
   private final Optional<SelectedDecision> selectedDecision;
+  private final Reason reason;
 
   NotSelectedProof(long preparedOwnerEpoch, long baseSequence, long observedOwnerEpoch,
       long observedPublishedSequence, Optional<SelectedDecision> selectedDecision, Reason reason) {
     this.preparedOwnerEpoch = preparedOwnerEpoch;
     this.baseSequence = baseSequence;
     this.selectedDecision = Objects.requireNonNull(selectedDecision, "selectedDecision");
-    Objects.requireNonNull(reason, "reason");
+    this.reason = Objects.requireNonNull(reason, "reason");
     if (preparedOwnerEpoch <= 0 || baseSequence < 0 || observedOwnerEpoch < preparedOwnerEpoch
         || observedPublishedSequence < baseSequence) {
       throw new IllegalArgumentException("invalid not-selected evidence");
@@ -55,5 +56,11 @@ public final class NotSelectedProof {
         && baseSequence == binding.baseSequence()
         && (selectedDecision.isEmpty()
             || !selectedDecision.orElseThrow().transactionId().equals(binding.transactionId()));
+  }
+
+  /** An owner-lane empty-slot observation does not fence a publisher already holding that epoch. */
+  boolean authorizesGcRetirement() {
+    return reason == Reason.DIFFERENT_TRANSACTION_SELECTED
+        || reason == Reason.OLD_OWNER_FENCED_WITH_EMPTY_SLOT;
   }
 }

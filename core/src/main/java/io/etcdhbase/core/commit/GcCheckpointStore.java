@@ -3,6 +3,9 @@ package io.etcdhbase.core.commit;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -16,11 +19,25 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class GcCheckpointStore {
   private static final int MAX_ATTEMPTS = 8;
+  private static final int MAX_GROUP_BYTES = 255;
+  private static final byte[] ONLINE_IDENTITY_PREFIX = {'O', 'G', 'C', 1};
+
+  private enum Namespace { COMPACT, ONLINE }
 
   private final SystemRecordStore records;
+  private final Namespace namespace;
 
   public GcCheckpointStore(SystemRecordStore records) {
+    this(records, Namespace.COMPACT);
+  }
+
+  static GcCheckpointStore forOnlineGc(SystemRecordStore records) {
+    return new GcCheckpointStore(records, Namespace.ONLINE);
+  }
+
+  private GcCheckpointStore(SystemRecordStore records, Namespace namespace) {
     this.records = Objects.requireNonNull(records, "records");
+    this.namespace = Objects.requireNonNull(namespace, "namespace");
   }
 
   /** The shard state a worker may act on, or the fact that a newer epoch already owns it. */
@@ -52,7 +69,9 @@ public final class GcCheckpointStore {
         || proposed.position().afterIdentity().isPresent() || proposed.fencePosition().afterIdentity().isPresent()
         || proposed.completedPages() != 0 || proposed.sweep() != 0 || proposed.pendingRecords() != 0
         || !proposed.completion().equals(GcCheckpoint.Completion.none()) || proposed.proof().isPresent()) {
-      throw new IllegalArgumentException("a GC lease proposal must start with an empty fence pass");
+      throw new IllegalArgumentException(namespace == Namespace.ONLINE
+          ? "an online GC lease proposal must start with an empty fence pass"
+          : "a GC lease proposal must start with an empty fence pass");
     }
     return claim(proposed, scope, 0);
   }
@@ -61,8 +80,7 @@ public final class GcCheckpointStore {
     if (attempt >= MAX_ATTEMPTS) {
       return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
     }
-    ByteKey identity = GcCheckpoint.identity(proposed.tableGroupId(), proposed.domain(),
-        proposed.bucket());
+    ByteKey identity = identity(proposed.tableGroupId(), proposed.domain(), proposed.bucket());
     return records.read(SystemRecordType.RECOVERY_CHECKPOINT, identity, scope)
         .thenCompose(found -> {
           if (found.isEmpty()) {
@@ -101,26 +119,31 @@ public final class GcCheckpointStore {
    */
   public CompletableFuture<Boolean> advance(Held acquired, SystemRecordClosure.Page page,
       RequestScope scope) {
+    Objects.requireNonNull(acquired, "acquired");
+    Objects.requireNonNull(page, "page");
+    Objects.requireNonNull(scope, "scope");
     var previous = acquired.checkpoint();
     if (!previous.encode().equals(acquired.exactBytes())) {
-      throw new IllegalArgumentException("checkpoint receipt bytes mismatch");
+      throw new IllegalArgumentException(namespace == Namespace.ONLINE
+          ? "online checkpoint receipt bytes mismatch" : "checkpoint receipt bytes mismatch");
     }
     var next = previous.after(page);
     requireCursorShard(next);
     return records.compareAndSet(SystemRecordType.RECOVERY_CHECKPOINT,
-        GcCheckpoint.identity(next.tableGroupId(), next.domain(), next.bucket()),
+        identity(next.tableGroupId(), next.domain(), next.bucket()),
         Optional.of(acquired.exactBytes()), next.encode(), scope);
   }
 
   public CompletableFuture<Optional<GcCheckpoint>> read(String tableGroupId,
       SystemRecordClosure.Domain domain, int bucket, RequestScope scope) {
     return records.read(SystemRecordType.RECOVERY_CHECKPOINT,
-            GcCheckpoint.identity(tableGroupId, domain, bucket), scope)
+            identity(tableGroupId, domain, bucket), scope)
         .thenApply(found -> found.map(encoded -> {
           var checkpoint = decode(encoded);
           if (!checkpoint.tableGroupId().equals(tableGroupId) || checkpoint.domain() != domain
               || checkpoint.bucket() != bucket) {
-            throw new IllegalArgumentException("GC checkpoint row identity mismatch");
+            throw new IllegalArgumentException(namespace == Namespace.ONLINE
+                ? "online GC checkpoint row identity mismatch" : "GC checkpoint row identity mismatch");
           }
           return checkpoint;
         }));
@@ -133,19 +156,43 @@ public final class GcCheckpointStore {
 
   private void requireCursorShard(GcCheckpoint checkpoint) {
     checkpoint.proof().ifPresent(proof -> {
-      if (records.bucket(checkpoint.domain().recordType(), proof.target()) != checkpoint.bucket()
+      boolean invalidPreparationProof = proof.stage().preparation()
+          && (namespace != Namespace.ONLINE
+              || checkpoint.domain() != SystemRecordClosure.Domain.INVOCATION
+              || proof.bucket() != 0
+              || proof.afterIdentity().isPresent()
+              || proof.sequence() != 0);
+      if (invalidPreparationProof
+          || records.bucket(checkpoint.domain().recordType(), proof.target()) != checkpoint.bucket()
           || proof.afterIdentity().filter(identity -> records.bucket(proof.stage().source(), identity)
               != proof.bucket()).isPresent()) {
-        throw new IllegalArgumentException("GC proof cursor belongs to another bucket");
+        throw new IllegalArgumentException(namespace == Namespace.ONLINE
+            ? "online GC proof cursor belongs to another bucket"
+            : "GC proof cursor belongs to another bucket");
       }
     });
-    for (var position : java.util.List.of(checkpoint.position(), checkpoint.fencePosition())) {
+    for (var position : List.of(checkpoint.position(), checkpoint.fencePosition())) {
       position.afterIdentity().ifPresent(identity -> {
         if (records.bucket(checkpoint.domain().recordType(), identity) != checkpoint.bucket()) {
-          throw new IllegalArgumentException("GC checkpoint cursor belongs to another bucket");
+          throw new IllegalArgumentException(namespace == Namespace.ONLINE
+              ? "online GC cursor belongs to another bucket"
+              : "GC checkpoint cursor belongs to another bucket");
         }
       });
     }
+  }
+
+  private ByteKey identity(String group, SystemRecordClosure.Domain domain, int bucket) {
+    if (namespace == Namespace.COMPACT) return GcCheckpoint.identity(group, domain, bucket);
+    Objects.requireNonNull(group, "tableGroupId");
+    Objects.requireNonNull(domain, "domain");
+    byte[] encodedGroup = group.getBytes(StandardCharsets.UTF_8);
+    if (group.isBlank() || encodedGroup.length > MAX_GROUP_BYTES || bucket < 0 || bucket >= 65_536) {
+      throw new IllegalArgumentException("invalid online GC checkpoint identity");
+    }
+    return ByteKey.copyOf(ByteBuffer.allocate(ONLINE_IDENTITY_PREFIX.length + 1 + encodedGroup.length + 8)
+        .put(ONLINE_IDENTITY_PREFIX).put((byte) encodedGroup.length).put(encodedGroup)
+        .putInt(domain.recordType().id()).putInt(bucket).array());
   }
 
 }

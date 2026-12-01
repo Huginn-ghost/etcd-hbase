@@ -16,7 +16,7 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_GROUPS = (
     "j03", "j04", "j05", "j06", "j07", "j08", "j09", "j10", "j11",
-    "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5",
+    "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
 )
 MAVEN_GROUPS = frozenset(WORKFLOW_GROUPS) - {"j09"}
 PROTOCOL_DEPENDENT_GROUPS = frozenset({"j03", "j04", "j06", "j07", "j23", "j24", "m3", "m4", "m5"})

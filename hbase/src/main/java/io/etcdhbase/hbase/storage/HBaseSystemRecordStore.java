@@ -670,6 +670,16 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
             SystemTableBinding.GC_FENCE_FAMILY, InvocationWindowEvidence.COLUMN)).map(ByteKey::copyOf));
   }
 
+  CompletableFuture<Optional<ByteKey>> readInvocationClosureEvidence(ByteKey identity, RequestScope scope) {
+    byte[] row = binding.row(SystemRecordType.INVOCATION, identity);
+    return execute(scope, logicalReadPayloadBytes(row), table -> table.get(new Get(row)
+        .setConsistency(Consistency.STRONG)
+        .addColumn(SystemTableBinding.GC_FENCE_FAMILY, InvocationClosureEvidence.COLUMN)))
+        .thenApply(result -> Optional.ofNullable(result.getValue(
+            SystemTableBinding.GC_FENCE_FAMILY, InvocationClosureEvidence.COLUMN)).map(ByteKey::copyOf)
+            .map(InvocationClosureEvidence::checked));
+  }
+
   CompletableFuture<Boolean> persistInvocationWindowEvidence(ByteKey identity, ByteKey expected,
       Optional<ByteKey> previousEvidence, ByteKey evidence, Permit permit, RequestScope scope) {
     requireGcFencing();
@@ -684,6 +694,14 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
         new HBaseSystemRecordGcMutations(this, binding).transitionInvocationWindow(
             identity, expected, replacement, evidence, permit, scope));
+  }
+
+  CompletableFuture<Boolean> transitionProvenInvocationWindow(ByteKey identity, ByteKey expected,
+      ByteKey replacement, ByteKey evidence, ByteKey proof, boolean install, Permit permit, RequestScope scope) {
+    requireGcFencing();
+    return requireCurrentGcFencing(scope).thenCompose(ignored ->
+        new HBaseSystemRecordGcMutations(this, binding).transitionProvenInvocationWindow(
+            identity, expected, replacement, evidence, proof, install, permit, scope));
   }
 
   Filter liveValueCondition(byte[] expected) {

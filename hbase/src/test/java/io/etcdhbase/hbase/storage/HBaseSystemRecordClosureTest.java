@@ -8,6 +8,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -15,6 +17,8 @@ import io.etcdhbase.core.commit.AuxiliaryDirectory;
 import io.etcdhbase.core.commit.AuxiliaryPage;
 import io.etcdhbase.core.commit.AuxiliaryRecordReference;
 import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.EventPage;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
@@ -29,6 +33,7 @@ import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultPage;
 import io.etcdhbase.core.commit.ResultPageReference;
+import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordEntry;
@@ -110,6 +115,128 @@ class HBaseSystemRecordClosureTest {
               0, Optional.empty(), 16, permit(scope), scope).join());
       org.junit.jupiter.api.Assertions.assertInstanceOf(SystemRecordGcAuthority.PublicationInFlight.class,
           failure.getCause());
+    }
+  }
+
+  @Test
+  void compactInvocationCollectionClosesWindowsButDoesNotRetireTheRecord() {
+    var compact = collectClosedInvocation(true, controlState(2), false);
+    assertEquals(0, compact.page().retired());
+    assertEquals(0, compact.page().pending());
+    verify(compact.retirement(), never()).retire(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void onlineClosedInvocationRetirementRequiresFencingACompleteRootAndAnExpiredWindow() {
+    var sameEpoch = collectClosedInvocation(true, controlState(1), true);
+    assertEquals(0, sameEpoch.page().retired());
+    assertEquals(1, sameEpoch.page().pending());
+    verify(sameEpoch.retirement(), never()).retire(
+        any(), any(), any(), any(), any(), any());
+
+    var missingRoot = collectClosedInvocation(false, controlState(2), true);
+    assertEquals(0, missingRoot.page().retired());
+    assertEquals(1, missingRoot.page().pending());
+    verify(missingRoot.retirement(), never()).retire(
+        any(), any(), any(), any(), any(), any());
+
+    var retiredRoot = collectClosedInvocation(false, true, controlState(2), true);
+    assertEquals(0, retiredRoot.page().retired());
+    assertEquals(1, retiredRoot.page().pending());
+    verify(retiredRoot.retirement(), never()).retire(any(), any(), any(), any(), any(), any());
+
+    var completeRoot = collectClosedInvocation(true, controlState(2), true);
+    assertEquals(0, completeRoot.page().retired());
+    assertEquals(1, completeRoot.page().pending(), "an expired window witness is required before receipt CAS");
+    verify(completeRoot.retirement(), never()).retire(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void onlineInvocationRetirementRejectsAReceiptWithAnotherRootDigest() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var transaction = TransactionId.create();
+      var invocationId = InvocationId.create();
+      var root = ManifestRoot.create(transaction, 1, 0, 1, 0, 0, Optional.empty());
+      var binding = InvocationBinding.restore(invocationId, DIGEST, DIGEST, transaction, 1, 0, 1,
+          InvocationBinding.State.WINDOW_CLOSED, Optional.of(root.systemIdentity()),
+          Optional.empty(), Optional.empty(), false);
+      ByteKey identity = ByteKey.copyOf(invocationId.bytes());
+      ByteKey value = ByteKey.copyOf(InvocationMessages.encode(binding));
+      ByteKey rootValue = ByteKey.copyOf(ManifestMessages.encode(root));
+      ByteKey receipt = PreparationClosureProof.receipt(binding, rootValue);
+      byte[] changedRootDigest = receipt.bytes();
+      changedRootDigest[63] ^= 1;
+      var entry = new SystemRecordEntry(identity, value);
+
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(entry)));
+      when(records.read(SystemRecordType.INVOCATION, identity, scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(value)));
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(rootValue)));
+      var closure = closure(records, retirement, DIGEST, 1);
+      when(retirement.readInvocationClosureEvidence(identity, scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(changedRootDigest))));
+
+      org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(), Optional.empty(),
+              16, permit(scope), scope).join());
+      verify(retirement, never()).retire(any(), any(), any(), any(), any(), any());
+    }
+  }
+
+  @Test
+  void onlineInvocationRetirementRetainsTheFenceWhenAReferencedManifestPageIsMissing() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var control = mock(HBaseCommitControlStore.class);
+      var state = CommitState.restore(DIGEST, Optional.of("owner"), 2, 50_000, 10,
+          2, 3, 2, 3, Optional.empty(), 0);
+      when(retirement.controlStore()).thenReturn(control);
+      when(control.read(scope)).thenReturn(CompletableFuture.completedFuture(
+          Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+      var candidate = new PreparedCandidate(TransactionId.create(), 1, 0, 1, storedValue());
+      var leaf = ManifestPage.create(candidate.transactionId(), 0,
+          List.of(ManifestCandidateReference.from(candidate, 0)));
+      var root = ManifestRoot.create(candidate.transactionId(), 1, 0, 1, 1, 1,
+          Optional.of(leaf.reference()));
+      var invocation = InvocationBinding.restore(InvocationId.create(), DIGEST, DIGEST,
+          candidate.transactionId(), 1, 0, 1, InvocationBinding.State.WINDOW_CLOSED,
+          Optional.of(root.systemIdentity()), Optional.empty(), Optional.empty(), false);
+      var identity = ByteKey.copyOf(invocation.invocationId().bytes());
+      var encoded = ByteKey.copyOf(InvocationMessages.encode(invocation));
+      var other = TransactionId.create();
+      var decision = new CommitDecision(other, InvocationId.create(), 1, 1, 2,
+          ManifestRoot.create(other, 1, 0, 1, 0, 0, Optional.empty()).systemIdentity(), DIGEST, true);
+      var decisionIdentity = ByteKey.copyOf(ByteBuffer.allocate(Long.BYTES).putLong(1).array());
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(new SystemRecordEntry(identity, encoded))));
+      when(records.read(SystemRecordType.INVOCATION, identity, scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(encoded)));
+      when(records.read(SystemRecordType.DECISION, decisionIdentity, scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(CommitDecisionMessages.encode(decision)))));
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(ManifestMessages.encode(root)))));
+      when(records.read(SystemRecordType.MANIFEST, leaf.systemIdentity(), scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+      when(retirement.readInvocationClosureEvidence(ByteKey.copyOf(invocation.invocationId().bytes()), scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope))).thenReturn(
+          CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+      var permit = permit(scope);
+      when(permit.safeRevision()).thenReturn(3L);
+      when(permit.safeSequence()).thenReturn(2L);
+
+      var result = closure(records, retirement, DIGEST, 1).collectOnline(SystemRecordClosure.Domain.INVOCATION,
+          0, Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertEquals(0, result.retired());
+      assertEquals(1, result.pending());
+      verify(retirement, never()).retire(any(), any(), any(), any(), any(), any());
     }
   }
 
@@ -518,7 +645,7 @@ class HBaseSystemRecordClosureTest {
           .thenReturn(CompletableFuture.completedFuture(Optional.of(encoded)));
       when(records.scanBucket(SystemRecordType.INVOCATION, 0, Optional.empty(), 1, 8L << 20, scope))
           .thenReturn(CompletableFuture.completedFuture(page(new SystemRecordEntry(identity, encoded))));
-      var page = closure(records, mock(HBaseSystemRecordStore.class), DIGEST, 1)
+      var page = closure(records, unresolvedRetirement(records, scope), DIGEST, 1)
           .collect(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(), 1, permit(scope), scope).join();
       assertEquals(1, page.examined());
       assertTrue(page.exhausted());
@@ -537,8 +664,62 @@ class HBaseSystemRecordClosureTest {
   }
 
   @Test
-  void unselectedInvocationDoesNotProtectAbandonedTransactionRecords() {
-    assertCandidateRetirement(InvocationBinding.State.NOT_SELECTED, 1);
+  void unselectedInvocationProtectsRecordsUntilItsClosureIsProven() {
+    assertCandidateRetirement(InvocationBinding.State.NOT_SELECTED, 0);
+  }
+
+  @Test
+  void preparationPageReadBudgetStopsBeforeUnprocessedInvocationRoot() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var control = mock(HBaseCommitControlStore.class);
+      when(retirement.controlStore()).thenReturn(control);
+      when(control.read(eq(scope))).thenReturn(CompletableFuture.completedFuture(
+          Optional.of(new ControlSnapshot(controlState(2), new byte[] {1}))));
+
+      var invocations = java.util.stream.IntStream.range(0, 33)
+          .mapToObj(ignored -> sealedInvocationWithMissingRoot())
+          .sorted(java.util.Comparator.comparing(SystemRecordEntry::identity))
+          .toList();
+      var rootReads = new AtomicInteger();
+      when(records.read(eq(SystemRecordType.MANIFEST), any(), eq(scope))).thenAnswer(call -> {
+        rootReads.incrementAndGet();
+        return CompletableFuture.completedFuture(Optional.empty());
+      });
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenAnswer(call -> {
+            Optional<ByteKey> after = call.getArgument(2);
+            int maximumRecords = call.getArgument(3);
+            var remaining = invocations.stream()
+                .filter(entry -> after.isEmpty() || entry.identity().compareTo(after.orElseThrow()) > 0)
+                .toList();
+            var entries = remaining.subList(0, Math.min(maximumRecords, remaining.size()));
+            Optional<ByteKey> lastIdentity = entries.isEmpty()
+                ? Optional.empty() : Optional.of(entries.getLast().identity());
+            long encodedBytes = entries.stream().mapToLong(entry -> entry.value().length()).sum();
+            return CompletableFuture.completedFuture(new SystemRecordPage(entries, lastIdentity,
+                entries.size() == remaining.size(), encodedBytes));
+          });
+
+      var closure = closure(records, retirement, DIGEST, 1);
+      var firstPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0,
+          Optional.empty(), Optional.empty(), 64, permit(scope), scope).join();
+      assertFalse(firstPage.exhausted());
+      assertEquals(32, firstPage.examined());
+      assertEquals(32, firstPage.pending());
+      assertEquals(Optional.of(invocations.get(31).identity()), firstPage.lastIdentity());
+      assertEquals(32, rootReads.get());
+
+      var secondPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0,
+          firstPage.lastIdentity(), firstPage.proof(), 64, permit(scope), scope).join();
+      assertTrue(secondPage.exhausted());
+      assertEquals(1, secondPage.examined());
+      assertEquals(1, secondPage.pending());
+      assertEquals(Optional.of(invocations.get(32).identity()), secondPage.lastIdentity());
+      assertEquals(33, rootReads.get());
+    }
   }
 
   @Test
@@ -549,7 +730,7 @@ class HBaseSystemRecordClosureTest {
       when(records.scanBucket(SystemRecordType.INVOCATION, 0, Optional.empty(), 1, 8L << 20, scope))
           .thenReturn(CompletableFuture.completedFuture(new SystemRecordPage(List.of(entry),
               Optional.of(entry.identity()), false, 2, 2, 1)));
-      var result = closure(records, mock(HBaseSystemRecordStore.class), DIGEST, 1)
+      var result = closure(records, unresolvedRetirement(records, scope), DIGEST, 1)
           .collect(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(), 1, permit(scope), scope).join();
       assertEquals(1, result.examined());
       assertFalse(result.exhausted());
@@ -590,7 +771,7 @@ class HBaseSystemRecordClosureTest {
               Optional.of(first.identity()), false, 2, 2, 1)));
       when(records.scanBucket(SystemRecordType.INVOCATION, 0, Optional.of(first.identity()), 14, 8L << 20, scope))
           .thenReturn(CompletableFuture.completedFuture(page(second)));
-      var result = closure(records, mock(HBaseSystemRecordStore.class), DIGEST, 1)
+      var result = closure(records, unresolvedRetirement(records, scope), DIGEST, 1)
           .collect(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(), 16, permit(scope), scope).join();
       assertEquals(2, result.examined());
       assertEquals(Optional.of(second.identity()), result.lastIdentity());
@@ -617,6 +798,19 @@ class HBaseSystemRecordClosureTest {
     when(permit.safeRevision()).thenReturn(10L);
     when(permit.safeSequence()).thenReturn(10L);
     return permit;
+  }
+
+  private static HBaseSystemRecordStore unresolvedRetirement(SystemRecordStore records, RequestScope scope) {
+    var retirement = mock(HBaseSystemRecordStore.class);
+    var control = mock(HBaseCommitControlStore.class);
+    var state = CommitState.restore(DIGEST, Optional.of("owner"), 2, 50_000, 10,
+        10, 11, 10, 11, Optional.empty(), 0);
+    when(retirement.controlStore()).thenReturn(control);
+    when(control.read(scope)).thenReturn(CompletableFuture.completedFuture(
+        Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+    when(records.read(eq(SystemRecordType.DECISION), any(), eq(scope)))
+        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    return retirement;
   }
 
   private static void stubEmptyScans(SystemRecordStore records, RequestScope scope) {
@@ -648,11 +842,83 @@ class HBaseSystemRecordClosureTest {
 
   private static HBaseSystemRecordClosure closure(SystemRecordStore records, HBaseSystemRecordStore retirement,
       ByteKey profile, int buckets) {
+    return closure(records, retirement, profile, buckets, ResultWindowRetention.unconfigured());
+  }
+
+  private static HBaseSystemRecordClosure closure(SystemRecordStore records, HBaseSystemRecordStore retirement,
+      ByteKey profile, int buckets, ResultWindowRetention retention) {
     var authority = mock(SystemRecordGcAuthority.class);
     when(authority.validate(any(), any())).thenReturn(CompletableFuture.completedFuture(List.of()));
-    return new HBaseSystemRecordClosure(records, retirement, profile, buckets, authority,
-        ResultWindowRetention.unconfigured());
+    when(retirement.readInvocationClosureEvidence(any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    when(retirement.readInvocationWindowEvidence(any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    return new HBaseSystemRecordClosure(records, retirement, profile, buckets, authority, retention);
   }
+
+  private static InvocationGcResult collectClosedInvocation(boolean rootPresent, CommitState controlState,
+      boolean online) {
+    return collectClosedInvocation(rootPresent, false, controlState, online);
+  }
+
+  private static InvocationGcResult collectClosedInvocation(boolean rootPresent, boolean rootRetired,
+      CommitState controlState, boolean online) {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var control = mock(HBaseCommitControlStore.class);
+      when(retirement.controlStore()).thenReturn(control);
+      when(control.read(eq(scope))).thenReturn(CompletableFuture.completedFuture(
+          Optional.of(new ControlSnapshot(controlState, new byte[] {1}))));
+
+      var transaction = TransactionId.create();
+      var invocationId = InvocationId.create();
+      var root = ManifestRoot.create(transaction, 1, 0, 1, 0, 0, Optional.empty());
+      ByteKey identity = ByteKey.copyOf(invocationId.bytes());
+      ByteKey value = ByteKey.copyOf(InvocationMessages.encode(InvocationBinding.restore(
+          invocationId, DIGEST, DIGEST, transaction, 1, 0, 1,
+          InvocationBinding.State.WINDOW_CLOSED, Optional.of(root.systemIdentity()),
+          Optional.empty(), Optional.empty(), false)));
+      ByteKey rootValue = ByteKey.copyOf(ManifestMessages.encode(root));
+      var invocationEntry = new SystemRecordEntry(identity, value);
+      var rootEntry = new SystemRecordEntry(root.systemIdentity(), rootValue);
+
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(invocationEntry)));
+      when(records.scanBucket(eq(SystemRecordType.MANIFEST), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(rootPresent ? page(rootEntry) : empty()));
+      when(records.read(SystemRecordType.INVOCATION, identity, scope))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(value)));
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope))
+          .thenReturn(CompletableFuture.completedFuture(rootPresent ? Optional.of(rootValue) : Optional.empty()));
+      when(retirement.readTombstone(SystemRecordType.MANIFEST, root.systemIdentity(), scope))
+          .thenReturn(CompletableFuture.completedFuture(rootRetired
+              ? Optional.of(new RetirementTombstone(SystemRecordType.MANIFEST, root.systemIdentity(), DIGEST,
+                  1, InvocationId.create(), SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, 1, 1))
+              : Optional.empty()));
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(
+              new SystemRecordRetirement.Outcome(true, false, 0)));
+
+      var permit = permit(scope);
+      var closure = closure(records, retirement, DIGEST, 1);
+      var collected = online
+          ? closure.collectOnline(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(), Optional.empty(),
+              16, permit, scope).join()
+          : closure.collect(SystemRecordClosure.Domain.INVOCATION, 0, Optional.empty(),
+              16, permit, scope).join();
+      return new InvocationGcResult(collected, retirement, identity, value);
+    }
+  }
+
+  private static CommitState controlState(long ownerEpoch) {
+    return CommitState.restore(DIGEST, Optional.of("owner-" + ownerEpoch), ownerEpoch,
+        50_000, 10, 0, 1, 0, 1, Optional.empty(), 0);
+  }
+
+  private record InvocationGcResult(SystemRecordClosure.Page page,
+      HBaseSystemRecordStore retirement, ByteKey identity, ByteKey value) {}
 
   private static SystemRecordPage page(SystemRecordEntry entry) {
     return new SystemRecordPage(List.of(entry), Optional.of(entry.identity()), true, entry.value().length());
@@ -663,6 +929,17 @@ class HBaseSystemRecordClosureTest {
   }
 
   private static ByteKey key(int value) { return ByteKey.copyOf(new byte[] {(byte) value}); }
+
+  private static SystemRecordEntry sealedInvocationWithMissingRoot() {
+    var transaction = TransactionId.create();
+    var invocationId = InvocationId.create();
+    var root = ManifestRoot.create(transaction, 1, 0, 1, 0, 0, Optional.empty());
+    var binding = InvocationBinding.begin(invocationId, DIGEST, DIGEST, transaction, 1, 0, 1)
+        .seal(root.systemIdentity());
+    return new SystemRecordEntry(ByteKey.copyOf(invocationId.bytes()),
+        ByteKey.copyOf(InvocationMessages.encode(binding)));
+  }
+
   @Test
   void resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations() {
     for (int state = 0; state < 4; state++) {

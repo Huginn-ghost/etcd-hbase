@@ -37,6 +37,14 @@ record SystemRecordGcFence(long ownerEpoch, long compactGeneration) implements C
             org.apache.hadoop.hbase.CellUtil.cloneValue(candidate)));
         continue;
       }
+      if (org.apache.hadoop.hbase.CellUtil.matchingQualifier(candidate, InvocationClosureEvidence.COLUMN)) {
+        if (candidate.getTimestamp() != InvocationClosureEvidence.TIMESTAMP) {
+          throw new IllegalArgumentException("invalid invocation closure evidence timestamp");
+        }
+        InvocationClosureEvidence.checked(io.etcdhbase.core.bytes.ByteKey.copyOf(
+            org.apache.hadoop.hbase.CellUtil.cloneValue(candidate)));
+        continue;
+      }
       if (!org.apache.hadoop.hbase.CellUtil.matchingQualifier(candidate, COLUMN)) {
         throw new IllegalArgumentException("unexpected GC maintenance column");
       }

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitAuthorizationProof;
+import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.CompactionOperation;
@@ -67,6 +68,11 @@ public final class SystemRecordGcTestFixture {
   }
 
   public static Authority prepare(HBaseSystemRecordStore records, RequestScope scope) {
+    return prepare(records, scope, ignored -> {});
+  }
+
+  static Authority prepare(HBaseSystemRecordStore records, RequestScope scope,
+      java.util.function.Consumer<CommitDecision> selected) {
     var control = records.controlStore();
     var clock = Clock.systemUTC();
     assertTrue(control.initializeIfAbsent(CommitState.initial(records.profileFingerprint(), 1), scope).join());
@@ -81,7 +87,7 @@ public final class SystemRecordGcTestFixture {
     update(control, scope, state -> state.enableAuthorizationBarrier("gc-owner", state.ownerEpoch(), clock.millis()));
     owner = owner(control, scope);
     var pins = SnapshotPinManager.initializeFresh(records, CONFIGURATION, scope).join();
-    for (int index = 0; index < 20; index++) append(control, scope);
+    for (int index = 0; index < 20; index++) selected.accept(append(control, scope));
     var checkpoint = new EventIndexBackfillCheckpoint(owner.epoch(), 20, 1, 19, 20, 1, 20, 20, 0,
         events.registry().registryIdentity());
     assertEquals(SystemRecordStore.CreateResult.CREATED, records.createIfAbsent(
@@ -177,7 +183,7 @@ public final class SystemRecordGcTestFixture {
     return new CommitOwnerService.OwnerToken(state.ownerInstance().orElseThrow(), state.ownerEpoch());
   }
 
-  private static void append(HBaseCommitControlStore control, RequestScope scope) {
+  private static CommitDecision append(HBaseCommitControlStore control, RequestScope scope) {
     var observed = control.read(scope).join().orElseThrow();
     var state = observed.state();
     var transaction = TransactionId.create();
@@ -188,6 +194,7 @@ public final class SystemRecordGcTestFixture {
         state.publishedRevision() + 1, true, root.systemIdentity(), root.digest());
     assertTrue(control.compareAndSet(observed, state.publish(slot), scope).join());
     update(control, scope, selected -> selected.finalizePublication(transaction));
+    return CommitDecision.from(slot);
   }
 
   private static void update(HBaseCommitControlStore control, RequestScope scope,

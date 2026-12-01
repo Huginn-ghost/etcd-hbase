@@ -249,8 +249,27 @@ class InvocationWindowCloserIT {
       assertEquals(binding.requestDigest(), stored.requestDigest(),
           "the retained request digest is what refuses a duplicate write");
       assertEquals(binding.authorizationScopeDigest(), stored.authorizationScopeDigest());
+
+      var root = ManifestRoot.create(binding.transactionId(), binding.preparedOwnerEpoch(),
+          binding.baseSequence(), binding.baseRevision(), 0, 0, Optional.empty());
+      assertEquals(binding.manifestRoot().orElseThrow(), root.systemIdentity());
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          store.createIfAbsent(SystemRecordType.MANIFEST, root.systemIdentity(),
+              ByteKey.copyOf(io.etcdhbase.hbase.codec.ManifestMessages.encode(root)), scope).join());
+      var decision = new CommitDecision(binding.transactionId(), binding.invocationId(),
+          binding.baseSequence() + 1, binding.baseRevision(), binding.baseRevision(),
+          root.systemIdentity(), root.digest(), false);
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          new HBaseCommitDecisionRepository(store).createIfAbsent(decision, scope).join());
+      var closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
+      var invocationPage = closure.collectOnline(SystemRecordClosure.Domain.INVOCATION,
+          store.bucket(SystemRecordType.INVOCATION, identity), Optional.empty(), Optional.empty(),
+          16, permit, scope).join();
+      assertEquals(0, invocationPage.retired(), "a selected invocation keeps its replay fence");
+      assertTrue(store.readInvocationClosureEvidence(identity, scope).join().isPresent(),
+          "the complete selected graph is receipted before its result is released");
       assertEquals(1, collectResults(store, resultRow, permit, scope).retired(),
-          "the result sweep retires the unreferenced directory after closure");
+          "the result sweep retires the unreferenced directory after closure proof");
       assertTrue(store.read(SystemRecordType.RESULT, resultRow, scope).join().isEmpty(),
           "a retired result must no longer be queryable");
       assertTrue(store.readTombstone(SystemRecordType.RESULT, resultRow, scope).join().isPresent(),
@@ -303,6 +322,42 @@ class InvocationWindowCloserIT {
           "an unresolved invocation keeps its window open");
       assertTrue(stored.requestDigest().equals(preparing.requestDigest()),
           "an unresolved invocation keeps its original binding untouched");
+    }
+  }
+
+  @Test
+  void preparingInvocationWaitsForACompetingDecisionAndKeepsItsReplayGuard() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      var store = open(environment, scope);
+      var invocations = new InvocationService(new HBaseInvocationRepository(store));
+      var preparing = proposedInvocation();
+      invocations.bindOrJoin(preparing, scope).join();
+      var selected = new java.util.concurrent.atomic.AtomicReference<CommitDecision>();
+      var authority = SystemRecordGcTestFixture.prepare(store, scope, decision -> {
+        if (decision.sequence() == preparing.baseSequence() + 1) selected.set(decision);
+      });
+      var permit = authority.authorize(scope);
+      var identity = ByteKey.copyOf(preparing.invocationId().bytes());
+      SystemRecordGcTestFixture.prepareExpiredResultWindow(store, identity, permit, scope);
+      var closer = new InvocationWindowCloser(store, SystemRecordGcTestFixture.resultWindowRetention());
+
+      var unresolved = assertInstanceOf(InvocationWindowCloser.Retained.class,
+          closer.close(identity, permit, scope).join());
+      assertEquals(InvocationWindowCloser.Skip.UNRESOLVED, unresolved.skip());
+      assertEquals(InvocationBinding.State.PREPARING,
+          new HBaseInvocationRepository(store).read(preparing.invocationId(), scope).join().orElseThrow().state());
+
+      new HBaseCommitDecisionRepository(store).createIfAbsent(selected.get(), scope).join();
+      assertInstanceOf(InvocationWindowCloser.Closed.class, closer.close(identity, permit, scope).join());
+      assertEquals(InvocationBinding.State.WINDOW_CLOSED, invocations.bindOrJoin(preparing, scope).join().state());
+
+      var page = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention())
+          .collectOnline(SystemRecordClosure.Domain.INVOCATION, store.bucket(SystemRecordType.INVOCATION, identity),
+              Optional.empty(), Optional.empty(), 16, permit, scope).join();
+      assertEquals(1, page.retired());
+      assertTrue(store.readTombstone(SystemRecordType.INVOCATION, identity, scope).join().isPresent());
+      assertThrows(java.util.concurrent.CompletionException.class, () -> invocations.bindOrJoin(preparing, scope).join());
     }
   }
 
