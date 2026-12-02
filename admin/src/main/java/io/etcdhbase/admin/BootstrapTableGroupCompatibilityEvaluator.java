@@ -28,9 +28,21 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String COMPACTION_FORMAT = "etcdhbase.m5.compaction-format";
   private static final Set<String> CAPABILITY_FORMAT_MARKERS =
       Set.of(AUXILIARY_FORMAT, EVENT_INDEX_FORMAT, COMPACTION_FORMAT);
+  private static final Set<String> AUXILIARY_RECORD_CATEGORIES =
+      Set.of(
+          "AUXILIARY",
+          "LEASE_STATE",
+          "LEASE_ENUMERATION",
+          "EXPIRY_CANDIDATE",
+          "LEASE_RESULT",
+          "LEASE_BINDING");
+  private static final Set<String> LEASE_EXPIRY_RECORD_CATEGORIES =
+      Set.of("LEASE_EXPIRY_CHECKPOINT");
+  private static final Set<String> EVENT_INDEX_RECORD_CATEGORIES =
+      Set.of("EVENT_REVISION_INDEX", "EVENT_INDEX_BACKFILL_CHECKPOINT");
+  private static final Set<String> COMPACTION_RECORD_CATEGORIES = Set.of("COMPACTION");
 
-  private static final Set<String> KNOWN_CAPABILITIES =
-      Arrays.stream(RecordCategory.values()).map(Enum::name).collect(Collectors.toUnmodifiableSet());
+  private static final Set<String> KNOWN_CAPABILITIES = knownCapabilities();
 
   private BootstrapTableGroupCompatibilityEvaluator() {}
 
@@ -59,8 +71,14 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     }
 
     TableDescriptor systemDescriptor = descriptors.get(tableGroupPlan.system().table());
-    compareCapabilities(tableGroupPlan, systemDescriptor, assessment);
-    compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, descriptors, assessment);
+    boolean unknownCapabilityFormat =
+        compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, descriptors, assessment);
+    compareCapabilities(
+        tableGroupPlan,
+        tableGroupPlan.system(),
+        systemDescriptor,
+        unknownCapabilityFormat,
+        assessment);
     compareControlState(tableGroupPlan.system(), systemDescriptor, controlState, assessment);
 
     boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
@@ -110,7 +128,9 @@ final class BootstrapTableGroupCompatibilityEvaluator {
 
   private static void compareCapabilities(
       M3TableGroupPlan plan,
+      SystemTableBinding binding,
       TableDescriptor systemDescriptor,
+      boolean unknownCapabilityFormat,
       Assessment assessment) {
     if (systemDescriptor == null) {
       assessment.unknown(
@@ -139,11 +159,49 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     Set<String> expected = plan.source().tables().getFirst().recordCategories().stream()
         .map(Enum::name)
         .collect(Collectors.toUnmodifiableSet());
-    if (!actual.containsAll(expected)) {
+    Set<String> supported = new HashSet<>(expected);
+    try {
+      supported.addAll(supportedExtendedCategories(binding, systemDescriptor));
+    } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      return;
+    }
+
+    if (!actual.containsAll(supported)) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING);
-    } else if (!expected.containsAll(actual)) {
+    } else if (!supported.containsAll(actual) && !unknownCapabilityFormat) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
+  }
+
+  private static Set<String> supportedExtendedCategories(
+      SystemTableBinding binding, TableDescriptor descriptor) {
+    Set<String> supported = new HashSet<>();
+    if (binding.supportsAuxiliary(descriptor)) {
+      supported.addAll(AUXILIARY_RECORD_CATEGORIES);
+    }
+    if (binding.supportsLeaseExpiryCheckpoints(descriptor)) {
+      supported.addAll(LEASE_EXPIRY_RECORD_CATEGORIES);
+    }
+    if (binding.supportsEventRevisionIndex(descriptor)) {
+      supported.addAll(EVENT_INDEX_RECORD_CATEGORIES);
+    }
+    if (binding.supportsCompaction(descriptor)) {
+      supported.addAll(COMPACTION_RECORD_CATEGORIES);
+    }
+    return supported;
+  }
+
+  private static Set<String> knownCapabilities() {
+    Set<String> known =
+        Arrays.stream(RecordCategory.values())
+            .map(Enum::name)
+            .collect(Collectors.toCollection(HashSet::new));
+    known.addAll(AUXILIARY_RECORD_CATEGORIES);
+    known.addAll(LEASE_EXPIRY_RECORD_CATEGORIES);
+    known.addAll(EVENT_INDEX_RECORD_CATEGORIES);
+    known.addAll(COMPACTION_RECORD_CATEGORIES);
+    return Set.copyOf(known);
   }
 
   private static void compareControlState(
@@ -187,7 +245,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     }
   }
 
-  private static void compareCapabilityFormats(
+  private static boolean compareCapabilityFormats(
       SystemTableBinding binding,
       TableDescriptor descriptor,
       Map<TableName, TableDescriptor> descriptors,
@@ -201,9 +259,10 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     }
 
     if (descriptor == null) {
-      return;
+      return false;
     }
 
+    boolean unknownFormat = false;
     try {
       String auxiliaryFormat = descriptor.getValue(AUXILIARY_FORMAT);
       if (auxiliaryFormat == null
@@ -216,8 +275,10 @@ final class BootstrapTableGroupCompatibilityEvaluator {
           case "2" -> requireCapability(binding.supportsLeaseBindings(descriptor), assessment);
           case "3" ->
               requireCapability(binding.supportsLeaseExpiryCheckpoints(descriptor), assessment);
-          default -> assessment.unknown(
-              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+          default -> {
+            assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+            unknownFormat = true;
+          }
         }
       }
 
@@ -231,6 +292,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
           requireCapability(binding.supportsEventRevisionIndex(descriptor), assessment);
         } else {
           assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+          unknownFormat = true;
         }
       }
 
@@ -244,11 +306,13 @@ final class BootstrapTableGroupCompatibilityEvaluator {
           requireCapability(binding.supportsCompaction(descriptor), assessment);
         } else {
           assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+          unknownFormat = true;
         }
       }
     } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
+    return unknownFormat;
   }
 
   private static boolean hasCapabilityFormatMarker(TableDescriptor descriptor) {

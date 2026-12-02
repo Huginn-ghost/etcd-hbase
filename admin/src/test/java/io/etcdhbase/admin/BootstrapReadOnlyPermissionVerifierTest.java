@@ -16,6 +16,7 @@ class BootstrapReadOnlyPermissionVerifierTest {
         Arrays.asList(
             null,
             List.of(),
+            List.of(SecurityCapability.SIMPLE_AUTHENTICATION),
             List.of(SecurityCapability.CELL_AUTHORIZATION),
             Arrays.asList(SecurityCapability.AUTHORIZATION, null));
 
