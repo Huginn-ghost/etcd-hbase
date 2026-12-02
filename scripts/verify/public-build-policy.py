@@ -134,7 +134,7 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     required = {
         "m3.yml": ["j28-history", "j30", "j31", "j32", "j33", "j34", "j35"],
         "m4.yml": ["j40", "j41", "j42", "j43", "j44", "j45", "j46", "j47"],
-        "m5.yml": ["j50", "j51", "j52", "j53"],
+        "m5.yml": ["j50", "j51", "j52", "j53", "j56"],
     }
     if workflow.name not in required:
         return

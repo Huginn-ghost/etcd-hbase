@@ -1,0 +1,47 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J56",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j56-package-only",
+  "maven_reactor": "root",
+  "package_contract": {
+    "build": {
+      "profile": "m0-public",
+      "phase": "install",
+      "runs": 2,
+      "identical_jar_hashes": true,
+      "artifact_only": true,
+      "test_execution": "not-run"
+    },
+    "runtime": {
+      "source": "installed-jars",
+      "start": true,
+      "graceful_shutdown": true,
+      "grpc_probe": "Unimplemented"
+    },
+    "image": {
+      "user": "65532:65532",
+      "read_only_root": true,
+      "network": "none",
+      "memory_bytes": 536870912,
+      "pids_limit": 256,
+      "tmpfs": {
+        "path": "/tmp",
+        "size_bytes": 67108864,
+        "exec": true,
+        "nosuid": true
+      },
+      "secret_mount": {
+        "destination": "/run/secrets/j56-test",
+        "type": "bind",
+        "read_only": true,
+        "synthetic_fixture_only": true
+      },
+      "declared_volumes": [],
+      "application_persistent_mounts": [],
+      "tls_handshake": "not-run",
+      "kubernetes_pvc_manifest": "not-run"
+    }
+  }
+}
