@@ -82,6 +82,7 @@ HBase 持久格式结论仍需 J55.3 descriptor/准入检查在精确 HEAD 的�
 在 shell 中将 <code>ETCD_HBASE_JDK21_HOME</code> 指向已锁定的 Temurin JDK 21，然后运行：
 
     python3 -B scripts/verify/test_j58_api_boundary.py
+    python3 -B scripts/verify/salt-profile.py
     PYTHONDONTWRITEBYTECODE=1 scripts/dev/mvn21.sh -B -pl spi,hbase -am -Dmaven.test.skip=true clean package
     python3 -B scripts/verify/j58-api-boundary.py \
       --spi-jar spi/target/spi-0.1.0-SNAPSHOT.jar \
@@ -89,5 +90,7 @@ HBase 持久格式结论仍需 J55.3 descriptor/准入检查在精确 HEAD 的�
       --java-home "$ETCD_HBASE_JDK21_HOME"
 
 本轮 15 个边界夹具用例通过。签名基线的 Maven package 已成功；该构建使用 <code>maven.test.skip=true</code>，所以没有运行 Java 单测或集成测试。本次复核复用既有两个 JAR，没有重跑 Maven；检查器通过这两个实际 JAR，并确认 SPI 的模块依赖只有 <code>java.base</code>。<code>scripts/verify/m5.sh</code> 当前仅支持 J50/J51/J52；J58 专属汇总门禁未运行。
+
+独立公开盐 profile fixture 通过 8 个向量和 15 个 split key 检查；它只验证已记录的 CRC32 与大端编码向量，不证明目标 B01/表组绑定或持久读写、降级兼容。
 
 这份结果只覆盖 J58.1 的当前 API 边界和候选版本矩阵。实际 HBase 认证、独立 provider 装载、schema/salt 读写与回退演练、旧正式 artifact 对比、维护者 review 和目标环境验收仍未覆盖；它们不能由本地 JAR 检查推导为已通过。
