@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Run starts a private embedded etcd node, executes the pinned native suite,
@@ -60,31 +61,50 @@ func startEmbedded(parent context.Context, dataDir string) (*embedded, error) {
 
 func startEmbeddedWithElectionTimeout(parent context.Context, dataDir string,
 	electionTimeoutMs uint) (*embedded, error) {
-	peerURL, err := loopbackURL()
-	if err != nil {
-		return nil, fmt.Errorf("allocate peer listener: %w", err)
-	}
-	clientURL, err := loopbackURL()
-	if err != nil {
-		return nil, fmt.Errorf("allocate client listener: %w", err)
-	}
-	cfg := embed.NewConfig()
-	cfg.Name = "m0-native"
-	cfg.Dir = filepath.Join(dataDir, "data")
-	if electionTimeoutMs != 0 {
-		cfg.ElectionMs = electionTimeoutMs
-	}
-	cfg.ListenPeerUrls = []url.URL{*peerURL}
-	cfg.AdvertisePeerUrls = []url.URL{*peerURL}
-	cfg.ListenClientUrls = []url.URL{*clientURL}
-	cfg.AdvertiseClientUrls = []url.URL{*clientURL}
-	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
-	cfg.ClusterState = embed.ClusterStateFlagNew
-	cfg.LogLevel = "error"
-	cfg.LogOutputs = []string{"stderr"}
-	server, err := embed.StartEtcd(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("start embedded etcd: %w", err)
+	return startEmbeddedWithStarter(parent, dataDir, electionTimeoutMs, embed.StartEtcd)
+}
+
+const embeddedPortAttempts = 5
+
+func startEmbeddedWithStarter(parent context.Context, dataDir string, electionTimeoutMs uint,
+	start func(*embed.Config) (*embed.Etcd, error)) (*embedded, error) {
+	var server *embed.Etcd
+	var clientURL *url.URL
+	var err error
+	for attempt := 0; attempt < embeddedPortAttempts; attempt++ {
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		peerURL, err := loopbackURL()
+		if err != nil {
+			return nil, fmt.Errorf("allocate peer listener: %w", err)
+		}
+		clientURL, err = loopbackURL()
+		if err != nil {
+			return nil, fmt.Errorf("allocate client listener: %w", err)
+		}
+		cfg := embed.NewConfig()
+		cfg.Name = "m0-native"
+		cfg.Dir = filepath.Join(dataDir, "data")
+		if electionTimeoutMs != 0 {
+			cfg.ElectionMs = electionTimeoutMs
+		}
+		cfg.ListenPeerUrls = []url.URL{*peerURL}
+		cfg.AdvertisePeerUrls = []url.URL{*peerURL}
+		cfg.ListenClientUrls = []url.URL{*clientURL}
+		cfg.AdvertiseClientUrls = []url.URL{*clientURL}
+		cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+		cfg.ClusterState = embed.ClusterStateFlagNew
+		cfg.LogLevel = "error"
+		cfg.LogOutputs = []string{"stderr"}
+		server, err = start(cfg)
+		if err == nil {
+			break
+		}
+		// The reserved ports are released before etcd binds them; retry only a bind collision.
+		if !errors.Is(err, syscall.EADDRINUSE) || attempt == embeddedPortAttempts-1 {
+			return nil, fmt.Errorf("start embedded etcd: %w", err)
+		}
 	}
 	startCtx, cancel := context.WithTimeout(parent, readyTimeout)
 	defer cancel()
