@@ -62,57 +62,85 @@ public final class DeploymentBindingMessages {
     Objects.requireNonNull(encoded, "encoded");
     if (encoded.length == 0 || encoded.length > MAX_RECORD_BYTES) throw invalid();
     try {
-      var envelope = DeploymentBindingProtos.DeploymentBindingEnvelope.parseFrom(encoded);
-      if (!envelope.getUnknownFields().asMap().isEmpty() || !envelope.hasContent()
-          || !envelope.hasSha256() || envelope.getSha256().size() != SHA256_BYTES
-          || !Arrays.equals(encoded, envelope.toByteArray())) {
-        throw invalid();
-      }
-      byte[] content = envelope.getContent().toByteArray();
-      if (content.length == 0 || content.length > MAX_RECORD_BYTES
-          || !MessageDigest.isEqual(sha256(content), envelope.getSha256().toByteArray())) {
-        throw invalid();
-      }
-      var record = DeploymentBindingProtos.DeploymentBindingRecord.parseFrom(content);
-      if (!record.getUnknownFields().asMap().isEmpty()
-          || !Arrays.equals(content, record.toByteArray())
-          || !record.hasFormatVersion() || record.getFormatVersion() != FORMAT_VERSION
-          || !record.hasTrustDomain() || !record.hasTableGroupId() || !record.hasMemberId()
-          || !record.hasIncarnation() || !record.hasDatasetDigest()
-          || !record.hasBackendIdentityDigest() || !record.hasInstanceDigest()
-          || !record.hasExpiresAtEpochMillis() || !record.hasVersion() || !record.hasPhase()) {
-        throw invalid();
-      }
-
-      var permissions = new TreeSet<String>();
-      String previousPermission = null;
-      long repeatedFieldBytes = 0;
-      for (String permission : record.getPermissionsList()) {
-        repeatedFieldBytes = addBoundedStringSize(repeatedFieldBytes, 9, permission);
-        if (previousPermission != null && previousPermission.compareTo(permission) >= 0) {
-          throw invalid();
-        }
-        permissions.add(permission);
-        previousPermission = permission;
-      }
-      var clientUrls = new ArrayList<URI>(record.getClientUrlsCount());
-      for (String clientUrl : record.getClientUrlsList()) {
-        repeatedFieldBytes = addBoundedStringSize(repeatedFieldBytes, 10, clientUrl);
-        clientUrls.add(URI.create(clientUrl));
-      }
-
-      DeploymentBinding binding = new DeploymentBinding(record.getTrustDomain(),
-          record.getTableGroupId(), record.getMemberId(), record.getIncarnation(),
-          ByteKey.copyOf(record.getDatasetDigest().toByteArray()),
-          ByteKey.copyOf(record.getBackendIdentityDigest().toByteArray()),
-          ByteKey.copyOf(record.getInstanceDigest().toByteArray()), permissions, clientUrls,
-          record.getExpiresAtEpochMillis(), record.getVersion(), decodePhase(record.getPhaseValue()));
-      if (!Arrays.equals(encoded, encode(binding))) throw invalid();
+      byte[] content = decodeEnvelopeContent(encoded);
+      DeploymentBinding binding = decodeBindingRecord(content);
+      requireCanonicalBindingEncoding(encoded, binding);
       return binding;
     } catch (InvalidProtocolBufferException | IllegalArgumentException | ArithmeticException failure) {
       throw invalid();
     }
   }
+
+  private static byte[] decodeEnvelopeContent(byte[] encoded)
+      throws InvalidProtocolBufferException {
+    var envelope = DeploymentBindingProtos.DeploymentBindingEnvelope.parseFrom(encoded);
+    if (!envelope.getUnknownFields().asMap().isEmpty() || !envelope.hasContent()
+        || !envelope.hasSha256() || envelope.getSha256().size() != SHA256_BYTES
+        || !Arrays.equals(encoded, envelope.toByteArray())) {
+      throw invalid();
+    }
+    byte[] content = envelope.getContent().toByteArray();
+    if (content.length == 0 || content.length > MAX_RECORD_BYTES
+        || !MessageDigest.isEqual(sha256(content), envelope.getSha256().toByteArray())) {
+      throw invalid();
+    }
+    return content;
+  }
+
+  private static DeploymentBinding decodeBindingRecord(byte[] content)
+      throws InvalidProtocolBufferException {
+    var record = DeploymentBindingProtos.DeploymentBindingRecord.parseFrom(content);
+    requireSupportedCanonicalRecord(content, record);
+    ClientBindingFields fields = decodeClientBindingFields(record);
+    return new DeploymentBinding(record.getTrustDomain(), record.getTableGroupId(),
+        record.getMemberId(), record.getIncarnation(),
+        ByteKey.copyOf(record.getDatasetDigest().toByteArray()),
+        ByteKey.copyOf(record.getBackendIdentityDigest().toByteArray()),
+        ByteKey.copyOf(record.getInstanceDigest().toByteArray()), fields.permissions(),
+        fields.clientUrls(), record.getExpiresAtEpochMillis(), record.getVersion(),
+        decodePhase(record.getPhaseValue()));
+  }
+
+  private static void requireSupportedCanonicalRecord(byte[] content,
+      DeploymentBindingProtos.DeploymentBindingRecord record) {
+    if (!record.getUnknownFields().asMap().isEmpty()
+        || !Arrays.equals(content, record.toByteArray())
+        || !record.hasFormatVersion() || record.getFormatVersion() != FORMAT_VERSION
+        || !record.hasTrustDomain() || !record.hasTableGroupId() || !record.hasMemberId()
+        || !record.hasIncarnation() || !record.hasDatasetDigest()
+        || !record.hasBackendIdentityDigest() || !record.hasInstanceDigest()
+        || !record.hasExpiresAtEpochMillis() || !record.hasVersion() || !record.hasPhase()) {
+      throw invalid();
+    }
+  }
+
+  private static ClientBindingFields decodeClientBindingFields(
+      DeploymentBindingProtos.DeploymentBindingRecord record) {
+    var permissions = new TreeSet<String>();
+    String previousPermission = null;
+    long repeatedFieldBytes = 0;
+    for (String permission : record.getPermissionsList()) {
+      repeatedFieldBytes = addBoundedStringSize(repeatedFieldBytes, 9, permission);
+      if (previousPermission != null && previousPermission.compareTo(permission) >= 0) {
+        throw invalid();
+      }
+      permissions.add(permission);
+      previousPermission = permission;
+    }
+
+    var clientUrls = new ArrayList<URI>(record.getClientUrlsCount());
+    for (String clientUrl : record.getClientUrlsList()) {
+      repeatedFieldBytes = addBoundedStringSize(repeatedFieldBytes, 10, clientUrl);
+      clientUrls.add(URI.create(clientUrl));
+    }
+    return new ClientBindingFields(permissions, clientUrls);
+  }
+
+  private static void requireCanonicalBindingEncoding(byte[] encoded, DeploymentBinding binding) {
+    if (!Arrays.equals(encoded, encode(binding))) throw invalid();
+  }
+
+  private record ClientBindingFields(TreeSet<String> permissions, ArrayList<URI> clientUrls) {}
 
   private static DeploymentBindingProtos.DeploymentBindingPhase encodePhase(
       DeploymentBinding.Phase phase) {
