@@ -37,7 +37,9 @@ print("J03 Go module pins verified")
 PY
 "$REPO_ROOT/scripts/dev/go-j03.sh" vet .
 python3 "$REPO_ROOT/scripts/verify/vendor-proto.py" --lock "$REPO_ROOT/protocol/upstream-lock.json" --root "$REPO_ROOT/protocol/src/main/proto"
-"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl server -am clean verify -Pj03-wire
+"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl server -am clean verify -Pj03-wire \
+  '-Dit.test=LocalHBaseProbeIT,SecureHBaseAuthenticationIT,HBaseMaintenanceAlarmStoreIT,GoInteropIT,M5MaintenanceAlarmSourceIT' \
+  -Dfailsafe.failIfNoSpecifiedTests=false
 
 python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
 import json
@@ -47,6 +49,36 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 root, artifacts = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / "scripts/verify"))
+from evidence import java_reports
+
+alarm_cases = {
+    "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT": {
+        "storesBoundedAlarmsAndRecoversAnUnknownCreateAcknowledgement",
+    },
+    "io.etcdhbase.server.M5MaintenanceAlarmSourceIT": {
+        "persistsOnlyConfirmedMaterializationCorruption",
+        "persistsCorruptForHistoryFenceRevisionMismatch",
+        "persistsRealNoWritesQuotaAlarmAcrossRuntimeRestart",
+    },
+}
+required_suites = {
+    "hbase": {
+        "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
+        "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
+        "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT",
+    },
+    "server": {
+        "io.etcdhbase.server.GoInteropIT",
+        "io.etcdhbase.server.M5MaintenanceAlarmSourceIT",
+    },
+}
+for module, suite_name in ((module, name) for module, names in required_suites.items() for name in names):
+    report = root / module / "target/failsafe-reports" / f"TEST-{suite_name}.xml"
+    if not report.is_file() or ET.parse(report).getroot().get("name") != suite_name:
+        raise SystemExit(f"Required integration report is missing or mismatched: {report}")
+_, alarm_suites = java_reports(root, set().union(*required_suites.values()), modules=("hbase", "server"),
+                               required_cases=alarm_cases, report_kinds=("failsafe-reports",))
 totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
 suites = []
 for module in ("protocol", "core", "grpc", "server"):
@@ -67,14 +99,15 @@ if not totals["tests"] or any(totals[key] for key in ("failures", "errors", "ski
     raise SystemExit("J03 tests failed, were skipped, or did not run")
 summary = {
     "task": "J03",
-    "scope": "protocol-skeleton-and-transport-only",
+    "scope": "protocol-skeleton-transport-and-j54-alarms",
     "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
     "tracked_changes": bool(subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True).strip()),
     "state": "passed",
     "tests": totals,
     "suites": suites,
-    "target_hbase": "not_part_of_j03",
+    "j54_alarm_suites": {name: alarm_suites[name] for name in sorted(alarm_cases)},
+    "target_hbase": "not_verified",
 }
 (artifacts / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 print("J03 verification passed: " + json.dumps(totals))

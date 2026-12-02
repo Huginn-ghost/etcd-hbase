@@ -65,6 +65,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncAdmin;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
@@ -95,112 +96,140 @@ class M5MaintenanceAlarmSourceIT {
       enableMaintenanceAlarms(fixture, admin);
       limitNativeVersions(fixture, admin, 2);
 
-      TableDescriptor validPrimaryDescriptor = await(admin.getDescriptor(fixture.primary().table()));
-      TableDescriptor wrongOwnerDescriptor = TableDescriptorBuilder
-          .newBuilder(validPrimaryDescriptor)
-          .setValue("etcdhbase.m0.plan-fingerprint", "0".repeat(64))
-          .build();
-      await(admin.modifyTable(wrongOwnerDescriptor));
-      try {
-        CompletionException startupFailure = assertThrows(CompletionException.class,
-            () -> openStores(fixture));
-        BackendFailure classified = assertInstanceOf(BackendFailure.class, startupFailure.getCause());
-        assertInstanceOf(IllegalArgumentException.class, classified.getCause());
-      } finally {
-        await(admin.modifyTable(validPrimaryDescriptor));
-      }
-      assertNoAlarms(fixture);
-
+      assertWrongOwnerDoesNotAlarm(fixture, admin);
       TableGroupStores stores = openStores(fixture);
-      String deniedTableGroupId = fixture.system().tableGroupId() + "-denied";
-      var deniedIdentity = new AuthorizedBackendIdentity("fixture-provider", "fixture-subject",
-          "fixture-context", new AuthenticationScope(deniedTableGroupId,
-              fixture.identity().scope().connectionProfileId()), Set.of(deniedTableGroupId), 0);
-      try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
-        CompletionException permissionFailure = assertThrows(CompletionException.class,
-            () -> HBaseMaterializationStore.openForTableGroup(fixture.factory(), deniedIdentity,
-                fixture.system(), fixture.primary(), fixture.current(), scope).join());
-        BackendFailure classified = assertInstanceOf(BackendFailure.class,
-            permissionFailure.getCause());
-        assertEquals(BackendFailure.Category.PERMISSION, classified.category());
-      }
-      assertNoAlarms(fixture);
-
-      PreparedCandidate unavailableCandidate = liveCandidate(
-          ByteKey.copyOf(new byte[] {0x21}), 0, 1, 2, 2, 1, new byte[] {1});
-      await(admin.disableTable(fixture.primary().table()));
-      try {
-        CompletionException rpcFailure = preflightFailure(stores, unavailableCandidate);
-        BackendFailure classified = assertInstanceOf(BackendFailure.class, rpcFailure.getCause());
-        assertEquals(BackendFailure.Category.UNAVAILABLE, classified.category());
-      } finally {
-        await(admin.enableTable(fixture.primary().table()));
-      }
-      assertNoAlarms(fixture);
-
-      ByteKey capacityKey = ByteKey.copyOf(new byte[] {0x22});
-      assertEquals(MaterializationStore.ApplyResult.APPLIED,
-          apply(stores, liveCandidate(capacityKey, 0, 1, 2, 2, 1, new byte[] {1})));
-      assertEquals(MaterializationStore.ApplyResult.APPLIED,
-          apply(stores, liveCandidate(capacityKey, 1, 2, 3, 2, 2, new byte[] {2})));
-      CompletionException capacityFailure = preflightFailure(stores,
-          liveCandidate(capacityKey, 2, 3, 4, 2, 3, new byte[] {3}));
-      BackendFailure capacity = assertInstanceOf(BackendFailure.class, capacityFailure.getCause());
-      assertEquals(BackendFailure.Category.RESOURCE_LIMIT, capacity.category());
-      assertNoAlarms(fixture);
-
-      ByteKey retiredKey = ByteKey.copyOf(new byte[] {0x25});
-      PreparedCandidate retiredCandidate = liveCandidate(
-          retiredKey, 0, 6, 7, 7, 1, new byte[] {6});
-      RowFenceMessages.Fence retiredFence = new RowFenceMessages.Fence(
-          RowFenceMessages.RowKind.NATIVE, RowFenceMessages.State.RETIRED, 1,
-          retiredCandidate.transactionId(), 7, retiredCandidate.contentDigest(), 0, 1, 0);
-      byte[] retiredRow = fixture.primary().codec().encode(retiredKey, 7);
-      var retiredGuard = new Put(retiredRow).addColumn(fixture.primary().family(), CURRENT_FENCE,
-          RevisionTimestamp.timestamp(7), RowFenceMessages.encode(retiredFence));
-      await(connection.getTableBuilder(fixture.primary().table()).build().put(retiredGuard));
-      CompletionException retiredFailure = preflightFailure(stores, retiredCandidate);
-      assertInstanceOf(IllegalStateException.class, retiredFailure.getCause());
-      assertNoAlarms(fixture);
-
-      ByteKey alarmWriteFailureKey = ByteKey.copyOf(new byte[] {0x23});
-      long alarmWriteFailureRevision = 5;
-      persistOrphanMetadata(connection, fixture, alarmWriteFailureKey, alarmWriteFailureRevision);
-      await(admin.disableTable(fixture.system().table()));
-      try {
-        CompletionException alarmWriteFailure = preflightFailure(stores,
-            liveCandidate(alarmWriteFailureKey, 0, alarmWriteFailureRevision - 1,
-                alarmWriteFailureRevision, alarmWriteFailureRevision, 1, new byte[] {4}));
-        IllegalArgumentException originalFailure = assertInstanceOf(IllegalArgumentException.class,
-            alarmWriteFailure.getCause());
-        assertTrue(originalFailure.getSuppressed().length > 0,
-            "alarm persistence failure should remain secondary to the corruption failure");
-      } finally {
-        await(admin.enableTable(fixture.system().table()));
-      }
-      assertNoAlarms(fixture);
-
-      ByteKey corruptKey = ByteKey.copyOf(new byte[] {0x24});
-      long corruptRevision = 6;
-      byte[] corruptRow = persistOrphanMetadata(connection, fixture, corruptKey, corruptRevision);
-
-      CompletionException corruptionFailure = preflightFailure(stores,
-          liveCandidate(corruptKey, 0, corruptRevision - 1, corruptRevision,
-              corruptRevision, 1, new byte[] {5}));
-      assertInstanceOf(IllegalArgumentException.class, corruptionFailure.getCause());
-
-      MaintenanceAlarm corruptAlarm = readAlarm(fixture, MaintenanceAlarm.Type.CORRUPT)
-          .orElseThrow();
-      assertEquals("hbase.m2.row_integrity", corruptAlarm.evidenceSource());
-      MessageDigest fingerprint = MessageDigest.getInstance("SHA-256");
-      fingerprint.update("hbase.m2.row_integrity".getBytes(StandardCharsets.US_ASCII));
-      fingerprint.update((byte) 0);
-      fingerprint.update(corruptRow);
-      assertArrayEquals(fingerprint.digest(),
-          corruptAlarm.evidenceFingerprint().bytes());
-      assertTrue(corruptAlarm.detectedAtEpochMillis() > 0);
-      assertTrue(readAlarm(fixture, MaintenanceAlarm.Type.NOSPACE).isEmpty());
+      assertDeniedIdentityDoesNotAlarm(fixture);
+      assertUnavailableTableDoesNotAlarm(fixture, admin, stores);
+      assertVersionLimitDoesNotAlarm(fixture, stores);
+      assertRetiredFenceDoesNotAlarm(fixture, connection, stores);
+      assertAlarmWriteFailurePreservesCorruption(fixture, connection, admin, stores);
+      assertConfirmedCorruptionIsPersisted(fixture, connection, stores);
     }
+  }
+
+  private static void assertWrongOwnerDoesNotAlarm(M3TestEnvironment fixture, AsyncAdmin admin)
+      throws Exception {
+    TableDescriptor validPrimaryDescriptor = await(admin.getDescriptor(fixture.primary().table()));
+    TableDescriptor wrongOwnerDescriptor = TableDescriptorBuilder
+        .newBuilder(validPrimaryDescriptor)
+        .setValue("etcdhbase.m0.plan-fingerprint", "0".repeat(64))
+        .build();
+    await(admin.modifyTable(wrongOwnerDescriptor));
+    try {
+      CompletionException startupFailure = assertThrows(CompletionException.class,
+          () -> openStores(fixture));
+      BackendFailure classified = assertInstanceOf(BackendFailure.class, startupFailure.getCause());
+      assertInstanceOf(IllegalArgumentException.class, classified.getCause());
+    } finally {
+      await(admin.modifyTable(validPrimaryDescriptor));
+    }
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertDeniedIdentityDoesNotAlarm(M3TestEnvironment fixture) throws Exception {
+    String deniedTableGroupId = fixture.system().tableGroupId() + "-denied";
+    var deniedIdentity = new AuthorizedBackendIdentity("fixture-provider", "fixture-subject",
+        "fixture-context", new AuthenticationScope(deniedTableGroupId,
+            fixture.identity().scope().connectionProfileId()), Set.of(deniedTableGroupId), 0);
+    try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
+      CompletionException permissionFailure = assertThrows(CompletionException.class,
+          () -> HBaseMaterializationStore.openForTableGroup(fixture.factory(), deniedIdentity,
+              fixture.system(), fixture.primary(), fixture.current(), scope).join());
+      BackendFailure classified = assertInstanceOf(BackendFailure.class,
+          permissionFailure.getCause());
+      assertEquals(BackendFailure.Category.PERMISSION, classified.category());
+    }
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertUnavailableTableDoesNotAlarm(M3TestEnvironment fixture, AsyncAdmin admin,
+      TableGroupStores stores) throws Exception {
+    PreparedCandidate unavailableCandidate = liveCandidate(
+        ByteKey.copyOf(new byte[] {0x21}), 0, 1, 2, 2, 1, new byte[] {1});
+    await(admin.disableTable(fixture.primary().table()));
+    try {
+      CompletionException rpcFailure = preflightFailure(stores, unavailableCandidate);
+      BackendFailure classified = assertInstanceOf(BackendFailure.class, rpcFailure.getCause());
+      assertEquals(BackendFailure.Category.UNAVAILABLE, classified.category());
+    } finally {
+      await(admin.enableTable(fixture.primary().table()));
+    }
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertVersionLimitDoesNotAlarm(M3TestEnvironment fixture,
+      TableGroupStores stores) throws Exception {
+    ByteKey capacityKey = ByteKey.copyOf(new byte[] {0x22});
+    assertEquals(MaterializationStore.ApplyResult.APPLIED,
+        apply(stores, liveCandidate(capacityKey, 0, 1, 2, 2, 1, new byte[] {1})));
+    assertEquals(MaterializationStore.ApplyResult.APPLIED,
+        apply(stores, liveCandidate(capacityKey, 1, 2, 3, 2, 2, new byte[] {2})));
+    CompletionException capacityFailure = preflightFailure(stores,
+        liveCandidate(capacityKey, 2, 3, 4, 2, 3, new byte[] {3}));
+    BackendFailure capacity = assertInstanceOf(BackendFailure.class, capacityFailure.getCause());
+    assertEquals(BackendFailure.Category.RESOURCE_LIMIT, capacity.category());
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertRetiredFenceDoesNotAlarm(M3TestEnvironment fixture, AsyncConnection connection,
+      TableGroupStores stores) throws Exception {
+    ByteKey retiredKey = ByteKey.copyOf(new byte[] {0x25});
+    PreparedCandidate retiredCandidate = liveCandidate(
+        retiredKey, 0, 6, 7, 7, 1, new byte[] {6});
+    RowFenceMessages.Fence retiredFence = new RowFenceMessages.Fence(
+        RowFenceMessages.RowKind.NATIVE, RowFenceMessages.State.RETIRED, 1,
+        retiredCandidate.transactionId(), 7, retiredCandidate.contentDigest(), 0, 1, 0);
+    byte[] retiredRow = fixture.primary().codec().encode(retiredKey, 7);
+    var retiredGuard = new Put(retiredRow).addColumn(fixture.primary().family(), CURRENT_FENCE,
+        RevisionTimestamp.timestamp(7), RowFenceMessages.encode(retiredFence));
+    await(connection.getTableBuilder(fixture.primary().table()).build().put(retiredGuard));
+    CompletionException retiredFailure = preflightFailure(stores, retiredCandidate);
+    assertInstanceOf(IllegalStateException.class, retiredFailure.getCause());
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertAlarmWriteFailurePreservesCorruption(M3TestEnvironment fixture,
+      AsyncConnection connection, AsyncAdmin admin, TableGroupStores stores) throws Exception {
+    ByteKey alarmWriteFailureKey = ByteKey.copyOf(new byte[] {0x23});
+    long alarmWriteFailureRevision = 5;
+    persistOrphanMetadata(connection, fixture, alarmWriteFailureKey, alarmWriteFailureRevision);
+    await(admin.disableTable(fixture.system().table()));
+    try {
+      CompletionException alarmWriteFailure = preflightFailure(stores,
+          liveCandidate(alarmWriteFailureKey, 0, alarmWriteFailureRevision - 1,
+              alarmWriteFailureRevision, alarmWriteFailureRevision, 1, new byte[] {4}));
+      IllegalArgumentException originalFailure = assertInstanceOf(IllegalArgumentException.class,
+          alarmWriteFailure.getCause());
+      assertTrue(originalFailure.getSuppressed().length > 0,
+          "alarm persistence failure should remain secondary to the corruption failure");
+    } finally {
+      await(admin.enableTable(fixture.system().table()));
+    }
+    assertNoAlarms(fixture);
+  }
+
+  private static void assertConfirmedCorruptionIsPersisted(M3TestEnvironment fixture,
+      AsyncConnection connection, TableGroupStores stores) throws Exception {
+    ByteKey corruptKey = ByteKey.copyOf(new byte[] {0x24});
+    long corruptRevision = 6;
+    byte[] corruptRow = persistOrphanMetadata(connection, fixture, corruptKey, corruptRevision);
+
+    CompletionException corruptionFailure = preflightFailure(stores,
+        liveCandidate(corruptKey, 0, corruptRevision - 1, corruptRevision,
+            corruptRevision, 1, new byte[] {5}));
+    assertInstanceOf(IllegalArgumentException.class, corruptionFailure.getCause());
+
+    MaintenanceAlarm corruptAlarm = readAlarm(fixture, MaintenanceAlarm.Type.CORRUPT)
+        .orElseThrow();
+    assertEquals("hbase.m2.row_integrity", corruptAlarm.evidenceSource());
+    MessageDigest fingerprint = MessageDigest.getInstance("SHA-256");
+    fingerprint.update("hbase.m2.row_integrity".getBytes(StandardCharsets.US_ASCII));
+    fingerprint.update((byte) 0);
+    fingerprint.update(corruptRow);
+    assertArrayEquals(fingerprint.digest(),
+        corruptAlarm.evidenceFingerprint().bytes());
+    assertTrue(corruptAlarm.detectedAtEpochMillis() > 0);
+    assertTrue(readAlarm(fixture, MaintenanceAlarm.Type.NOSPACE).isEmpty());
   }
 
   @Test
@@ -262,47 +291,11 @@ class M5MaintenanceAlarmSourceIT {
             "sha256:" + source.fingerprint(), identity, initializer,
             firstActivation.pinConfiguration());
 
-        try (AsyncConnection connection = await(
-            ConnectionFactory.createAsyncConnection(cluster.clientConfiguration()))) {
-          enableMaintenanceAlarms(connection.getAdmin(), plan.system());
-        }
-
+        enableMaintenanceAlarms(cluster, plan);
         RuntimeConfiguration runtime = runtimeConfiguration(initialization);
-        try (RuntimeServer server = RuntimeServer.startM3(runtime, firstActivation)) {
-          assertTrue(server.dataReady());
-          put(server, "quota-seed", randomPayload(256 * 1024));
-        }
+        seedQuotaTable(runtime, firstActivation);
         M3TableGroupRuntimeIT.waitForLeaseExpiry(plan, initializer, identity);
-
-        try (AsyncConnection connection = await(
-            ConnectionFactory.createAsyncConnection(cluster.clientConfiguration()))) {
-          var admin = connection.getAdmin();
-          await(admin.flush(plan.primary().table()));
-          await(admin.setQuota(QuotaSettingsFactory.limitTableSpace(
-              plan.primary().table(), 1, SpaceViolationPolicy.NO_WRITES)));
-          SpaceQuotaSnapshotView snapshot = awaitNoWritesViolation(admin, plan.primary().table());
-          assertEquals(1, snapshot.getLimit());
-          assertTrue(snapshot.getUsage() > snapshot.getLimit(),
-              "the Master snapshot should show stored data beyond the table quota");
-
-          // HBase's own quota tests allow the RegionServer policy refresher time to consume the
-          // Master's violation snapshot before exercising a rejected mutation.
-          Thread.sleep(TimeUnit.SECONDS.toMillis(5));
-
-          TableGroupStores stores = openStores(initializer, identity, plan);
-          ByteKey key = ByteKey.copyOf(new byte[] {0x42, 0x16});
-          PreparedCandidate candidate = liveCandidate(key, 0, 1, 2, 2, 1,
-              randomPayload(1024));
-          CompletionException quotaFailure;
-          try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
-            await(stores.materialization().preflight(candidate, scope));
-            quotaFailure = assertThrows(CompletionException.class,
-                () -> stores.materialization().applySelected(
-                    decision(candidate), candidate, scope).join());
-          }
-          BackendFailure classified = assertInstanceOf(BackendFailure.class, quotaFailure.getCause());
-          assertEquals(BackendFailure.Category.UNAVAILABLE, classified.category());
-        }
+        assertNoWritesQuotaRejectsMaterialization(cluster, plan, initializer, identity);
 
         MaintenanceAlarm beforeRestart = readAlarm(initializer, identity, plan,
             MaintenanceAlarm.Type.NOSPACE).orElseThrow();
@@ -310,12 +303,65 @@ class M5MaintenanceAlarmSourceIT {
         assertTrue(beforeRestart.detectedAtEpochMillis() > 0);
         assertTrue(readAlarm(initializer, identity, plan, MaintenanceAlarm.Type.CORRUPT).isEmpty());
 
-        try (RuntimeServer restarted = RuntimeServer.startM3(runtime, activation("2"))) {
-          assertTrue(restarted.dataReady());
-          assertEquals(beforeRestart, readAlarm(initializer, identity, plan,
-              MaintenanceAlarm.Type.NOSPACE).orElseThrow());
-        }
+        assertQuotaAlarmSurvivesRestart(runtime, initializer, identity, plan, beforeRestart);
       }
+    }
+  }
+
+  private static void enableMaintenanceAlarms(TemporaryHBaseClusterProcess cluster,
+      M3TableGroupPlan plan) throws Exception {
+    try (AsyncConnection connection = await(
+        ConnectionFactory.createAsyncConnection(cluster.clientConfiguration()))) {
+      enableMaintenanceAlarms(connection.getAdmin(), plan.system());
+    }
+  }
+
+  private static void seedQuotaTable(RuntimeConfiguration runtime,
+      M3RuntimeConfiguration firstActivation) throws Exception {
+    try (RuntimeServer server = RuntimeServer.startM3(runtime, firstActivation)) {
+      assertTrue(server.dataReady());
+      put(server, "quota-seed", randomPayload(256 * 1024));
+    }
+  }
+
+  private static void assertNoWritesQuotaRejectsMaterialization(TemporaryHBaseClusterProcess cluster,
+      M3TableGroupPlan plan, HBaseBackendIdentityProvider initializer,
+      AuthorizedBackendIdentity identity) throws Exception {
+    try (AsyncConnection connection = await(
+        ConnectionFactory.createAsyncConnection(cluster.clientConfiguration()))) {
+      var admin = connection.getAdmin();
+      await(admin.flush(plan.primary().table()));
+      await(admin.setQuota(QuotaSettingsFactory.limitTableSpace(
+          plan.primary().table(), 1, SpaceViolationPolicy.NO_WRITES)));
+      SpaceQuotaSnapshotView snapshot = awaitNoWritesViolation(admin, plan.primary().table());
+      assertEquals(1, snapshot.getLimit());
+      assertTrue(snapshot.getUsage() > snapshot.getLimit(),
+          "the Master snapshot should show stored data beyond the table quota");
+
+      // Let the RegionServer policy refresher consume the Master's violation snapshot.
+      Thread.sleep(TimeUnit.SECONDS.toMillis(5));
+
+      TableGroupStores stores = openStores(initializer, identity, plan);
+      ByteKey key = ByteKey.copyOf(new byte[] {0x42, 0x16});
+      PreparedCandidate candidate = liveCandidate(key, 0, 1, 2, 2, 1, randomPayload(1024));
+      CompletionException quotaFailure;
+      try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
+        await(stores.materialization().preflight(candidate, scope));
+        quotaFailure = assertThrows(CompletionException.class,
+            () -> stores.materialization().applySelected(decision(candidate), candidate, scope).join());
+      }
+      BackendFailure classified = assertInstanceOf(BackendFailure.class, quotaFailure.getCause());
+      assertEquals(BackendFailure.Category.UNAVAILABLE, classified.category());
+    }
+  }
+
+  private static void assertQuotaAlarmSurvivesRestart(RuntimeConfiguration runtime,
+      HBaseBackendIdentityProvider initializer, AuthorizedBackendIdentity identity,
+      M3TableGroupPlan plan, MaintenanceAlarm beforeRestart) throws Exception {
+    try (RuntimeServer restarted = RuntimeServer.startM3(runtime, activation("2"))) {
+      assertTrue(restarted.dataReady());
+      assertEquals(beforeRestart, readAlarm(initializer, identity, plan,
+          MaintenanceAlarm.Type.NOSPACE).orElseThrow());
     }
   }
 
