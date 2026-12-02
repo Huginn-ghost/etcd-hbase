@@ -340,6 +340,8 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         _validate_j53(task, repo)
     elif task_id == "J54":
         _validate_j54(task, repo)
+    elif task_id == "J55":
+        _validate_j55(task, repo)
     else:
         raise ReportError(f"registered task lacks an implemented verifier contract: {task_id}")
 
@@ -1215,6 +1217,84 @@ def _validate_j54(task: dict[str, object], repo: Path) -> None:
         task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "grpc", "admin", "server"})
 
 
+J55_LAYOUTS = ["system-record-hbase", "HISTORY", "NATIVE"]
+J55_SCENARIOS = {
+    "active-marker-controls-runtime-admission",
+    "active-v4-runtime-selects-event-index-and-registry-formats",
+    "event-index-backfill-resumes-after-reopen-on-both-layouts",
+    "event-index-upgrade-fences-old-writers",
+    "event-index-upgrade-resolves-unknown-and-conflicting-cas",
+    "legacy-format-is-readable-but-not-writable",
+    "partial-ddl-and-unknown-result-resume",
+    "partial-metadata-j50-auth-control-and-full-process-restart",
+    "preprovisioned-registry-auth-and-concurrent-claims",
+}
+J55_REQUIRED_TESTS = {
+    ("core", "surefire", "io.etcdhbase.core.commit.EventIndexFormatUpgradeTest"):
+        {"competingControlRowChangeCannotBeReportedAsSuccessfulUpgrade",
+         "upgradeFencesExpiryWriterAndResolvesLostControlCasResponse"},
+    ("admin", "failsafe", "io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryIT"):
+        {"acceptedCasWithClientVisibleUnknownRecoversByStrongReadOfSameRow",
+         "bootstrapRecoversWhenMiniClusterCreatesTableButClientSeesUnknownResult",
+         "bootstrapResumesAfterMiniClusterHasOnlyTheFirstTable",
+         "bootstrapUsesTheDedicatedDdlReferenceAndStopsAtTablesCreated",
+         "claimCannotPersistTablesCreatedWithoutVerifiedTableCreation",
+         "concurrentDifferentPlansCannotStealTheSameTargetKey",
+         "concurrentSamePlanClaimsPersistOneOperationAndReuseIt",
+         "dataIdentityCanWriteItsTargetButCannotReadWriteOrEscalateOnRegistry",
+         "everyRequiredDescriptorPropertyIsCheckedWithoutChangingTheTable",
+         "missingPreProvisionedTableFailsClosedWithoutCreatingIt",
+         "registryWriterCannotHaveBroaderCellScopeOrTablePrivileges",
+         "registryWriterMustHaveBothCellPermissions",
+         "retryReturnsTheOperationIdPersistedByTheWinningClaim",
+         "runtimeDataIdentityCannotCreateBootstrapTables",
+         "tablesCreatedPhaseUsesExactCasAndRecoversUnknownAcknowledgement",
+         "unknownCasWithDifferentPersistedOperationIdFailsClosed"},
+    ("admin", "failsafe", "io.etcdhbase.admin.BootstrapTableGroupCompatibilityIT"):
+        {"evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission"},
+    ("admin", "failsafe", "io.etcdhbase.admin.M3BootstrapMetadataIT"):
+        {"resumesPartialMetadataAndPreservesExistingStateForBothLayouts"},
+    ("hbase", "failsafe", "io.etcdhbase.hbase.storage.J44EventIndexControlStoreIT"):
+        {"requiresDescriptorAndReopenedStoreForFencedControlUpgrade"},
+    ("server", "failsafe", "io.etcdhbase.server.M3TableGroupRuntimeIT"):
+        {"activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
+         "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"},
+    ("server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT"):
+        {"publishesAndReopensLegacyBackfillOnBothLayouts",
+         "resumesBackfillCycleAfterReopeningBothLayouts"},
+}
+
+
+def _validate_j55(task: dict[str, object], repo: Path) -> None:
+    if (task.get("backend_adapters") != ["minicluster-kerberos", "minicluster-simple"]
+            or task.get("layouts") != J55_LAYOUTS):
+        raise ReportError("J55 must cover both data layouts and secure/simple MiniCluster adapters")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J55_SCENARIOS):
+        raise ReportError("J55 bootstrap, format-upgrade, and downgrade scenarios are incomplete")
+    expected_profiles = [
+        {"module": "admin", "id": "m5-j55-public"},
+        {"module": "hbase", "id": "m5-j55-public"},
+        {"module": "server", "id": "m5-j55-public"},
+    ]
+    if task.get("maven_profiles") != expected_profiles:
+        raise ReportError("J55 must execute admin, HBase, and runtime integration profiles")
+    for entry in expected_profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    found = _validate_suites(task, repo, "J55", J55_REQUIRED_TESTS,
+                             {"admin", "core", "hbase", "server"})
+    required_integration_suites = {
+        ("admin", "failsafe", "io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryIT"),
+        ("admin", "failsafe", "io.etcdhbase.admin.BootstrapTableGroupCompatibilityIT"),
+        ("admin", "failsafe", "io.etcdhbase.admin.M3BootstrapMetadataIT"),
+        ("hbase", "failsafe", "io.etcdhbase.hbase.storage.J44EventIndexControlStoreIT"),
+        ("server", "failsafe", "io.etcdhbase.server.M3TableGroupRuntimeIT"),
+        ("server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT"),
+    }
+    if not required_integration_suites.issubset(found):
+        raise ReportError("J55 must run the bootstrap, compatibility, format, and backfill MiniCluster suites")
+
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
     if len(oracle) != 1 or oracle[0].get("exit_code") != 0:
@@ -1328,6 +1408,14 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
                                       "**/M5MaintenanceAlarmSourceIT.java",
                                       "**/M5MaintenanceAlarmGetIT.java",
                                       "**/M3MaintenanceNoOwnerStatusIT.java"},
+        ("m5-j55-public", "admin"): {
+            "**/BootstrapRegistryIT.java", "**/BootstrapTableGroupCompatibilityIT.java",
+            "**/M3BootstrapMetadataIT.java",
+        },
+        ("m5-j55-public", "hbase"): {"**/J44EventIndexControlStoreIT.java"},
+        ("m5-j55-public", "server"): {
+            "**/EventBackfillPublicationIT.java", "**/M3TableGroupRuntimeIT.java",
+        },
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
@@ -1415,7 +1503,7 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id in {"J52", "J53", "J54"}:
+    if task_id in {"J52", "J53", "J54", "J55"}:
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")

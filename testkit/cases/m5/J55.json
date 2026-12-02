@@ -1,0 +1,118 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J55",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j55-public",
+  "maven_reactor": "server",
+  "maven_profiles": [
+    {
+      "module": "admin",
+      "id": "m5-j55-public"
+    },
+    {
+      "module": "hbase",
+      "id": "m5-j55-public"
+    },
+    {
+      "module": "server",
+      "id": "m5-j55-public"
+    }
+  ],
+  "backend_adapters": [
+    "minicluster-kerberos",
+    "minicluster-simple"
+  ],
+  "layouts": [
+    "system-record-hbase",
+    "HISTORY",
+    "NATIVE"
+  ],
+  "scenarios": [
+    "active-marker-controls-runtime-admission",
+    "active-v4-runtime-selects-event-index-and-registry-formats",
+    "event-index-backfill-resumes-after-reopen-on-both-layouts",
+    "event-index-upgrade-fences-old-writers",
+    "event-index-upgrade-resolves-unknown-and-conflicting-cas",
+    "legacy-format-is-readable-but-not-writable",
+    "partial-ddl-and-unknown-result-resume",
+    "partial-metadata-j50-auth-control-and-full-process-restart",
+    "preprovisioned-registry-auth-and-concurrent-claims"
+  ],
+  "tests": [
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.EventIndexFormatUpgradeTest",
+      "methods": [
+        "competingControlRowChangeCannotBeReportedAsSuccessfulUpgrade",
+        "upgradeFencesExpiryWriterAndResolvesLostControlCasResponse"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryIT",
+      "methods": [
+        "acceptedCasWithClientVisibleUnknownRecoversByStrongReadOfSameRow",
+        "bootstrapRecoversWhenMiniClusterCreatesTableButClientSeesUnknownResult",
+        "bootstrapResumesAfterMiniClusterHasOnlyTheFirstTable",
+        "bootstrapUsesTheDedicatedDdlReferenceAndStopsAtTablesCreated",
+        "claimCannotPersistTablesCreatedWithoutVerifiedTableCreation",
+        "concurrentDifferentPlansCannotStealTheSameTargetKey",
+        "concurrentSamePlanClaimsPersistOneOperationAndReuseIt",
+        "dataIdentityCanWriteItsTargetButCannotReadWriteOrEscalateOnRegistry",
+        "everyRequiredDescriptorPropertyIsCheckedWithoutChangingTheTable",
+        "missingPreProvisionedTableFailsClosedWithoutCreatingIt",
+        "registryWriterCannotHaveBroaderCellScopeOrTablePrivileges",
+        "registryWriterMustHaveBothCellPermissions",
+        "retryReturnsTheOperationIdPersistedByTheWinningClaim",
+        "runtimeDataIdentityCannotCreateBootstrapTables",
+        "tablesCreatedPhaseUsesExactCasAndRecoversUnknownAcknowledgement",
+        "unknownCasWithDifferentPersistedOperationIdFailsClosed"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.admin.BootstrapTableGroupCompatibilityIT",
+      "methods": [
+        "evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.admin.M3BootstrapMetadataIT",
+      "methods": [
+        "resumesPartialMetadataAndPreservesExistingStateForBothLayouts"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.hbase.storage.J44EventIndexControlStoreIT",
+      "methods": [
+        "requiresDescriptorAndReopenedStoreForFencedControlUpgrade"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M3TableGroupRuntimeIT",
+      "methods": [
+        "activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
+        "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.commit.EventBackfillPublicationIT",
+      "methods": [
+        "publishesAndReopensLegacyBackfillOnBothLayouts",
+        "resumesBackfillCycleAfterReopeningBothLayouts"
+      ]
+    }
+  ]
+}

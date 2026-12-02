@@ -21,6 +21,11 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.AuxiliaryFormatUpgrade;
+import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.LeaseBindingFormatUpgrade;
+import io.etcdhbase.core.commit.LeaseExpiryFormatUpgrade;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
@@ -161,6 +166,106 @@ class M3TableGroupRuntimeIT {
     try (var cluster = TemporaryHBaseClusterProcess.start()) {
       for (String file : List.of("history-table.json", "native-cell-versions.json")) {
         assertLegacyWriterAdmission(cluster, file);
+      }
+    }
+  }
+
+  @Test
+  void activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      for (String file : List.of("history-table.json", "native-cell-versions.json")) {
+        M3TableGroupPlan plan = plan(
+            file,
+            cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1));
+        AuthenticationScope authentication = new AuthenticationScope(
+            plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+        try (var provider = new HBaseBackendIdentityProvider(
+                plan.source().identityProviderId(),
+                authentication,
+                cluster.clientConfiguration(),
+                HBaseAuthenticators.simpleDevelopment(),
+                (connection, ignored) ->
+                    connection.getAdmin().listNamespaces().thenApply(names -> null),
+                1,
+                1,
+                Duration.ofSeconds(30));
+             var credentials = new BackendCredentials("m5-event-index-upgrade", new char[0])) {
+          var identity = provider.authenticate(credentials, authentication)
+              .toCompletableFuture().get(30, TimeUnit.SECONDS);
+          var initialized = M3TableGroupInitializer.initializeFresh(
+              plan,
+              "sha256:" + plan.source().fingerprint(),
+              identity,
+              provider,
+              PINS);
+
+          try (Connection connection = ConnectionFactory.createConnection(cluster.clientConfiguration());
+               Admin admin = connection.getAdmin()) {
+            var descriptor = admin.getDescriptor(plan.system().table());
+            descriptor = plan.system().withAuxiliaryCapability(descriptor);
+            descriptor = plan.system().withLeaseBindingCapability(descriptor);
+            descriptor = plan.system().withLeaseExpiryCheckpointCapability(descriptor);
+            admin.modifyTable(descriptor);
+            assertFalse(plan.system().supportsEventRevisionIndex(descriptor));
+          }
+
+          assertBootstrapRuntimeAdmission(plan, cluster.clientConfiguration(), provider,
+              identity, initialized.clusterId());
+
+          long v4OwnerEpoch;
+          try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+            var control = HBaseCommitControlStore.open(provider, identity, plan.system(), scope)
+                .get(30, TimeUnit.SECONDS);
+            var owner = new CommitOwnerService(control)
+                .claim("expired-v4-runtime-owner", 1, 2, scope)
+                .get(30, TimeUnit.SECONDS)
+                .orElseThrow();
+            owner = new AuxiliaryFormatUpgrade(control).upgrade(owner, 1, scope)
+                .get(30, TimeUnit.SECONDS);
+            owner = new LeaseBindingFormatUpgrade(control).upgrade(owner, 1, scope)
+                .get(30, TimeUnit.SECONDS);
+            new LeaseExpiryFormatUpgrade(control).upgrade(owner, 1, scope)
+                .get(30, TimeUnit.SECONDS);
+
+            var v4 = control.read(scope).get(30, TimeUnit.SECONDS).orElseThrow().state();
+            assertEquals(CommitState.LEASE_EXPIRY_FORMAT_VERSION, v4.formatVersion());
+            assertTrue(v4.ownerLeaseExpired(System.currentTimeMillis()));
+            assertFalse(control.supportsEventRevisionIndex());
+            v4OwnerEpoch = v4.ownerEpoch();
+          }
+
+          var activation = m4Activation("1");
+          var limits = new BudgetManager.Limits(
+              6, 4, 8, 4, 8, 4L << 20, 1_024L << 20);
+          var budgets = new BudgetManager(
+              limits, Map.of(plan.source().tableGroupId(), limits), limits);
+          try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
+               var startup = RequestScope.withTimeout(Duration.ofSeconds(90))) {
+            M3TableGroupRuntime runtime = M3TableGroupRuntime.open(
+                plan, activation, RESOURCES, provider, identity, budgets, scans, startup);
+            try {
+              try (var verify = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+                var control = HBaseCommitControlStore.open(provider, identity, plan.system(), verify)
+                    .get(30, TimeUnit.SECONDS);
+                var upgraded = control.read(verify).get(30, TimeUnit.SECONDS)
+                    .orElseThrow().state();
+                assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION, upgraded.formatVersion());
+                assertTrue(upgraded.supportsEventRevisionIndex());
+                assertTrue(upgraded.eventRegistryNamespace().isPresent());
+                assertTrue(upgraded.ownerEpoch() > v4OwnerEpoch);
+                assertTrue(control.supportsEventRevisionIndex());
+              }
+              try (Connection connection = ConnectionFactory.createConnection(cluster.clientConfiguration());
+                   Admin admin = connection.getAdmin()) {
+                assertTrue(plan.system().supportsEventRevisionIndex(
+                    admin.getDescriptor(plan.system().table())));
+              }
+            } finally {
+              runtime.close();
+              runtime.drained().get(30, TimeUnit.SECONDS);
+            }
+          }
+        }
       }
     }
   }
@@ -495,6 +600,15 @@ class M3TableGroupRuntimeIT {
         Thread.sleep(Math.min(remaining, 100));
       }
     }
+  }
+
+  private static M3RuntimeConfiguration m4Activation(String memberId) throws Exception {
+    var mapper = new ObjectMapper();
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
+        Path.of("..", "config", "examples", "m4", "activation.json")));
+    tree.put("member_id", memberId);
+    return new M3RuntimeConfigurationLoader(M3RuntimeConfiguration.ActivationProfile.PUBLIC_TEST)
+        .load(new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
   }
 
   static M3RuntimeConfiguration activation(String memberId) {
