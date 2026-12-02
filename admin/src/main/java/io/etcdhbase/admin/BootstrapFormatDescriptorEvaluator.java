@@ -53,6 +53,25 @@ final class BootstrapFormatDescriptorEvaluator {
       BootstrapPlan bootstrapPlan,
       Optional<String> expectedBackendClusterId,
       Map<TableName, TableDescriptor> descriptors) {
+    return compare(bootstrapPlan, expectedBackendClusterId, descriptors, true);
+  }
+
+  /**
+   * Compares only the physical M3 schema. J55.1d2 must add registry, generation, and control
+   * evidence before it can report write compatibility.
+   */
+  static Evaluation comparePhysical(
+      BootstrapPlan bootstrapPlan,
+      Optional<String> expectedBackendClusterId,
+      Map<TableName, TableDescriptor> descriptors) {
+    return compare(bootstrapPlan, expectedBackendClusterId, descriptors, false);
+  }
+
+  private static Evaluation compare(
+      BootstrapPlan bootstrapPlan,
+      Optional<String> expectedBackendClusterId,
+      Map<TableName, TableDescriptor> descriptors,
+      boolean requireBootstrapEvidence) {
     Objects.requireNonNull(bootstrapPlan, "bootstrapPlan");
     Objects.requireNonNull(expectedBackendClusterId, "expectedBackendClusterId");
     Objects.requireNonNull(descriptors, "descriptors");
@@ -65,8 +84,10 @@ final class BootstrapFormatDescriptorEvaluator {
       compareDescriptors(expected, expectedBackendClusterId, descriptors, assessment);
     }
 
-    assessment.unknownWrite(Reason.BOOTSTRAP_GENERATION_UNVERIFIABLE);
-    assessment.unknownWrite(Reason.CAPABILITIES_UNVERIFIABLE);
+    if (requireBootstrapEvidence) {
+      assessment.unknownWrite(Reason.BOOTSTRAP_GENERATION_UNVERIFIABLE);
+      assessment.unknownWrite(Reason.CAPABILITIES_UNVERIFIABLE);
+    }
     return assessment.result();
   }
 
@@ -446,7 +467,27 @@ final class BootstrapFormatDescriptorEvaluator {
     DURABILITY_MISMATCH,
     BOOTSTRAP_GENERATION_UNVERIFIABLE,
     CAPABILITIES_UNVERIFIABLE,
-    BOOTSTRAP_PLAN_UNVERIFIABLE
+    BOOTSTRAP_PLAN_UNVERIFIABLE,
+    BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE,
+    BOOTSTRAP_FORMAT_UNKNOWN,
+    BOOTSTRAP_PROFILE_MISMATCH,
+    BOOTSTRAP_GENERATION_MISMATCH,
+    BOOTSTRAP_PLAN_MISMATCH,
+    BOOTSTRAP_OPERATION_MISSING,
+    BOOTSTRAP_OPERATION_MISMATCH,
+    BOOTSTRAP_TARGET_MISMATCH,
+    REGISTRY_OPERATION_MISSING,
+    REGISTRY_OPERATION_MISMATCH,
+    REGISTRY_PHASE_UNREADY,
+    REGISTRY_RECORD_UNVERIFIABLE,
+    CONTROL_STATE_MISSING,
+    CONTROL_STATE_UNVERIFIABLE,
+    CONTROL_PROFILE_MISMATCH,
+    CONTROL_CAPABILITY_MISMATCH,
+    CAPABILITY_MISSING,
+    CAPABILITY_UNKNOWN,
+    CAPABILITY_MISMATCH,
+    LEGACY_FORMAT_READ_ONLY
   }
 
   record Evaluation(

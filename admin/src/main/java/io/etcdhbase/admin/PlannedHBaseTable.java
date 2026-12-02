@@ -80,15 +80,17 @@ record PlannedHBaseTable(TableDescriptor descriptor, byte[][] splitKeys) {
     PlannedHBaseTable base = from(plan, table, clusterId);
     var descriptor =
         TableDescriptorBuilder.newBuilder(base.descriptor())
-            .setValue("etcdhbase.bootstrap.format-version", "1")
             .setValue(
-                "etcdhbase.bootstrap.target-profile-id",
+                BootstrapDescriptorAttributes.FORMAT_VERSION,
+                BootstrapDescriptorAttributes.CURRENT_FORMAT_VERSION)
+            .setValue(
+                BootstrapDescriptorAttributes.TARGET_PROFILE_ID,
                 operation.targetBinding().targetProfileId())
             .setValue(
-                "etcdhbase.bootstrap.generation",
+                BootstrapDescriptorAttributes.GENERATION,
                 Long.toString(operation.targetBinding().generation()))
-            .setValue("etcdhbase.bootstrap.plan-digest", operation.plan().digest())
-            .setValue("etcdhbase.bootstrap.operation-id", operation.operationId());
+            .setValue(BootstrapDescriptorAttributes.PLAN_DIGEST, operation.plan().digest())
+            .setValue(BootstrapDescriptorAttributes.OPERATION_ID, operation.operationId());
     return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
   }
 

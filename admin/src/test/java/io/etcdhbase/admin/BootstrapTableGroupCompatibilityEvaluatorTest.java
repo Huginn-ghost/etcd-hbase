@@ -1,0 +1,292 @@
+package io.etcdhbase.admin;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.hbase.codec.CommitControlMessages;
+import io.etcdhbase.hbase.storage.StorageTableBinding;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.junit.jupiter.api.Test;
+
+class BootstrapTableGroupCompatibilityEvaluatorTest {
+  private static final String CLUSTER_ID = "compatibility-test-cluster";
+  private static final BootstrapRegistryConfiguration REGISTRY_CONFIGURATION =
+      new BootstrapRegistryConfiguration(
+          "registry-admin",
+          "bootstrap_operations",
+          "secret://test/registry-reader",
+          "env://TARGET_TABLE_DDL");
+  private static final Duration PIN_LEASE = Duration.ofSeconds(60);
+
+  @Test
+  void completeBootstrapEvidenceIsCompatibleForBothHistoryLayouts() throws Exception {
+    for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixture, 17, true);
+
+      var evaluation = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+          evaluation.readCompatibility(), fixture);
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+          evaluation.writeCompatibility(), fixture);
+      assertTrue(evaluation.reasons().isEmpty(), fixture);
+    }
+  }
+
+  @Test
+  void legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible() throws Exception {
+    for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixture, 17, false);
+
+      var evaluation = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.notRead(),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+          evaluation.readCompatibility(), fixture);
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+          evaluation.writeCompatibility(), fixture);
+      assertTrue(evaluation.reasons().contains(
+          BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY), fixture);
+    }
+  }
+
+  @Test
+  void rejectsGenerationAndPlanMismatchesAgainstPersistedEvidence() throws Exception {
+    Fixture value = fixture("native-cell-versions.json", 17, true);
+    BootstrapPlan nextGeneration = bootstrapPlan(value.tableGroupPlan(), 18, 2);
+    BootstrapTargetBinding nextTarget = target(value.tableGroupPlan(), 18);
+
+    var generationMismatch = evaluate(value, nextGeneration, nextTarget, value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertBothIncompatible(generationMismatch);
+    assertTrue(generationMismatch.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_GENERATION_MISMATCH));
+    assertTrue(generationMismatch.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH));
+
+    BootstrapPlan otherPlan = bootstrapPlan(value.tableGroupPlan(), 17, 3);
+    var planMismatch = evaluate(value, otherPlan, value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertBothIncompatible(planMismatch);
+    assertTrue(planMismatch.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_PLAN_MISMATCH));
+    assertTrue(planMismatch.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH));
+  }
+
+  @Test
+  void missingOrUnknownCapabilityCannotPassAdmission() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    TableName systemTable = value.tableGroupPlan().system().table();
+    String categories = value.descriptors().get(systemTable).getValue("etcdhbase.m0.record-categories");
+    Map<TableName, TableDescriptor> missing = withCategories(value, removeCategory(categories, "RESULT"));
+
+    var missingEvaluation = evaluate(value, value.bootstrapPlan(), value.target(), missing,
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertBothIncompatible(missingEvaluation);
+    assertTrue(missingEvaluation.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING));
+
+    Map<TableName, TableDescriptor> unknown = withCategories(value, categories + ",FUTURE_CAPABILITY");
+    var unknownEvaluation = evaluate(value, value.bootstrapPlan(), value.target(), unknown,
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unknownEvaluation.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unknownEvaluation.writeCompatibility());
+    assertTrue(unknownEvaluation.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
+  }
+
+  @Test
+  void missingControlAndUnreadableEvidenceFailClosed() throws Exception {
+    Fixture value = fixture("native-cell-versions.json", 17, true);
+
+    var missingControl = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.absent());
+
+    assertBothIncompatible(missingControl);
+    assertTrue(missingControl.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_MISSING));
+
+    var unreadableRegistry = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.unverifiable(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unreadableRegistry.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unreadableRegistry.writeCompatibility());
+    assertTrue(unreadableRegistry.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_RECORD_UNVERIFIABLE));
+
+    var unreadableControl = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.unverifiable());
+
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unreadableControl.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        unreadableControl.writeCompatibility());
+    assertTrue(unreadableControl.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_UNVERIFIABLE));
+  }
+
+  @Test
+  void missingRegistryAndPartialBootstrapMarkersAreNotTreatedAsLegacy() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    var missingRegistry = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.absent(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.notRead());
+
+    assertBothIncompatible(missingRegistry);
+    assertTrue(missingRegistry.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING));
+
+    var skippedRegistry = evaluate(value, value.bootstrapPlan(), value.target(), value.descriptors(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.notRead(),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        skippedRegistry.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        skippedRegistry.writeCompatibility());
+    assertTrue(skippedRegistry.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_RECORD_UNVERIFIABLE));
+
+    TableName marked = value.tableGroupPlan().primary().table();
+    Map<TableName, TableDescriptor> partial = new LinkedHashMap<>(value.descriptors());
+    partial.put(marked, TableDescriptorBuilder.newBuilder(partial.get(marked))
+        .removeValue(BootstrapDescriptorAttributes.OPERATION_ID)
+        .build());
+    var partialMarkers = evaluate(value, value.bootstrapPlan(), value.target(), partial,
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        partialMarkers.readCompatibility());
+    assertTrue(partialMarkers.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE));
+  }
+
+  private static BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluate(
+      Fixture fixture,
+      BootstrapPlan bootstrapPlan,
+      BootstrapTargetBinding target,
+      Map<TableName, TableDescriptor> descriptors,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control) {
+    return BootstrapTableGroupCompatibilityEvaluator.evaluate(
+        fixture.tableGroupPlan(), bootstrapPlan, target, Optional.of(CLUSTER_ID), descriptors,
+        registry, control);
+  }
+
+  private static Fixture fixture(String file, long generation, boolean bootstrapFormat)
+      throws Exception {
+    M3TableGroupPlan tableGroupPlan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(file, true));
+    BootstrapPlan bootstrapPlan = bootstrapPlan(tableGroupPlan, generation, 2);
+    BootstrapTargetBinding target = target(tableGroupPlan, generation);
+    BootstrapRegistryRecord operation = BootstrapRegistryRecord
+        .newRegistration(REGISTRY_CONFIGURATION, target, bootstrapPlan)
+        .markTablesCreated();
+    Map<TableName, TableDescriptor> descriptors = descriptors(tableGroupPlan, operation,
+        bootstrapFormat);
+    CommitState state = CommitState.initial(tableGroupPlan.system().profileFingerprint(), 1);
+    ControlSnapshot controlState = new ControlSnapshot(state, CommitControlMessages.encode(state));
+    return new Fixture(tableGroupPlan, bootstrapPlan, target, operation, descriptors, controlState);
+  }
+
+  private static BootstrapPlan bootstrapPlan(M3TableGroupPlan plan, long generation, int pinShards) {
+    return BootstrapPlan.create(plan,
+        new SnapshotPinConfiguration(pinShards, 16, PIN_LEASE),
+        new BootstrapPlanInput(BootstrapPlanInput.CURRENT_SCHEMA_VERSION,
+            "compatibility-test", generation));
+  }
+
+  private static BootstrapTargetBinding target(M3TableGroupPlan plan, long generation) {
+    return new BootstrapTargetBinding(plan.source().hbaseProfile().id(), plan.source().namespace(),
+        plan.source().tableGroupId(), generation);
+  }
+
+  private static Map<TableName, TableDescriptor> descriptors(
+      M3TableGroupPlan plan, BootstrapRegistryRecord operation, boolean bootstrapFormat) {
+    Map<TableName, TableDescriptor> descriptors = new LinkedHashMap<>();
+    plan.source().tables().forEach(candidate -> {
+      TableDescriptor base = bootstrapFormat
+          ? PlannedHBaseTable.fromBootstrap(plan.source(), candidate, CLUSTER_ID, operation).descriptor()
+          : PlannedHBaseTable.from(plan.source(), candidate, CLUSTER_ID).descriptor();
+      var builder = TableDescriptorBuilder.newBuilder(base);
+      StorageTableBinding binding = storageBinding(plan, base.getTableName());
+      if (binding != null) {
+        binding.descriptor().getValues().forEach((key, value) -> builder.setValue(key, value));
+      }
+      descriptors.put(base.getTableName(), builder.build());
+    });
+    return Map.copyOf(descriptors);
+  }
+
+  private static StorageTableBinding storageBinding(M3TableGroupPlan plan, TableName table) {
+    if (plan.primary().table().equals(table)) {
+      return plan.primary();
+    }
+    return plan.current().filter(binding -> binding.table().equals(table)).orElse(null);
+  }
+
+  private static Map<TableName, TableDescriptor> withCategories(Fixture fixture, String value) {
+    TableName table = fixture.tableGroupPlan().system().table();
+    Map<TableName, TableDescriptor> changed = new LinkedHashMap<>(fixture.descriptors());
+    changed.put(table, TableDescriptorBuilder.newBuilder(changed.get(table))
+        .setValue("etcdhbase.m0.record-categories", value)
+        .build());
+    return Map.copyOf(changed);
+  }
+
+  private static String removeCategory(String encoded, String removed) {
+    return Arrays.stream(encoded.split(",", -1))
+        .filter(value -> !removed.equals(value))
+        .collect(Collectors.joining(","));
+  }
+
+  private static void assertBothIncompatible(
+      BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluation) {
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+        evaluation.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+        evaluation.writeCompatibility());
+  }
+
+  private record Fixture(
+      M3TableGroupPlan tableGroupPlan,
+      BootstrapPlan bootstrapPlan,
+      BootstrapTargetBinding target,
+      BootstrapRegistryRecord operation,
+      Map<TableName, TableDescriptor> descriptors,
+      ControlSnapshot controlState) {}
+}

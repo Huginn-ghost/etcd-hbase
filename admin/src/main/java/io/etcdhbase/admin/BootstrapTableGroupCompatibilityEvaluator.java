@@ -1,0 +1,351 @@
+package io.etcdhbase.admin;
+
+import io.etcdhbase.admin.bootstrap.registry.BootstrapPlanReference;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.hbase.storage.SystemTableBinding;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+
+/** Combines physical M3 comparison with persisted bootstrap and control-row evidence. */
+final class BootstrapTableGroupCompatibilityEvaluator {
+  private static final String RECORD_CATEGORIES = "etcdhbase.m0.record-categories";
+
+  private static final Set<String> KNOWN_CAPABILITIES =
+      Arrays.stream(RecordCategory.values()).map(Enum::name).collect(Collectors.toUnmodifiableSet());
+
+  private BootstrapTableGroupCompatibilityEvaluator() {}
+
+  static Evaluation evaluate(
+      M3TableGroupPlan tableGroupPlan,
+      BootstrapPlan bootstrapPlan,
+      BootstrapTargetBinding target,
+      Optional<String> backendClusterId,
+      Map<TableName, TableDescriptor> descriptors,
+      Evidence<BootstrapRegistryRecord> registryOperation,
+      Evidence<ControlSnapshot> controlState) {
+    Objects.requireNonNull(tableGroupPlan, "tableGroupPlan");
+    Objects.requireNonNull(bootstrapPlan, "bootstrapPlan");
+    Objects.requireNonNull(target, "target");
+    Objects.requireNonNull(backendClusterId, "backendClusterId");
+    Objects.requireNonNull(descriptors, "descriptors");
+    Objects.requireNonNull(registryOperation, "registryOperation");
+    Objects.requireNonNull(controlState, "controlState");
+
+    var physical =
+        BootstrapFormatDescriptorEvaluator.comparePhysical(
+            bootstrapPlan, backendClusterId, descriptors);
+    var assessment = new Assessment(physical);
+    if (!matchesPlanTarget(tableGroupPlan, bootstrapPlan, target)) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_TARGET_MISMATCH);
+    }
+
+    TableDescriptor systemDescriptor = descriptors.get(tableGroupPlan.system().table());
+    compareCapabilities(tableGroupPlan, systemDescriptor, assessment);
+    compareControlState(tableGroupPlan.system(), systemDescriptor, controlState, assessment);
+
+    boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
+    if (!hasBootstrapMarkers) {
+      switch (registryOperation.status()) {
+        case PRESENT -> assessment.reject(
+            BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE);
+        case ABSENT, NOT_READ -> assessment.rejectWrite(
+            BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY);
+        case UNVERIFIABLE -> {
+          assessment.unknown(
+              BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_RECORD_UNVERIFIABLE);
+          assessment.unknown(
+              BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE);
+        }
+      }
+    } else {
+      compareRegistryOperation(bootstrapPlan, target, registryOperation, assessment);
+      compareBootstrapMarkers(
+          tableGroupPlan, bootstrapPlan, target, descriptors, registryOperation, assessment);
+    }
+    return assessment.result();
+  }
+
+  static boolean hasBootstrapMarkers(
+      M3TableGroupPlan plan, Map<TableName, TableDescriptor> descriptors) {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(descriptors, "descriptors");
+    return plannedTableNames(plan).stream()
+        .map(descriptors::get)
+        .filter(Objects::nonNull)
+        .anyMatch(BootstrapDescriptorAttributes::hasAny);
+  }
+
+  private static boolean matchesPlanTarget(
+      M3TableGroupPlan plan, BootstrapPlan bootstrapPlan, BootstrapTargetBinding target) {
+    try {
+      BootstrapPlanReference.from(bootstrapPlan).requireMatches(target);
+    } catch (IllegalArgumentException mismatch) {
+      return false;
+    }
+    var source = plan.source();
+    return target.targetProfileId().equals(source.hbaseProfile().id())
+        && target.namespace().equals(source.namespace())
+        && target.tableGroupId().equals(source.tableGroupId());
+  }
+
+  private static void compareCapabilities(
+      M3TableGroupPlan plan,
+      TableDescriptor systemDescriptor,
+      Assessment assessment) {
+    if (systemDescriptor == null) {
+      assessment.unknown(
+          BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE);
+      return;
+    }
+    String encoded = systemDescriptor.getValue(RECORD_CATEGORIES);
+    if (encoded == null || encoded.isBlank()) {
+      assessment.unknown(
+          BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE);
+      return;
+    }
+
+    Set<String> actual = new HashSet<>();
+    for (String capability : encoded.split(",", -1)) {
+      if (capability.isBlank() || !actual.add(capability)) {
+        assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+        return;
+      }
+      if (!KNOWN_CAPABILITIES.contains(capability)) {
+        assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+        return;
+      }
+    }
+
+    Set<String> expected = plan.source().tables().getFirst().recordCategories().stream()
+        .map(Enum::name)
+        .collect(Collectors.toUnmodifiableSet());
+    if (!actual.containsAll(expected)) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING);
+    } else if (!expected.containsAll(actual)) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+    }
+  }
+
+  private static void compareControlState(
+      SystemTableBinding binding,
+      TableDescriptor systemDescriptor,
+      Evidence<ControlSnapshot> controlState,
+      Assessment assessment) {
+    if (controlState.status() == EvidenceStatus.ABSENT) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_MISSING);
+      return;
+    }
+    if (controlState.status() == EvidenceStatus.UNVERIFIABLE
+        || controlState.status() == EvidenceStatus.NOT_READ) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_UNVERIFIABLE);
+      return;
+    }
+    if (systemDescriptor == null) {
+      assessment.unknown(
+          BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_UNVERIFIABLE);
+      return;
+    }
+
+    var state = controlState.value().orElseThrow().state();
+    if (!state.profileFingerprint().equals(binding.profileFingerprint())) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CONTROL_PROFILE_MISMATCH);
+    }
+    try {
+      binding.validate(systemDescriptor);
+      if (state.supportsAuxiliaryRecords() != binding.supportsAuxiliary(systemDescriptor)
+          || state.supportsLeaseBindings() != binding.supportsLeaseBindings(systemDescriptor)
+          || state.supportsLeaseExpiryCheckpoints()
+              != binding.supportsLeaseExpiryCheckpoints(systemDescriptor)
+          || state.supportsEventRevisionIndex()
+              != binding.supportsEventRevisionIndex(systemDescriptor)) {
+        assessment.reject(
+            BootstrapFormatDescriptorEvaluator.Reason.CONTROL_CAPABILITY_MISMATCH);
+      }
+    } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
+      assessment.reject(
+          BootstrapFormatDescriptorEvaluator.Reason.CONTROL_CAPABILITY_MISMATCH);
+    }
+  }
+
+  private static void compareRegistryOperation(
+      BootstrapPlan bootstrapPlan,
+      BootstrapTargetBinding target,
+      Evidence<BootstrapRegistryRecord> registryOperation,
+      Assessment assessment) {
+    if (registryOperation.status() == EvidenceStatus.ABSENT) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING);
+      return;
+    }
+    if (registryOperation.status() != EvidenceStatus.PRESENT) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_RECORD_UNVERIFIABLE);
+      return;
+    }
+    BootstrapRegistryRecord operation = registryOperation.value().orElseThrow();
+    if (!operation.targetBinding().equals(target)
+        || !operation.plan().equals(BootstrapPlanReference.from(bootstrapPlan))) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH);
+    }
+    if (operation.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_PHASE_UNREADY);
+    }
+  }
+
+  private static void compareBootstrapMarkers(
+      M3TableGroupPlan tableGroupPlan,
+      BootstrapPlan bootstrapPlan,
+      BootstrapTargetBinding target,
+      Map<TableName, TableDescriptor> descriptors,
+      Evidence<BootstrapRegistryRecord> registryOperation,
+      Assessment assessment) {
+    for (var table : plannedTableNames(tableGroupPlan)) {
+      TableDescriptor descriptor = descriptors.get(table);
+      if (descriptor == null) {
+        assessment.unknown(
+            BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE);
+        continue;
+      }
+      String formatVersion = descriptor.getValue(BootstrapDescriptorAttributes.FORMAT_VERSION);
+      String profileId = descriptor.getValue(BootstrapDescriptorAttributes.TARGET_PROFILE_ID);
+      String generation = descriptor.getValue(BootstrapDescriptorAttributes.GENERATION);
+      String planDigest = descriptor.getValue(BootstrapDescriptorAttributes.PLAN_DIGEST);
+      String operationId = descriptor.getValue(BootstrapDescriptorAttributes.OPERATION_ID);
+      if (isBlank(formatVersion) || isBlank(profileId) || isBlank(generation)
+          || isBlank(planDigest) || isBlank(operationId)) {
+        assessment.unknown(
+            BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE);
+        continue;
+      }
+      if (!BootstrapDescriptorAttributes.CURRENT_FORMAT_VERSION.equals(formatVersion)) {
+        assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_FORMAT_UNKNOWN);
+        continue;
+      }
+      if (!target.targetProfileId().equals(profileId)) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_PROFILE_MISMATCH);
+      }
+      try {
+        if (Long.parseLong(generation) != target.generation()) {
+          assessment.reject(
+              BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_GENERATION_MISMATCH);
+        }
+      } catch (NumberFormatException invalidGeneration) {
+        assessment.unknown(
+            BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_DESCRIPTOR_UNVERIFIABLE);
+      }
+      if (!bootstrapPlan.digest().equals(planDigest)) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_PLAN_MISMATCH);
+      }
+      if (registryOperation.status() == EvidenceStatus.ABSENT) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_OPERATION_MISSING);
+      } else if (registryOperation.status() == EvidenceStatus.PRESENT
+          && !registryOperation.value().orElseThrow().operationId().equals(operationId)) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_OPERATION_MISMATCH);
+      }
+    }
+  }
+
+  private static List<TableName> plannedTableNames(M3TableGroupPlan plan) {
+    return plan.source().tables().stream()
+        .map(table -> TableName.valueOf(plan.source().namespace(), table.tableName()))
+        .sorted()
+        .toList();
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
+  }
+
+  record Evaluation(
+      BootstrapFormatDescriptorEvaluator.Compatibility readCompatibility,
+      BootstrapFormatDescriptorEvaluator.Compatibility writeCompatibility,
+      List<BootstrapFormatDescriptorEvaluator.Reason> reasons) {
+    Evaluation {
+      Objects.requireNonNull(readCompatibility, "readCompatibility");
+      Objects.requireNonNull(writeCompatibility, "writeCompatibility");
+      reasons = List.copyOf(reasons);
+    }
+  }
+
+  enum EvidenceStatus {
+    PRESENT,
+    ABSENT,
+    UNVERIFIABLE,
+    NOT_READ
+  }
+
+  record Evidence<T>(EvidenceStatus status, Optional<T> value) {
+    Evidence {
+      Objects.requireNonNull(status, "status");
+      Objects.requireNonNull(value, "value");
+      if ((status == EvidenceStatus.PRESENT) != value.isPresent()) {
+        throw new IllegalArgumentException("evidence status and value do not agree");
+      }
+    }
+
+    static <T> Evidence<T> present(T value) {
+      return new Evidence<>(EvidenceStatus.PRESENT, Optional.of(Objects.requireNonNull(value)));
+    }
+
+    static <T> Evidence<T> absent() {
+      return new Evidence<>(EvidenceStatus.ABSENT, Optional.empty());
+    }
+
+    static <T> Evidence<T> unverifiable() {
+      return new Evidence<>(EvidenceStatus.UNVERIFIABLE, Optional.empty());
+    }
+
+    static <T> Evidence<T> notRead() {
+      return new Evidence<>(EvidenceStatus.NOT_READ, Optional.empty());
+    }
+  }
+
+  private static final class Assessment {
+    private BootstrapFormatDescriptorEvaluator.Compatibility read;
+    private BootstrapFormatDescriptorEvaluator.Compatibility write;
+    private final EnumSet<BootstrapFormatDescriptorEvaluator.Reason> reasons =
+        EnumSet.noneOf(BootstrapFormatDescriptorEvaluator.Reason.class);
+
+    private Assessment(BootstrapFormatDescriptorEvaluator.Evaluation physical) {
+      read = physical.readCompatibility();
+      write = physical.writeCompatibility();
+      reasons.addAll(physical.reasons());
+    }
+
+    private void reject(BootstrapFormatDescriptorEvaluator.Reason reason) {
+      reasons.add(reason);
+      read = BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE;
+      write = BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE;
+    }
+
+    private void rejectWrite(BootstrapFormatDescriptorEvaluator.Reason reason) {
+      reasons.add(reason);
+      write = BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE;
+    }
+
+    private void unknown(BootstrapFormatDescriptorEvaluator.Reason reason) {
+      reasons.add(reason);
+      if (read != BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE) {
+        read = BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN;
+      }
+      if (write != BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE) {
+        write = BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN;
+      }
+    }
+
+    private Evaluation result() {
+      return new Evaluation(read, write, List.copyOf(reasons));
+    }
+  }
+}
