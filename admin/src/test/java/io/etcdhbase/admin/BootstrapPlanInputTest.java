@@ -32,6 +32,7 @@ class BootstrapPlanInputTest {
 
     assertEquals(first.digest(), retry.digest());
     assertEquals(first.operationIdCandidate(), retry.operationIdCandidate());
+    assertEquals(first.confirmationFingerprint(), retry.confirmationFingerprint());
     assertEquals(
         "bootstrap-candidate-v1-" + first.digest().substring("sha256:".length()),
         first.operationIdCandidate());
@@ -120,6 +121,68 @@ class BootstrapPlanInputTest {
     var changedPins =
         plan(configuration, writeBootstrapInput("request", 7), "3:16:60000");
     assertNotEquals(baseline.digest(), changedPins.digest());
+  }
+
+  @Test
+  void bootstrapIdentityBindsTheActualM3PlanFingerprint() throws Exception {
+    ObjectNode original = (ObjectNode) JSON.readTree(Files.readString(Path.of(m3Configuration())));
+
+    ObjectNode reorderedPermissions = original.deepCopy();
+    ((ObjectNode) reorderedPermissions.at("/table_groups/0/system_table/identity_permissions/0"))
+        .withArray("permissions")
+        .removeAll()
+        .add("WRITE")
+        .add("READ");
+    assertDifferentExecutionIdentity(original, reorderedPermissions, "permissions");
+
+    ObjectNode reorderedCategories = original.deepCopy();
+    var categories =
+        ((ObjectNode) reorderedCategories.at("/table_groups/0/system_table"))
+            .withArray("record_categories");
+    var first = categories.get(0);
+    categories.set(0, categories.get(1));
+    categories.set(1, first);
+    assertDifferentExecutionIdentity(original, reorderedCategories, "categories");
+
+    ObjectNode changedHexCase = original.deepCopy();
+    ((ObjectNode) changedHexCase.withArray("salt_profiles").get(0))
+        .withArray("split_keys_hex")
+        .set(9, "000A");
+    assertDifferentExecutionIdentity(original, changedHexCase, "hex-case");
+  }
+
+  private void assertDifferentExecutionIdentity(
+      ObjectNode original, ObjectNode changed, String scenario) throws Exception {
+    var originalSource =
+        TableGroupPlanFactory.create(InitializationFixtures.load(original), "local", null);
+    var changedSource =
+        TableGroupPlanFactory.create(InitializationFixtures.load(changed), "local", null);
+    assertNotEquals(originalSource.fingerprint(), changedSource.fingerprint(), scenario);
+    var originalTable =
+        PlannedHBaseTable.from(originalSource, originalSource.tables().getFirst(), "cluster");
+    var changedTable =
+        PlannedHBaseTable.from(changedSource, changedSource.tables().getFirst(), "cluster");
+    assertEquals(
+        originalSource.fingerprint(),
+        originalTable.descriptor().getValue("etcdhbase.m0.plan-fingerprint"));
+    assertEquals(
+        changedSource.fingerprint(),
+        changedTable.descriptor().getValue("etcdhbase.m0.plan-fingerprint"));
+    assertFalse(originalTable.matches(changedTable.descriptor()), scenario);
+
+    String input = writeBootstrapInput("request", 7);
+    var baseline = plan(writeConfiguration(original, scenario + "-original.json"), input);
+    var changedPlan = plan(writeConfiguration(changed, scenario + "-changed.json"), input);
+    assertNotEquals(
+        baseline.confirmationFingerprint(), changedPlan.confirmationFingerprint(), scenario);
+    assertNotEquals(baseline.digest(), changedPlan.digest(), scenario);
+    assertNotEquals(baseline.operationIdCandidate(), changedPlan.operationIdCandidate(), scenario);
+    assertEquals(
+        "sha256:" + originalSource.fingerprint(),
+        JSON.readTree(baseline.summary()).path("m3_plan_fingerprint").asText());
+    assertEquals(
+        "sha256:" + changedSource.fingerprint(),
+        JSON.readTree(changedPlan.summary()).path("m3_plan_fingerprint").asText());
   }
 
   @Test
@@ -273,7 +336,12 @@ class BootstrapPlanInputTest {
             .filter(line -> line.startsWith("bootstrap_plan_summary_json: "))
             .findFirst()
             .orElseThrow()
-            .substring("bootstrap_plan_summary_json: ".length()));
+            .substring("bootstrap_plan_summary_json: ".length()),
+        result.output().lines()
+            .filter(line -> line.startsWith("confirmation_fingerprint: "))
+            .findFirst()
+            .orElseThrow()
+            .substring("confirmation_fingerprint: ".length()));
   }
 
   private static String[] planArguments(String configuration, String input, String pinRegistry) {
@@ -309,7 +377,8 @@ class BootstrapPlanInputTest {
         error.toString(StandardCharsets.UTF_8));
   }
 
-  private record Plan(String digest, String operationIdCandidate, String summary) {}
+  private record Plan(
+      String digest, String operationIdCandidate, String summary, String confirmationFingerprint) {}
 
   private record Result(int status, String output, String error) {}
 }

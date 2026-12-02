@@ -91,6 +91,8 @@ public final class BootstrapPlan {
         Map.entry("format_version", FORMAT_VERSION),
         Map.entry("input_schema_version", input.schemaVersion()),
         Map.entry("generation", input.generation()),
+        // The existing M3 fingerprint is persisted in every planned table descriptor.
+        Map.entry("m3_plan_fingerprint", "sha256:" + source.fingerprint()),
         Map.entry(
             "table_group",
             Map.of(
