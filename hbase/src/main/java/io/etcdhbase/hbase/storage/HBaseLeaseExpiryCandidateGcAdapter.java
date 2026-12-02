@@ -434,6 +434,18 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
           confirmedRetirements, Optional.empty(), false, false));
     }
 
+    return processEntry(page, bucket, window, control, checkpoint, permit, protections, scope,
+        index, confirmedRetirements, lastConfirmedIdentity, pageBudget)
+        .exceptionallyCompose(failure -> handleEntryFailure(failure, lastConfirmedIdentity,
+            confirmedRetirements, pageBudget));
+  }
+
+  private CompletableFuture<PageResult> processEntry(SystemRecordPage page, int bucket,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, CommitState control,
+      LeaseExpiryCheckpoint checkpoint, SystemRecordRetirement.Permit permit,
+      List<SnapshotGcBoundary.Protection> protections, RequestScope scope, int index,
+      int confirmedRetirements, Optional<ByteKey> lastConfirmedIdentity,
+      PageBudget pageBudget) {
     SystemRecordEntry entry = page.entries().get(index);
     ExpiryCandidateIdentity candidate = ExpiryCandidateIdentity.decode(entry.identity());
     ExpiryCandidateRecord candidateRecord = ExpiryCandidateRecord.decode(entry.value());
@@ -441,46 +453,93 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
       return CompletableFuture.failedFuture(
           new IllegalStateException("Lease expiry page contains a candidate from another bucket"));
     }
+    return assessCandidate(candidate, candidateRecord, control, checkpoint, window, permit,
+        protections, scope, pageBudget)
+        .thenCompose(assessment -> {
+          if (!assessment.mayRetireCandidateOnly()) {
+            return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity, false,
+                confirmedRetirements, Optional.of(assessment), false, false));
+          }
+          return retireCandidate(page, bucket, window, control, checkpoint, permit, protections,
+              scope, index, entry, confirmedRetirements, lastConfirmedIdentity, pageBudget);
+        });
+  }
+
+  private CompletableFuture<LeaseExpiryCandidateGcPlanner.Assessment> assessCandidate(
+      ExpiryCandidateIdentity candidate, ExpiryCandidateRecord candidateRecord,
+      CommitState control, LeaseExpiryCheckpoint checkpoint,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, SystemRecordRetirement.Permit permit,
+      List<SnapshotGcBoundary.Protection> protections, RequestScope scope,
+      PageBudget pageBudget) {
     return readLease(candidate.leaseId(), control.finalizedSequence(), scope).thenCompose(lease ->
         readProtectedViews(candidate, candidateRecord, control.finalizedSequence(), protections,
-            pageBudget, scope)
-            .thenCompose(views -> {
-              var assessment = LeaseExpiryCandidateGcPlanner.assess(candidate, candidateRecord,
-                  lease, checkpoint, window, control.ownerEpoch(), control.finalizedSequence(),
-                  permit.safeSequence(), views,
-                  // J43 selects revocation and checkpoint progress together; the finalized
-                  // control and passed-window checks above rule out a separate durable todo here.
-                  false);
-              if (!assessment.mayRetireCandidateOnly()) {
-                return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity,
-                    false, confirmedRetirements, Optional.of(assessment), false, false));
-              }
-              return retireExact(entry, permit, scope).handle((confirmed, failure) -> {
-                if (failure != null) {
-                  if (isStorageBudgetExceeded(failure)) {
-                    pageBudget.exhaust();
-                    return CompletableFuture.completedFuture(
-                        budgetResult(lastConfirmedIdentity, confirmedRetirements, true));
-                  }
-                  return CompletableFuture.<PageResult>failedFuture(
-                      CompletionFailures.unwrapCompletion(failure));
-                }
-                if (!confirmed) {
-                  return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity,
-                      false, confirmedRetirements, Optional.empty(), true, false));
-                }
-                return processEntries(page, bucket, window, control, checkpoint, permit,
-                    protections, scope, index + 1, confirmedRetirements + 1,
-                    Optional.of(entry.identity()), pageBudget);
-              }).thenCompose(result -> result);
-            })).exceptionallyCompose(failure -> {
-              if (isStorageBudgetExceeded(failure)) {
-                pageBudget.exhaust();
-                return CompletableFuture.completedFuture(
-                    budgetResult(lastConfirmedIdentity, confirmedRetirements, false));
-              }
-              return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(failure));
-            });
+            pageBudget, scope).thenApply(views -> LeaseExpiryCandidateGcPlanner.assess(candidate,
+                candidateRecord, lease, checkpoint, window, control.ownerEpoch(),
+                control.finalizedSequence(), permit.safeSequence(), views,
+                // J43 selects revocation and checkpoint progress together; the finalized
+                // control and passed-window checks above rule out a separate durable todo here.
+                false)));
+  }
+
+  private CompletableFuture<PageResult> retireCandidate(SystemRecordPage page, int bucket,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, CommitState control,
+      LeaseExpiryCheckpoint checkpoint, SystemRecordRetirement.Permit permit,
+      List<SnapshotGcBoundary.Protection> protections, RequestScope scope, int index,
+      SystemRecordEntry entry, int confirmedRetirements,
+      Optional<ByteKey> lastConfirmedIdentity, PageBudget pageBudget) {
+    return retireExact(entry, permit, scope)
+        .handle((confirmed, failure) -> classifyRetirementOutcome(page, bucket, window, control,
+            checkpoint, permit, protections, scope, index, entry, confirmedRetirements,
+            lastConfirmedIdentity, pageBudget, confirmed, failure))
+        .thenCompose(result -> result);
+  }
+
+  private CompletableFuture<PageResult> classifyRetirementOutcome(SystemRecordPage page,
+      int bucket, LeaseExpiryCandidateGcPlanner.ExpiryWindow window, CommitState control,
+      LeaseExpiryCheckpoint checkpoint, SystemRecordRetirement.Permit permit,
+      List<SnapshotGcBoundary.Protection> protections, RequestScope scope, int index,
+      SystemRecordEntry entry, int confirmedRetirements,
+      Optional<ByteKey> lastConfirmedIdentity, PageBudget pageBudget, Boolean confirmed,
+      Throwable failure) {
+    if (failure != null) {
+      return handleRetirementFailure(failure, lastConfirmedIdentity, confirmedRetirements,
+          pageBudget);
+    }
+    if (!Boolean.TRUE.equals(confirmed)) {
+      return CompletableFuture.completedFuture(new PageResult(lastConfirmedIdentity, false,
+          confirmedRetirements, Optional.empty(), true, false));
+    }
+    return continueAfterConfirmedRetirement(page, bucket, window, control, checkpoint, permit,
+        protections, scope, index, entry, confirmedRetirements, pageBudget);
+  }
+
+  private CompletableFuture<PageResult> handleRetirementFailure(Throwable failure,
+      Optional<ByteKey> lastConfirmedIdentity, int confirmedRetirements, PageBudget pageBudget) {
+    if (isStorageBudgetExceeded(failure)) {
+      pageBudget.exhaust();
+      return CompletableFuture.completedFuture(
+          budgetResult(lastConfirmedIdentity, confirmedRetirements, true));
+    }
+    return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(failure));
+  }
+
+  private CompletableFuture<PageResult> continueAfterConfirmedRetirement(SystemRecordPage page,
+      int bucket, LeaseExpiryCandidateGcPlanner.ExpiryWindow window, CommitState control,
+      LeaseExpiryCheckpoint checkpoint, SystemRecordRetirement.Permit permit,
+      List<SnapshotGcBoundary.Protection> protections, RequestScope scope, int index,
+      SystemRecordEntry entry, int confirmedRetirements, PageBudget pageBudget) {
+    return processEntries(page, bucket, window, control, checkpoint, permit, protections, scope,
+        index + 1, confirmedRetirements + 1, Optional.of(entry.identity()), pageBudget);
+  }
+
+  private CompletableFuture<PageResult> handleEntryFailure(Throwable failure,
+      Optional<ByteKey> lastConfirmedIdentity, int confirmedRetirements, PageBudget pageBudget) {
+    if (isStorageBudgetExceeded(failure)) {
+      pageBudget.exhaust();
+      return CompletableFuture.completedFuture(
+          budgetResult(lastConfirmedIdentity, confirmedRetirements, false));
+    }
+    return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(failure));
   }
 
   private static boolean isStorageBudgetExceeded(Throwable failure) {
