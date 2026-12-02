@@ -148,12 +148,65 @@ public final class HBaseBootstrapRegistryStore {
     byte[] advancedBytes = codec.encode(advanced);
 
     try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED) {
+      if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED
+          || expected.phase() == BootstrapRegistryPhase.METADATA_READY) {
         return resolvePhaseTransition(
             table, key, expected, advanced, expectedBytes, advancedBytes, null);
       }
       if (expected.phase() != BootstrapRegistryPhase.NEW) {
         throw new IllegalArgumentException("only a NEW bootstrap operation can create tables");
+      }
+
+      Put put =
+          new Put(row)
+              .addColumn(FAMILY, QUALIFIER, advancedBytes)
+              .setDurability(Durability.SYNC_WAL);
+      CheckAndMutate compareAndSet =
+          CheckAndMutate.newBuilder(row).ifEquals(FAMILY, QUALIFIER, expectedBytes).build(put);
+      try {
+        if (table.checkAndMutate(compareAndSet).isSuccess()) {
+          return advanced;
+        }
+      } catch (IOException unknownMutationResult) {
+        return resolvePhaseTransition(
+            table,
+            key,
+            expected,
+            advanced,
+            expectedBytes,
+            advancedBytes,
+            unknownMutationResult);
+      }
+      return resolvePhaseTransition(
+          table, key, expected, advanced, expectedBytes, advancedBytes, null);
+    }
+  }
+
+  /**
+   * Advances the exact v1 TABLES_CREATED row to v2 METADATA_READY. An ambiguous acknowledgement
+   * is accepted only when a strong read returns the exact v2 record, including its auth binding.
+   */
+  public BootstrapRegistryRecord markMetadataReady(
+      BootstrapRegistryRecord expected, String authControlBindingFingerprint)
+      throws IOException {
+    Objects.requireNonNull(expected, "expected");
+    requireBoundTo(expected.targetBinding());
+    BootstrapRegistryKey key = expected.key();
+    byte[] row = key.rowKeyBytes();
+    BootstrapRegistryRecord advanced =
+        expected.markMetadataReady(authControlBindingFingerprint);
+    byte[] expectedBytes = codec.encode(expected);
+    byte[] advancedBytes = codec.encode(advanced);
+
+    try (Table table = tableProvider.open(tableName)) {
+      if (expected.phase() == BootstrapRegistryPhase.METADATA_READY) {
+        return resolvePhaseTransition(
+            table, key, expected, advanced, expectedBytes, advancedBytes, null);
+      }
+      if (expected.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+          || expected.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
+        throw new IllegalArgumentException(
+            "only a TABLES_CREATED bootstrap operation can become METADATA_READY");
       }
 
       Put put =
@@ -418,7 +471,8 @@ public final class HBaseBootstrapRegistryStore {
   private boolean isExactAdvancedClaimOutcome(
       BootstrapRegistryRecord stored, BootstrapRegistryRecord requested) {
     return requested.phase() == BootstrapRegistryPhase.NEW
-        && stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
+        && (stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
+            || stored.phase() == BootstrapRegistryPhase.METADATA_READY)
         && stored.operationId().equals(requested.operationId());
   }
 

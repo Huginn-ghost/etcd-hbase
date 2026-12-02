@@ -136,6 +136,36 @@ class HBaseAuthControlIT {
     }
   }
 
+  @Test
+  void bootstrapInitializationReentersOnlyForTheExactExistingBinding() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start();
+        var provider = new HBaseBackendIdentityProvider("m5-auth-control-resume", SCOPE,
+            cluster.clientConfiguration(), HBaseAuthenticators.simpleDevelopment(),
+            (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+            2, 2, Duration.ofSeconds(30));
+        var credentials = new BackendCredentials("m5-auth-admin", new char[0])) {
+      var operator = provider.authenticate(credentials, SCOPE).toCompletableFuture()
+          .get(30, TimeUnit.SECONDS);
+      var binding = new AuthControlBinding(
+          TableName.valueOf("default", "m5_auth_control_resume"), TRUST_DOMAIN, SALT);
+      try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+        HBaseAuthControlInitializer.initializeOrVerify(provider, operator, binding, scope)
+            .get(30, TimeUnit.SECONDS);
+        HBaseAuthControlInitializer.initializeOrVerify(provider, operator, binding, scope)
+            .get(30, TimeUnit.SECONDS);
+
+        var wrongBinding = new AuthControlBinding(
+            binding.table(), "other-domain", SALT);
+        assertThrows(ExecutionException.class,
+            () -> HBaseAuthControlInitializer.initializeOrVerify(
+                provider, operator, wrongBinding, scope).get(30, TimeUnit.SECONDS));
+        assertThrows(ExecutionException.class,
+            () -> HBaseAuthControlInitializer.initializeFresh(
+                provider, operator, binding, scope).get(30, TimeUnit.SECONDS));
+      }
+    }
+  }
+
   /** Exercises the storage primitive, not installation of a business commit barrier. */
   private static void verifyRegistryCasAndProjections(HBaseAuthSessionStore store,
       RequestScope scope) throws Exception {

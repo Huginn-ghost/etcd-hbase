@@ -1,0 +1,814 @@
+package io.etcdhbase.admin;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.admin.bootstrap.BootstrapAuthControlContext;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecordCodec;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryTableContract;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.bootstrap.registry.HBaseBootstrapRegistryStore;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.commit.EventHistoryPinManager;
+import io.etcdhbase.core.commit.EventHistoryRegistryUpgrade;
+import io.etcdhbase.core.commit.SnapshotGcBoundary;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.commit.SnapshotPinManager;
+import io.etcdhbase.core.commit.SystemRecordStore;
+import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.commit.TableGroupIdentityService;
+import io.etcdhbase.core.lease.LeaseIdentity;
+import io.etcdhbase.core.lease.LeaseRecordIdentity;
+import io.etcdhbase.core.lease.LeaseState;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.hbase.api.HBaseConnectionFactory;
+import io.etcdhbase.hbase.codec.LeaseStateMessages;
+import io.etcdhbase.hbase.identity.HBaseAuthenticators;
+import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
+import io.etcdhbase.hbase.identity.KerberosUserContext;
+import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
+import io.etcdhbase.hbase.storage.AuthControlBinding;
+import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
+import io.etcdhbase.hbase.storage.HBaseAuthSessionStore;
+import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
+import io.etcdhbase.spi.identity.AuthenticationScope;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.salt.HashSaltStrategy;
+import io.etcdhbase.spi.salt.SaltProfile;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncConnection;
+import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
+import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.hbase.security.User;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.access.UserPermission;
+import org.apache.hadoop.hbase.util.Bytes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/** Verifies resumable J55 metadata installation against a disposable secure MiniCluster. */
+@Timeout(300)
+class M3BootstrapMetadataIT {
+  private static final Duration TIMEOUT = Duration.ofMinutes(2);
+  private static final SnapshotPinConfiguration PINS =
+      new SnapshotPinConfiguration(2, 16, Duration.ofMinutes(4));
+  private static final String REGISTRY_WRITER_CREDENTIAL = "secret://test/registry-writer";
+  private static final String TARGET_DDL_CREDENTIAL = "env://TARGET_DDL_ADMIN";
+  private static final String RUNTIME_DATA_CREDENTIAL = "env://RUNTIME_DATA";
+  private static final String AUTH_CONTROL_PROVIDER_ID = "m5-auth-control";
+  private static final String AUTH_CONTROL_ADMIN_PROVIDER_ID = "m5-auth-control-admin";
+  private static final AuthenticationScope AUTH_CONTROL_SCOPE =
+      new AuthenticationScope("m5-auth-control", "auth-control");
+
+  @Test
+  void resumesPartialMetadataAndPreservesExistingStateForBothLayouts() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.startSecure()) {
+      Configuration backend = cluster.clientConfiguration();
+      backend.setInt("hbase.client.retries.number", 1);
+      backend.setInt("hbase.rpc.timeout", 5000);
+      backend.setInt("hbase.client.operation.timeout", 15_000);
+      backend.setInt("hbase.client.meta.operation.timeout", 15_000);
+      String realm = backend.get("etcdhbase.test.security.realm");
+      try (var descriptorUser = KerberosUserContext.fromKeytab(
+               "admin@" + realm,
+               Path.of(backend.get("etcdhbase.test.security.admin.keytab")));
+           var registryWriterUser = KerberosUserContext.fromKeytab(
+               "keytab-user@" + realm,
+               Path.of(backend.get("etcdhbase.test.security.user.keytab")));
+           Connection descriptorConnection =
+               ConnectionFactory.createConnection(backend, descriptorUser.user());
+           Connection registryWriterConnection =
+               ConnectionFactory.createConnection(backend, registryWriterUser.user())) {
+        TableName registryTable = TableName.valueOf("m3_bootstrap_registry_" + token());
+        provisionRegistryTable(descriptorConnection, registryWriterConnection, registryTable);
+        BootstrapRegistryConfiguration registryConfiguration = new BootstrapRegistryConfiguration(
+            "bootstrap-registry",
+            registryTable.getNameAsString(),
+            REGISTRY_WRITER_CREDENTIAL,
+            TARGET_DDL_CREDENTIAL);
+
+        for (String layout : List.of("history-table.json", "native-cell-versions.json")) {
+          PlanContext context = planContext(layout, backend);
+          HBaseBootstrapRegistryStore registry = openRegistryStore(
+              descriptorConnection, registryWriterConnection, registryConfiguration, context);
+          BootstrapRegistryRecord requested = BootstrapRegistryRecord.newRegistration(
+              registryConfiguration, context.target(), context.plan());
+          String persistedOperationId = requested.operationId() + ":registry";
+          BootstrapRegistryRecord registryClaim = new BootstrapRegistryRecord(
+              requested.recordVersion(),
+              requested.targetBinding(),
+              requested.plan(),
+              persistedOperationId,
+              requested.phase(),
+              requested.registryTableContract());
+          BootstrapRegistryRecord claimed = registry.claim(registryClaim).storedRecord();
+          assertEquals(persistedOperationId, claimed.operationId());
+          assertEquals(BootstrapRegistryPhase.NEW, claimed.phase());
+
+          try (var dataProvider = dataIdentityProvider(backend, context.source());
+               var scope = RequestScope.withTimeout(TIMEOUT)) {
+            var identity = activateAdminIdentity(dataProvider, backend, realm);
+            assertThrows(IllegalStateException.class, () -> initializeMetadata(
+                context, registryConfiguration, registry, identity, dataProvider));
+            assertEquals(BootstrapRegistryPhase.NEW,
+                registry.read(claimed.key()).orElseThrow().phase());
+
+            M3TableGroupInitializer.BootstrapTablesResult tables = createTables(
+                context, registryConfiguration, registry, backend, descriptorUser.user());
+            assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tables.phase());
+            enableDeclaredCapabilities(descriptorConnection, context.physicalPlan());
+
+            HBaseSystemRecordStore records = await(HBaseSystemRecordStore.open(
+                dataProvider, identity, context.physicalPlan().system(), scope));
+            SnapshotPinManager kvPins = await(SnapshotPinManager.initializeFresh(
+                records, context.pins(), scope));
+            SnapshotGcBoundary initialKvBoundary =
+                await(kvPins.advanceRegistrationFloors(4, 2, scope));
+            EventHistoryPinManager baseEventPins = await(EventHistoryPinManager.initializeFresh(
+                records, context.pins(), Clock.systemUTC(), scope));
+            SnapshotGcBoundary initialEventBoundary =
+                await(baseEventPins.advanceRegistrationFloors(3, 2, scope));
+            long partialClusterId = await(
+                new TableGroupIdentityService(records).initialize(scope));
+            HBaseCommitControlStore control = await(HBaseCommitControlStore.open(
+                dataProvider, identity, context.physicalPlan().system(), scope));
+            assertTrue(await(control.read(scope)).isEmpty(),
+                "the partial bootstrap intentionally has no control row yet");
+
+            M3TableGroupInitializer.BootstrapMetadataResult initialized = initializeMetadata(
+                context, registryConfiguration, registry, identity, dataProvider);
+            assertEquals(tables.tables(), initialized.tables());
+            assertEquals(tables.operationId(), initialized.operationId());
+            assertEquals(tables.planDigest(), initialized.planDigest());
+            assertEquals(BootstrapRegistryPhase.TABLES_CREATED, initialized.phase());
+            assertEquals(partialClusterId, initialized.clusterId());
+            assertNotEquals(0, initialized.clusterId());
+
+            ControlSnapshot initialControl = await(control.read(scope)).orElseThrow();
+            assertEquals(CommitState.EVENT_INDEX_FORMAT_VERSION,
+                initialControl.state().formatVersion());
+            assertTrue(initialControl.state().supportsAuxiliaryRecords());
+            assertTrue(initialControl.state().supportsLeaseBindings());
+            assertTrue(initialControl.state().supportsLeaseExpiryCheckpoints());
+            assertTrue(initialControl.state().supportsEventRevisionIndex());
+            assertTrue(initialControl.state().eventRegistryNamespace().isEmpty(),
+                "J55.2a leaves event-registry selection to the owner-fenced runtime upgrade");
+            assertTrue(initialControl.state().ownerInstance().isEmpty());
+            assertEquals(initialKvBoundary,
+                await(SnapshotPinManager.open(records, context.pins(), scope)
+                    .thenCompose(manager -> manager.readBoundary(scope))));
+            assertEquals(initialEventBoundary,
+                await(EventHistoryPinManager.open(records, context.pins(), Clock.systemUTC(), scope)
+                    .thenCompose(manager -> manager.readBoundary(scope))));
+
+            SnapshotPinConfiguration conflictingPins = new SnapshotPinConfiguration(
+                PINS.shardCount() + 1, PINS.slotsPerShard(), PINS.leaseDuration());
+            BootstrapPlan conflictingPlan = BootstrapPlan.create(
+                context.physicalPlan(), conflictingPins, context.input());
+            assertThrows(IllegalStateException.class, () -> M3TableGroupInitializer
+                .initializeBootstrapMetadata(
+                    context.physicalPlan(),
+                    conflictingPins,
+                    context.input(),
+                    conflictingPlan.digest(),
+                    registryConfiguration,
+                    registry,
+                    identity,
+                    dataProvider));
+            assertArrayEquals(initialControl.comparisonToken(),
+                await(control.read(scope)).orElseThrow().comparisonToken(),
+                "a conflicting plan must fail before changing the control row");
+
+            ControlSnapshot advancedControl = installAdvancedControlState(control, scope);
+            var eventSelection = await(new EventHistoryRegistryUpgrade(
+                records, control, context.pins(), Clock.systemUTC()).upgrade(
+                    new CommitOwnerService.OwnerToken(
+                        advancedControl.state().ownerInstance().orElseThrow(),
+                        advancedControl.state().ownerEpoch()),
+                    scope));
+            EventHistoryPinManager selectedEventPins = eventSelection.registry();
+            await(selectedEventPins.advanceRegistrationFloors(4, 2, scope));
+            EventHistoryPinManager.Pin eventPin = await(selectedEventPins.register(
+                new EventHistoryPinManager.Requirement(
+                    6, 3, ByteKey.copyOf(new byte[32]), Optional.empty(), Optional.empty()),
+                scope));
+            ByteKey leaseIdentity = LeaseRecordIdentity.stateVersion(73, 3);
+            ByteKey leaseValue = LeaseStateMessages.encode(LeaseState.grant(
+                new LeaseIdentity(73, 1),
+                60,
+                System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10),
+                3));
+            assertEquals(SystemRecordStore.CreateResult.CREATED,
+                await(records.createIfAbsent(
+                    SystemRecordType.LEASE_STATE, leaseIdentity, leaseValue, scope)));
+
+            try {
+              ControlSnapshot beforeRestart = await(control.read(scope)).orElseThrow();
+              SnapshotGcBoundary kvBoundaryBeforeRestart = await(
+                  SnapshotPinManager.open(records, context.pins(), scope)
+                      .thenCompose(manager -> manager.readBoundary(scope)));
+              SnapshotGcBoundary eventBoundaryBeforeRestart =
+                  await(selectedEventPins.readBoundary(scope));
+              ByteKey selectedNamespace = beforeRestart.state().eventRegistryNamespace()
+                  .orElseThrow();
+              assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION,
+                  beforeRestart.state().formatVersion());
+              assertEquals(9, beforeRestart.state().publishedRevision());
+              assertEquals(3, beforeRestart.state().publishedSequence());
+              assertEquals(4, beforeRestart.state().compactRevision());
+              assertTrue(beforeRestart.state().ownerLeaseDeadlineEpochMillis()
+                  > System.currentTimeMillis());
+              assertEquals(1, eventBoundaryBeforeRestart.protections().size());
+
+              // A fresh provider models a restarted process with no initializer or store cache.
+              try (var restartedProvider = dataIdentityProvider(backend, context.source());
+                   var restartedScope = RequestScope.withTimeout(TIMEOUT)) {
+                var restartedIdentity = activateAdminIdentity(restartedProvider, backend, realm);
+                M3TableGroupInitializer.BootstrapMetadataResult resumed = initializeMetadata(
+                    context,
+                    registryConfiguration,
+                    registry,
+                    restartedIdentity,
+                    restartedProvider);
+                assertEquals(initialized.clusterId(), resumed.clusterId());
+                assertEquals(initialized.operationId(), resumed.operationId());
+                assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
+
+                HBaseSystemRecordStore restartedRecords = await(HBaseSystemRecordStore.open(
+                    restartedProvider, restartedIdentity, context.physicalPlan().system(), restartedScope));
+                HBaseCommitControlStore restartedControl = await(HBaseCommitControlStore.open(
+                    restartedProvider, restartedIdentity, context.physicalPlan().system(), restartedScope));
+                ControlSnapshot afterRestart = await(restartedControl.read(restartedScope)).orElseThrow();
+                assertArrayEquals(beforeRestart.comparisonToken(), afterRestart.comparisonToken());
+                assertEquals(selectedNamespace,
+                    afterRestart.state().eventRegistryNamespace().orElseThrow());
+                assertEquals(initialized.clusterId(), await(new TableGroupIdentityService(
+                    restartedRecords).readExisting(restartedScope)));
+                assertEquals(kvBoundaryBeforeRestart,
+                    await(SnapshotPinManager.open(
+                        restartedRecords, context.pins(), restartedScope)
+                        .thenCompose(manager -> manager.readBoundary(restartedScope))));
+                EventHistoryPinManager reopenedEventPins = await(EventHistoryPinManager.openSelected(
+                    restartedRecords,
+                    restartedControl,
+                    context.pins(),
+                    Clock.systemUTC(),
+                    restartedScope));
+                assertEquals(selectedEventPins.registryIdentity(), reopenedEventPins.registryIdentity());
+                assertEquals(eventBoundaryBeforeRestart,
+                    await(reopenedEventPins.readBoundary(restartedScope)));
+                assertEquals(leaseValue, await(restartedRecords.read(
+                    SystemRecordType.LEASE_STATE, leaseIdentity, restartedScope)).orElseThrow());
+                BootstrapRegistryRecord persisted = registry.read(claimed.key()).orElseThrow();
+                assertEquals(claimed.operationId(), persisted.operationId());
+                assertEquals(BootstrapRegistryPhase.TABLES_CREATED, persisted.phase());
+
+                assertThrows(IllegalStateException.class, () -> M3TableGroupInitializer
+                    .initializeBootstrapMetadata(
+                        context.physicalPlan(),
+                        conflictingPins,
+                        context.input(),
+                        conflictingPlan.digest(),
+                        registryConfiguration,
+                        registry,
+                        restartedIdentity,
+                        restartedProvider));
+                assertArrayEquals(beforeRestart.comparisonToken(),
+                    await(restartedControl.read(restartedScope)).orElseThrow().comparisonToken());
+
+                AuthControlBinding authBinding = new AuthControlBinding(
+                    TableName.valueOf("default", "m5_auth_" + token()),
+                    "milvus",
+                    new HashSaltStrategy(
+                        new SaltProfile(HashSaltStrategy.STRATEGY_ID, 1, 4, 2)));
+
+                try (var authControlAdministratorProvider =
+                         authControlAdministratorIdentityProvider(backend);
+                     var authControlProvider = authControlIdentityProvider(backend)) {
+                  var authControlAdministratorIdentity = activateAuthControlIdentity(
+                      authControlAdministratorProvider, backend, realm);
+                  var authControlIdentity =
+                      activateAuthControlIdentity(authControlProvider, backend, realm);
+
+                  // Simulate an interruption after auth-table creation but before registry
+                  // progress. The auth-control profile administrator owns this DDL path.
+                  await(HBaseAuthControlInitializer.initializeOrVerify(
+                      authControlAdministratorProvider,
+                      authControlAdministratorIdentity,
+                      authBinding,
+                      restartedScope));
+                  assertEquals(BootstrapRegistryPhase.TABLES_CREATED,
+                      registry.read(claimed.key()).orElseThrow().phase());
+
+                  HBaseAuthSessionStore authStore = await(HBaseAuthSessionStore.open(
+                      authControlProvider, authControlIdentity, authBinding, restartedScope));
+                  assertTrue(await(authStore.readRegistry(restartedScope).toCompletableFuture()).isEmpty());
+
+                  var managementConnections = new ObservedConnectionFactory(restartedProvider);
+                  var authControlAdministratorConnections =
+                      new ObservedConnectionFactory(authControlAdministratorProvider);
+                  var authControlConnections = new ObservedConnectionFactory(authControlProvider);
+                  var authContext = bootstrapAuthControlContext(
+                      context,
+                      managementConnections,
+                      restartedIdentity,
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      authControlConnections,
+                      authControlIdentity,
+                      authBinding);
+                  AuthenticationScope managementScope = new AuthenticationScope(
+                      context.source().tableGroupId(), context.source().hbaseProfile().id());
+                  var wrongManagementContext = new BootstrapAuthControlContext(
+                      managementConnections,
+                      restartedIdentity,
+                      "wrong-management-provider",
+                      managementScope,
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      AUTH_CONTROL_ADMIN_PROVIDER_ID,
+                      authControlConnections,
+                      authControlIdentity,
+                      AUTH_CONTROL_PROVIDER_ID,
+                      AUTH_CONTROL_SCOPE,
+                      authBinding);
+                  assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+                      () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(), context.pins(), context.input(),
+                          context.plan().digest(), registryConfiguration, registry,
+                          wrongManagementContext));
+                  var wrongAuthScopeContext = new BootstrapAuthControlContext(
+                      managementConnections,
+                      restartedIdentity,
+                      context.source().identityProviderId(),
+                      managementScope,
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      AUTH_CONTROL_ADMIN_PROVIDER_ID,
+                      authControlConnections,
+                      authControlIdentity,
+                      AUTH_CONTROL_PROVIDER_ID,
+                      new AuthenticationScope("wrong-auth-control", "auth-control"),
+                      authBinding);
+                  assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+                      () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(), context.pins(), context.input(),
+                          context.plan().digest(), registryConfiguration, registry,
+                          wrongAuthScopeContext));
+                  var wrongAuthControlAdministratorContext = new BootstrapAuthControlContext(
+                      managementConnections,
+                      restartedIdentity,
+                      context.source().identityProviderId(),
+                      managementScope,
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      "wrong-auth-control-admin-provider",
+                      authControlConnections,
+                      authControlIdentity,
+                      AUTH_CONTROL_PROVIDER_ID,
+                      AUTH_CONTROL_SCOPE,
+                      authBinding);
+                  assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+                      () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(), context.pins(), context.input(),
+                          context.plan().digest(), registryConfiguration, registry,
+                          wrongAuthControlAdministratorContext));
+                  assertEquals(0, managementConnections.connectionRequests());
+                  assertEquals(0, authControlAdministratorConnections.connectionRequests());
+                  assertEquals(0, authControlConnections.connectionRequests());
+                  assertEquals(BootstrapRegistryPhase.TABLES_CREATED,
+                      registry.read(claimed.key()).orElseThrow().phase());
+                  M3TableGroupInitializer.BootstrapMetadataReadyResult ready =
+                      M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          context.plan().digest(),
+                          registryConfiguration,
+                          registry,
+                          authContext);
+                  assertEquals(BootstrapRegistryPhase.METADATA_READY, ready.phase());
+                  assertEquals(initialized.operationId(), ready.operationId());
+                  assertEquals(initialized.clusterId(), ready.clusterId());
+                  assertEquals(authContext.authControlBindingFingerprint(),
+                      ready.authControlBindingFingerprint());
+                  assertTrue(managementConnections.connectionRequests() > 0,
+                      "business metadata must use the target management profile");
+                  assertTrue(authControlAdministratorConnections.connectionRequests() > 0,
+                      "auth-control descriptor checks must use the auth-control administrator");
+                  assertTrue(authControlConnections.connectionRequests() > 0,
+                      "auth-control records must use the auth-control service identity");
+
+                  BootstrapRegistryRecord persistedReady =
+                      registry.read(claimed.key()).orElseThrow();
+                  assertEquals(BootstrapRegistryRecord.CURRENT_RECORD_VERSION,
+                      persistedReady.recordVersion());
+                  assertEquals(BootstrapRegistryPhase.METADATA_READY, persistedReady.phase());
+                  assertEquals(ready.authControlBindingFingerprint(),
+                      persistedReady.authControlBindingFingerprint());
+                  BootstrapRegistryRecordCodec recordCodec = new BootstrapRegistryRecordCodec();
+                  byte[] readyBytes = recordCodec.encode(persistedReady);
+
+                  M3TableGroupInitializer.BootstrapMetadataReadyResult repeated =
+                      M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          context.plan().digest(),
+                          registryConfiguration,
+                          registry,
+                          authContext);
+                  assertEquals(ready, repeated);
+                  assertArrayEquals(readyBytes, recordCodec.encode(
+                      registry.read(claimed.key()).orElseThrow()));
+
+                  AuthControlBinding wrongBinding = new AuthControlBinding(
+                      authBinding.table(), "other-domain",
+                      new HashSaltStrategy(
+                          new SaltProfile(HashSaltStrategy.STRATEGY_ID, 1, 4, 2)));
+                  var wrongAuthContext = bootstrapAuthControlContext(
+                      context,
+                      managementConnections,
+                      restartedIdentity,
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      authControlConnections,
+                      authControlIdentity,
+                      wrongBinding);
+                  assertNotEquals(authContext.authControlBindingFingerprint(),
+                      wrongAuthContext.authControlBindingFingerprint());
+                  assertThrows(IllegalStateException.class,
+                      () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          context.plan().digest(),
+                          registryConfiguration,
+                          registry,
+                          wrongAuthContext));
+                  assertArrayEquals(readyBytes, recordCodec.encode(
+                      registry.read(claimed.key()).orElseThrow()));
+                  assertArrayEquals(beforeRestart.comparisonToken(),
+                      await(restartedControl.read(restartedScope)).orElseThrow().comparisonToken());
+                  assertEquals(kvBoundaryBeforeRestart, await(SnapshotPinManager.open(
+                      restartedRecords, context.pins(), restartedScope)
+                      .thenCompose(manager -> manager.readBoundary(restartedScope))));
+                  assertEquals(eventBoundaryBeforeRestart, await(EventHistoryPinManager.openSelected(
+                      restartedRecords,
+                      restartedControl,
+                      context.pins(),
+                      Clock.systemUTC(),
+                      restartedScope).thenCompose(manager -> manager.readBoundary(restartedScope))));
+                  assertEquals(leaseValue, await(restartedRecords.read(
+                      SystemRecordType.LEASE_STATE, leaseIdentity, restartedScope)).orElseThrow());
+                  try (Admin admin = descriptorConnection.getAdmin()) {
+                    admin.disableTable(authBinding.table());
+                    admin.deleteTable(authBinding.table());
+                    assertFalse(admin.tableExists(authBinding.table()));
+                  }
+                  assertThrows(
+                      M3TableGroupInitializer.BootstrapMetadataReadyInitializationException.class,
+                      () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          context.plan().digest(),
+                          registryConfiguration,
+                          registry,
+                          authContext));
+                  try (Admin admin = descriptorConnection.getAdmin()) {
+                    assertFalse(admin.tableExists(authBinding.table()),
+                        "a METADATA_READY retry must not recreate missing auth-control storage");
+                  }
+                  assertArrayEquals(readyBytes, recordCodec.encode(
+                      registry.read(claimed.key()).orElseThrow()));
+                }
+              }
+            } finally {
+              eventPin.close();
+              await(eventPin.releaseCompletion().toCompletableFuture());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static M3TableGroupInitializer.BootstrapMetadataResult initializeMetadata(
+      PlanContext context,
+      BootstrapRegistryConfiguration registryConfiguration,
+      HBaseBootstrapRegistryStore registry,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      HBaseBackendIdentityProvider connections)
+      throws Exception {
+    return M3TableGroupInitializer.initializeBootstrapMetadata(
+        context.physicalPlan(),
+        context.pins(),
+        context.input(),
+        context.plan().digest(),
+        registryConfiguration,
+        registry,
+        identity,
+        connections);
+  }
+
+  private static ControlSnapshot installAdvancedControlState(
+      HBaseCommitControlStore control, RequestScope scope) throws Exception {
+    ControlSnapshot observed = await(control.read(scope)).orElseThrow();
+    CommitState previous = observed.state();
+    CommitState advanced = CommitState.restore(
+        previous.formatVersion(),
+        previous.profileFingerprint(),
+        Optional.of("bootstrap-owner"),
+        7,
+        System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(30),
+        previous.stateVersion() + 1,
+        3,
+        9,
+        3,
+        9,
+        Optional.empty(),
+        4,
+        previous.eventRegistryNamespace(),
+        previous.pendingEventRegistryNamespace(),
+        previous.eventRegistryAttempts());
+    assertTrue(await(control.compareAndSet(observed, advanced, scope)));
+    return await(control.read(scope)).orElseThrow();
+  }
+
+  private static void enableDeclaredCapabilities(
+      Connection descriptorConnection, M3TableGroupPlan plan) throws Exception {
+    var binding = plan.system();
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      TableDescriptor descriptor = binding.withAuxiliaryCapability(
+          admin.getDescriptor(binding.table()));
+      descriptor = binding.withLeaseBindingCapability(descriptor);
+      descriptor = binding.withLeaseExpiryCheckpointCapability(descriptor);
+      descriptor = binding.withEventRevisionIndexCapability(descriptor);
+      descriptor = binding.withCompactionCapability(descriptor);
+      admin.modifyTable(descriptor);
+      TableDescriptor installed = admin.getDescriptor(binding.table());
+      assertTrue(binding.supportsEventRevisionIndex(installed));
+      assertTrue(binding.supportsCompaction(installed));
+    }
+  }
+
+  private static HBaseBootstrapRegistryStore openRegistryStore(
+      Connection descriptorConnection,
+      Connection registryWriterConnection,
+      BootstrapRegistryConfiguration configuration,
+      PlanContext context)
+      throws IOException {
+    try (Admin descriptorReader = descriptorConnection.getAdmin()) {
+      return HBaseBootstrapRegistryStore.open(
+          descriptorReader,
+          registryWriterConnection,
+          configuration,
+          context.target());
+    }
+  }
+
+  private static M3TableGroupInitializer.BootstrapTablesResult createTables(
+      PlanContext context,
+      BootstrapRegistryConfiguration registryConfiguration,
+      HBaseBootstrapRegistryStore registry,
+      Configuration backend,
+      User targetDdlUser)
+      throws Exception {
+    return M3TableGroupInitializer.bootstrapTables(
+        context.physicalPlan(),
+        context.pins(),
+        context.input(),
+        context.plan().digest(),
+        registryConfiguration,
+        registry,
+        (credentialReference, profile) -> {
+          assertEquals(TARGET_DDL_CREDENTIAL, credentialReference);
+          assertEquals(context.source().hbaseProfile().id(), profile.id());
+          return ConnectionFactory.createAsyncConnection(backend, targetDdlUser);
+        });
+  }
+
+  private static void provisionRegistryTable(
+      Connection descriptorConnection,
+      Connection registryWriterConnection,
+      TableName tableName)
+      throws Exception {
+    BootstrapRegistryTableContract contract = BootstrapRegistryTableContract.required();
+    TableDescriptor descriptor = TableDescriptorBuilder.newBuilder(tableName)
+        .setColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(Bytes.toBytes(contract.family()))
+            .setMaxVersions(contract.maxVersions())
+            .setTimeToLive(HConstants.FOREVER)
+            .build())
+        .setDurability(Durability.valueOf(contract.durability()))
+        .build();
+    Permission cellPermission = Permission.newBuilder(tableName)
+        .withFamily(Bytes.toBytes(contract.family()))
+        .withQualifier(Bytes.toBytes(contract.qualifier()))
+        .withActions(Permission.Action.READ, Permission.Action.WRITE)
+        .build();
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      admin.createTable(descriptor);
+      admin.grant(new UserPermission("keytab-user", cellPermission), false);
+    }
+    awaitPermission(registryWriterConnection, cellPermission);
+  }
+
+  private static void awaitPermission(Connection connection, Permission permission)
+      throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    try (Admin admin = connection.getAdmin()) {
+      while (System.nanoTime() < deadline) {
+        if (List.of(true).equals(admin.hasUserPermissions(List.of(permission)))) return;
+        Thread.sleep(50);
+      }
+    }
+    throw new IllegalStateException("MiniCluster registry ACL did not become visible");
+  }
+
+  private static HBaseBackendIdentityProvider dataIdentityProvider(
+      Configuration backend, TableGroupInitializationPlan source) {
+    AuthenticationScope authScope = new AuthenticationScope(
+        source.tableGroupId(), source.hbaseProfile().id());
+    return new HBaseBackendIdentityProvider(
+        source.identityProviderId(),
+        authScope,
+        backend,
+        HBaseAuthenticators.kerberosPassword(),
+        (connection, ignored) -> connection.getAdmin().getClusterMetrics()
+            .thenApply(metrics -> {
+              assertNotNull(metrics.getHBaseVersion());
+              return null;
+            }),
+        1,
+        1,
+        Duration.ofSeconds(30));
+  }
+
+  private static io.etcdhbase.spi.identity.AuthorizedBackendIdentity activateAdminIdentity(
+      HBaseBackendIdentityProvider provider, Configuration backend, String realm)
+      throws Exception {
+    return await(provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+        "admin@" + realm,
+        Path.of(backend.get("etcdhbase.test.security.admin.keytab")))).toCompletableFuture());
+  }
+
+  private static HBaseBackendIdentityProvider authControlAdministratorIdentityProvider(
+      Configuration backend) {
+    return authControlIdentityProvider(AUTH_CONTROL_ADMIN_PROVIDER_ID, backend);
+  }
+
+  private static HBaseBackendIdentityProvider authControlIdentityProvider(
+      Configuration backend) {
+    return authControlIdentityProvider(AUTH_CONTROL_PROVIDER_ID, backend);
+  }
+
+  private static HBaseBackendIdentityProvider authControlIdentityProvider(
+      String providerId, Configuration backend) {
+    return new HBaseBackendIdentityProvider(
+        providerId,
+        AUTH_CONTROL_SCOPE,
+        backend,
+        HBaseAuthenticators.kerberosPassword(),
+        (connection, ignored) -> connection.getAdmin().getClusterMetrics().thenApply(metrics -> {
+          assertNotNull(metrics.getHBaseVersion());
+          return null;
+        }),
+        1,
+        1,
+        Duration.ofSeconds(30));
+  }
+
+  private static io.etcdhbase.spi.identity.AuthorizedBackendIdentity activateAuthControlIdentity(
+      HBaseBackendIdentityProvider provider, Configuration backend, String realm)
+      throws Exception {
+    // Bootstrap activates a trusted service identity; no client Authenticate/login is involved.
+    return await(provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+        "admin@" + realm,
+        Path.of(backend.get("etcdhbase.test.security.admin.keytab")))).toCompletableFuture());
+  }
+
+  private static BootstrapAuthControlContext bootstrapAuthControlContext(
+      PlanContext context,
+      HBaseConnectionFactory managementConnections,
+      AuthorizedBackendIdentity managementIdentity,
+      HBaseConnectionFactory authControlAdministratorConnections,
+      AuthorizedBackendIdentity authControlAdministratorIdentity,
+      HBaseConnectionFactory authControlConnections,
+      AuthorizedBackendIdentity authControlIdentity,
+      AuthControlBinding binding) {
+    return new BootstrapAuthControlContext(
+        managementConnections,
+        managementIdentity,
+        context.source().identityProviderId(),
+        new AuthenticationScope(
+            context.source().tableGroupId(), context.source().hbaseProfile().id()),
+        authControlAdministratorConnections,
+        authControlAdministratorIdentity,
+        AUTH_CONTROL_ADMIN_PROVIDER_ID,
+        authControlConnections,
+        authControlIdentity,
+        AUTH_CONTROL_PROVIDER_ID,
+        AUTH_CONTROL_SCOPE,
+        binding);
+  }
+
+  private static PlanContext planContext(String layout, Configuration backend) throws Exception {
+    String namespace = "m3_boot_" + token();
+    ObjectNode tree = InitializationFixtures.example(layout, namespace);
+    ObjectNode group = (ObjectNode) tree.withArray("table_groups").get(0);
+    group.put("hbase_profile_id", "target-data");
+    group.put("identity_provider_id", "runtime-data");
+    ((ObjectNode) group.get("system_table")).withArray("record_categories").add("RESULT");
+    ObjectNode profile = (ObjectNode) tree.withArray("hbase_profiles").get(0);
+    profile.put("id", "target-data");
+    profile.put("authentication_mode", AuthenticationMode.CREDENTIAL_REFERENCE.name());
+    profile.put("credential_reference", RUNTIME_DATA_CREDENTIAL);
+    profile.put("quorum", backend.get("hbase.zookeeper.quorum"));
+    profile.put("client_port", backend.getInt("hbase.zookeeper.property.clientPort", -1));
+    TableGroupInitializationPlan source = TableGroupPlanFactory.create(
+        InitializationFixtures.load(tree), "local", null);
+    M3TableGroupPlan physicalPlan = M3TableGroupPlan.from(source);
+    SnapshotPinConfiguration pins = new SnapshotPinConfiguration(
+        PINS.shardCount(), PINS.slotsPerShard(), PINS.leaseDuration());
+    BootstrapPlanInput input = new BootstrapPlanInput(
+        BootstrapPlanInput.CURRENT_SCHEMA_VERSION, "metadata-" + token(), 7);
+    BootstrapPlan plan = BootstrapPlan.create(physicalPlan, pins, input);
+    var target = new BootstrapTargetBinding(
+        source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
+    return new PlanContext(source, physicalPlan, pins, input, plan, target);
+  }
+
+  private static <T> T await(CompletableFuture<T> future) throws Exception {
+    return future.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+  }
+
+  private static String token() {
+    return UUID.randomUUID().toString().replace("-", "");
+  }
+
+  private static final class ObservedConnectionFactory implements HBaseConnectionFactory {
+    private final HBaseConnectionFactory delegate;
+    private final AtomicInteger connectionRequests = new AtomicInteger();
+
+    private ObservedConnectionFactory(HBaseConnectionFactory delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public CompletionStage<AsyncConnection> connectionFor(AuthorizedBackendIdentity identity) {
+      connectionRequests.incrementAndGet();
+      return delegate.connectionFor(identity);
+    }
+
+    int connectionRequests() {
+      return connectionRequests.get();
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+  }
+
+  private record PlanContext(
+      TableGroupInitializationPlan source,
+      M3TableGroupPlan physicalPlan,
+      SnapshotPinConfiguration pins,
+      BootstrapPlanInput input,
+      BootstrapPlan plan,
+      io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding target) {}
+}

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
@@ -42,8 +43,8 @@ public final class BootstrapRegistryRecordCodec {
 
   public byte[] encode(BootstrapRegistryRecord record) {
     Objects.requireNonNull(record, "record");
-    WireRecord document =
-        new WireRecord(
+    Object document = record.recordVersion() == BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+        ? new WireRecordV1(
             BootstrapRegistryRecord.FORMAT,
             record.recordVersion(),
             record.targetBinding(),
@@ -51,7 +52,17 @@ public final class BootstrapRegistryRecordCodec {
             record.plan().digest(),
             record.operationId(),
             record.phase(),
-            record.registryTableContract());
+            record.registryTableContract())
+        : new WireRecordV2(
+            BootstrapRegistryRecord.FORMAT,
+            record.recordVersion(),
+            record.targetBinding(),
+            record.plan().canonicalSummaryJson(),
+            record.plan().digest(),
+            record.operationId(),
+            record.phase(),
+            record.registryTableContract(),
+            record.authControlBindingFingerprint());
     byte[] encoded = write(document);
     if (encoded.length > MAX_RECORD_BYTES) {
       throw new IllegalArgumentException("bootstrap registry record exceeds 65536 bytes");
@@ -64,7 +75,7 @@ public final class BootstrapRegistryRecordCodec {
       throw new IllegalArgumentException("bootstrap registry record must be 1..65536 bytes");
     }
 
-    WireRecord document;
+    BootstrapRegistryRecord record;
     try {
       String json =
           StandardCharsets.UTF_8
@@ -73,39 +84,70 @@ public final class BootstrapRegistryRecordCodec {
               .onUnmappableCharacter(CodingErrorAction.REPORT)
               .decode(ByteBuffer.wrap(encoded))
               .toString();
-      document = JSON.readValue(json, WireRecord.class);
+      JsonNode root = JSON.readTree(json);
+      if (root == null || !root.isObject()) {
+        throw new IllegalArgumentException("bootstrap registry record must be a JSON object");
+      }
+      JsonNode version = root.get("record_version");
+      if (version == null || !version.isIntegralNumber() || !version.canConvertToInt()) {
+        throw new IllegalArgumentException("bootstrap registry record version is invalid");
+      }
+      record = switch (version.intValue()) {
+        case BootstrapRegistryRecord.INITIAL_RECORD_VERSION -> decodeV1(root);
+        case BootstrapRegistryRecord.CURRENT_RECORD_VERSION -> decodeV2(root);
+        default -> throw new IllegalArgumentException(
+            "unsupported bootstrap registry record version");
+      };
     } catch (IOException failure) {
-      throw new IllegalArgumentException("bootstrap registry record violates its JSON contract");
+      throw new IllegalArgumentException(
+          "bootstrap registry record violates its JSON contract", failure);
     }
 
-    if (document == null) {
-      throw new IllegalArgumentException("bootstrap registry record must be a JSON object");
-    }
-    if (!BootstrapRegistryRecord.FORMAT.equals(document.format())) {
-      throw new IllegalArgumentException("bootstrap registry record format is unsupported");
-    }
-    if (document.recordVersion() != BootstrapRegistryRecord.CURRENT_RECORD_VERSION) {
-      throw new IllegalArgumentException("unsupported bootstrap registry record version");
-    }
-
-    BootstrapPlanReference plan =
-        BootstrapPlanReference.fromStored(
-            document.bootstrapPlanSummaryJson(), document.bootstrapPlanDigest());
-    BootstrapRegistryRecord record =
-        new BootstrapRegistryRecord(
-            document.recordVersion(),
-            document.targetBinding(),
-            plan,
-            document.operationId(),
-            document.phase(),
-            document.registryTableContract());
     if (!Arrays.equals(encode(record), encoded)) {
       throw new IllegalArgumentException("bootstrap registry record is not canonical JSON");
     }
     return record;
   }
 
-  private static byte[] write(WireRecord document) {
+  private static BootstrapRegistryRecord decodeV1(JsonNode root) throws IOException {
+    WireRecordV1 document = JSON.treeToValue(root, WireRecordV1.class);
+    if (!BootstrapRegistryRecord.FORMAT.equals(document.format())
+        || document.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION) {
+      throw new IllegalArgumentException("bootstrap registry record format is unsupported");
+    }
+    BootstrapPlanReference plan =
+        BootstrapPlanReference.fromStored(
+            document.bootstrapPlanSummaryJson(), document.bootstrapPlanDigest());
+    return new BootstrapRegistryRecord(
+        document.recordVersion(),
+        document.targetBinding(),
+        plan,
+        document.operationId(),
+        document.phase(),
+        document.registryTableContract(),
+        null);
+  }
+
+  private static BootstrapRegistryRecord decodeV2(JsonNode root) throws IOException {
+    WireRecordV2 document = JSON.treeToValue(root, WireRecordV2.class);
+    if (!BootstrapRegistryRecord.FORMAT.equals(document.format())
+        || document.recordVersion() != BootstrapRegistryRecord.CURRENT_RECORD_VERSION) {
+      throw new IllegalArgumentException("bootstrap registry record format is unsupported");
+    }
+    BootstrapPlanReference plan =
+        BootstrapPlanReference.fromStored(
+            document.bootstrapPlanSummaryJson(), document.bootstrapPlanDigest());
+    return new BootstrapRegistryRecord(
+        document.recordVersion(),
+        document.targetBinding(),
+        plan,
+        document.operationId(),
+        document.phase(),
+        document.registryTableContract(),
+        document.authControlBindingFingerprint());
+  }
+
+  private static byte[] write(Object document) {
     try {
       return JSON.writeValueAsBytes(document);
     } catch (IOException failure) {
@@ -113,7 +155,7 @@ public final class BootstrapRegistryRecordCodec {
     }
   }
 
-  private record WireRecord(
+  private record WireRecordV1(
       String format,
       int recordVersion,
       BootstrapTargetBinding targetBinding,
@@ -122,4 +164,15 @@ public final class BootstrapRegistryRecordCodec {
       String operationId,
       BootstrapRegistryPhase phase,
       BootstrapRegistryTableContract registryTableContract) {}
+
+  private record WireRecordV2(
+      String format,
+      int recordVersion,
+      BootstrapTargetBinding targetBinding,
+      String bootstrapPlanSummaryJson,
+      String bootstrapPlanDigest,
+      String operationId,
+      BootstrapRegistryPhase phase,
+      BootstrapRegistryTableContract registryTableContract,
+      String authControlBindingFingerprint) {}
 }

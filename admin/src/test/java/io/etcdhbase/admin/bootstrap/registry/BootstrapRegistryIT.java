@@ -574,11 +574,45 @@ class BootstrapRegistryIT {
     assertEquals(Optional.of(advanced), store.read(requested.key()));
     assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, store.claim(requested).decision());
     assertEquals(advanced, store.markTablesCreated(advanced));
+
+    String authControlFingerprint = "sha256:" + "12".repeat(32);
+    AtomicBoolean injectedMetadataReadyUnknown = new AtomicBoolean();
+    AtomicReference<byte[]> metadataReadyReadRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> metadataReadyReadConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore metadataReadyStore =
+        openStore(
+            table,
+            context,
+            registryWriterConnection,
+            name ->
+                injectClientVisibleUnknown(
+                    registryWriterConnection.getTable(name),
+                    injectedMetadataReadyUnknown,
+                    metadataReadyReadRow,
+                    metadataReadyReadConsistency));
+    BootstrapRegistryRecord metadataReady = metadataReadyStore.markMetadataReady(
+        advanced, authControlFingerprint);
+
+    assertTrue(injectedMetadataReadyUnknown.get());
+    assertEquals(BootstrapRegistryRecord.CURRENT_RECORD_VERSION, metadataReady.recordVersion());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, metadataReady.phase());
+    assertEquals(authControlFingerprint, metadataReady.authControlBindingFingerprint());
+    assertArrayEquals(requested.key().rowKeyBytes(), metadataReadyReadRow.get());
+    assertEquals(
+        org.apache.hadoop.hbase.client.Consistency.STRONG,
+        metadataReadyReadConsistency.get());
+    assertEquals(Optional.of(metadataReady), store.read(requested.key()));
+    assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, store.claim(requested).decision());
+    assertEquals(metadataReady, store.markMetadataReady(metadataReady, authControlFingerprint));
+    assertThrows(
+        IllegalStateException.class,
+        () -> store.markMetadataReady(metadataReady, "sha256:" + "34".repeat(32)));
     assertEquals(beforeDescriptor, descriptor(table));
     assertEquals(beforeTables, tableNames());
     System.out.println(
-        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED exact-CAS=true "
-            + "unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
+        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY "
+            + "exact-CAS=true unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
   }
 
   @Test

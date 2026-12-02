@@ -4,6 +4,7 @@ import static io.etcdhbase.admin.HBaseOperationAwaiter.OPERATION_TIMEOUT;
 import static io.etcdhbase.admin.HBaseOperationAwaiter.await;
 import static io.etcdhbase.admin.HBaseOperationAwaiter.awaitOwned;
 
+import io.etcdhbase.admin.bootstrap.BootstrapAuthControlContext;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapPlanReference;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
@@ -13,21 +14,30 @@ import io.etcdhbase.admin.bootstrap.registry.HBaseBootstrapRegistryStore;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.admin.config.InitializationConfiguration.HBaseProfile;
+import io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory;
 import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.TableGroupIdentityService;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
+import io.etcdhbase.hbase.codec.CommitControlMessages;
+import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
+import io.etcdhbase.hbase.storage.HBaseAuthSessionStore;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendIdentityException;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.AsyncConnection;
@@ -52,12 +62,7 @@ public final class M3TableGroupInitializer {
     Objects.requireNonNull(connections, "connections");
     Objects.requireNonNull(pinConfiguration, "pinConfiguration");
     var source = plan.source();
-    var expectedScope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
-    if (!expectedScope.equals(identity.scope())
-        || !source.identityProviderId().equals(identity.providerId())
-        || !identity.allowedTableGroupIds().contains(source.tableGroupId())) {
-      throw new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION);
-    }
+    requireRuntimeDataIdentity(plan, identity);
     var connection = await(connections.connectionFor(identity).toCompletableFuture(), OPERATION_TIMEOUT);
     M3FreshTableCreator.FreshTables created;
     try {
@@ -153,6 +158,454 @@ public final class M3TableGroupInitializer {
         tables, completed.operationId(), completed.plan().digest(), completed.phase());
   }
 
+  /**
+   * Installs business metadata for the exact registered J55 operation. This entry is safe to
+   * repeat after interruption: it never runs DDL, creates metadata only when absent, and stops
+   * at TABLES_CREATED for the later authentication and ACTIVE slices.
+   */
+  public static BootstrapMetadataResult initializeBootstrapMetadata(
+      M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration,
+      BootstrapPlanInput input,
+      String confirmation,
+      BootstrapRegistryConfiguration registryConfiguration,
+      HBaseBootstrapRegistryStore registry,
+      AuthorizedBackendIdentity identity,
+      HBaseConnectionFactory connections)
+      throws Exception {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(pinConfiguration, "pinConfiguration");
+    Objects.requireNonNull(input, "input");
+    Objects.requireNonNull(registryConfiguration, "registryConfiguration");
+    Objects.requireNonNull(registry, "registry");
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(connections, "connections");
+
+    BootstrapPlan bootstrapPlan = BootstrapPlan.create(plan, pinConfiguration, input);
+    if (!bootstrapPlan.digest().equals(confirmation)) {
+      throw new IllegalArgumentException(
+          "bootstrap confirmation does not match the current plan summary");
+    }
+
+    var source = plan.source();
+    BootstrapPlanReference planReference = BootstrapPlanReference.from(bootstrapPlan);
+    BootstrapTargetBinding target = new BootstrapTargetBinding(
+        source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
+    planReference.requireMatches(target);
+    registryConfiguration.requireSeparateFromRuntimeDataIdentity(
+        source.hbaseProfile().credentialReference());
+    registry.requireBoundTo(registryConfiguration, target);
+    requireRuntimeDataIdentity(plan, identity);
+
+    BootstrapRegistryRecord expectedRegistration = BootstrapRegistryRecord
+        .newRegistration(registryConfiguration, target, planReference)
+        .markTablesCreated();
+    BootstrapRegistryRecord registered = requireBootstrapTablesCreatedRegistration(
+        registry, expectedRegistration);
+    List<TableName> tables = expectedBootstrapTables(plan);
+
+    long clusterId;
+    try (var scope = RequestScope.withTimeout(BOOTSTRAP_TIMEOUT)) {
+      try {
+        // This validates the configured system/data bindings without requiring empty tables.
+        await(HBaseMaterializationStore.openForTableGroup(
+            connections, identity, plan.system(), plan.primary(), plan.current(), scope),
+            BOOTSTRAP_TIMEOUT);
+        requireExactBootstrapRegistration(registry, registered);
+        clusterId = installBusinessMetadata(
+            plan, pinConfiguration, identity, connections, scope);
+        requireExactBootstrapRegistration(registry, registered);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new BootstrapMetadataInitializationException(
+            tables, bootstrapPlan.digest(), registered.operationId(), interrupted);
+      } catch (Exception failure) {
+        throw new BootstrapMetadataInitializationException(
+            tables, bootstrapPlan.digest(), registered.operationId(), failure);
+      }
+    }
+
+    return new BootstrapMetadataResult(
+        tables,
+        bootstrapPlan.digest(),
+        registered.operationId(),
+        BootstrapRegistryPhase.TABLES_CREATED,
+        clusterId);
+  }
+
+  /**
+   * Completes J55.2b with separate target-management, auth-control administration, and
+   * auth-control service identities. The registry advances only after both stores are revalidated.
+   */
+  public static BootstrapMetadataReadyResult initializeBootstrapMetadataAndAuthControl(
+      M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration,
+      BootstrapPlanInput input,
+      String confirmation,
+      BootstrapRegistryConfiguration registryConfiguration,
+      HBaseBootstrapRegistryStore registry,
+      BootstrapAuthControlContext authControlContext)
+      throws Exception {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(pinConfiguration, "pinConfiguration");
+    Objects.requireNonNull(input, "input");
+    Objects.requireNonNull(registryConfiguration, "registryConfiguration");
+    Objects.requireNonNull(registry, "registry");
+    Objects.requireNonNull(authControlContext, "authControlContext");
+
+    BootstrapPlan bootstrapPlan = BootstrapPlan.create(plan, pinConfiguration, input);
+    if (!bootstrapPlan.digest().equals(confirmation)) {
+      throw new IllegalArgumentException(
+          "bootstrap confirmation does not match the current plan summary");
+    }
+
+    var source = plan.source();
+    BootstrapPlanReference planReference = BootstrapPlanReference.from(bootstrapPlan);
+    BootstrapTargetBinding target = new BootstrapTargetBinding(
+        source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
+    planReference.requireMatches(target);
+    registryConfiguration.requireSeparateFromRuntimeDataIdentity(
+        source.hbaseProfile().credentialReference());
+    registry.requireBoundTo(registryConfiguration, target);
+    authControlContext.validateForBootstrap(plan);
+
+    BootstrapRegistryRecord expectedRegistration = BootstrapRegistryRecord
+        .newRegistration(registryConfiguration, target, planReference)
+        .markTablesCreated();
+    String authControlFingerprint = authControlContext.authControlBindingFingerprint();
+    BootstrapRegistryRecord registered = requireBootstrapMetadataRegistration(
+        registry, expectedRegistration, null, authControlFingerprint);
+    List<TableName> tables = expectedBootstrapTables(plan);
+
+    long clusterId;
+    try (var scope = RequestScope.withTimeout(BOOTSTRAP_TIMEOUT)) {
+      try {
+        verifyBusinessTableBinding(plan, authControlContext.managementIdentity(),
+            authControlContext.managementConnections(), scope);
+        requireBootstrapMetadataRegistration(
+            registry, expectedRegistration, registered.operationId(), authControlFingerprint);
+        clusterId = installBusinessMetadata(
+            plan,
+            pinConfiguration,
+            authControlContext.managementIdentity(),
+            authControlContext.managementConnections(),
+            scope);
+
+        BootstrapRegistryRecord beforeAuthControl = requireBootstrapMetadataRegistration(
+            registry, expectedRegistration, registered.operationId(), authControlFingerprint);
+        if (beforeAuthControl.phase() == BootstrapRegistryPhase.METADATA_READY) {
+          await(HBaseAuthControlInitializer.verifyExistingBinding(
+              authControlContext.authControlAdministratorConnections(),
+              authControlContext.authControlAdministratorIdentity(),
+              authControlContext.binding(),
+              scope), BOOTSTRAP_TIMEOUT);
+        } else {
+          await(HBaseAuthControlInitializer.initializeOrVerify(
+              authControlContext.authControlAdministratorConnections(),
+              authControlContext.authControlAdministratorIdentity(),
+              authControlContext.binding(),
+              scope), BOOTSTRAP_TIMEOUT);
+        }
+        HBaseAuthSessionStore authStore = await(HBaseAuthSessionStore.open(
+            authControlContext.authControlConnections(),
+            authControlContext.authControlIdentity(),
+            authControlContext.binding(),
+            scope), BOOTSTRAP_TIMEOUT);
+        // A strong read validates the existing auth metadata without creating or resetting it.
+        await(authStore.readRegistry(scope).toCompletableFuture(), BOOTSTRAP_TIMEOUT);
+
+        verifyBusinessTableBinding(plan, authControlContext.managementIdentity(),
+            authControlContext.managementConnections(), scope);
+        long verifiedClusterId = installBusinessMetadata(
+            plan,
+            pinConfiguration,
+            authControlContext.managementIdentity(),
+            authControlContext.managementConnections(),
+            scope);
+        if (verifiedClusterId != clusterId) {
+          throw new IllegalStateException("cluster ID changed during bootstrap metadata verification");
+        }
+
+        BootstrapRegistryRecord current = requireBootstrapMetadataRegistration(
+            registry, expectedRegistration, registered.operationId(), authControlFingerprint);
+        BootstrapRegistryRecord ready = registry.markMetadataReady(
+            current, authControlFingerprint);
+        if (ready.phase() != BootstrapRegistryPhase.METADATA_READY
+            || ready.recordVersion() != BootstrapRegistryRecord.CURRENT_RECORD_VERSION
+            || !authControlFingerprint.equals(ready.authControlBindingFingerprint())) {
+          throw new IllegalStateException("bootstrap registry did not persist METADATA_READY");
+        }
+        registered = ready;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new BootstrapMetadataReadyInitializationException(
+            tables, bootstrapPlan.digest(), registered.operationId(),
+            authControlFingerprint, interrupted);
+      } catch (Exception failure) {
+        throw new BootstrapMetadataReadyInitializationException(
+            tables, bootstrapPlan.digest(), registered.operationId(),
+            authControlFingerprint, failure);
+      }
+    }
+
+    return new BootstrapMetadataReadyResult(
+        tables,
+        bootstrapPlan.digest(),
+        registered.operationId(),
+        authControlFingerprint,
+        BootstrapRegistryPhase.METADATA_READY,
+        clusterId);
+  }
+
+  private static void verifyBusinessTableBinding(
+      M3TableGroupPlan plan,
+      AuthorizedBackendIdentity identity,
+      HBaseConnectionFactory connections,
+      RequestScope scope)
+      throws Exception {
+    await(HBaseMaterializationStore.openForTableGroup(
+        connections, identity, plan.system(), plan.primary(), plan.current(), scope),
+        BOOTSTRAP_TIMEOUT);
+  }
+
+  private static BootstrapRegistryRecord requireBootstrapMetadataRegistration(
+      HBaseBootstrapRegistryStore registry,
+      BootstrapRegistryRecord expectedTableCreated,
+      String expectedOperationId,
+      String expectedAuthControlFingerprint)
+      throws java.io.IOException {
+    BootstrapRegistryRecord observed = registry.read(expectedTableCreated.key()).orElseThrow(
+        () -> new IllegalStateException("bootstrap registration is missing"));
+    if (!expectedTableCreated.targetBinding().equals(observed.targetBinding())
+        || !expectedTableCreated.plan().equals(observed.plan())
+        || !expectedTableCreated.registryTableContract().equals(observed.registryTableContract())) {
+      throw new IllegalStateException("bootstrap registration does not match the exact plan");
+    }
+    if (expectedOperationId != null && !expectedOperationId.equals(observed.operationId())) {
+      throw new IllegalStateException("bootstrap operation ID changed during metadata recovery");
+    }
+    boolean tablesCreated =
+        observed.recordVersion() == BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+            && observed.phase() == BootstrapRegistryPhase.TABLES_CREATED;
+    boolean metadataReady =
+        observed.recordVersion() == BootstrapRegistryRecord.CURRENT_RECORD_VERSION
+            && observed.phase() == BootstrapRegistryPhase.METADATA_READY
+            && expectedAuthControlFingerprint.equals(observed.authControlBindingFingerprint());
+    if (!tablesCreated && !metadataReady) {
+      throw new IllegalStateException(
+          "bootstrap registration is not TABLES_CREATED or matching METADATA_READY");
+    }
+    return observed;
+  }
+
+  /**
+   * Reads the authoritative persisted operation ID for a matching TABLES_CREATED plan. The ID
+   * may differ from the current request's candidate because the registry claim is authoritative.
+   */
+  private static BootstrapRegistryRecord requireBootstrapTablesCreatedRegistration(
+      HBaseBootstrapRegistryStore registry, BootstrapRegistryRecord expectedPlan)
+      throws java.io.IOException {
+    BootstrapRegistryRecord observed = registry.read(expectedPlan.key()).orElseThrow(
+        () -> new IllegalStateException("bootstrap registration is missing"));
+    if (!expectedPlan.targetBinding().equals(observed.targetBinding())
+        || !expectedPlan.plan().equals(observed.plan())
+        || !expectedPlan.registryTableContract().equals(observed.registryTableContract())
+        || observed.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+        || observed.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
+      throw new IllegalStateException(
+          "bootstrap registration is not the exact TABLES_CREATED plan");
+    }
+    return observed;
+  }
+
+  private static long installBusinessMetadata(
+      M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration,
+      AuthorizedBackendIdentity identity,
+      HBaseConnectionFactory connections,
+      RequestScope scope)
+      throws Exception {
+    HBaseSystemRecordStore records = await(
+        HBaseSystemRecordStore.open(connections, identity, plan.system(), scope), BOOTSTRAP_TIMEOUT);
+    HBaseCommitControlStore control = await(
+        HBaseCommitControlStore.open(connections, identity, plan.system(), scope), BOOTSTRAP_TIMEOUT);
+    Optional<ControlSnapshot> existingControl = await(control.read(scope), BOOTSTRAP_TIMEOUT);
+    existingControl.ifPresent(snapshot -> requireExistingControlStateMatchesPlan(
+        plan, control, snapshot.state()));
+
+    await(SnapshotPinManager.initializeFresh(records, pinConfiguration, scope), BOOTSTRAP_TIMEOUT);
+    initializeEventPinsIfRequired(
+        plan, records, control, existingControl, pinConfiguration, scope);
+
+    TableGroupIdentityService identities = new TableGroupIdentityService(records);
+    long clusterId = await(identities.initialize(scope), BOOTSTRAP_TIMEOUT);
+    long readBackClusterId = await(identities.readExisting(scope), BOOTSTRAP_TIMEOUT);
+    if (clusterId != readBackClusterId) {
+      throw new IllegalStateException("cluster ID changed during bootstrap readback");
+    }
+
+    CommitState initial = initialBootstrapControlState(plan, control);
+    initializeControlState(control, initial, existingControl, plan, scope);
+    return clusterId;
+  }
+
+  private static void initializeEventPinsIfRequired(
+      M3TableGroupPlan plan,
+      HBaseSystemRecordStore records,
+      HBaseCommitControlStore control,
+      Optional<ControlSnapshot> existingControl,
+      SnapshotPinConfiguration pinConfiguration,
+      RequestScope scope)
+      throws Exception {
+    boolean eventRegistrySelected = existingControl
+        .flatMap(snapshot -> snapshot.state().eventRegistryNamespace())
+        .isPresent();
+    if (eventRegistrySelected) {
+      await(EventHistoryPinManager.openSelected(
+          records, control, pinConfiguration, Clock.systemUTC(), scope), BOOTSTRAP_TIMEOUT);
+      return;
+    }
+
+    boolean eventPinsRequired = control.supportsEventRevisionIndex()
+        || plan.source().tables().stream()
+            .anyMatch(table -> table.recordCategories().contains(RecordCategory.EVENT));
+    if (eventPinsRequired) {
+      await(EventHistoryPinManager.initializeFresh(
+          records, pinConfiguration, Clock.systemUTC(), scope), BOOTSTRAP_TIMEOUT);
+    }
+  }
+
+  private static CommitState initialBootstrapControlState(
+      M3TableGroupPlan plan, HBaseCommitControlStore control) {
+    int format = control.supportsEventRevisionIndex() ? CommitState.EVENT_INDEX_FORMAT_VERSION
+        : control.supportsLeaseExpiryCheckpoints() ? CommitState.LEASE_EXPIRY_FORMAT_VERSION
+        : control.supportsLeaseBindings() ? CommitState.LEASE_BINDING_FORMAT_VERSION
+        : control.supportsAuxiliary() ? CommitState.AUXILIARY_FORMAT_VERSION
+        : CommitState.FORMAT_VERSION;
+    return CommitState.restore(
+        format,
+        plan.system().profileFingerprint(),
+        Optional.empty(),
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        Optional.empty(),
+        0,
+        Optional.empty(),
+        Optional.empty(),
+        0);
+  }
+
+  private static CommitState initializeControlState(
+      HBaseCommitControlStore control,
+      CommitState initial,
+      Optional<ControlSnapshot> previouslyObserved,
+      M3TableGroupPlan plan,
+      RequestScope scope)
+      throws Exception {
+    if (previouslyObserved.isPresent()) {
+      ControlSnapshot latest = await(control.read(scope), BOOTSTRAP_TIMEOUT).orElseThrow(
+          () -> new IllegalStateException("control row disappeared during bootstrap"));
+      requireExistingControlStateMatchesPlan(plan, control, latest.state());
+      return latest.state();
+    }
+
+    Boolean created = null;
+    Exception initializeFailure = null;
+    try {
+      created = await(control.initializeIfAbsent(initial, scope), BOOTSTRAP_TIMEOUT);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw interrupted;
+    } catch (Exception failure) {
+      initializeFailure = failure;
+    }
+
+    Optional<ControlSnapshot> readback;
+    try {
+      readback = await(control.read(scope), BOOTSTRAP_TIMEOUT);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      if (initializeFailure != null) interrupted.addSuppressed(initializeFailure);
+      throw interrupted;
+    } catch (Exception readFailure) {
+      if (initializeFailure != null && initializeFailure != readFailure) {
+        readFailure.addSuppressed(initializeFailure);
+      }
+      throw readFailure;
+    }
+
+    if (readback.isEmpty()) {
+      if (initializeFailure != null) throw initializeFailure;
+      throw new IllegalStateException("control row is missing after bootstrap initialization");
+    }
+    ControlSnapshot observed = readback.orElseThrow();
+    boolean exactInitialValue = Arrays.equals(
+        CommitControlMessages.encode(initial), observed.comparisonToken());
+    if (initializeFailure != null) {
+      if (exactInitialValue) return observed.state();
+      throw initializeFailure;
+    }
+    if (created == null) {
+      throw new IllegalStateException("control initializer returned no result");
+    }
+    if (created) {
+      if (!exactInitialValue) {
+        throw new IllegalStateException("new control row differs from the exact initial state");
+      }
+      return observed.state();
+    }
+
+    requireExistingControlStateMatchesPlan(plan, control, observed.state());
+    return observed.state();
+  }
+
+  private static void requireExistingControlStateMatchesPlan(
+      M3TableGroupPlan plan, HBaseCommitControlStore control, CommitState state) {
+    if (!plan.system().profileFingerprint().equals(state.profileFingerprint())
+        || state.supportsAuxiliaryRecords() != control.supportsAuxiliary()
+        || state.supportsLeaseBindings() != control.supportsLeaseBindings()
+        || state.supportsLeaseExpiryCheckpoints() != control.supportsLeaseExpiryCheckpoints()
+        || state.supportsEventRevisionIndex() != control.supportsEventRevisionIndex()) {
+      throw new IllegalStateException(
+          "existing control state conflicts with the declared table capabilities");
+    }
+  }
+
+  private static void requireRuntimeDataIdentity(
+      M3TableGroupPlan plan, AuthorizedBackendIdentity identity)
+      throws BackendIdentityException {
+    var source = plan.source();
+    var expectedScope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
+    if (!expectedScope.equals(identity.scope())
+        || !source.identityProviderId().equals(identity.providerId())
+        || !identity.allowedTableGroupIds().contains(source.tableGroupId())) {
+      throw new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION);
+    }
+  }
+
+  private static BootstrapRegistryRecord requireExactBootstrapRegistration(
+      HBaseBootstrapRegistryStore registry, BootstrapRegistryRecord expected)
+      throws java.io.IOException {
+    BootstrapRegistryRecord observed = registry.read(expected.key()).orElseThrow(
+        () -> new IllegalStateException("bootstrap registration is missing"));
+    if (!expected.equals(observed)) {
+      throw new IllegalStateException(
+          "bootstrap registration is not the exact TABLES_CREATED plan");
+    }
+    return observed;
+  }
+
+  private static List<TableName> expectedBootstrapTables(M3TableGroupPlan plan) {
+    return plan.source().tables().stream()
+        .map(table -> TableName.valueOf(plan.source().namespace(), table.tableName()))
+        .toList();
+  }
+
   public static final class TableCreationException extends Exception {
     private static final long serialVersionUID = 1L;
     private final List<TableName> observedCreated;
@@ -220,8 +673,47 @@ public final class M3TableGroupInitializer {
       tables = List.copyOf(tables);
       Objects.requireNonNull(operationId, "operationId");
       Objects.requireNonNull(planDigest, "planDigest");
-      if (phase != BootstrapRegistryPhase.TABLES_CREATED) {
+      if (phase != BootstrapRegistryPhase.TABLES_CREATED
+          && phase != BootstrapRegistryPhase.METADATA_READY) {
         throw new IllegalArgumentException("bootstrap result must stop at TABLES_CREATED");
+      }
+    }
+  }
+
+  /** Metadata is complete for J55.2a while the registry remains at TABLES_CREATED. */
+  public record BootstrapMetadataResult(
+      List<TableName> tables,
+      String planDigest,
+      String operationId,
+      BootstrapRegistryPhase phase,
+      long clusterId) {
+    public BootstrapMetadataResult {
+      tables = List.copyOf(tables);
+      Objects.requireNonNull(planDigest, "planDigest");
+      Objects.requireNonNull(operationId, "operationId");
+      if (phase != BootstrapRegistryPhase.TABLES_CREATED || clusterId == 0) {
+        throw new IllegalArgumentException(
+            "J55.2a must stop at TABLES_CREATED with a nonzero cluster ID");
+      }
+    }
+  }
+
+  /** Metadata and auth-control storage are verified; runtime admission remains a later slice. */
+  public record BootstrapMetadataReadyResult(
+      List<TableName> tables,
+      String planDigest,
+      String operationId,
+      String authControlBindingFingerprint,
+      BootstrapRegistryPhase phase,
+      long clusterId) {
+    public BootstrapMetadataReadyResult {
+      tables = List.copyOf(tables);
+      Objects.requireNonNull(planDigest, "planDigest");
+      Objects.requireNonNull(operationId, "operationId");
+      Objects.requireNonNull(authControlBindingFingerprint, "authControlBindingFingerprint");
+      if (phase != BootstrapRegistryPhase.METADATA_READY || clusterId == 0) {
+        throw new IllegalArgumentException(
+            "J55.2b must stop at METADATA_READY with a nonzero cluster ID");
       }
     }
   }
@@ -261,5 +753,52 @@ public final class M3TableGroupInitializer {
 
     public List<TableName> createdTables() { return createdTables; }
     public String planFingerprint() { return planFingerprint; }
+  }
+
+  public static final class BootstrapMetadataInitializationException extends Exception {
+    private static final long serialVersionUID = 1L;
+    private final List<TableName> verifiedTables;
+    private final String planDigest;
+    private final String operationId;
+
+    private BootstrapMetadataInitializationException(
+        List<TableName> verifiedTables, String planDigest, String operationId, Throwable cause) {
+      super("J55.2a business metadata initialization failed or has an unknown outcome", cause);
+      this.verifiedTables = List.copyOf(verifiedTables);
+      this.planDigest = Objects.requireNonNull(planDigest, "planDigest");
+      this.operationId = Objects.requireNonNull(operationId, "operationId");
+    }
+
+    public List<TableName> verifiedTables() { return verifiedTables; }
+    public String planDigest() { return planDigest; }
+    public String operationId() { return operationId; }
+  }
+
+  public static final class BootstrapMetadataReadyInitializationException extends Exception {
+    private static final long serialVersionUID = 1L;
+    private final List<TableName> verifiedTables;
+    private final String planDigest;
+    private final String operationId;
+    private final String authControlBindingFingerprint;
+
+    private BootstrapMetadataReadyInitializationException(
+        List<TableName> verifiedTables,
+        String planDigest,
+        String operationId,
+        String authControlBindingFingerprint,
+        Throwable cause) {
+      super("J55 bootstrap metadata and auth-control verification failed or has an unknown outcome",
+          cause);
+      this.verifiedTables = List.copyOf(verifiedTables);
+      this.planDigest = Objects.requireNonNull(planDigest, "planDigest");
+      this.operationId = Objects.requireNonNull(operationId, "operationId");
+      this.authControlBindingFingerprint = Objects.requireNonNull(
+          authControlBindingFingerprint, "authControlBindingFingerprint");
+    }
+
+    public List<TableName> verifiedTables() { return verifiedTables; }
+    public String planDigest() { return planDigest; }
+    public String operationId() { return operationId; }
+    public String authControlBindingFingerprint() { return authControlBindingFingerprint; }
   }
 }
