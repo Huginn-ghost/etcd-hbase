@@ -47,8 +47,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(16, result["maven_consumer_workflows"])
-        self.assertEqual(31, result["maven_validation_jobs"])
-        self.assertEqual(33, result["locked_jdk_archive_jobs"])
+        self.assertEqual(32, result["maven_validation_jobs"])
+        self.assertEqual(34, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -125,6 +125,8 @@ class MavenCachePolicyTest(unittest.TestCase):
              "          J51_RESULT: ${{ needs.j51.result }}\n"),
             (".github/workflows/m5.yml", "      - j52\n",
              "          J52_RESULT: ${{ needs.j52.result }}\n"),
+            (".github/workflows/m5.yml", "      - j53\n",
+             "          J53_RESULT: ${{ needs.j53.result }}\n"),
         )
         for workflow_path, missing_need, missing_result in cases:
             workflow = ROOT / workflow_path

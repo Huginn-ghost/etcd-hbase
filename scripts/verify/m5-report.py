@@ -332,6 +332,8 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         _validate_j51(task, repo)
     elif task_id == "J52":
         _validate_j52(task, repo)
+    elif task_id == "J53":
+        _validate_j53(task, repo)
     else:
         raise ReportError(f"registered task lacks an implemented verifier contract: {task_id}")
 
@@ -856,6 +858,74 @@ def _validate_j52(task: dict[str, object], repo: Path) -> None:
     found = _validate_suites(task, repo, "J52", J52_REQUIRED_TESTS, {"core", "hbase", "server"})
 
 
+J53_SCENARIOS = {
+    "closed-window-finalized-sequence-and-owner-fences",
+    "lease-renewal-and-protected-view-retention",
+    "scan-row-byte-budget-is-admitted-before-scan",
+    "operation-budget-stops-before-each-hbase-operation",
+    "protected-view-fanout-is-deduplicated-and-bounded",
+    "durable-tombstone-confirmation-and-cursor-recovery",
+}
+J53_REQUIRED_TESTS = {
+    ("core", "surefire", "io.etcdhbase.core.lease.LeaseExpiryCandidateGcPlannerTest"):
+        {
+            "matchingActiveLeaseCandidateIsNeverRetiredByIndexGc",
+            "renewalMakesOldCandidateRetirableOnlyAfterProtectionAndClosureEvidence",
+            "absentRevokedOrReusedLeaseCanRetireOnlyTheCandidateAfterAllFences",
+            "pendingWorkUnfinalizedStateOrFutureOwnerCheckpointRetainsCandidate",
+            "checkpointFromPreviousOwnerCanBeResumedAfterOwnershipChanges",
+            "checkpointReadBarrierMustIncludeCandidateSequence",
+            "referencedOrUnfinalizedProtectedViewRetainsCandidate",
+            "openOrUnscannedExpiryWindowAndInconsistentCurrentVersionAreRetained",
+            "candidateVersionAheadOfAuthorityIsNotTreatedAsStale",
+            "rejectsEvidenceForAnotherLeaseOrWindow",
+        },
+    ("core", "surefire", "io.etcdhbase.core.request.RequestScopeTest"):
+        {
+            "storageOperationGateAdmitsBeforeStartAndOnlyCountsStartedOperations",
+            "scanRpcStartsAreReportedOnlyAfterAdmission",
+            "operationGateChildUsesItsOwnDeadlineCappedByTheParent",
+        },
+    ("core", "surefire", "io.etcdhbase.core.commit.SystemRecordRetirementPermitTest"):
+        {"permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope"},
+    ("hbase", "failsafe", "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT"):
+        {
+            "cancelledPageRetainsParentAdmissionUntilProducerDrains",
+            "closedPageRetainsParentAdmissionUntilProducerDrains",
+            "completedPageReleasesParentAdmissionAfterProducerDrains",
+            "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
+            "openExpiryWindowRetainsAStaleCandidate",
+            "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",
+            "scanBudgetIsReservedBeforeScanAndExhaustionLeavesTheCursorUnchanged",
+            "protectedViewFanoutIsDeduplicatedAndBounded",
+            "operationBudgetStopsAfterLastConfirmedCandidateAndFreshBudgetResumes",
+            "operationBudgetStopsBeforeRetirementAndBeforeTombstoneConfirmation",
+            "candidateBeyondFinalizedSequenceIsRetained",
+            "protectedEventViewRetainsTheLeaseVersionThatReferencesItsCandidate",
+            "staleOwnerCannotAdvanceOrRetireAnExpiryCandidate",
+            "checkpointWithAnotherBucketLayoutFailsClosed",
+            "unscannedEmptyPageCannotCompleteAnExpiryWindow",
+            "selectedPublicationBlocksLeaseExpiryGcBeforeScanning",
+            "restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone",
+        },
+}
+
+
+def _validate_j53(task: dict[str, object], repo: Path) -> None:
+    if task.get("backend_adapters") != ["minicluster-simple"]:
+        raise ReportError("J53 must register the real HBase MiniCluster adapter")
+    if task.get("layouts") != ["system-record-hbase"]:
+        raise ReportError("J53 must identify the HBase system-record table layout")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J53_SCENARIOS):
+        raise ReportError("J53 Lease expiry GC scenarios are incomplete")
+    if task.get("maven_profiles") != [{"module": "hbase", "id": "m5-j53-public"}]:
+        raise ReportError("J53 must execute its real HBase adapter integration profile")
+    _validate_maven_profile(repo, "hbase", "m5-j53-public")
+    _validate_suites(task, repo, "J53", J53_REQUIRED_TESTS, {"core", "hbase"})
+
+
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
     if len(oracle) != 1 or oracle[0].get("exit_code") != 0:
@@ -955,6 +1025,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
             "**/J52HistoryCollectionIT.java", "**/HBaseSystemRecordRetirementIT.java",
             "**/HBaseSystemRecordClosureIT.java", "**/InvocationWindowCloserIT.java",
         },
+        ("m5-j53-public", "hbase"): {"**/HBaseLeaseExpiryCandidateGcIT.java"},
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")

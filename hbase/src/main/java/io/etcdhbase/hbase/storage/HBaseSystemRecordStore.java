@@ -323,6 +323,12 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     return execute(scope, logicalScanPayloadBytes(scan), table -> {
       var completion = new CompletableFuture<T>();
       var stoppedByCollector = new AtomicReference<Throwable>();
+      boolean operationGated = scope.hasStorageOperationGate();
+      collector.onScanGateEnabled(operationGated);
+      if (operationGated) {
+        scope.recordScanRpcStarted();
+        collector.onScanRpcStarted();
+      }
       table.scan(scan, new AdvancedScanResultConsumer() {
         @Override
         public void onNext(Result[] results, ScanController controller) {
@@ -330,22 +336,18 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
             stopForClosedScope(scope, controller);
             return;
           }
-          collector.onBatch(results.length);
-          for (Result result : results) {
-            try {
+          try {
+            collector.onBatch(results.length);
+            for (Result result : results) {
               if (!collector.onResult(result)) {
                 controller.terminate();
                 return;
               }
-            } catch (RuntimeException failure) {
-              stoppedByCollector.compareAndSet(null, failure);
-              try {
-                controller.terminate();
-              } catch (RuntimeException terminationFailure) {
-                failure.addSuppressed(terminationFailure);
-              }
-              return;
             }
+            admitScanContinuation(logicalScanPayloadBytes(scan), scope, collector,
+                controller, stoppedByCollector);
+          } catch (RuntimeException failure) {
+            stopForScanFailure(controller, stoppedByCollector, failure);
           }
         }
 
@@ -353,6 +355,14 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         public void onHeartbeat(ScanController controller) {
           if (scope.isDeadlineExceeded() || scope.isClosed()) {
             stopForClosedScope(scope, controller);
+            return;
+          }
+          try {
+            collector.onHeartbeat();
+            admitScanContinuation(logicalScanPayloadBytes(scan), scope, collector,
+                controller, stoppedByCollector);
+          } catch (RuntimeException failure) {
+            stopForScanFailure(controller, stoppedByCollector, failure);
           }
         }
 
@@ -386,6 +396,42 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     });
   }
 
+  private static void admitScanContinuation(long requestPayloadBytes, RequestScope scope,
+      ScanCollector<?> collector,
+      AdvancedScanResultConsumer.ScanController controller,
+      AtomicReference<Throwable> stoppedByCollector) {
+    if (!scope.hasStorageOperationGate()) return;
+    RequestScope.StorageOperationStart admission = scope.startStorageOperationIfOpen(
+        requestPayloadBytes, () -> {
+          var resumer = controller.suspend();
+          scope.recordScanRpcStarted();
+          collector.onScanRpcStarted();
+          resumer.resume();
+        });
+    if (admission == RequestScope.StorageOperationStart.STARTED) return;
+    if (admission == RequestScope.StorageOperationStart.CLOSED) {
+      stopForClosedScope(scope, controller);
+      return;
+    }
+    try {
+      collector.onBudgetExhausted();
+    } catch (RuntimeException failure) {
+      stoppedByCollector.compareAndSet(null, failure);
+    }
+    controller.terminate();
+  }
+
+  private static void stopForScanFailure(
+      AdvancedScanResultConsumer.ScanController controller,
+      AtomicReference<Throwable> stoppedByCollector, RuntimeException failure) {
+    stoppedByCollector.compareAndSet(null, failure);
+    try {
+      controller.terminate();
+    } catch (RuntimeException terminationFailure) {
+      failure.addSuppressed(terminationFailure);
+    }
+  }
+
   private static void stopForClosedScope(RequestScope scope,
       AdvancedScanResultConsumer.ScanController controller) {
     if (scope.isDeadlineExceeded()) scope.cancel();
@@ -403,6 +449,16 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
 
     default void onBatch(int resultCount) { }
 
+    default void onHeartbeat() { }
+
+    default void onScanGateEnabled(boolean enabled) { }
+
+    default void onScanRpcStarted() { }
+
+    default void onBudgetExhausted() {
+      throw new HBaseRequestCompletion.StorageOperationBudgetExceeded();
+    }
+
     T complete();
   }
 
@@ -415,6 +471,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     private long encodedBytes;
     private long physicalRows;
     private long scanRpcCalls;
+    private boolean scanOperationsGated;
     private Optional<ByteKey> lastInspected = Optional.empty();
     private byte[] previousRow;
     private boolean hasMore;
@@ -471,7 +528,27 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     @Override
     public void onBatch(int resultCount) {
       if (resultCount < 1) throw new IllegalArgumentException("empty HBase scan batch");
-      scanRpcCalls++;
+      if (!scanOperationsGated) scanRpcCalls++;
+    }
+
+    @Override
+    public void onHeartbeat() {
+      if (!scanOperationsGated) scanRpcCalls++;
+    }
+
+    @Override
+    public void onScanGateEnabled(boolean enabled) {
+      scanOperationsGated = enabled;
+    }
+
+    @Override
+    public void onScanRpcStarted() {
+      if (scanOperationsGated) scanRpcCalls++;
+    }
+
+    @Override
+    public void onBudgetExhausted() {
+      hasMore = true;
     }
 
     @Override
