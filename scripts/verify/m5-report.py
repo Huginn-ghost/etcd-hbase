@@ -890,6 +890,9 @@ J53_REQUIRED_TESTS = {
         {"permitCanBeNarrowlyBoundToItsDirectlyDerivedPageScope"},
     ("hbase", "failsafe", "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT"):
         {
+            "cancelledPageRetainsParentAdmissionUntilProducerDrains",
+            "closedPageRetainsParentAdmissionUntilProducerDrains",
+            "completedPageReleasesParentAdmissionAfterProducerDrains",
             "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
             "openExpiryWindowRetainsAStaleCandidate",
             "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",

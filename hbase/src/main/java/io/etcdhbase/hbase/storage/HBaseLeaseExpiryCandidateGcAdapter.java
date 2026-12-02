@@ -241,6 +241,7 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
     } catch (RuntimeException failure) {
       return CompletableFuture.failedFuture(failure);
     }
+    scope.trackPhysicalProducer(pageScope.physicalProducersCompletion());
     var pageCleanup = scope.registerScopedCleanup(pageScope, pageScope.physicalProducersCompletion());
     CompletableFuture<PageResult> work;
     try {

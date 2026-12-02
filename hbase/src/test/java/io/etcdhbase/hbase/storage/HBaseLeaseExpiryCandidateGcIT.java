@@ -26,6 +26,7 @@ import io.etcdhbase.core.lease.LeaseIdentity;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
 import io.etcdhbase.core.lease.LeaseState;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
@@ -34,6 +35,7 @@ import io.etcdhbase.spi.salt.SaltProfile;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -77,6 +79,82 @@ final class HBaseLeaseExpiryCandidateGcIT {
   @AfterAll
   static void stopCluster() throws Exception {
     if (environment != null) environment.close();
+  }
+
+  @Test
+  void cancelledPageRetainsParentAdmissionUntilProducerDrains() throws Exception {
+    verifyPageAdmissionDrain(true, true);
+  }
+
+  @Test
+  void closedPageRetainsParentAdmissionUntilProducerDrains() throws Exception {
+    verifyPageAdmissionDrain(false, true);
+  }
+
+  @Test
+  void completedPageReleasesParentAdmissionAfterProducerDrains() throws Exception {
+    verifyPageAdmissionDrain(false, false);
+  }
+
+  private static void verifyPageAdmissionDrain(boolean cancel, boolean closeInFlight)
+      throws Exception {
+    try (var setup = RequestScope.withTimeout(Duration.ofMinutes(3));
+        var parent = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      Fixture fixture = fixture(setup);
+      ByteKey candidate = putCandidate(fixture, OLD_DEADLINE, 0, 1, setup);
+      putCheckpoint(fixture, setup, BUCKETS, WINDOW.stopExclusive() - 1,
+          WINDOW.stopExclusive());
+      var permit = fixture.authority().authorize(parent);
+      var limits = new BudgetManager.Limits(1, 0, 1, 1, 1, 0, 16);
+      var budgets = new BudgetManager(limits, Map.of("gc", limits), limits);
+      var account = budgets.admit("gc", parent, new BudgetManager.Reservation(0, 1, 1, 0));
+      var slot = account.tryAcquire(BudgetManager.Work.scan()).orElseThrow();
+      var released = new CompletableFuture<Void>();
+      parent.registerScopedCleanup(() -> parent.physicalProducersCompletion().whenComplete(
+          (ignored, failure) -> {
+            slot.close();
+            released.complete(null);
+          }), released);
+
+      var faults = new RetirementFaults(environment.connection());
+      faults.gateNextRetirement.set(true);
+      var records = HBaseSystemRecordStore.open(
+          faults, environment.identity(), fixture.binding(), setup).join();
+      int bucket = records.bucket(SystemRecordType.EXPIRY_CANDIDATE, candidate);
+      var pass = new HBaseLeaseExpiryCandidateGcAdapter(records).processWindow(bucket, WINDOW,
+          Optional.empty(), HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_ENTRIES,
+          HBaseLeaseExpiryCandidateGcAdapter.MAX_PAGE_BYTES,
+          new HBaseLeaseExpiryCandidateGcAdapter.PageBudget(parent.remainingDeadlineNanos()),
+          permit, parent);
+      try {
+        faults.retirementReached.get(60, TimeUnit.SECONDS);
+        assertFalse(pass.isDone());
+        if (closeInFlight) {
+          stopParent(parent, cancel);
+          assertThrows(CompletionException.class, pass::join);
+          assertFalse(parent.physicalProducersCompletion().toCompletableFuture().isDone());
+          assertFalse(released.isDone());
+          assertEquals(1, budgets.snapshot().requests());
+          assertEquals(1, budgets.snapshot().operations());
+        } else {
+          faults.resume.complete(null);
+          assertTrue(pass.get(60, TimeUnit.SECONDS).confirmedRetirements() >= 1);
+          parent.close();
+        }
+        faults.resume.complete(null);
+        parent.physicalProducersCompletion().toCompletableFuture().get(60, TimeUnit.SECONDS);
+        released.get(60, TimeUnit.SECONDS);
+        assertEquals(0, budgets.snapshot().requests());
+        assertEquals(0, budgets.snapshot().operations());
+      } finally {
+        faults.resume.complete(null);
+      }
+    }
+  }
+
+  private static void stopParent(RequestScope parent, boolean cancel) {
+    if (cancel) assertTrue(parent.cancel());
+    else parent.close();
   }
 
   @Test

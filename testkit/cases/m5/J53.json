@@ -66,6 +66,9 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.hbase.storage.HBaseLeaseExpiryCandidateGcIT",
       "methods": [
+        "cancelledPageRetainsParentAdmissionUntilProducerDrains",
+        "closedPageRetainsParentAdmissionUntilProducerDrains",
+        "completedPageReleasesParentAdmissionAfterProducerDrains",
         "renewalDuringRetirementKeepsTheNewestLeaseAndExpiryCandidate",
         "openExpiryWindowRetainsAStaleCandidate",
         "exhaustingOneBucketDoesNotCompleteTheExpiryWindowForOtherBuckets",
