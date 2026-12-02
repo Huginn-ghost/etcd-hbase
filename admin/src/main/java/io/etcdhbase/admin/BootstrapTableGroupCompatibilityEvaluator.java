@@ -6,6 +6,8 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory;
 import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.schema.SchemaCapabilityCompatibility;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -14,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
@@ -23,11 +26,20 @@ import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 /** Combines physical M3 comparison with persisted bootstrap and control-row evidence. */
 final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String RECORD_CATEGORIES = "etcdhbase.m0.record-categories";
+  private static final String SYSTEM_RECORD_CAPABILITY_PREFIX = "system.record.";
+  private static final int SYSTEM_RECORD_CAPABILITY_VERSION = 1;
   private static final String AUXILIARY_FORMAT = "etcdhbase.m4.auxiliary-format";
   private static final String EVENT_INDEX_FORMAT = "etcdhbase.m4.event-index-format";
   private static final String COMPACTION_FORMAT = "etcdhbase.m5.compaction-format";
+  private static final String MAINTENANCE_ALARM_FORMAT = "etcdhbase.m5.maintenance-alarm-format";
+  private static final String DEPLOYMENT_BINDING_FORMAT = "etcdhbase.m5.deployment-binding-format";
   private static final Set<String> CAPABILITY_FORMAT_MARKERS =
-      Set.of(AUXILIARY_FORMAT, EVENT_INDEX_FORMAT, COMPACTION_FORMAT);
+      Set.of(
+          AUXILIARY_FORMAT,
+          EVENT_INDEX_FORMAT,
+          COMPACTION_FORMAT,
+          MAINTENANCE_ALARM_FORMAT,
+          DEPLOYMENT_BINDING_FORMAT);
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES =
       Set.of(
           "AUXILIARY",
@@ -41,8 +53,14 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   private static final Set<String> EVENT_INDEX_RECORD_CATEGORIES =
       Set.of("EVENT_REVISION_INDEX", "EVENT_INDEX_BACKFILL_CHECKPOINT");
   private static final Set<String> COMPACTION_RECORD_CATEGORIES = Set.of("COMPACTION");
+  private static final Set<String> MAINTENANCE_ALARM_RECORD_CATEGORIES =
+      Set.of("MAINTENANCE_ALARM");
+  private static final Set<String> DEPLOYMENT_BINDING_RECORD_CATEGORIES =
+      Set.of("DEPLOYMENT_BINDING");
 
   private static final Set<String> KNOWN_CAPABILITIES = knownCapabilities();
+  private static final List<SchemaCapabilityCompatibility.Support> CAPABILITY_SUPPORT =
+      capabilitySupport();
 
   private BootstrapTableGroupCompatibilityEvaluator() {}
 
@@ -70,6 +88,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_TARGET_MISMATCH);
     }
 
+    boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
     TableDescriptor systemDescriptor = descriptors.get(tableGroupPlan.system().table());
     boolean unknownCapabilityFormat =
         compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, descriptors, assessment);
@@ -78,10 +97,10 @@ final class BootstrapTableGroupCompatibilityEvaluator {
         tableGroupPlan.system(),
         systemDescriptor,
         unknownCapabilityFormat,
+        hasBootstrapMarkers,
         assessment);
     compareControlState(tableGroupPlan.system(), systemDescriptor, controlState, assessment);
 
-    boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
     if (!hasBootstrapMarkers) {
       switch (registryOperation.status()) {
         case PRESENT -> assessment.reject(
@@ -131,6 +150,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       SystemTableBinding binding,
       TableDescriptor systemDescriptor,
       boolean unknownCapabilityFormat,
+      boolean hasBootstrapMarkers,
       Assessment assessment) {
     if (systemDescriptor == null) {
       assessment.unknown(
@@ -172,6 +192,74 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     } else if (!supported.containsAll(actual) && !unknownCapabilityFormat) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
+
+    compareCapabilityManifest(systemDescriptor, expected, actual, hasBootstrapMarkers,
+        assessment);
+  }
+
+  private static void compareCapabilityManifest(
+      TableDescriptor descriptor,
+      Set<String> expectedCategories,
+      Set<String> actualCategories,
+      boolean hasBootstrapMarkers,
+      Assessment assessment) {
+    String encoded = descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE);
+    if (encoded == null) {
+      if (hasBootstrapMarkers) {
+        assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE);
+      }
+      return;
+    }
+
+    SchemaCapabilityManifest manifest;
+    try {
+      manifest = SchemaCapabilityManifest.parse(encoded);
+    } catch (IllegalArgumentException invalidManifest) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE);
+      return;
+    }
+
+    var compatibility =
+        SchemaCapabilityCompatibility.evaluate(
+            capabilityIds(expectedCategories),
+            capabilityIds(actualCategories),
+            manifest,
+            CAPABILITY_SUPPORT);
+    if (compatibility.malformedEvidence()) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE);
+    }
+    if (!compatibility.missingCapabilities().isEmpty()) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING);
+    }
+    if (!compatibility.mismatchedCapabilities().isEmpty()) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+    }
+    if (!compatibility.unknownCapabilities().isEmpty()) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+    }
+    if (!compatibility.readerIncompatibleCapabilities().isEmpty()) {
+      assessment.rejectRead(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+    }
+    if (!compatibility.writerIncompatibleCapabilities().isEmpty()) {
+      assessment.rejectWrite(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+    }
+  }
+
+  private static List<String> capabilityIds(Set<String> categories) {
+    return categories.stream()
+        .map(category -> SYSTEM_RECORD_CAPABILITY_PREFIX + category)
+        .sorted()
+        .toList();
+  }
+
+  private static List<SchemaCapabilityCompatibility.Support> capabilitySupport() {
+    return KNOWN_CAPABILITIES.stream()
+        .map(category ->
+            new SchemaCapabilityCompatibility.Support(
+                SYSTEM_RECORD_CAPABILITY_PREFIX + category,
+                SYSTEM_RECORD_CAPABILITY_VERSION,
+                OptionalInt.of(SYSTEM_RECORD_CAPABILITY_VERSION)))
+        .toList();
   }
 
   private static Set<String> supportedExtendedCategories(
@@ -189,6 +277,13 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     if (binding.supportsCompaction(descriptor)) {
       supported.addAll(COMPACTION_RECORD_CATEGORIES);
     }
+    if (binding.supportsMaintenanceAlarms(descriptor)) {
+      supported.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
+    }
+    if (supportsRecordCapability(
+        descriptor, DEPLOYMENT_BINDING_FORMAT, DEPLOYMENT_BINDING_RECORD_CATEGORIES)) {
+      supported.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
+    }
     return supported;
   }
 
@@ -201,7 +296,26 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     known.addAll(LEASE_EXPIRY_RECORD_CATEGORIES);
     known.addAll(EVENT_INDEX_RECORD_CATEGORIES);
     known.addAll(COMPACTION_RECORD_CATEGORIES);
+    known.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
+    known.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
     return Set.copyOf(known);
+  }
+
+  private static boolean supportsRecordCapability(
+      TableDescriptor descriptor, String formatMarker, Set<String> requiredCategories) {
+    return "1".equals(descriptor.getValue(formatMarker))
+        && containsAllRecordCategories(descriptor, requiredCategories);
+  }
+
+  private static boolean containsAllRecordCategories(
+      TableDescriptor descriptor, Set<String> requiredCategories) {
+    String encoded = descriptor.getValue(RECORD_CATEGORIES);
+    if (encoded == null || encoded.isBlank()) {
+      return false;
+    }
+    Set<String> categories = Arrays.stream(encoded.split(",", -1))
+        .collect(Collectors.toUnmodifiableSet());
+    return categories.containsAll(requiredCategories);
   }
 
   private static void compareControlState(
@@ -304,6 +418,41 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       } else if (compactionFormat != null) {
         if ("1".equals(compactionFormat)) {
           requireCapability(binding.supportsCompaction(descriptor), assessment);
+        } else {
+          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+          unknownFormat = true;
+        }
+      }
+
+      String maintenanceAlarmFormat = descriptor.getValue(MAINTENANCE_ALARM_FORMAT);
+      if (maintenanceAlarmFormat == null
+          && binding.supportsMaintenanceAlarms(
+              withCapabilityFormat(descriptor, MAINTENANCE_ALARM_FORMAT, "1"))) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      } else if (maintenanceAlarmFormat != null) {
+        if ("1".equals(maintenanceAlarmFormat)) {
+          requireCapability(binding.supportsMaintenanceAlarms(descriptor), assessment);
+        } else {
+          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+          unknownFormat = true;
+        }
+      }
+
+      String deploymentBindingFormat = descriptor.getValue(DEPLOYMENT_BINDING_FORMAT);
+      if (deploymentBindingFormat == null
+          && supportsRecordCapability(
+              withCapabilityFormat(descriptor, DEPLOYMENT_BINDING_FORMAT, "1"),
+              DEPLOYMENT_BINDING_FORMAT,
+              DEPLOYMENT_BINDING_RECORD_CATEGORIES)) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      } else if (deploymentBindingFormat != null) {
+        if ("1".equals(deploymentBindingFormat)) {
+          requireCapability(
+              supportsRecordCapability(
+                  descriptor,
+                  DEPLOYMENT_BINDING_FORMAT,
+                  DEPLOYMENT_BINDING_RECORD_CATEGORIES),
+              assessment);
         } else {
           assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
           unknownFormat = true;
@@ -483,6 +632,11 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     private void rejectWrite(BootstrapFormatDescriptorEvaluator.Reason reason) {
       reasons.add(reason);
       write = BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE;
+    }
+
+    private void rejectRead(BootstrapFormatDescriptorEvaluator.Reason reason) {
+      reasons.add(reason);
+      read = BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE;
     }
 
     private void unknown(BootstrapFormatDescriptorEvaluator.Reason reason) {

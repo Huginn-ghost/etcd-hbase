@@ -4,20 +4,26 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.NamespaceExistException;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.util.Bytes;
 
 /** Creates fresh M3 tables and resumes bootstrap tables only for the exact registered operation. */
 final class M3FreshTableCreator {
   private static final String STORAGE_ATTRIBUTE_PREFIX = "etcdhbase.storage.";
+  private static final String SYSTEM_RECORD_CAPABILITY_PREFIX = "system.record.";
+  private static final int SYSTEM_RECORD_CAPABILITY_VERSION = 1;
 
   private M3FreshTableCreator() {}
 
@@ -165,7 +171,7 @@ final class M3FreshTableCreator {
         : plan.current().filter(value -> value.table().equals(name)).orElse(null);
     if (binding == null) {
       if (!name.equals(plan.system().table())) throw new IllegalArgumentException("unexpected M3 table");
-      return base;
+      return withSystemCapabilityManifest(base, table);
     }
     var descriptor = TableDescriptorBuilder.newBuilder(base.descriptor());
     binding.descriptor().getValues().forEach((key, value) -> {
@@ -192,7 +198,7 @@ final class M3FreshTableCreator {
       if (!name.equals(plan.system().table())) {
         throw new IllegalArgumentException("unexpected M3 table");
       }
-      return base;
+      return withSystemCapabilityManifest(base, table);
     }
     var descriptor = org.apache.hadoop.hbase.client.TableDescriptorBuilder.newBuilder(base.descriptor());
     binding
@@ -205,6 +211,25 @@ final class M3FreshTableCreator {
               }
             });
     return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
+  }
+
+  private static PlannedHBaseTable withSystemCapabilityManifest(
+      PlannedHBaseTable planned, TableSchemaCandidate table) {
+    List<SchemaCapability> capabilities =
+        table.recordCategories().stream()
+            .map(
+                category ->
+                    new SchemaCapability(
+                        SYSTEM_RECORD_CAPABILITY_PREFIX + category.name(),
+                        SYSTEM_RECORD_CAPABILITY_VERSION,
+                        OptionalInt.of(SYSTEM_RECORD_CAPABILITY_VERSION)))
+            .toList();
+    String manifest = SchemaCapabilityManifest.of(capabilities).encode();
+    TableDescriptor descriptor =
+        TableDescriptorBuilder.newBuilder(planned.descriptor())
+            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, manifest)
+            .build();
+    return new PlannedHBaseTable(descriptor, planned.splitKeys());
   }
 
   private static void requireTargetMatches(

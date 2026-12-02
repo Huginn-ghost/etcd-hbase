@@ -1,6 +1,7 @@
 package io.etcdhbase.admin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -9,6 +10,8 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -32,9 +35,14 @@ class M3FreshTableCreatorTest {
       var admin = new MemoryAdmin();
       var created = M3FreshTableCreator.create(plan, admin);
       assertEquals(plan.source().tables().size(), created.tables().size());
-      plan.system().validate(admin.descriptors.get(plan.system().table()));
+      TableDescriptor systemDescriptor = admin.descriptors.get(plan.system().table());
+      plan.system().validate(systemDescriptor);
+      assertSystemCapabilityManifest(plan, systemDescriptor);
       plan.primary().validate(admin.descriptors.get(plan.primary().table()));
       plan.current().ifPresent(binding -> binding.validate(admin.descriptors.get(binding.table())));
+      assertNull(
+          admin.descriptors.get(plan.primary().table())
+              .getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
       assertEquals(plan.source().fingerprint(), created.planFingerprint());
     }
   }
@@ -79,6 +87,9 @@ class M3FreshTableCreatorTest {
       assertEquals(operation.operationId(), descriptor.getValue("etcdhbase.bootstrap.operation-id"));
       assertEquals(operation.plan().digest(), descriptor.getValue("etcdhbase.bootstrap.plan-digest"));
       assertEquals("7", descriptor.getValue("etcdhbase.bootstrap.generation"));
+      if (table.equals(plan.system().table())) {
+        assertSystemCapabilityManifest(plan, descriptor);
+      }
     }
     assertEquals(
         created,
@@ -145,6 +156,33 @@ class M3FreshTableCreatorTest {
 
     assertEquals(before, admin.descriptors);
     assertEquals(creates, admin.creates);
+  }
+
+  private static void assertSystemCapabilityManifest(
+      M3TableGroupPlan plan, TableDescriptor descriptor) {
+    SchemaCapabilityManifest manifest =
+        SchemaCapabilityManifest.parse(
+            descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    List<String> expectedCapabilityIds =
+        plan.source().tables().stream()
+            .filter(
+                candidate ->
+                    TableName.valueOf(plan.source().namespace(), candidate.tableName())
+                        .equals(plan.system().table()))
+            .flatMap(candidate -> candidate.recordCategories().stream())
+            .map(category -> "system.record." + category.name())
+            .sorted()
+            .toList();
+    assertEquals(
+        expectedCapabilityIds,
+        manifest.capabilities().stream().map(SchemaCapability::id).toList());
+    assertTrue(
+        manifest.capabilities().stream()
+            .allMatch(
+                capability ->
+                    capability.minimumReaderVersion() == 1
+                        && capability.minimumWriterVersion().isPresent()
+                        && capability.minimumWriterVersion().getAsInt() == 1));
   }
 
   private static BootstrapRegistryRecord registration(M3TableGroupPlan plan, int pinShards) {

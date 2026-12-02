@@ -10,15 +10,19 @@ import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.codec.CommitControlMessages;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
@@ -39,7 +43,9 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       List.of(
           new FormatMarker("etcdhbase.m4.auxiliary-format", List.of("1", "2", "3")),
           new FormatMarker("etcdhbase.m4.event-index-format", List.of("1")),
-          new FormatMarker("etcdhbase.m5.compaction-format", List.of("1")));
+          new FormatMarker("etcdhbase.m5.compaction-format", List.of("1")),
+          new FormatMarker("etcdhbase.m5.maintenance-alarm-format", List.of("1")),
+          new FormatMarker("etcdhbase.m5.deployment-binding-format", List.of("1")));
   private static final List<SupportedCapability> SUPPORTED_CAPABILITIES =
       List.of(
           new SupportedCapability(
@@ -80,7 +86,19 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
               "etcdhbase.m5.compaction-format",
               CommitState.FORMAT_VERSION,
               CommitState.FORMAT_VERSION,
-              SystemTableBinding::withCompactionCapability));
+              SystemTableBinding::withCompactionCapability),
+          new SupportedCapability(
+              "maintenance alarms",
+              "etcdhbase.m5.maintenance-alarm-format",
+              CommitState.FORMAT_VERSION,
+              CommitState.FORMAT_VERSION,
+              SystemTableBinding::withMaintenanceAlarmCapability),
+          new SupportedCapability(
+              "deployment bindings",
+              "etcdhbase.m5.deployment-binding-format",
+              CommitState.FORMAT_VERSION,
+              CommitState.FORMAT_VERSION,
+              (binding, descriptor) -> withDeploymentBindingCapability(descriptor)));
 
   @Test
   void completeBootstrapEvidenceIsCompatibleForBothHistoryLayouts() throws Exception {
@@ -174,6 +192,120 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
   }
 
   @Test
+  void newBootstrapDescriptorsRequireAWellFormedCapabilityManifest() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    TableName systemTable = value.tableGroupPlan().system().table();
+    TableDescriptor descriptor = value.descriptors().get(systemTable);
+
+    TableDescriptor missingManifest =
+        TableDescriptorBuilder.newBuilder(descriptor)
+            .removeValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE)
+            .build();
+    var missing =
+        evaluate(
+            value,
+            value.bootstrapPlan(),
+            value.target(),
+            withTableDescriptor(value, systemTable, missingManifest),
+            BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+            BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        missing.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        missing.writeCompatibility());
+    assertTrue(missing.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE));
+
+    TableDescriptor malformedManifest =
+        TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, "not-json")
+            .build();
+    var malformed =
+        evaluate(
+            value,
+            value.bootstrapPlan(),
+            value.target(),
+            withTableDescriptor(value, systemTable, malformedManifest),
+            BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+            BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        malformed.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        malformed.writeCompatibility());
+    assertTrue(malformed.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITIES_UNVERIFIABLE));
+  }
+
+  @Test
+  void manifestReaderAndWriterRequirementsAreCheckedSeparately() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    TableName systemTable = value.tableGroupPlan().system().table();
+    TableDescriptor descriptor = value.descriptors().get(systemTable);
+    SchemaCapabilityManifest original =
+        SchemaCapabilityManifest.parse(
+            descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    String resultId = "system.record.RESULT";
+
+    SchemaCapabilityManifest newerReaderRequired =
+        replaceCapability(
+            original,
+            resultId,
+            new SchemaCapability(resultId, 2, OptionalInt.of(1)));
+    var readerIncompatible =
+        evaluateWithManifest(value, descriptor, newerReaderRequired);
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+        readerIncompatible.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+        readerIncompatible.writeCompatibility());
+
+    SchemaCapabilityManifest readOnly =
+        replaceCapability(
+            original,
+            resultId,
+            new SchemaCapability(resultId, 1, OptionalInt.empty()));
+    var writerIncompatible = evaluateWithManifest(value, descriptor, readOnly);
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+        writerIncompatible.readCompatibility());
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+        writerIncompatible.writeCompatibility());
+  }
+
+  @Test
+  void manifestDeclarationsMustMatchDescriptorCategories() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    TableName systemTable = value.tableGroupPlan().system().table();
+    TableDescriptor descriptor = value.descriptors().get(systemTable);
+    SchemaCapabilityManifest original =
+        SchemaCapabilityManifest.parse(
+            descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    String resultId = "system.record.RESULT";
+
+    SchemaCapabilityManifest missingEntry =
+        SchemaCapabilityManifest.of(
+            original.capabilities().stream()
+                .filter(capability -> !capability.id().equals(resultId))
+                .toList());
+    var undeclaredCategory = evaluateWithManifest(value, descriptor, missingEntry);
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        undeclaredCategory.readCompatibility());
+    assertTrue(undeclaredCategory.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
+
+    SchemaCapabilityManifest orphanEntry =
+        SchemaCapabilityManifest.of(
+            java.util.stream.Stream.concat(
+                    original.capabilities().stream(),
+                    java.util.stream.Stream.of(
+                        new SchemaCapability("system.record.ORPHAN", 1, OptionalInt.of(1))))
+                .toList());
+    var orphan = evaluateWithManifest(value, descriptor, orphanEntry);
+    assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
+        orphan.readCompatibility());
+    assertTrue(orphan.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
+  }
+
+  @Test
   void unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts() throws Exception {
     for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
       Fixture value = fixture(fixtureName, 17, true);
@@ -214,7 +346,8 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       TableName systemTable = binding.table();
       for (SupportedCapability capability : SUPPORTED_CAPABILITIES) {
         TableDescriptor supportedDescriptor =
-            capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable));
+            withCapabilityManifest(
+                capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable)));
         TableDescriptor unknownFormat =
             TableDescriptorBuilder.newBuilder(supportedDescriptor)
                 .setValue(capability.marker(), "future-format")
@@ -282,7 +415,8 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       TableName systemTable = binding.table();
       for (SupportedCapability capability : SUPPORTED_CAPABILITIES) {
         TableDescriptor descriptor =
-            capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable));
+            withCapabilityManifest(
+                capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable)));
         Map<TableName, TableDescriptor> descriptors =
             withTableDescriptor(value, systemTable, descriptor);
         ControlSnapshot controlState =
@@ -347,7 +481,8 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       TableName systemTable = binding.table();
       for (SupportedCapability capability : SUPPORTED_CAPABILITIES) {
         TableDescriptor supportedDescriptor =
-            capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable));
+            withCapabilityManifest(
+                capability.descriptorUpgrade().apply(binding, value.descriptors().get(systemTable)));
         TableDescriptor missingMarker =
             TableDescriptorBuilder.newBuilder(supportedDescriptor)
                 .removeValue(capability.marker())
@@ -383,7 +518,13 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
           value.descriptors()
               .get(value.tableGroupPlan().system().table())
               .getValue("etcdhbase.m0.record-categories");
-      for (String partialCategory : List.of("AUXILIARY", "EVENT_REVISION_INDEX", "COMPACTION")) {
+      for (String partialCategory :
+          List.of(
+              "AUXILIARY",
+              "EVENT_REVISION_INDEX",
+              "COMPACTION",
+              "MAINTENANCE_ALARM",
+              "DEPLOYMENT_BINDING")) {
         Map<TableName, TableDescriptor> descriptors =
             withSystemValue(
                 value,
@@ -530,9 +671,64 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       if (binding != null) {
         binding.descriptor().getValues().forEach((key, value) -> builder.setValue(key, value));
       }
-      descriptors.put(base.getTableName(), builder.build());
+      TableDescriptor descriptor = builder.build();
+      if (bootstrapFormat && base.getTableName().equals(plan.system().table())) {
+        descriptor = withCapabilityManifest(descriptor);
+      }
+      descriptors.put(base.getTableName(), descriptor);
     });
     return Map.copyOf(descriptors);
+  }
+
+  private static TableDescriptor withCapabilityManifest(TableDescriptor descriptor) {
+    String encodedCategories = descriptor.getValue("etcdhbase.m0.record-categories");
+    List<SchemaCapability> capabilities =
+        Arrays.stream(encodedCategories.split(",", -1))
+            .map(
+                category ->
+                    new SchemaCapability(
+                        "system.record." + category, 1, OptionalInt.of(1)))
+            .toList();
+    return TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue(
+            SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE,
+            SchemaCapabilityManifest.of(capabilities).encode())
+        .build();
+  }
+
+  private static TableDescriptor withDeploymentBindingCapability(TableDescriptor descriptor) {
+    var categories =
+        new LinkedHashSet<>(
+            Arrays.asList(descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
+    categories.add("DEPLOYMENT_BINDING");
+    return TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
+        .setValue("etcdhbase.m5.deployment-binding-format", "1")
+        .build();
+  }
+
+  private static SchemaCapabilityManifest replaceCapability(
+      SchemaCapabilityManifest original, String id, SchemaCapability replacement) {
+    return SchemaCapabilityManifest.of(
+        original.capabilities().stream()
+            .map(capability -> capability.id().equals(id) ? replacement : capability)
+            .toList());
+  }
+
+  private static BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluateWithManifest(
+      Fixture fixture, TableDescriptor descriptor, SchemaCapabilityManifest manifest) {
+    TableName systemTable = fixture.tableGroupPlan().system().table();
+    TableDescriptor updated =
+        TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, manifest.encode())
+            .build();
+    return evaluate(
+        fixture,
+        fixture.bootstrapPlan(),
+        fixture.target(),
+        withTableDescriptor(fixture, systemTable, updated),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(fixture.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(fixture.controlState()));
   }
 
   private static StorageTableBinding storageBinding(M3TableGroupPlan plan, TableName table) {
