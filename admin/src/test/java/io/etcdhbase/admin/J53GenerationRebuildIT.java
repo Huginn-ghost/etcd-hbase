@@ -19,7 +19,6 @@ import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
-import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.lease.LeaseIdentity;
@@ -255,6 +254,24 @@ class J53GenerationRebuildIT {
         connection, fixture.plan(), sourceSystem, fixture.targetSystem(), sourceSystemDescriptor,
         targetSystemDescriptor, limits(fixture.pageRows())),
         "cross-cluster ID normalization must still compare other identity-cell fields");
+  }
+
+  @Test
+  void rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot() throws Exception {
+    Fixture fixture = createFixture(1, "oversized_row");
+    var bounded = new HBaseStorageTableImporter.Limits(1, 2L << 20, 128, 1,
+        1_000, 64L << 20, operationTimeout());
+    var importer = new HBaseGenerationRebuildImporter(connection, fixture.progressStore(), bounded);
+
+    assertThrows(IllegalArgumentException.class, () -> importer.importAndVerify(
+        fixture.plan(), fixture.sourceCut(), fixture.storagePairs(), sourceSystem,
+        fixture.targetSystem()));
+    GenerationRebuildProgress progress = fixture.progressStore()
+        .load(fixture.plan(), fixture.sourceCut()).orElseThrow();
+    assertEquals(GenerationRebuildProgress.Stage.IMPORT_STARTED,
+        progress.completedStage().orElseThrow());
+    assertTrue(progress.pageCheckpoints().isEmpty(), "the failed page must not advance a cursor");
+    assertTrue(fixture.progressStore().loadRoot(fixture.plan(), fixture.sourceCut()).isEmpty());
   }
 
   @Test

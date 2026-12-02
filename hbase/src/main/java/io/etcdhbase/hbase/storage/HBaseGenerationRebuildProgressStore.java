@@ -231,6 +231,11 @@ public final class HBaseGenerationRebuildProgressStore implements GenerationRebu
       String operation) throws IOException {
     Result result = await(table().get(new Get(row).setConsistency(Consistency.STRONG)
         .addFamily(FAMILY).readVersions(1)), operation);
+    return selectEncodedValue(result, row, requestedQualifier, operation);
+  }
+
+  static Optional<byte[]> selectEncodedValue(Result result, byte[] row, byte[] requestedQualifier,
+      String operation) {
     if (result.isEmpty()) return Optional.empty();
     Cell[] cells = result.rawCells();
     if (cells == null || cells.length == 0 || cells.length > 2) {
@@ -251,9 +256,9 @@ public final class HBaseGenerationRebuildProgressStore implements GenerationRebu
       } else {
         throw new IllegalArgumentException("progress row contains an unknown or duplicate qualifier");
       }
-      byte[] value = CellUtil.cloneValue(cell);
       int maximum = cell == root ? MAX_ROOT_BYTES : MAX_VALUE_BYTES;
-      if (value.length == 0 || value.length > maximum) {
+      int valueLength = cell.getValueLength();
+      if (valueLength <= 0 || valueLength > maximum) {
         throw new IllegalArgumentException(operation + " value is outside its size limit");
       }
     }

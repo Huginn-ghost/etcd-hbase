@@ -246,6 +246,18 @@ final class HBaseRawTableScanner {
     return canonicalCell((Cell) cell);
   }
 
+  private static long canonicalCellSize(Cell cell) {
+    int qualifierBytes = cell.getQualifierLength();
+    int valueBytes = cell.getValueLength();
+    int tagBytes = cell.getTagsLength();
+    if (qualifierBytes < 0 || valueBytes < 0 || tagBytes < 0) {
+      throw new IllegalArgumentException("HBase cell has an invalid component length");
+    }
+    // Version, five length prefixes, timestamp and type, followed by the five components.
+    return 30L + Short.toUnsignedInt(cell.getRowLength())
+        + Byte.toUnsignedInt(cell.getFamilyLength()) + qualifierBytes + valueBytes + tagBytes;
+  }
+
   private static void writeBytes(DataOutputStream output, byte[] value) throws IOException {
     output.writeInt(value.length);
     output.write(value);
@@ -352,18 +364,19 @@ final class HBaseRawTableScanner {
         throw new IllegalArgumentException("HBase scanner returned an empty row fragment");
       }
       for (Cell observed : fragment) {
-        if (!Arrays.equals(CellUtil.cloneRow(observed), key)) {
-          throw new IllegalStateException("HBase result contains a cell from another row");
-        }
         if (cells.size() >= limits.maxRowCells()) {
           throw new IllegalArgumentException("HBase row exceeds the configured cell bound");
         }
-        KeyValue cell = new KeyValue(observed);
-        byte[] canonical = canonicalCell(cell);
-        encodedBytes = Math.addExact(encodedBytes, canonical.length);
-        if (encodedBytes > limits.maxRowBytes()) {
+        long nextBytes = Math.addExact(encodedBytes, canonicalCellSize(observed));
+        if (nextBytes > limits.maxRowBytes()) {
           throw new IllegalArgumentException("HBase row exceeds the configured byte bound");
         }
+        if (!Arrays.equals(CellUtil.cloneRow(observed), key)) {
+          throw new IllegalStateException("HBase result contains a cell from another row");
+        }
+        KeyValue cell = new KeyValue(observed);
+        byte[] canonical = canonicalCell(cell);
+        encodedBytes = nextBytes;
         cellSet.add(canonical);
         cells.add(cell);
       }

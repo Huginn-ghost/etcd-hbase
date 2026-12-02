@@ -47,7 +47,6 @@ public final class HBaseSystemTableImporter {
   private static final byte[] NORMALIZED_ROW_DOMAIN = {'E', 'H', 'J', '5', '3', 'S', 'R', 1};
   private static final ByteKey CLUSTER_ID_ROW = ByteKey.copyOf(new byte[] {'c'});
   private static final byte[] VALUE = {'r'};
-  private static final long RETIREMENT_TIMESTAMP = Long.MAX_VALUE - 1;
 
   /** System-table proof and the durable progress value observed after the last page. */
   public record ResumableImport(RestoreRoot.SystemTableProof proof,

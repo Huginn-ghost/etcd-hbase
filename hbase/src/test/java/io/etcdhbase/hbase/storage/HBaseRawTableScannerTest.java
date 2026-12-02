@@ -7,7 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -48,6 +51,7 @@ class HBaseRawTableScannerTest {
     assertFalse(page1.complete());
     assertEquals(1, page1.rows().size());
     assertEquals(2, page1.sourceCells());
+    assertEquals(68, page1.sourceBytes());
     assertEquals(ByteKey.copyOf(ROW_A), page1.lastSourceRow().orElseThrow());
     assertEquals(List.of(a1, a2), page1.rows().getFirst().cells());
 
@@ -115,6 +119,36 @@ class HBaseRawTableScannerTest {
         table, FAMILY, Optional.of(ByteKey.copyOf(ROW_A)), limits, 1, 34));
     verify(incomplete).close();
     verify(overflow).close();
+  }
+
+  @Test
+  void rejectsOversizedCellBeforeCopyingItsValueAndClosesScanner() throws Exception {
+    AsyncTable<?> table = mock(AsyncTable.class);
+    ResultScanner scanner = mock(ResultScanner.class);
+    when(table.getScanner(any(Scan.class))).thenReturn(scanner);
+    KeyValue oversized = spy(cell(ROW_A, 'r', 6));
+    doThrow(new AssertionError("oversized value was accessed")).when(oversized).getValueArray();
+    when(scanner.next()).thenReturn(fragment(cell(ROW_A, 'q', 5), true),
+        fragment(oversized, false));
+
+    assertThrows(IllegalArgumentException.class, () -> HBaseRawTableScanner.readPage(
+        table, FAMILY, Optional.empty(), limits(2, 100, 4, 67, 5, 1000), 0, 0));
+    verify(scanner).close();
+  }
+
+  @Test
+  void rejectsCellSizeBeyondIntegerRangeBeforeCopying() throws Exception {
+    AsyncTable<?> table = mock(AsyncTable.class);
+    ResultScanner scanner = mock(ResultScanner.class);
+    when(table.getScanner(any(Scan.class))).thenReturn(scanner);
+    KeyValue oversized = spy(cell(ROW_A, 'q', 5));
+    doReturn(Integer.MAX_VALUE).when(oversized).getValueLength();
+    doThrow(new AssertionError("oversized value was accessed")).when(oversized).getValueArray();
+    when(scanner.next()).thenReturn(fragment(oversized, false));
+
+    assertThrows(IllegalArgumentException.class, () -> HBaseRawTableScanner.readPage(
+        table, FAMILY, Optional.empty(), limits(1, 100, 4, 100, 5, 1000), 0, 0));
+    verify(scanner).close();
   }
 
   private static HBaseStorageTableImporter.Limits limits(int pageRows, long pageBytes,
