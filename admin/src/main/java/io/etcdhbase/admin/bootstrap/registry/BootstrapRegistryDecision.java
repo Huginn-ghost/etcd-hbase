@@ -18,11 +18,20 @@ public enum BootstrapRegistryDecision {
     }
 
     BootstrapRegistryRecord stored = existing.orElseThrow();
-    if (stored.recordVersion() != requested.recordVersion()
+    if (requested.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+        || requested.phase() != BootstrapRegistryPhase.NEW
         || !stored.targetBinding().equals(requested.targetBinding())
         || !stored.registryTableContract().equals(requested.registryTableContract())) {
       return CONFLICT;
     }
-    return stored.plan().equals(requested.plan()) ? REUSE_EXISTING : CONFLICT;
+    boolean supportedStoredPhase =
+        (stored.recordVersion() == BootstrapRegistryRecord.INITIAL_RECORD_VERSION
+                && (stored.phase() == BootstrapRegistryPhase.NEW
+                    || stored.phase() == BootstrapRegistryPhase.TABLES_CREATED))
+            || (stored.recordVersion() == BootstrapRegistryRecord.CURRENT_RECORD_VERSION
+                && stored.phase() == BootstrapRegistryPhase.METADATA_READY);
+    return supportedStoredPhase && stored.plan().equals(requested.plan())
+        ? REUSE_EXISTING
+        : CONFLICT;
   }
 }

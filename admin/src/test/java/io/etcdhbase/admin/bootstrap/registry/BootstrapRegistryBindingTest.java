@@ -1,6 +1,7 @@
 package io.etcdhbase.admin.bootstrap.registry;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -29,6 +30,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class BootstrapRegistryBindingTest {
@@ -210,11 +212,64 @@ class BootstrapRegistryBindingTest {
     byte[] encoded = codec.encode(record);
     String json = new String(encoded, StandardCharsets.UTF_8);
 
+    assertEquals(BootstrapRegistryRecord.INITIAL_RECORD_VERSION, record.recordVersion());
+    assertFalse(json.contains("auth_control_binding_fingerprint"));
+    var v1Fields = new java.util.HashSet<String>();
+    JSON.readTree(encoded).fieldNames().forEachRemaining(v1Fields::add);
+    assertEquals(
+        Set.of(
+            "format",
+            "record_version",
+            "target_binding",
+            "bootstrap_plan_summary_json",
+            "bootstrap_plan_digest",
+            "operation_id",
+            "phase",
+            "registry_table_contract"),
+        v1Fields);
     assertEquals(record, codec.decode(encoded));
+    assertArrayEquals(encoded, codec.encode(codec.decode(encoded)));
     BootstrapRegistryRecord tablesCreated = record.markTablesCreated();
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tablesCreated.phase());
     assertEquals(record.operationId(), tablesCreated.operationId());
     assertEquals(tablesCreated, codec.decode(codec.encode(tablesCreated)));
+
+    String authControlFingerprint = "sha256:" + "ab".repeat(32);
+    BootstrapRegistryRecord metadataReady =
+        tablesCreated.markMetadataReady(authControlFingerprint);
+    byte[] metadataReadyBytes = codec.encode(metadataReady);
+    String metadataReadyJson = new String(metadataReadyBytes, StandardCharsets.UTF_8);
+    assertEquals(BootstrapRegistryRecord.CURRENT_RECORD_VERSION, metadataReady.recordVersion());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, metadataReady.phase());
+    assertEquals(authControlFingerprint, metadataReady.authControlBindingFingerprint());
+    assertTrue(metadataReadyJson.contains("\"auth_control_binding_fingerprint\""));
+    assertEquals(metadataReady, codec.decode(metadataReadyBytes));
+    assertArrayEquals(metadataReadyBytes, codec.encode(codec.decode(metadataReadyBytes)));
+    assertEquals(metadataReady, metadataReady.markMetadataReady(authControlFingerprint));
+    assertThrows(
+        IllegalStateException.class,
+        () -> metadataReady.markMetadataReady("sha256:" + "cd".repeat(32)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BootstrapRegistryRecord(
+                record.recordVersion(),
+                record.targetBinding(),
+                record.plan(),
+                record.operationId(),
+                BootstrapRegistryPhase.METADATA_READY,
+                record.registryTableContract()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BootstrapRegistryRecord(
+                BootstrapRegistryRecord.CURRENT_RECORD_VERSION,
+                record.targetBinding(),
+                record.plan(),
+                record.operationId(),
+                BootstrapRegistryPhase.METADATA_READY,
+                record.registryTableContract(),
+                "sha256:invalid"));
     assertEquals(context.plan().operationIdCandidate(), record.operationId());
     String persistedId = changeLastHexCharacter(record.operationId());
     BootstrapRegistryRecord persistedRecord =
@@ -460,6 +515,11 @@ class BootstrapRegistryBindingTest {
         BootstrapRegistryDecision.REUSE_EXISTING,
         BootstrapRegistryDecision.classify(Optional.of(storedWithPersistedId), samePlan));
     assertEquals(persistedId, storedWithPersistedId.operationId());
+    BootstrapRegistryRecord metadataReady =
+        stored.markTablesCreated().markMetadataReady("sha256:" + "ef".repeat(32));
+    assertEquals(
+        BootstrapRegistryDecision.REUSE_EXISTING,
+        BootstrapRegistryDecision.classify(Optional.of(metadataReady), samePlan));
     assertEquals(
         BootstrapRegistryDecision.CONFLICT,
         BootstrapRegistryDecision.classify(Optional.of(stored), differentPlan));
