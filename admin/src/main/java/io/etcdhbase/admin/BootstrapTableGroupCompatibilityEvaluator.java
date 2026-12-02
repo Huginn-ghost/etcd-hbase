@@ -458,7 +458,9 @@ final class BootstrapTableGroupCompatibilityEvaluator {
         || !operation.plan().equals(BootstrapPlanReference.from(bootstrapPlan))) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH);
     }
-    if (operation.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
+    if (operation.phase() != BootstrapRegistryPhase.TABLES_CREATED
+        && operation.phase() != BootstrapRegistryPhase.METADATA_READY
+        && operation.phase() != BootstrapRegistryPhase.ACTIVE) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_PHASE_UNREADY);
     }
   }

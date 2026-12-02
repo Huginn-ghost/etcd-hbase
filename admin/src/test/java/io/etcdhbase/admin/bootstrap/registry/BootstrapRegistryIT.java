@@ -595,7 +595,7 @@ class BootstrapRegistryIT {
         advanced, authControlFingerprint);
 
     assertTrue(injectedMetadataReadyUnknown.get());
-    assertEquals(BootstrapRegistryRecord.CURRENT_RECORD_VERSION, metadataReady.recordVersion());
+    assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION, metadataReady.recordVersion());
     assertEquals(BootstrapRegistryPhase.METADATA_READY, metadataReady.phase());
     assertEquals(authControlFingerprint, metadataReady.authControlBindingFingerprint());
     assertArrayEquals(requested.key().rowKeyBytes(), metadataReadyReadRow.get());
@@ -608,10 +608,39 @@ class BootstrapRegistryIT {
     assertThrows(
         IllegalStateException.class,
         () -> store.markMetadataReady(metadataReady, "sha256:" + "34".repeat(32)));
+
+    AtomicBoolean injectedActiveUnknown = new AtomicBoolean();
+    AtomicReference<byte[]> activeReadRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> activeReadConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore activeStore =
+        openStore(
+            table,
+            context,
+            registryWriterConnection,
+            name ->
+                injectClientVisibleUnknown(
+                    registryWriterConnection.getTable(name),
+                    injectedActiveUnknown,
+                    activeReadRow,
+                    activeReadConsistency));
+    BootstrapRegistryRecord active = activeStore.markActive(metadataReady);
+
+    assertTrue(injectedActiveUnknown.get());
+    assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION, active.recordVersion());
+    assertEquals(BootstrapRegistryPhase.ACTIVE, active.phase());
+    assertEquals(metadataReady.operationId(), active.operationId());
+    assertEquals(authControlFingerprint, active.authControlBindingFingerprint());
+    assertArrayEquals(requested.key().rowKeyBytes(), activeReadRow.get());
+    assertEquals(
+        org.apache.hadoop.hbase.client.Consistency.STRONG,
+        activeReadConsistency.get());
+    assertEquals(Optional.of(active), store.read(requested.key()));
+    assertEquals(active, activeStore.markActive(active));
     assertEquals(beforeDescriptor, descriptor(table));
     assertEquals(beforeTables, tableNames());
     System.out.println(
-        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY "
+        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY-to-ACTIVE "
             + "exact-CAS=true unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
   }
 

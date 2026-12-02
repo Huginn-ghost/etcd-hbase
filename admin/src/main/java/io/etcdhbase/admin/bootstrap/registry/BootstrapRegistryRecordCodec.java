@@ -43,8 +43,8 @@ public final class BootstrapRegistryRecordCodec {
 
   public byte[] encode(BootstrapRegistryRecord record) {
     Objects.requireNonNull(record, "record");
-    Object document = record.recordVersion() == BootstrapRegistryRecord.INITIAL_RECORD_VERSION
-        ? new WireRecordV1(
+    Object document = switch (record.recordVersion()) {
+      case BootstrapRegistryRecord.INITIAL_RECORD_VERSION -> new WireRecordV1(
             BootstrapRegistryRecord.FORMAT,
             record.recordVersion(),
             record.targetBinding(),
@@ -52,8 +52,8 @@ public final class BootstrapRegistryRecordCodec {
             record.plan().digest(),
             record.operationId(),
             record.phase(),
-            record.registryTableContract())
-        : new WireRecordV2(
+            record.registryTableContract());
+      case BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION -> new WireRecordV2(
             BootstrapRegistryRecord.FORMAT,
             record.recordVersion(),
             record.targetBinding(),
@@ -63,6 +63,18 @@ public final class BootstrapRegistryRecordCodec {
             record.phase(),
             record.registryTableContract(),
             record.authControlBindingFingerprint());
+      case BootstrapRegistryRecord.ACTIVE_RECORD_VERSION -> new WireRecordV3(
+          BootstrapRegistryRecord.FORMAT,
+          record.recordVersion(),
+          record.targetBinding(),
+          record.plan().canonicalSummaryJson(),
+          record.plan().digest(),
+          record.operationId(),
+          record.phase(),
+          record.registryTableContract(),
+          record.authControlBindingFingerprint());
+      default -> throw new IllegalArgumentException("unsupported bootstrap registry record version");
+    };
     byte[] encoded = write(document);
     if (encoded.length > MAX_RECORD_BYTES) {
       throw new IllegalArgumentException("bootstrap registry record exceeds 65536 bytes");
@@ -94,7 +106,8 @@ public final class BootstrapRegistryRecordCodec {
       }
       record = switch (version.intValue()) {
         case BootstrapRegistryRecord.INITIAL_RECORD_VERSION -> decodeV1(root);
-        case BootstrapRegistryRecord.CURRENT_RECORD_VERSION -> decodeV2(root);
+        case BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION -> decodeV2(root);
+        case BootstrapRegistryRecord.ACTIVE_RECORD_VERSION -> decodeV3(root);
         default -> throw new IllegalArgumentException(
             "unsupported bootstrap registry record version");
       };
@@ -131,7 +144,26 @@ public final class BootstrapRegistryRecordCodec {
   private static BootstrapRegistryRecord decodeV2(JsonNode root) throws IOException {
     WireRecordV2 document = JSON.treeToValue(root, WireRecordV2.class);
     if (!BootstrapRegistryRecord.FORMAT.equals(document.format())
-        || document.recordVersion() != BootstrapRegistryRecord.CURRENT_RECORD_VERSION) {
+        || document.recordVersion() != BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION) {
+      throw new IllegalArgumentException("bootstrap registry record format is unsupported");
+    }
+    BootstrapPlanReference plan =
+        BootstrapPlanReference.fromStored(
+            document.bootstrapPlanSummaryJson(), document.bootstrapPlanDigest());
+    return new BootstrapRegistryRecord(
+        document.recordVersion(),
+        document.targetBinding(),
+        plan,
+        document.operationId(),
+        document.phase(),
+        document.registryTableContract(),
+        document.authControlBindingFingerprint());
+  }
+
+  private static BootstrapRegistryRecord decodeV3(JsonNode root) throws IOException {
+    WireRecordV3 document = JSON.treeToValue(root, WireRecordV3.class);
+    if (!BootstrapRegistryRecord.FORMAT.equals(document.format())
+        || document.recordVersion() != BootstrapRegistryRecord.ACTIVE_RECORD_VERSION) {
       throw new IllegalArgumentException("bootstrap registry record format is unsupported");
     }
     BootstrapPlanReference plan =
@@ -166,6 +198,17 @@ public final class BootstrapRegistryRecordCodec {
       BootstrapRegistryTableContract registryTableContract) {}
 
   private record WireRecordV2(
+      String format,
+      int recordVersion,
+      BootstrapTargetBinding targetBinding,
+      String bootstrapPlanSummaryJson,
+      String bootstrapPlanDigest,
+      String operationId,
+      BootstrapRegistryPhase phase,
+      BootstrapRegistryTableContract registryTableContract,
+      String authControlBindingFingerprint) {}
+
+  private record WireRecordV3(
       String format,
       int recordVersion,
       BootstrapTargetBinding targetBinding,

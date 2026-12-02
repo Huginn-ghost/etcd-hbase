@@ -71,6 +71,14 @@ public final class EventHistoryPinManager {
         .thenApply(registry -> new EventHistoryPinManager(registry, Optional.empty()));
   }
 
+  /** Opens the default event-pin namespace only when its initialization witness is sealed. */
+  public static CompletableFuture<EventHistoryPinManager> openSealed(SystemRecordStore records,
+      SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
+    return SnapshotPinManager.openSealed(
+            new EventPinRecords(records), configuration, clock, scope)
+        .thenApply(registry -> new EventHistoryPinManager(registry, Optional.empty()));
+  }
+
   /** A staging namespace belongs to one attempt and cannot be shared with another initializer. */
   static CompletableFuture<EventHistoryPinManager> stage(SystemRecordStore records, ByteKey namespace,
       SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
