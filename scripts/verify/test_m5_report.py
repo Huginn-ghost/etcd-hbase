@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 
@@ -644,7 +645,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)
@@ -670,6 +671,191 @@ class J51RegistryTest(unittest.TestCase):
                 task["tests"][0][key] = []
                 with self.assertRaisesRegex(m5_report.ReportError, "invalid module, class, kind"):
                     m5_report._validate_task(task, self.path, self.repo)
+
+
+class M5J56PackageReportTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.artifact_root = Path(self.temporary.name) / "j56"
+        self.repo = Path(__file__).parents[2]
+        self.task = m5_report._load_task("J56", self.repo / "testkit/cases/m5")
+        self.head = "a" * 40
+        self.tree = "b" * 40
+        for directory in ("reproducible/run-1", "reproducible/run-2", "runtime",
+                          "packaged-runtime", "runtime-image"):
+            (self.artifact_root / directory).mkdir(parents=True)
+        self.build = {
+            "phase": "J09-artifact-only",
+            "artifact_only": True,
+            "test_execution": "not-run",
+            "identical_jars": True,
+            "tracked_dirty": False,
+            "checkout": self.head,
+            "source_tree": self.tree,
+            "command": ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+                        "clean", "install"],
+            "builds": [
+                {"run": run_number, "test_execution": "not-run",
+                 "test_report_files": [], "test_summary_lines": 0}
+                for run_number in (1, 2)
+            ],
+            "jars": self._jars(),
+        }
+        self._write("reproducible/summary.json", self.build)
+        for run_number in (1, 2):
+            self._write(f"reproducible/run-{run_number}/summary.json", {
+                "run": run_number, "test_execution": "not-run", "test_report_files": [],
+                "test_summary_lines": 0, "jars": self.build["jars"]})
+        self._write("runtime/runtime-dependencies.json", {
+            "source_checkout": self.head, "source_tree": self.tree})
+        self.image = self._image()
+        self._write("runtime-image/summary.json", self.image)
+        self.run = {
+            "schema": m5_report.RUN_SCHEMA,
+            "task": "J56",
+            "scope": "public",
+            "status": "running",
+            "source": {"head": self.head, "tree": self.tree,
+                       "working_tree_clean": True, "changed_files": []},
+            "test_execution": "not-run",
+            "commands": [{"name": name, "exit_code": 0}
+                         for name in sorted(m5_report.J56_PACKAGE_COMMANDS - {"report-verify"})],
+            "reports": [],
+        }
+
+    def _jars(self):
+        modules = ("protocol", "spi", "core", "hbase", "grpc", "admin", "server", "testkit")
+        jars = {f"{module}/target/{module}-0.1.0-SNAPSHOT.jar": "a" * 64 for module in modules}
+        jars["hbase/target/hbase-0.1.0-SNAPSHOT-tests.jar"] = "b" * 64
+        return jars
+
+    def _image(self):
+        lock = json.loads((self.repo / "build/dependency-lock.json").read_text())["runtimeImage"]
+        return {
+            "status": "passed",
+            "scope": "j56-package-image-contract",
+            "image_test_passed": True,
+            "base": lock["reference"],
+            "platform": lock["platform"],
+            "image_id": "sha256:" + "c" * 64,
+            "user": "65532:65532",
+            "read_only": True,
+            "network": "none",
+            "java": {"specification": "21", "runtime": lock["javaRelease"],
+                     "vendor": lock["javaVendor"]},
+            "attempts": 3,
+            "exit_code": 143,
+            "grpc_code": "Unimplemented",
+            "backend_semantics_verified": False,
+            "formal_image_published": False,
+            "owned_resources_removed": True,
+            "tls_handshake_verified": False,
+            "kubernetes_pvc_manifest": "not-run",
+            "security_contract": {
+                "read_only_root": True,
+                "memory_bytes": 512 * 1024 * 1024,
+                "pids_limit": 256,
+                "network": "none",
+                "tmpfs": {"path": "/tmp", "options": ["exec", "nosuid", "rw", "size=67108864"]},
+                "declared_volumes": [],
+                "secret_mount": {"destination": "/run/secrets/j56-test", "type": "bind",
+                                  "read_only": True, "synthetic_fixture_only": True},
+                "probe_mount": {"destination": "/verify", "type": "bind", "read_only": True},
+                "application_persistent_mounts": [],
+            },
+        }
+
+    def _write(self, relative, value):
+        path = self.artifact_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+    def _verify(self):
+        with mock.patch.object(m5_report, "validate_j09_runtime",
+                               return_value={"project_jars": 7, "runtime_jars": 111,
+                                             "grpc_code": "Unimplemented", "shutdown_exit_code": 0}):
+            m5_report._verify_j56_package(self.repo, self.task, self.run, self.artifact_root)
+
+    def test_package_only_task_has_no_maven_test_selectors(self):
+        with self.assertRaisesRegex(m5_report.ReportError, "has no Maven test selectors"):
+            m5_report._maven_selectors(self.task)
+
+    def test_package_only_evidence_passes_without_claiming_tests_or_j56_completion(self):
+        self._verify()
+        evidence = self.run["package_evidence"]
+        self.assertEqual("passed", evidence["status"])
+        self.assertEqual("J56.1a-package-only", evidence["scope"])
+        self.assertEqual("not-run", evidence["test_execution"])
+        self.assertFalse(evidence["j56_complete"])
+        self.assertNotIn("test_counts", self.run)
+        self.assertEqual(9, evidence["build"]["jar_count"])
+
+    def test_artifact_only_contract_rejects_missing_failsafe_skip_flag(self):
+        self.build["command"].remove("-DskipITs=true")
+        self._write("reproducible/summary.json", self.build)
+        with mock.patch.object(m5_report, "validate_j09_runtime"):
+            with self.assertRaisesRegex(m5_report.ReportError, "skip Surefire and Failsafe"):
+                m5_report._verify_j56_package(self.repo, self.task, self.run, self.artifact_root)
+
+    def test_artifact_only_contract_rejects_recorded_test_report(self):
+        for run_number in (1, 2):
+            path = self.artifact_root / f"reproducible/run-{run_number}/summary.json"
+            summary = json.loads(path.read_text())
+            summary["test_report_files"] = ["server/target/failsafe-reports/TEST-ProbeIT.xml"]
+            path.write_text(json.dumps(summary))
+        with mock.patch.object(m5_report, "validate_j09_runtime"):
+            with self.assertRaisesRegex(m5_report.ReportError, "misleading test evidence"):
+                m5_report._verify_j56_package(self.repo, self.task, self.run, self.artifact_root)
+
+    def test_image_contract_rejects_writable_secret_or_business_volume(self):
+        self.image["security_contract"]["secret_mount"]["read_only"] = False
+        self._write("runtime-image/summary.json", self.image)
+        with mock.patch.object(m5_report, "validate_j09_runtime"):
+            with self.assertRaisesRegex(m5_report.ReportError, "read-only, resource, or no-volume"):
+                m5_report._verify_j56_package(self.repo, self.task, self.run, self.artifact_root)
+
+    def test_docker_unavailable_is_saved_as_incomplete_with_not_run_tests(self):
+        self.image = {"status": "unavailable", "reason": "docker-cli-unavailable",
+                      "image_test_passed": False}
+        self._write("runtime-image/summary.json", self.image)
+        for command in self.run["commands"]:
+            if command["name"] == "runtime-image":
+                command["exit_code"] = 2
+        self._verify()
+        self.assertEqual("incomplete", self.run["package_evidence"]["status"])
+        self.assertEqual("not-run", self.run["package_evidence"]["test_execution"])
+
+    def test_package_only_evidence_rejects_test_reports(self):
+        self.run["reports"] = [{"module": "server", "tests": 1}]
+        with self.assertRaisesRegex(m5_report.ReportError, "missing or mislabeled"):
+            self._verify()
+
+    def test_finalizer_marks_docker_unavailability_incomplete_not_passed(self):
+        run_file = self.artifact_root / "run.json"
+        self.run["commands"] = [
+            {"name": name, "exit_code": 2 if name == "runtime-image" else 0}
+            for name in sorted(m5_report.J56_PACKAGE_COMMANDS)
+        ]
+        self.run["package_evidence"] = {"status": "incomplete", "image": {"status": "unavailable"}}
+        run_file.write_text(json.dumps(self.run), encoding="utf-8")
+        m5_report.finalize_run(run_file, 2)
+        saved = json.loads(run_file.read_text())
+        self.assertEqual("incomplete", saved["status"])
+        self.assertEqual(["runtime-image"], saved["unavailable_commands"])
+        self.assertEqual([], saved["failed_commands"])
+
+    def test_finalizer_does_not_mark_incomplete_run_with_test_reports(self):
+        run_file = self.artifact_root / "run.json"
+        self.run["commands"] = [
+            {"name": name, "exit_code": 2 if name == "runtime-image" else 0}
+            for name in sorted(m5_report.J56_PACKAGE_COMMANDS)
+        ]
+        self.run["package_evidence"] = {"status": "incomplete", "image": {"status": "unavailable"}}
+        self.run["reports"] = [{"module": "server", "tests": 1}]
+        run_file.write_text(json.dumps(self.run), encoding="utf-8")
+        m5_report.finalize_run(run_file, 2)
+        self.assertEqual("failed", json.loads(run_file.read_text())["status"])
 
 
 class M5J52ReportTest(unittest.TestCase):
