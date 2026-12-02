@@ -371,27 +371,42 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       return CompletableFuture.failedFuture(HBaseFailures.classify(failure));
     }
     return readVersions.thenCompose(result ->
-        MaterializationAlarmSignals.observeIntegrity(
-            () -> observedNativeFence(result), row, maintenanceAlarms, scope)
-            .thenCompose(observed -> {
-              if (observed.isEmpty()) {
-                return CompletableFuture.completedFuture(
-                    new NativeRowState(result, Optional.empty()));
-              }
-              ObservedFence fence = observed.orElseThrow();
-              return readNativeVersion(row, fence.fence().revision(), scope).thenCompose(latest -> {
-                long timestamp = RevisionTimestamp.timestamp(fence.fence().revision());
-                Cell laterFence = cellAt(latest, CURRENT_FENCE, timestamp);
-                // GC may replace or delete this fence between the two row snapshots.
-                if (laterFence == null || !CellUtil.matchingValue(laterFence, fence.encoded())) {
-                  return readNativeState(row, versions, scope, attempt + 1);
-                }
-                return MaterializationAlarmSignals.observeIntegrity(() -> {
-                  verifyFenceData(primary, row, latest, fence.fence());
-                  return new NativeRowState(result, observed);
-                }, row, maintenanceAlarms, scope);
-              });
-            }));
+        observeNativeState(row, versions, scope, attempt, result));
+  }
+
+  private CompletableFuture<NativeRowState> observeNativeState(
+      byte[] row, int versions, RequestScope scope, int attempt, Result result) {
+    return MaterializationAlarmSignals.observeIntegrity(
+        () -> observedNativeFence(result), row, maintenanceAlarms, scope)
+        .thenCompose(observed -> readObservedNativeVersion(
+            row, versions, scope, attempt, result, observed));
+  }
+
+  private CompletableFuture<NativeRowState> readObservedNativeVersion(
+      byte[] row, int versions, RequestScope scope, int attempt, Result result,
+      Optional<ObservedFence> observed) {
+    if (observed.isEmpty()) {
+      return CompletableFuture.completedFuture(new NativeRowState(result, Optional.empty()));
+    }
+    ObservedFence fence = observed.orElseThrow();
+    return readNativeVersion(row, fence.fence().revision(), scope).thenCompose(latest ->
+        reconcileNativeVersion(row, versions, scope, attempt, result, observed, latest));
+  }
+
+  private CompletableFuture<NativeRowState> reconcileNativeVersion(
+      byte[] row, int versions, RequestScope scope, int attempt, Result result,
+      Optional<ObservedFence> observed, Result latest) {
+    ObservedFence fence = observed.orElseThrow();
+    long timestamp = RevisionTimestamp.timestamp(fence.fence().revision());
+    Cell laterFence = cellAt(latest, CURRENT_FENCE, timestamp);
+    // GC may replace or delete this fence between the two row snapshots.
+    if (laterFence == null || !CellUtil.matchingValue(laterFence, fence.encoded())) {
+      return readNativeState(row, versions, scope, attempt + 1);
+    }
+    return MaterializationAlarmSignals.observeIntegrity(() -> {
+      verifyFenceData(primary, row, latest, fence.fence());
+      return new NativeRowState(result, observed);
+    }, row, maintenanceAlarms, scope);
   }
 
   CompletableFuture<Result> readNativeVersion(byte[] row, long revision, RequestScope scope) {
