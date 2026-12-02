@@ -49,8 +49,6 @@ public final class HBaseStorageTableImporter {
   private static final byte[] PHYSICAL_DOMAIN = {'E', 'H', 'J', '5', '3', 'P', 1};
   private static final byte[] DERIVED_DOMAIN = {'E', 'H', 'J', '5', '3', 'D', 1};
   private static final byte[] LOGICAL_DOMAIN = {'E', 'H', 'J', '5', '3', 'L', 1};
-  private static final int MAX_ROW_KEY_BYTES = GenerationRebuildProgress.MAX_CURSOR_BYTES;
-
   /** Explicit work bounds; a row larger than either row limit is rejected without a root. */
   public record Limits(int pageRows, long pageBytes, int maxRowCells, long maxRowBytes,
       long maxTableRows, long maxTableBytes, Duration operationTimeout) {
@@ -281,9 +279,9 @@ public final class HBaseStorageTableImporter {
   }
 
   private static void addSourceRowExpectedEvidence(StorageTableBinding source,
-      StorageTableBinding target, Limits limits, RowBuffer row,
+      StorageTableBinding target, Limits limits, HBaseRawTableScanner.Row row,
       SourceEvidenceAccumulators evidence) {
-    DecodedPhysicalRow decoded = decodePhysicalRow(source, row.row(), target);
+    DecodedPhysicalRow decoded = decodePhysicalRow(source, row.key(), target);
     var targetCellSet = new MultisetAccumulator();
     var targetGuardSet = new MultisetAccumulator();
     long targetBytes = 0;
@@ -309,8 +307,9 @@ public final class HBaseStorageTableImporter {
       throw new IllegalArgumentException("re-encoded HBase table exceeds the configured byte bound");
     }
 
-    evidence.sourcePhysical().addRow(row.row(), row.cellCount(), row.encodedBytes(),
-        row.cellSet().finish(new byte[] {'S'}));
+    evidence.sourcePhysical().addRow(row.key(), row.cellCount(), row.encodedBytes(),
+        HBaseRawTableScanner.cellSetDigest(row.cells(), row.key(), source.family(),
+            new byte[] {'S'}));
     evidence.targetPhysical().addRow(decoded.targetRow(), row.cellCount(), targetBytes,
         targetCellSet.finish(new byte[] {'T'}));
     if (guardCellCount > 0) {
@@ -325,13 +324,14 @@ public final class HBaseStorageTableImporter {
     EvidenceAccumulator observedDerived = new EvidenceAccumulator(derivedDomain(target.layout()));
     AsyncTable<?> targetTable = table(connection, target.table(), limits.operationTimeout());
     scanRows(targetTable, target, true, 1, limits, row -> {
-      DecodedPhysicalRow decoded = decodePhysicalRow(target, row.row(), target);
+      DecodedPhysicalRow decoded = decodePhysicalRow(target, row.key(), target);
       validateRecordCells(target, decoded.key(), decoded.sourceRevision(), row.cells());
-      observedTarget.addRow(row.row(), row.cellCount(), row.encodedBytes(),
-          row.cellSet().finish(new byte[] {'T'}));
+      observedTarget.addRow(row.key(), row.cellCount(), row.encodedBytes(),
+          HBaseRawTableScanner.cellSetDigest(row.cells(), row.key(), target.family(),
+              new byte[] {'T'}));
       var guards = guardEvidence(row, target);
       if (guards.cellCount() > 0) {
-        observedDerived.addRow(row.row(), guards.cellCount(), guards.encodedBytes(),
+        observedDerived.addRow(row.key(), guards.cellCount(), guards.encodedBytes(),
             guards.cellSet().finish(new byte[] {'G'}));
       }
     });
@@ -363,7 +363,7 @@ public final class HBaseStorageTableImporter {
     var evidence = new LogicalAccumulator();
     AsyncTable<?> table = table(connection, binding.table(), limits.operationTimeout());
     scanRows(table, binding, false, versions, limits, row -> {
-      DecodedPhysicalRow decoded = decodePhysicalRow(binding, row.row(), binding);
+      DecodedPhysicalRow decoded = decodePhysicalRow(binding, row.key(), binding);
       List<StoredRecordProof> records = validateRecordCells(
           binding, decoded.key(), decoded.sourceRevision(), row.cells());
       for (StoredRecordProof record : records) {
@@ -375,77 +375,25 @@ public final class HBaseStorageTableImporter {
 
   private static void scanRows(AsyncTable<?> table, StorageTableBinding binding, boolean raw,
       int visibleVersions, Limits limits, RowConsumer consumer) throws IOException {
-    byte[] cursor = null;
+    Optional<ByteKey> cursor = Optional.empty();
     long totalRows = 0;
     long totalBytes = 0;
     while (true) {
-      Scan scan = raw ? rawScan(binding, limits) : visibleScan(binding, visibleVersions, limits);
-      if (cursor != null) {
-        scan.withStartRow(cursor, false);
-      }
-      long pageRows = 0;
-      long pageBytes = 0;
-      boolean paused = false;
-      RowBuffer row = null;
-      try (ResultScanner scanner = table.getScanner(scan)) {
-        for (Result result; (result = scanner.next()) != null;) {
-          byte[] resultRow = result.getRow();
-          if (resultRow == null || resultRow.length == 0
-              || resultRow.length > MAX_ROW_KEY_BYTES) {
-            throw new IllegalArgumentException("raw scan returned an invalid HBase row key");
-          }
-          if (row == null) {
-            row = new RowBuffer(resultRow);
-          } else if (!Arrays.equals(row.row(), resultRow)) {
-            throw new IllegalStateException("HBase scanner split a row without a final fragment");
-          }
-          row.add(result, limits);
-          if (result.mayHaveMoreCellsInRow()) {
-            continue;
-          }
-          if (pageRows > 0
-              && Math.addExact(pageBytes, row.encodedBytes()) > limits.pageBytes()) {
-            row = null;
-            paused = true;
-            break;
-          }
-          if (totalRows >= limits.maxTableRows()
-              || Math.addExact(totalBytes, row.encodedBytes()) > limits.maxTableBytes()) {
-            throw new IllegalArgumentException("source table exceeds the configured import bounds");
-          }
-          consumer.accept(row);
-          cursor = row.row();
-          pageRows++;
-          totalRows++;
-          pageBytes = Math.addExact(pageBytes, row.encodedBytes());
-          totalBytes = Math.addExact(totalBytes, row.encodedBytes());
-          row = null;
-          if (pageRows >= limits.pageRows() || pageBytes >= limits.pageBytes()) {
-            paused = true;
-            break;
-          }
-        }
-      }
-      if (row != null) {
-        throw new IllegalStateException("HBase scanner ended with an incomplete row");
-      }
-      if (!paused) {
-        return;
-      }
-      if (pageRows == 0 && cursor == null) {
-        throw new IllegalArgumentException("one HBase row exceeds the configured page byte bound");
-      }
+      HBaseRawTableScanner.Page page = raw
+          ? HBaseRawTableScanner.readPage(table, binding.family(), cursor, limits, totalRows,
+              totalBytes)
+          : HBaseRawTableScanner.readVisiblePage(table, binding.family(), cursor, limits,
+              visibleVersions, totalRows, totalBytes);
+      for (HBaseRawTableScanner.Row row : page.rows()) consumer.accept(row);
+      totalRows = Math.addExact(totalRows, page.rows().size());
+      totalBytes = Math.addExact(totalBytes, page.sourceBytes());
+      if (page.complete()) return;
+      cursor = page.lastSourceRow();
     }
   }
 
   private static Scan rawScan(StorageTableBinding binding, Limits limits) {
     return new Scan().setRaw(true).readAllVersions().addFamily(binding.family())
-        .setBatch(limits.maxRowCells()).setAllowPartialResults(true).setCaching(1)
-        .setMaxResultSize(limits.pageBytes()).setConsistency(Consistency.STRONG);
-  }
-
-  private static Scan visibleScan(StorageTableBinding binding, int versions, Limits limits) {
-    return new Scan().readVersions(versions).addFamily(binding.family())
         .setBatch(limits.maxRowCells()).setAllowPartialResults(true).setCaching(1)
         .setMaxResultSize(limits.pageBytes()).setConsistency(Consistency.STRONG);
   }
@@ -704,13 +652,14 @@ public final class HBaseStorageTableImporter {
     return mutations;
   }
 
-  private static GuardEvidence guardEvidence(RowBuffer row, StorageTableBinding binding) {
+  private static GuardEvidence guardEvidence(HBaseRawTableScanner.Row row,
+      StorageTableBinding binding) {
     var guardSet = new MultisetAccumulator();
     long guardCells = 0;
     long guardBytes = 0;
     for (KeyValue cell : row.cells()) {
       if (isGuardPut(cell, binding)) {
-        byte[] canonical = canonicalCell(cell, row.row(), binding.family());
+        byte[] canonical = canonicalCell(cell, row.key(), binding.family());
         guardSet.addCanonical(canonical);
         guardCells++;
         guardBytes = Math.addExact(guardBytes, canonical.length);
@@ -857,7 +806,7 @@ public final class HBaseStorageTableImporter {
   }
 
   private interface RowConsumer {
-    void accept(RowBuffer row) throws IOException;
+    void accept(HBaseRawTableScanner.Row row) throws IOException;
   }
 
   private record DecodedPhysicalRow(ByteKey key, Optional<Long> sourceRevision, byte[] targetRow) {}
@@ -881,46 +830,6 @@ public final class HBaseStorageTableImporter {
       EvidenceAccumulator targetPhysical, EvidenceAccumulator targetGuards) {}
 
   private record TargetObservedEvidence(Evidence physical, Evidence guards) {}
-
-  private static final class RowBuffer {
-    private final byte[] row;
-    private final List<KeyValue> cells = new ArrayList<>();
-    private final MultisetAccumulator cellSet = new MultisetAccumulator();
-    private long encodedBytes;
-
-    private RowBuffer(byte[] row) {
-      this.row = row.clone();
-    }
-
-    private void add(Result result, Limits limits) {
-      Cell[] fragment = result.rawCells();
-      if (fragment == null || fragment.length == 0) {
-        throw new IllegalArgumentException("HBase scanner returned an empty row fragment");
-      }
-      for (Cell observed : fragment) {
-        if (!Arrays.equals(CellUtil.cloneRow(observed), row)) {
-          throw new IllegalStateException("HBase result contains a cell from another row");
-        }
-        if (cells.size() >= limits.maxRowCells()) {
-          throw new IllegalArgumentException("HBase row exceeds the configured cell bound");
-        }
-        KeyValue cell = new KeyValue(observed);
-        byte[] canonical = canonicalCell(cell, row, CellUtil.cloneFamily(cell));
-        encodedBytes = Math.addExact(encodedBytes, canonical.length);
-        if (encodedBytes > limits.maxRowBytes()) {
-          throw new IllegalArgumentException("HBase row exceeds the configured byte bound");
-        }
-        cellSet.addCanonical(canonical);
-        cells.add(cell);
-      }
-    }
-
-    private byte[] row() { return row.clone(); }
-    private List<KeyValue> cells() { return List.copyOf(cells); }
-    private MultisetAccumulator cellSet() { return cellSet; }
-    private long cellCount() { return cells.size(); }
-    private long encodedBytes() { return encodedBytes; }
-  }
 
   private static final class TimestampCells {
     private final List<KeyValue> metadata = new ArrayList<>(1);

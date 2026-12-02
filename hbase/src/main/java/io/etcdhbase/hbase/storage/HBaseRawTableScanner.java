@@ -85,19 +85,44 @@ final class HBaseRawTableScanner {
   static Page readPage(AsyncTable<?> table, byte[] family, Optional<ByteKey> afterSourceRow,
       HBaseStorageTableImporter.Limits limits, long rowsBefore, long bytesBefore)
       throws IOException {
-    return readPage(table, family, afterSourceRow, limits, true, rowsBefore, bytesBefore);
+    return readPage(table, family, afterSourceRow, limits, true, 1, rowsBefore, bytesBefore);
   }
 
   /** Reads the current visible family cells for a system-record page, including value tombstones. */
   static Page readVisiblePage(AsyncTable<?> table, byte[] family,
       Optional<ByteKey> afterSourceRow, HBaseStorageTableImporter.Limits limits,
       long rowsBefore, long bytesBefore) throws IOException {
-    return readPage(table, family, afterSourceRow, limits, false, rowsBefore, bytesBefore);
+    return readVisiblePage(table, family, afterSourceRow, limits, 1, rowsBefore, bytesBefore);
+  }
+
+  /** Reads visible cells with the table's configured version count for storage proof. */
+  static Page readVisiblePage(AsyncTable<?> table, byte[] family,
+      Optional<ByteKey> afterSourceRow, HBaseStorageTableImporter.Limits limits,
+      int versions, long rowsBefore, long bytesBefore) throws IOException {
+    return readPage(table, family, afterSourceRow, limits, false, versions, rowsBefore, bytesBefore);
   }
 
   private static Page readPage(AsyncTable<?> table, byte[] family,
       Optional<ByteKey> afterSourceRow, HBaseStorageTableImporter.Limits limits,
-      boolean raw, long rowsBefore, long bytesBefore) throws IOException {
+      boolean raw, int visibleVersions, long rowsBefore, long bytesBefore) throws IOException {
+    validatePageInput(table, family, afterSourceRow, limits, rowsBefore, bytesBefore);
+    Scan scan = raw ? rawScan(family, limits) : visibleScan(family, limits, visibleVersions);
+    afterSourceRow.ifPresent(cursor -> scan.withStartRow(cursor.bytes(), false));
+    var rows = new PageAccumulator(limits, afterSourceRow, rowsBefore, bytesBefore);
+    var assembler = new RowAssembler(limits);
+    try (ResultScanner scanner = table.getScanner(scan)) {
+      for (Result result; (result = scanner.next()) != null;) {
+        Optional<Row> row = assembler.accept(result);
+        if (row.isPresent() && !rows.add(row.orElseThrow())) break;
+      }
+    }
+    assembler.requireComplete();
+    return rows.finish(family);
+  }
+
+  private static void validatePageInput(AsyncTable<?> table, byte[] family,
+      Optional<ByteKey> afterSourceRow, HBaseStorageTableImporter.Limits limits,
+      long rowsBefore, long bytesBefore) {
     Objects.requireNonNull(table, "table");
     Objects.requireNonNull(family, "family");
     Objects.requireNonNull(afterSourceRow, "afterSourceRow");
@@ -107,61 +132,6 @@ final class HBaseRawTableScanner {
     }
     afterSourceRow.filter(row -> row.length() == 0 || row.length() > MAX_ROW_KEY_BYTES)
         .ifPresent(ignored -> { throw new IllegalArgumentException("raw scan cursor exceeds its bound"); });
-
-    Scan scan = raw ? rawScan(family, limits) : visibleScan(family, limits);
-    afterSourceRow.ifPresent(cursor -> scan.withStartRow(cursor.bytes(), false));
-    List<Row> rows = new ArrayList<>(limits.pageRows());
-    RowBuffer buffered = null;
-    long pageBytes = 0;
-    long sourceCells = 0;
-    long totalRows = rowsBefore;
-    long totalBytes = bytesBefore;
-    boolean reachedPageBound = false;
-    try (ResultScanner scanner = table.getScanner(scan)) {
-      for (Result result; (result = scanner.next()) != null;) {
-        byte[] resultRow = result.getRow();
-        if (resultRow == null || resultRow.length == 0
-            || resultRow.length > MAX_ROW_KEY_BYTES) {
-          throw new IllegalArgumentException("raw scan returned an invalid HBase row key");
-        }
-        if (buffered == null) {
-          buffered = new RowBuffer(resultRow);
-        } else if (!Arrays.equals(buffered.key, resultRow)) {
-          throw new IllegalStateException("HBase scanner split a row without a final fragment");
-        }
-        buffered.add(result, limits);
-        if (result.mayHaveMoreCellsInRow()) continue;
-
-        Row row = buffered.finish();
-        buffered = null;
-        if (!rows.isEmpty()
-            && Math.addExact(pageBytes, row.encodedBytes()) > limits.pageBytes()) {
-          reachedPageBound = true;
-          break;
-        }
-        if (totalRows >= limits.maxTableRows()
-            || Math.addExact(totalBytes, row.encodedBytes()) > limits.maxTableBytes()) {
-          throw new IllegalArgumentException("source table exceeds the configured import bounds");
-        }
-        rows.add(row);
-        totalRows = Math.addExact(totalRows, 1);
-        totalBytes = Math.addExact(totalBytes, row.encodedBytes());
-        pageBytes = Math.addExact(pageBytes, row.encodedBytes());
-        sourceCells = Math.addExact(sourceCells, row.cellCount());
-        if (rows.size() >= limits.pageRows() || pageBytes >= limits.pageBytes()) {
-          reachedPageBound = true;
-          break;
-        }
-      }
-    }
-    if (buffered != null) {
-      throw new IllegalStateException("HBase scanner ended with an incomplete row");
-    }
-
-    Optional<ByteKey> lastSourceRow = rows.isEmpty()
-        ? afterSourceRow : Optional.of(ByteKey.copyOf(rows.getLast().key()));
-    return new Page(rows, lastSourceRow, sourceCells, pageBytes,
-        pageDigest(rows, family), !reachedPageBound);
   }
 
   /** Strong raw scan of exactly one row; HBase Get has no raw/tombstone mode. */
@@ -194,17 +164,6 @@ final class HBaseRawTableScanner {
       throw new IllegalStateException("exact raw-row scanner ended with an incomplete row");
     }
     return Optional.empty();
-  }
-
-  static boolean hasAnyRawRow(AsyncTable<?> table, byte[] family,
-      HBaseStorageTableImporter.Limits limits) throws IOException {
-    Objects.requireNonNull(table, "table");
-    Objects.requireNonNull(family, "family");
-    Objects.requireNonNull(limits, "limits");
-    Scan scan = rawScan(family, limits).setLimit(1);
-    try (ResultScanner scanner = table.getScanner(scan)) {
-      return scanner.next() != null;
-    }
   }
 
   static ByteKey cellSetDigest(List<KeyValue> cells, byte[] row, byte[] family, byte[] domain) {
@@ -256,8 +215,9 @@ final class HBaseRawTableScanner {
         .setMaxResultSize(limits.pageBytes()).setConsistency(Consistency.STRONG);
   }
 
-  private static Scan visibleScan(byte[] family, HBaseStorageTableImporter.Limits limits) {
-    return new Scan().addFamily(family).setBatch(limits.maxRowCells())
+  private static Scan visibleScan(byte[] family, HBaseStorageTableImporter.Limits limits,
+      int versions) {
+    return new Scan().readVersions(versions).addFamily(family).setBatch(limits.maxRowCells())
         .setAllowPartialResults(true).setCaching(1).setMaxResultSize(limits.pageBytes())
         .setConsistency(Consistency.STRONG);
   }
@@ -296,6 +256,83 @@ final class HBaseRawTableScanner {
       return ByteKey.copyOf(MessageDigest.getInstance("SHA-256").digest(value));
     } catch (NoSuchAlgorithmException impossible) {
       throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
+  }
+
+  private static final class RowAssembler {
+    private final HBaseStorageTableImporter.Limits limits;
+    private RowBuffer buffered;
+
+    private RowAssembler(HBaseStorageTableImporter.Limits limits) {
+      this.limits = limits;
+    }
+
+    private Optional<Row> accept(Result result) {
+      byte[] key = result.getRow();
+      if (key == null || key.length == 0 || key.length > MAX_ROW_KEY_BYTES) {
+        throw new IllegalArgumentException("raw scan returned an invalid HBase row key");
+      }
+      if (buffered == null) {
+        buffered = new RowBuffer(key);
+      } else if (!Arrays.equals(buffered.key, key)) {
+        throw new IllegalStateException("HBase scanner split a row without a final fragment");
+      }
+      buffered.add(result, limits);
+      if (result.mayHaveMoreCellsInRow()) return Optional.empty();
+      Row row = buffered.finish();
+      buffered = null;
+      return Optional.of(row);
+    }
+
+    private void requireComplete() {
+      if (buffered != null) {
+        throw new IllegalStateException("HBase scanner ended with an incomplete row");
+      }
+    }
+  }
+
+  private static final class PageAccumulator {
+    private final HBaseStorageTableImporter.Limits limits;
+    private final Optional<ByteKey> previousCursor;
+    private final List<Row> rows;
+    private long totalRows;
+    private long totalBytes;
+    private long pageBytes;
+    private long sourceCells;
+    private boolean reachedPageBound;
+
+    private PageAccumulator(HBaseStorageTableImporter.Limits limits,
+        Optional<ByteKey> previousCursor, long rowsBefore, long bytesBefore) {
+      this.limits = limits;
+      this.previousCursor = previousCursor;
+      this.rows = new ArrayList<>(limits.pageRows());
+      this.totalRows = rowsBefore;
+      this.totalBytes = bytesBefore;
+    }
+
+    private boolean add(Row row) {
+      if (!rows.isEmpty() && Math.addExact(pageBytes, row.encodedBytes()) > limits.pageBytes()) {
+        reachedPageBound = true;
+        return false;
+      }
+      if (totalRows >= limits.maxTableRows()
+          || Math.addExact(totalBytes, row.encodedBytes()) > limits.maxTableBytes()) {
+        throw new IllegalArgumentException("source table exceeds the configured import bounds");
+      }
+      rows.add(row);
+      totalRows = Math.addExact(totalRows, 1);
+      totalBytes = Math.addExact(totalBytes, row.encodedBytes());
+      pageBytes = Math.addExact(pageBytes, row.encodedBytes());
+      sourceCells = Math.addExact(sourceCells, row.cellCount());
+      reachedPageBound = rows.size() >= limits.pageRows() || pageBytes >= limits.pageBytes();
+      return !reachedPageBound;
+    }
+
+    private Page finish(byte[] family) {
+      Optional<ByteKey> cursor = rows.isEmpty()
+          ? previousCursor : Optional.of(ByteKey.copyOf(rows.getLast().key()));
+      return new Page(rows, cursor, sourceCells, pageBytes,
+          pageDigest(rows, family), !reachedPageBound);
     }
   }
 
