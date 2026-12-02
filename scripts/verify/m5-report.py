@@ -46,6 +46,7 @@ J50_SCENARIOS = {
     "authenticate-on-a-b-real-rpc-kv-owner-forwarding-full-stop-restart",
     "authenticated-delete-range-through-non-owner-to-current-owner",
     "provider-capacity-retained-until-physical-producer-drain",
+    "deployment-binding-lifecycle-with-real-j50-identity",
     "missing-or-zero-test-report-fails",
 }
 J50_REQUIRED_TESTS = {
@@ -55,6 +56,8 @@ J50_REQUIRED_TESTS = {
         {"sessionsActivateAllRegisteredHBaseMechanismsAcrossProcessesAndFullRestart"},
     ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
         {"authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop"},
+    ("server", "failsafe", "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT"):
+        {"gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement"},
     ("server", "surefire", "io.etcdhbase.server.auth.AuthSessionServiceTest"):
         {"authenticatesPersistsOnlyDigestAndEnvelopeAndResolvesOnAnotherReplica",
          "undeliveredTokenCleanupRetiresOnlyItsSessionAndSlotGeneration",
@@ -362,6 +365,9 @@ def _validate_j50(task: dict[str, object], path: Path, repo: Path) -> None:
         raise ReportError("J50 must execute the real auth-control storage integration test")
     if ("server", "failsafe", "io.etcdhbase.server.M5AuthProcessIT") not in found:
         raise ReportError("J50 must execute the independent secure process integration test")
+    if ("server", "failsafe",
+            "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT") not in found:
+        raise ReportError("J50 must execute the real deployment binding lifecycle integration test")
 
 
 def _validate_j51(task: dict[str, object], repo: Path) -> None:
@@ -1068,7 +1074,10 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
     includes = {include.text for include in configuration.findall("m:includes/m:include", namespace)}
     required = {
         ("m5-j50-public", "hbase"): {"**/HBaseAuthControlIT.java"},
-        ("m5-j50-public", "server"): {"**/M5AuthProcessIT.java", "**/M5AuthenticateGatewayProcessIT.java"},
+        ("m5-j50-public", "server"): {
+            "**/M5AuthProcessIT.java", "**/M5AuthenticateGatewayProcessIT.java",
+            "**/DeploymentBindingLifecycleIT.java",
+        },
         ("m5-j51-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
         ("m5-j52-public", "server"): {
             "**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java",

@@ -29,6 +29,7 @@
     "authenticate-on-a-b-real-rpc-kv-owner-forwarding-full-stop-restart",
     "authenticated-delete-range-through-non-owner-to-current-owner",
     "provider-capacity-retained-until-physical-producer-drain",
+    "deployment-binding-lifecycle-with-real-j50-identity",
     "missing-or-zero-test-report-fails"
   ],
   "tests": [
@@ -203,6 +204,12 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
       "methods": ["authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop"]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT",
+      "methods": ["gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement"]
     }
   ]
 }

@@ -1,0 +1,33 @@
+syntax = "proto3";
+package etcdhbase.membership.v1;
+option java_package = "io.etcdhbase.hbase.membership.proto";
+option java_outer_classname = "DeploymentBindingProtos";
+
+// Internal persisted format for one configured deployment member binding.
+message DeploymentBindingEnvelope {
+  optional bytes content = 1;
+  optional bytes sha256 = 2;
+}
+
+message DeploymentBindingRecord {
+  optional uint32 format_version = 1;
+  optional string trust_domain = 2;
+  optional string table_group_id = 3;
+  optional sint64 member_id = 4;
+  optional int64 incarnation = 5;
+  optional bytes dataset_digest = 6;
+  optional bytes backend_identity_digest = 7;
+  optional bytes instance_digest = 8;
+  repeated string permissions = 9;
+  repeated string client_urls = 10;
+  optional int64 expires_at_epoch_millis = 11;
+  optional int64 version = 12;
+  optional DeploymentBindingPhase phase = 13;
+}
+
+enum DeploymentBindingPhase {
+  DEPLOYMENT_BINDING_PHASE_UNSPECIFIED = 0;
+  DEPLOYMENT_BINDING_PHASE_ACTIVE = 1;
+  DEPLOYMENT_BINDING_PHASE_REVOKING = 2;
+  DEPLOYMENT_BINDING_PHASE_REVOKED = 3;
+}

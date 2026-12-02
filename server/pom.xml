@@ -85,6 +85,7 @@
               <includes combine.self="override">
                 <include>**/M5AuthProcessIT.java</include>
                 <include>**/M5AuthenticateGatewayProcessIT.java</include>
+                <include>**/DeploymentBindingLifecycleIT.java</include>
               </includes>
               <!-- Each class starts a new MiniKDC; Kerberos Config is cached per JVM. -->
               <reuseForks>false</reuseForks>

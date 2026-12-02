@@ -114,6 +114,29 @@ class SystemTableBindingTest {
   }
 
   @Test
+  void deploymentBindingCapabilityRequiresItsCategoryAndKnownFormat() {
+    var legacy = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
+        Durability.SYNC_WAL, HConstants.FOREVER, 1);
+    assertFalse(BINDING.supportsDeploymentBindings(legacy));
+
+    var enabled = BINDING.withDeploymentBindingCapability(legacy);
+    assertTrue(BINDING.supportsDeploymentBindings(enabled));
+    assertTrue(enabled.getValue("etcdhbase.m0.record-categories").contains("DEPLOYMENT_BINDING"));
+    assertEquals("1", enabled.getValue("etcdhbase.m5.deployment-binding-format"));
+    assertEquals(enabled, BINDING.withDeploymentBindingCapability(enabled));
+
+    var missingCategory = TableDescriptorBuilder.newBuilder(legacy)
+        .setValue("etcdhbase.m5.deployment-binding-format", "1").build();
+    assertFalse(BINDING.supportsDeploymentBindings(missingCategory));
+
+    var unknownFormat = TableDescriptorBuilder.newBuilder(legacy)
+        .setValue("etcdhbase.m5.deployment-binding-format", "2").build();
+    assertFalse(BINDING.supportsDeploymentBindings(unknownFormat));
+    assertThrows(IllegalStateException.class,
+        () -> BINDING.withDeploymentBindingCapability(unknownFormat));
+  }
+
+  @Test
   void gcFencingRequiresAnExplicitDurableIsolatedFamily() {
     var base = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
         Durability.SYNC_WAL, HConstants.FOREVER, 1);
