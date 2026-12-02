@@ -188,6 +188,58 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
   }
 
   @Test
+  void capabilityFormatMarkersAreRejectedOnNonSystemDescriptors() throws Exception {
+    for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixtureName, 17, true);
+      TableName dataTable = value.tableGroupPlan().primary().table();
+      Map<TableName, TableDescriptor> descriptors =
+          withTableValue(value, dataTable, "etcdhbase.m4.auxiliary-format", "1");
+
+      var evaluation =
+          evaluate(
+              value,
+              value.bootstrapPlan(),
+              value.target(),
+              descriptors,
+              BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+              BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+      assertBothIncompatible(evaluation);
+      assertTrue(
+          evaluation.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH),
+          fixtureName);
+    }
+  }
+
+  @Test
+  void missingCapabilityFormatMarkerConflictsWithDeclaredCapability() throws Exception {
+    for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixtureName, 17, true);
+      TableName systemTable = value.tableGroupPlan().system().table();
+      String categories =
+          value.descriptors().get(systemTable).getValue("etcdhbase.m0.record-categories");
+      Map<TableName, TableDescriptor> descriptors =
+          withSystemValue(value, "etcdhbase.m0.record-categories", categories + ",COMPACTION");
+
+      var evaluation =
+          evaluate(
+              value,
+              value.bootstrapPlan(),
+              value.target(),
+              descriptors,
+              BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+              BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+      assertBothIncompatible(evaluation);
+      assertTrue(
+          evaluation.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH),
+          fixtureName);
+    }
+  }
+
+  @Test
   void missingControlAndUnreadableEvidenceFailClosed() throws Exception {
     Fixture value = fixture("native-cell-versions.json", 17, true);
 
@@ -332,7 +384,11 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
 
   private static Map<TableName, TableDescriptor> withSystemValue(
       Fixture fixture, String key, String value) {
-    TableName table = fixture.tableGroupPlan().system().table();
+    return withTableValue(fixture, fixture.tableGroupPlan().system().table(), key, value);
+  }
+
+  private static Map<TableName, TableDescriptor> withTableValue(
+      Fixture fixture, TableName table, String key, String value) {
     Map<TableName, TableDescriptor> changed = new LinkedHashMap<>(fixture.descriptors());
     changed.put(
         table,

@@ -154,6 +154,9 @@ class BootstrapTableGroupCompatibilityIT {
       assertEquals("kerberos", clusterConfiguration.get("hbase.security.authentication"));
       assertTrue(clusterConfiguration.getBoolean("hbase.security.authorization", false));
       assertTrue(
+          admin.getSecurityCapabilities().contains(SecurityCapability.AUTHORIZATION),
+          "secure MiniCluster must expose authorization support");
+      assertTrue(
           admin.getSecurityCapabilities().contains(SecurityCapability.CELL_AUTHORIZATION),
           "secure MiniCluster with HFile format 3 must expose cell authorization");
       assertNotNull(admin.getClusterMetrics().getClusterId());
@@ -420,6 +423,46 @@ class BootstrapTableGroupCompatibilityIT {
       assertUnknownCapabilityFormat(unknownFormat, fixture + " " + marker.key());
       restoreDescriptors(bootstrapDescriptors);
     }
+
+    updateDescriptor(
+        systemTable,
+        descriptor ->
+            TableDescriptorBuilder.newBuilder(descriptor)
+                .setValue(RECORD_CATEGORIES, categories + ",COMPACTION")
+                .removeValue("etcdhbase.m5.compaction-format")
+                .build());
+    var missingFormatMarker =
+        evaluatePersistedEvidence(
+            context,
+            context.bootstrapPlan(),
+            context.target(),
+            persistedRegistry,
+            persistedControl);
+    assertBothIncompatible(missingFormatMarker);
+    assertTrue(
+        missingFormatMarker.reasons().contains(
+            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
+    restoreDescriptors(bootstrapDescriptors);
+
+    TableName dataTable = context.tableGroupPlan().primary().table();
+    updateDescriptor(
+        dataTable,
+        descriptor ->
+            TableDescriptorBuilder.newBuilder(descriptor)
+                .setValue("etcdhbase.m4.auxiliary-format", "1")
+                .build());
+    var misplacedFormatMarker =
+        evaluatePersistedEvidence(
+            context,
+            context.bootstrapPlan(),
+            context.target(),
+            persistedRegistry,
+            persistedControl);
+    assertBothIncompatible(misplacedFormatMarker);
+    assertTrue(
+        misplacedFormatMarker.reasons().contains(
+            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
+    restoreDescriptors(bootstrapDescriptors);
 
     deleteControlRow(context);
     var missingControlEvidence = readControlEvidence(context);

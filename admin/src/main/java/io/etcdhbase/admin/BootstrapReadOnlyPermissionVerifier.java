@@ -20,7 +20,8 @@ public final class BootstrapReadOnlyPermissionVerifier {
 
   /**
    * Requires READ at the exact family or family/qualifier scope and rejects every other effective
-   * permission on the table. HBase does not expose cell ACLs through its table permission listing,
+   * permission on the table. The server must report authorization support before its permission
+   * evidence can be trusted. HBase does not expose cell ACLs through its table permission listing,
    * so when the backend reports cell authorization this verifier cannot prove the identity is
    * read-only and fails closed. A null family and qualifier means the identity must have no table
    * permissions at all.
@@ -42,7 +43,7 @@ public final class BootstrapReadOnlyPermissionVerifier {
     byte[] qualifier = allowedQualifier == null ? null : allowedQualifier.clone();
 
     try (Admin identityAdmin = identityConnection.getAdmin()) {
-      verifyCellPermissionsAreVerifiable(permissionReader);
+      verifyPermissionCapabilities(permissionReader);
       verifyOwnPermissions(identityAdmin, table, family, qualifier);
       verifyEffectiveTablePermissions(permissionReader, identityAdmin, table, family, qualifier);
     } catch (ReadOnlyIdentityException failure) {
@@ -55,10 +56,21 @@ public final class BootstrapReadOnlyPermissionVerifier {
     }
   }
 
-  private static void verifyCellPermissionsAreVerifiable(Admin permissionReader)
-      throws IOException {
-    List<SecurityCapability> capabilities = permissionReader.getSecurityCapabilities();
-    if (capabilities == null) {
+  private static void verifyPermissionCapabilities(Admin permissionReader) throws IOException {
+    verifySecurityCapabilities(permissionReader.getSecurityCapabilities());
+  }
+
+  static void verifySecurityCapabilities(List<SecurityCapability> capabilities)
+      throws ReadOnlyIdentityException {
+    if (capabilities == null || capabilities.isEmpty()) {
+      throw unverifiable();
+    }
+    for (SecurityCapability capability : capabilities) {
+      if (capability == null) {
+        throw unverifiable();
+      }
+    }
+    if (!capabilities.contains(SecurityCapability.AUTHORIZATION)) {
       throw unverifiable();
     }
     if (capabilities.contains(SecurityCapability.CELL_AUTHORIZATION)) {

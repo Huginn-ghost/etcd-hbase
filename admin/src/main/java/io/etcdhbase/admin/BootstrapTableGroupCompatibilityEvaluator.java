@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 
 /** Combines physical M3 comparison with persisted bootstrap and control-row evidence. */
 final class BootstrapTableGroupCompatibilityEvaluator {
@@ -25,6 +26,8 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String AUXILIARY_FORMAT = "etcdhbase.m4.auxiliary-format";
   private static final String EVENT_INDEX_FORMAT = "etcdhbase.m4.event-index-format";
   private static final String COMPACTION_FORMAT = "etcdhbase.m5.compaction-format";
+  private static final Set<String> CAPABILITY_FORMAT_MARKERS =
+      Set.of(AUXILIARY_FORMAT, EVENT_INDEX_FORMAT, COMPACTION_FORMAT);
 
   private static final Set<String> KNOWN_CAPABILITIES =
       Arrays.stream(RecordCategory.values()).map(Enum::name).collect(Collectors.toUnmodifiableSet());
@@ -57,7 +60,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
 
     TableDescriptor systemDescriptor = descriptors.get(tableGroupPlan.system().table());
     compareCapabilities(tableGroupPlan, systemDescriptor, assessment);
-    compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, assessment);
+    compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, descriptors, assessment);
     compareControlState(tableGroupPlan.system(), systemDescriptor, controlState, assessment);
 
     boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
@@ -185,14 +188,29 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   }
 
   private static void compareCapabilityFormats(
-      SystemTableBinding binding, TableDescriptor descriptor, Assessment assessment) {
+      SystemTableBinding binding,
+      TableDescriptor descriptor,
+      Map<TableName, TableDescriptor> descriptors,
+      Assessment assessment) {
+    for (Map.Entry<TableName, TableDescriptor> entry : descriptors.entrySet()) {
+      if (!binding.table().equals(entry.getKey())
+          && entry.getValue() != null
+          && hasCapabilityFormatMarker(entry.getValue())) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      }
+    }
+
     if (descriptor == null) {
       return;
     }
 
     try {
       String auxiliaryFormat = descriptor.getValue(AUXILIARY_FORMAT);
-      if (auxiliaryFormat != null) {
+      if (auxiliaryFormat == null
+          && binding.supportsAuxiliary(
+              withCapabilityFormat(descriptor, AUXILIARY_FORMAT, "1"))) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      } else if (auxiliaryFormat != null) {
         switch (auxiliaryFormat) {
           case "1" -> requireCapability(binding.supportsAuxiliary(descriptor), assessment);
           case "2" -> requireCapability(binding.supportsLeaseBindings(descriptor), assessment);
@@ -204,7 +222,11 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       }
 
       String eventIndexFormat = descriptor.getValue(EVENT_INDEX_FORMAT);
-      if (eventIndexFormat != null) {
+      if (eventIndexFormat == null
+          && binding.supportsEventRevisionIndex(
+              withCapabilityFormat(descriptor, EVENT_INDEX_FORMAT, "1"))) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      } else if (eventIndexFormat != null) {
         if ("1".equals(eventIndexFormat)) {
           requireCapability(binding.supportsEventRevisionIndex(descriptor), assessment);
         } else {
@@ -213,7 +235,11 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       }
 
       String compactionFormat = descriptor.getValue(COMPACTION_FORMAT);
-      if (compactionFormat != null) {
+      if (compactionFormat == null
+          && binding.supportsCompaction(
+              withCapabilityFormat(descriptor, COMPACTION_FORMAT, "1"))) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      } else if (compactionFormat != null) {
         if ("1".equals(compactionFormat)) {
           requireCapability(binding.supportsCompaction(descriptor), assessment);
         } else {
@@ -223,6 +249,16 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
+  }
+
+  private static boolean hasCapabilityFormatMarker(TableDescriptor descriptor) {
+    return CAPABILITY_FORMAT_MARKERS.stream()
+        .anyMatch(marker -> descriptor.getValue(marker) != null);
+  }
+
+  private static TableDescriptor withCapabilityFormat(
+      TableDescriptor descriptor, String marker, String format) {
+    return TableDescriptorBuilder.newBuilder(descriptor).setValue(marker, format).build();
   }
 
   private static void requireCapability(boolean supported, Assessment assessment) {
