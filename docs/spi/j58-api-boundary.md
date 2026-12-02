@@ -69,7 +69,7 @@
 | HBase client | <code>2.6.6-hadoop3</code>，当前直接依赖为 <code>hbase-shaded-client-byo-hadoop</code> | <code>hbase</code> 模块在本版本组合下编译并打包；本任务未执行 HBase 读写 | <code>pending</code>：当前版本读写及其他版本的读写/降级兼容未验证 |
 | Hadoop | <code>3.4.3</code>，当前直接依赖含 <code>hadoop-common</code> | <code>Configuration</code> 只经 <code>hbase.api</code> 暴露；本任务未执行 Hadoop/HBase 读写 | <code>pending</code>：当前版本读写及其他版本的读写/降级兼容未验证 |
 | JDK | Eclipse Temurin <code>21.0.12.1+1-LTS</code>，compiler release <code>21</code> | 该 JDK 完成 Maven 构建、<code>javap</code> 和 <code>jdeps</code> 检查 | 当前工具链 <code>verified</code>；跨 JDK 运行/二进制兼容 <code>pending</code>；数据格式读写不适用 |
-| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | 当前 checkout 未包含独立 J55.3 组收据。随任务材料提供的候选摘要报告 evaluator 8/8、MiniCluster 2/2；本轮未重跑，候选 <code>d570f0a2</code> 未与 PR #84 head 对齐 | <code>pending</code>：候选摘要不构成正式依赖或 schema 准入；组收据/阶段验收及 HBase 持久格式读写/降级兼容未完成 |
+| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | 当前 checkout 未包含独立 J55.3 组收据。随任务材料提供的候选摘要报告 evaluator 8/8、MiniCluster 2/2；本轮未重跑，候选 <code>d570f0a2</code> 未关联到可核对的 J55.3 组验收收据 | <code>pending</code>：候选摘要不构成正式依赖或 schema 准入；组收据/阶段验收及 HBase 持久格式读写/降级兼容未完成 |
 | 外部备份清单格式 | J57.1 候选：versioned canonical JSON manifest v1 | 当前 checkout 未包含独立 J57.1 组收据。随任务材料提供的候选摘要报告 writer 11、reader 9、strict plan 5、status 5，共 30 项；本轮未重跑，也未绑定到当前 J58 候选 | <code>pending</code>：该摘要只描述候选清单 JSON 与 plan/status 测试范围；旧版清单兼容、降级及备份/恢复能力均未验证 |
 | Salt/profile | 源码候选 <code>crc32-bucket-v1</code>，encoding version <code>1</code>、16 桶、2 字节大端前缀 | <code>HashSaltStrategy.PUBLIC_PROFILE</code> 是代码级候选；[M0 SPI 契约](m0-spi-contract.md)记录目标 B01 尚未确认，实际表组绑定未确认 | <code>pending</code>：持久读取、写入、降级兼容未验证 |
 
