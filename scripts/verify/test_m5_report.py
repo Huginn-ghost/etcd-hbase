@@ -33,7 +33,8 @@ class M5ReportTest(unittest.TestCase):
             json.dumps(self.task, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self._write_profile("hbase", "**/HBaseAuthControlIT.java")
         self._write_profile("server", "**/M5AuthProcessIT.java",
-                            "**/M5AuthenticateGatewayProcessIT.java")
+                            "**/M5AuthenticateGatewayProcessIT.java",
+                            "**/DeploymentBindingLifecycleIT.java")
         self._write_test_sources()
 
     def _write_test_sources(self) -> None:
@@ -168,6 +169,7 @@ class M5ReportTest(unittest.TestCase):
         })
         self.assertEqual(",".join(expected_surefire), surefire)
         self.assertEqual(
+            "DeploymentBindingLifecycleIT#gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement,"
             "HBaseAuthControlIT#provisionsExactDescriptorAndPersistsSessionAuthorityAndSlotCas,"
             "M5AuthProcessIT#sessionsActivateAllRegisteredHBaseMechanismsAcrossProcessesAndFullRestart,"
             "M5AuthenticateGatewayProcessIT#authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
@@ -267,6 +269,17 @@ class M5ReportTest(unittest.TestCase):
                                     "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
             m5_report._validate_registry(self.registry)
 
+    def test_registry_requires_deployment_binding_lifecycle_minicluster_it(self) -> None:
+        required_class = "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT"
+        self.task["tests"] = [entry for entry in self.task["tests"]
+                              if entry["class"] != required_class]
+        (self.registry / "J50.json").write_text(
+            json.dumps(self.task, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(m5_report.ReportError,
+                                    "J50 required test methods are missing: " + required_class):
+            m5_report._validate_registry(self.registry)
+
     def test_server_profile_isolates_temporary_kerberos_realms_by_jvm(self) -> None:
         path = self.repo / "server/pom.xml"
         content = path.read_text(encoding="utf-8")
@@ -274,6 +287,16 @@ class M5ReportTest(unittest.TestCase):
 
         with self.assertRaisesRegex(m5_report.ReportError,
                                     "J50 server profile must isolate Kerberos MiniKDC tests by JVM"):
+            m5_report._validate_registry(self.registry)
+
+    def test_server_profile_must_include_deployment_binding_lifecycle_it(self) -> None:
+        path = self.repo / "server/pom.xml"
+        content = path.read_text(encoding="utf-8")
+        path.write_text(content.replace("<include>**/DeploymentBindingLifecycleIT.java</include>",
+                                        "<include>**/MissingIT.java</include>"), encoding="utf-8")
+
+        with self.assertRaisesRegex(m5_report.ReportError,
+                                    "execution profile does not include required IT"):
             m5_report._validate_registry(self.registry)
 
     def test_registry_rejects_missing_or_skippable_maven_profile(self) -> None:
@@ -304,7 +327,10 @@ class M5ReportTest(unittest.TestCase):
         self.assertEqual(len(self.task["tests"]), len(copied))
 
     def test_report_verification_rejects_missing_zero_failed_and_skipped_reports(self) -> None:
-        class_name = self.task["tests"][0]["class"]
+        integration_test = next(test for test in self.task["tests"]
+                                if test["class"] ==
+                                "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT")
+        class_name = integration_test["class"]
         cases = (
             ("missing", None),
             ("zero", (0, 0, 0, 0)),
@@ -314,9 +340,8 @@ class M5ReportTest(unittest.TestCase):
         for name, counters in cases:
             with self.subTest(name=name):
                 self._write_reports()
-                first_test = self.task["tests"][0]
-                report = (self.repo / first_test["module"] / "target"
-                          / f"{first_test['kind']}-reports"
+                report = (self.repo / integration_test["module"] / "target"
+                          / f"{integration_test['kind']}-reports"
                           / f"TEST-{class_name}.xml")
                 if name == "missing":
                     report.unlink()
@@ -334,11 +359,13 @@ class M5ReportTest(unittest.TestCase):
         with self.assertRaisesRegex(m5_report.ReportError, "successful Maven command"):
             m5_report.verify_reports(self.repo, "J50", artifact)
 
-        class_name = self.task["tests"][0]["class"]
+        integration_test = next(test for test in self.task["tests"]
+                                if test["class"] ==
+                                "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT")
+        class_name = integration_test["class"]
         self._write_reports({class_name: (1, 0, 0, 0)})
-        first_test = self.task["tests"][0]
-        report = (self.repo / first_test["module"] / "target"
-                  / f"{first_test['kind']}-reports" / f"TEST-{class_name}.xml")
+        report = (self.repo / integration_test["module"] / "target"
+                  / f"{integration_test['kind']}-reports" / f"TEST-{class_name}.xml")
         root = ET.parse(report).getroot()
         root.clear()
         root.attrib.update({"name": class_name, "tests": "1", "failures": "0", "errors": "0", "skipped": "0"})
