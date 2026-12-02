@@ -27,7 +27,7 @@ import org.apache.hadoop.hbase.client.Result;
 
 /** HBase adapter for the one authoritative M2 control row; connections remain factory-owned. */
 public final class HBaseCommitControlStore implements CommitControlStore {
-  private static final byte[] STATE = {'s'};
+  static final byte[] STATE = {'s'};
 
   private final AsyncConnection connection;
   private final SystemTableBinding binding;

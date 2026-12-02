@@ -617,6 +617,28 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         && Arrays.equals(bytes, 0, prefixBytes.length, prefixBytes, 0, prefixBytes.length);
   }
 
+  /** Applies the same visible-value and retirement checks to a paged scanner row. */
+  static Optional<ByteKey> decodeScanned(SystemRecordType type, ByteKey identity,
+      byte[] family, Cell[] cells) {
+    Objects.requireNonNull(type, "type");
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(family, "family");
+    Objects.requireNonNull(cells, "cells");
+    if (cells.length == 0) {
+      throw new IllegalArgumentException("system-record scan returned an empty row");
+    }
+    Result result = Result.create(cells);
+    Cell marker = retirementMarker(result, family);
+    if (marker != null) {
+      var tombstone = SystemRecordRetirementMessages.decode(CellUtil.cloneValue(marker));
+      if (tombstone.type() != type || !tombstone.identity().equals(identity)) {
+        throw new IllegalArgumentException("retirement tombstone does not match its row");
+      }
+      return Optional.empty();
+    }
+    return decode(result, family);
+  }
+
   static Optional<ByteKey> decode(Result result, byte[] family) {
     if (result.isEmpty()) return Optional.empty();
     Cell marker = retirementMarker(result, family);

@@ -122,5 +122,30 @@
         </plugins>
       </build>
     </profile>
+    <profile>
+      <id>m5-j53-public</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <skipITs>false</skipITs>
+              <failIfNoTests>true</failIfNoTests>
+              <includes combine.self="override">
+                <include>**/J53GenerationRebuildIT.java</include>
+              </includes>
+              <forkedProcessTimeoutInSeconds>900</forkedProcessTimeoutInSeconds>
+            </configuration>
+            <executions>
+              <execution>
+                <id>m5-j53-generation-rebuild</id>
+                <goals><goal>integration-test</goal><goal>verify</goal></goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
   </profiles>
 </project>

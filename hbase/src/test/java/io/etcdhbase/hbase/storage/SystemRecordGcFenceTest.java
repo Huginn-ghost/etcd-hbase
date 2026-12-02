@@ -67,6 +67,31 @@ class SystemRecordGcFenceTest {
     assertThrows(IllegalArgumentException.class, () -> HBaseSystemRecordStore.decode(result(guard, marker, inline), FAMILY));
   }
 
+  @Test
+  void scannedPayloadReaderBindsRetirementTombstonesToTheirRow() {
+    ByteKey identity = ByteKey.copyOf(ROW);
+    var value = cell(new byte[] {'r'}, 10, new byte[] {7});
+    Cell[] liveCells = result(value).rawCells();
+    assertArrayEquals(new byte[] {7}, HBaseSystemRecordStore.decodeScanned(
+        SystemRecordType.MANIFEST, identity, FAMILY, liveCells).orElseThrow().bytes());
+
+    var tombstone = new RetirementTombstone(SystemRecordType.MANIFEST, identity,
+        ByteKey.copyOf(new byte[32]), 3, InvocationId.create(),
+        SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, 8, 9);
+    Cell guard = cell(new byte[] {'r'}, Long.MAX_VALUE - 1, new byte[] {0});
+    Cell marker = cell(new byte[] {'t'}, Long.MAX_VALUE - 1,
+        SystemRecordRetirementMessages.encode(tombstone));
+    Cell[] retiredCells = result(guard, marker).rawCells();
+    assertTrue(HBaseSystemRecordStore.decodeScanned(
+        SystemRecordType.MANIFEST, identity, FAMILY, retiredCells).isEmpty());
+    assertThrows(IllegalArgumentException.class, () -> HBaseSystemRecordStore.decodeScanned(
+        SystemRecordType.MANIFEST, ByteKey.copyOf(new byte[] {2}), FAMILY, retiredCells));
+    assertThrows(IllegalArgumentException.class, () -> HBaseSystemRecordStore.decodeScanned(
+        SystemRecordType.WORKSET, identity, FAMILY, retiredCells));
+    assertThrows(IllegalArgumentException.class, () -> HBaseSystemRecordStore.decodeScanned(
+        SystemRecordType.MANIFEST, identity, FAMILY, new Cell[0]));
+  }
+
   private static KeyValue cell(byte[] qualifier, long timestamp, byte[] value) {
     return new KeyValue(ROW, FAMILY, qualifier, timestamp, value);
   }
