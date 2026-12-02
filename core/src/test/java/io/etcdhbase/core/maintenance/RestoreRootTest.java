@@ -305,11 +305,25 @@ class RestoreRootTest {
           sourceRetiredRows, targetRetiredRows, sourceDigest, targetDigest));
     }
     var mapping = plan.systemTableMapping();
+    long sourceRows = typeProofs.stream()
+        .mapToLong(RestoreRoot.SystemRecordTypeProof::sourceRowCount)
+        .reduce(0L, Math::addExact);
+    long sourceRetiredRows = typeProofs.stream()
+        .mapToLong(RestoreRoot.SystemRecordTypeProof::sourceRetiredRowCount)
+        .reduce(0L, Math::addExact);
+    long targetRows = typeProofs.stream()
+        .mapToLong(RestoreRoot.SystemRecordTypeProof::targetRowCount)
+        .reduce(0L, Math::addExact);
+    long targetRetiredRows = typeProofs.stream()
+        .mapToLong(RestoreRoot.SystemRecordTypeProof::targetRetiredRowCount)
+        .reduce(0L, Math::addExact);
     return new RestoreRoot.SystemTableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
         mapping.targetPhysicalTable(), mapping.sourceBindingFingerprint(),
         mapping.targetBindingFingerprint(), mapping.sourceKeyCodecFormat(),
-        mapping.targetKeyCodecFormat(), physical(25, 26, 2_400, 31),
-        physical(18, 19, 1_900, 32), typeProofs);
+        mapping.targetKeyCodecFormat(),
+        physical(sourceRows, Math.addExact(sourceRows, sourceRetiredRows), 2_400, 31),
+        physical(targetRows, Math.addExact(targetRows, targetRetiredRows), 1_900, 32),
+        typeProofs);
   }
 
   private static List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints(
