@@ -18,9 +18,11 @@ import io.etcdhbase.admin.bootstrap.registry.HBaseBootstrapRegistryReadOnlyReade
 import io.etcdhbase.admin.bootstrap.registry.HBaseBootstrapRegistryStore;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.core.commit.CommitState;
-import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseAccessVerifier;
+import io.etcdhbase.hbase.codec.CommitControlMessages;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
@@ -40,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -68,7 +71,9 @@ import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.hbase.client.security.SecurityCapability;
 import org.apache.hadoop.hbase.security.AccessDeniedException;
+import org.apache.hadoop.hbase.security.access.AccessControlConstants;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
 import org.apache.hadoop.hbase.util.Bytes;
@@ -80,14 +85,20 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Verifies real HBase bootstrap admission reads under a separately ACL-limited identity. */
+/** Verifies persisted bootstrap evaluation and fail-closed cell-ACL handling against real HBase. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Timeout(600)
 class BootstrapTableGroupCompatibilityIT {
   private static final byte[] REGISTRY_FAMILY = Bytes.toBytes("b");
   private static final byte[] REGISTRY_QUALIFIER = Bytes.toBytes("r");
   private static final byte[] CONTROL_STATE_QUALIFIER = Bytes.toBytes("s");
+  private static final byte[] CELL_ACL_PROBE_ROW = Bytes.toBytes("j55-cell-acl-probe");
   private static final String RECORD_CATEGORIES = "etcdhbase.m0.record-categories";
+  private static final List<FormatMarker> CAPABILITY_FORMATS =
+      List.of(
+          new FormatMarker("etcdhbase.m4.auxiliary-format"),
+          new FormatMarker("etcdhbase.m4.event-index-format"),
+          new FormatMarker("etcdhbase.m5.compaction-format"));
   private static final Duration OPERATION_TIMEOUT = Duration.ofSeconds(45);
   private static final SnapshotPinConfiguration PIN_CONFIGURATION =
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
@@ -104,6 +115,7 @@ class BootstrapTableGroupCompatibilityIT {
   private Connection readOnlyConnection;
   private Connection registryReadOnlyConnection;
   private TableName registryTable;
+  private TableName cellAclProbeTable;
   private BootstrapRegistryConfiguration registryConfiguration;
 
   @BeforeAll
@@ -141,6 +153,9 @@ class BootstrapTableGroupCompatibilityIT {
     try (Admin admin = descriptorConnection.getAdmin()) {
       assertEquals("kerberos", clusterConfiguration.get("hbase.security.authentication"));
       assertTrue(clusterConfiguration.getBoolean("hbase.security.authorization", false));
+      assertTrue(
+          admin.getSecurityCapabilities().contains(SecurityCapability.CELL_AUTHORIZATION),
+          "secure MiniCluster with HFile format 3 must expose cell authorization");
       assertNotNull(admin.getClusterMetrics().getClusterId());
     }
 
@@ -185,6 +200,7 @@ class BootstrapTableGroupCompatibilityIT {
       }
     }
     ownedTables.clear();
+    cellAclProbeTable = null;
   }
 
   @AfterAll
@@ -243,7 +259,8 @@ class BootstrapTableGroupCompatibilityIT {
 
   @ParameterizedTest
   @ValueSource(strings = {"history-table.json", "native-cell-versions.json"})
-  void readsPersistedBootstrapEvidenceWithoutChangingHBase(String fixture) throws Exception {
+  void evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission(String fixture)
+      throws Exception {
     PlanContext context = planContext(fixture);
     initializeFreshTableGroup(context);
     grantAndAwait(
@@ -257,51 +274,78 @@ class BootstrapTableGroupCompatibilityIT {
     byte[] originalControlState = readControlValue(context);
     assertNotNull(originalControlState, "M3 initialization must create a real control row");
 
-    var legacy = readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
+    var legacyRegistry =
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.<BootstrapRegistryRecord>notRead();
+    var legacyControl = readControlEvidence(context);
+    var legacy =
+        evaluatePersistedEvidence(
+            context, context.bootstrapPlan(), context.target(), legacyRegistry, legacyControl);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
-        legacy.compatibility().readCompatibility(),
+        legacy.readCompatibility(),
         fixture);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.INCOMPATIBLE,
-        legacy.compatibility().writeCompatibility(),
+        legacy.writeCompatibility(),
         fixture);
     assertTrue(
-        legacy.compatibility().reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY));
-    assertEquals(HBaseBootstrapRegistryReadOnlyReader.Status.NOT_READ, legacy.registry().status());
+        legacy.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY));
+    assertEquals(
+        BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.NOT_READ,
+        legacyRegistry.status());
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
-        legacy.control().status());
+        legacyControl.status());
 
     BootstrapRegistryRecord operation = registerBootstrapFormat(context);
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, operation.phase());
     Map<TableName, TableDescriptor> bootstrapDescriptors = readTargetDescriptors(context);
 
     assertReadOnlyIdentityCannotWrite(context);
-    var compatible = readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
+    assertCellWriteAclIsEffective(context);
+    assertCellScopedPermissionsCannotBeVerified(context);
+    var admissionFailure =
+        assertThrows(
+            BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.class,
+            () ->
+                readWithoutSideEffects(
+                    context, context.bootstrapPlan(), context.target()));
+    assertEquals(
+        BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.Reason.PERMISSION_UNVERIFIABLE,
+        admissionFailure.reason());
+    assertTrue(admissionFailure.getMessage().contains("cell-level"), admissionFailure.getMessage());
+
+    var persistedRegistry =
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(operation);
+    var persistedControl = readControlEvidence(context);
+    var compatible =
+        evaluatePersistedEvidence(
+            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
-        compatible.compatibility().readCompatibility(),
+        compatible.readCompatibility(),
         fixture);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
-        compatible.compatibility().writeCompatibility(),
+        compatible.writeCompatibility(),
         fixture);
-    assertTrue(compatible.compatibility().reasons().isEmpty(), fixture);
-    assertEquals(HBaseBootstrapRegistryReadOnlyReader.Status.PRESENT, compatible.registry().status());
+    assertTrue(compatible.reasons().isEmpty(), fixture);
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
-        compatible.control().status());
+        persistedRegistry.status());
+    assertEquals(
+        BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
+        persistedControl.status());
 
     BootstrapPlan nextGeneration =
         bootstrapPlan(context, context.target().generation() + 1, "next-generation-" + token());
     BootstrapTargetBinding nextTarget =
         target(context, context.target().generation() + 1);
-    var wrongGeneration = readWithoutSideEffects(context, nextGeneration, nextTarget);
-    assertBothIncompatible(wrongGeneration.compatibility());
+    var wrongGeneration =
+        evaluatePersistedEvidence(context, nextGeneration, nextTarget, persistedRegistry, persistedControl);
+    assertBothIncompatible(wrongGeneration);
     assertTrue(
-        wrongGeneration.compatibility().reasons().contains(
+        wrongGeneration.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_GENERATION_MISMATCH));
 
     BootstrapPlan wrongPlan =
@@ -313,13 +357,14 @@ class BootstrapTableGroupCompatibilityIT {
                 PIN_CONFIGURATION.leaseDuration()),
             context.input());
     assertNotEquals(context.bootstrapPlan().digest(), wrongPlan.digest());
-    var mismatchedPlan = readWithoutSideEffects(context, wrongPlan, context.target());
-    assertBothIncompatible(mismatchedPlan.compatibility());
+    var mismatchedPlan =
+        evaluatePersistedEvidence(context, wrongPlan, context.target(), persistedRegistry, persistedControl);
+    assertBothIncompatible(mismatchedPlan);
     assertTrue(
-        mismatchedPlan.compatibility().reasons().contains(
+        mismatchedPlan.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_PLAN_MISMATCH));
     assertTrue(
-        mismatchedPlan.compatibility().reasons().contains(
+        mismatchedPlan.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH));
 
     TableName systemTable = context.tableGroupPlan().system().table();
@@ -332,11 +377,11 @@ class BootstrapTableGroupCompatibilityIT {
                 .setValue(RECORD_CATEGORIES, withoutCategory(categories, "RESULT"))
                 .build());
     var missingCapability =
-        readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
-    assertBothIncompatible(missingCapability.compatibility());
+        evaluatePersistedEvidence(
+            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
+    assertBothIncompatible(missingCapability);
     assertTrue(
-        missingCapability.compatibility().reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING));
+        missingCapability.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING));
     restoreDescriptors(bootstrapDescriptors);
 
     updateDescriptor(
@@ -346,43 +391,72 @@ class BootstrapTableGroupCompatibilityIT {
                 .setValue(RECORD_CATEGORIES, categories + ",FUTURE_CAPABILITY")
                 .build());
     var unknownCapability =
-        readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
+        evaluatePersistedEvidence(
+            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
-        unknownCapability.compatibility().readCompatibility());
+        unknownCapability.readCompatibility());
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
-        unknownCapability.compatibility().writeCompatibility());
+        unknownCapability.writeCompatibility());
     assertTrue(
-        unknownCapability.compatibility().reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
+        unknownCapability.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
     restoreDescriptors(bootstrapDescriptors);
 
+    for (FormatMarker marker : CAPABILITY_FORMATS) {
+      updateDescriptor(
+          systemTable,
+          descriptor ->
+              TableDescriptorBuilder.newBuilder(descriptor)
+                  .setValue(marker.key(), "future-format")
+                  .build());
+      var unknownFormat =
+          evaluatePersistedEvidence(
+              context,
+              context.bootstrapPlan(),
+              context.target(),
+              persistedRegistry,
+              persistedControl);
+      assertUnknownCapabilityFormat(unknownFormat, fixture + " " + marker.key());
+      restoreDescriptors(bootstrapDescriptors);
+    }
+
     deleteControlRow(context);
-    var missingControl = readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
-    assertBothIncompatible(missingControl.compatibility());
+    var missingControlEvidence = readControlEvidence(context);
+    var missingControl =
+        evaluatePersistedEvidence(
+            context, context.bootstrapPlan(), context.target(), persistedRegistry, missingControlEvidence);
+    assertBothIncompatible(missingControl);
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.ABSENT,
-        missingControl.control().status());
+        missingControlEvidence.status());
     assertTrue(
-        missingControl.compatibility().reasons().contains(
+        missingControl.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_MISSING));
     initializeControlRow(context);
     assertArrayEquals(originalControlState, readControlValue(context));
 
     deleteRegistryOperation(context);
+    var missingRegistryEvidence =
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.<BootstrapRegistryRecord>absent();
+    var skippedControlEvidence =
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.<ControlSnapshot>notRead();
     var missingRegistry =
-        readWithoutSideEffects(context, context.bootstrapPlan(), context.target());
-    assertBothIncompatible(missingRegistry.compatibility());
-    assertTrue(
-        missingRegistry.compatibility().reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING));
+        evaluatePersistedEvidence(
+            context,
+            context.bootstrapPlan(),
+            context.target(),
+            missingRegistryEvidence,
+            skippedControlEvidence);
+    assertBothIncompatible(missingRegistry);
+    assertTrue(missingRegistry.reasons().contains(
+        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING));
     assertEquals(
-        HBaseBootstrapRegistryReadOnlyReader.Status.ABSENT,
-        missingRegistry.registry().status());
+        BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.ABSENT,
+        missingRegistryEvidence.status());
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.NOT_READ,
-        missingRegistry.control().status());
+        skippedControlEvidence.status());
   }
 
   private PlanContext planContext(String fixture) throws Exception {
@@ -532,21 +606,152 @@ class BootstrapTableGroupCompatibilityIT {
     }
   }
 
+  private void assertCellWriteAclIsEffective(PlanContext context) throws Exception {
+    var binding = context.tableGroupPlan().system();
+    cellAclProbeTable = TableName.valueOf("j55_cell_acl_probe_" + token());
+    ownedTables.add(cellAclProbeTable);
+    TableDescriptor probeDescriptor =
+        TableDescriptorBuilder.newBuilder(cellAclProbeTable)
+            .setColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(binding.family()).build())
+            .setDurability(Durability.SYNC_WAL)
+            .setValue(AccessControlConstants.CF_ATTRIBUTE_EARLY_OUT, "false")
+            .build();
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      admin.createTable(probeDescriptor);
+    }
+    grantAndAwait(
+        "reader",
+        Permission.newBuilder(cellAclProbeTable)
+            .withFamily(binding.family())
+            .withActions(Permission.Action.READ)
+            .build());
+
+    byte[] before = Bytes.toBytes("cell-acl-before");
+    byte[] after = Bytes.toBytes("cell-acl-after");
+    Put aclPut =
+        new Put(CELL_ACL_PROBE_ROW)
+            .addColumn(binding.family(), CONTROL_STATE_QUALIFIER, before);
+    aclPut.setACL("reader", new Permission(Permission.Action.WRITE));
+    try (Table table = descriptorConnection.getTable(cellAclProbeTable)) {
+      table.put(aclPut);
+    }
+
+    try (Admin identityAdmin = readOnlyConnection.getAdmin()) {
+      assertEquals(
+          List.of(false),
+          identityAdmin.hasUserPermissions(
+              List.of(
+                  Permission.newBuilder(cellAclProbeTable)
+                      .withActions(Permission.Action.WRITE)
+                      .build())),
+          "cell ACL must not appear as table-scoped WRITE permission");
+    }
+
+    try (Table table = readOnlyConnection.getTable(cellAclProbeTable)) {
+      table.put(
+          new Put(CELL_ACL_PROBE_ROW)
+              .addColumn(binding.family(), CONTROL_STATE_QUALIFIER, after));
+    }
+    try (Table table = descriptorConnection.getTable(cellAclProbeTable)) {
+      assertArrayEquals(
+          after,
+          table.get(
+                  new Get(CELL_ACL_PROBE_ROW)
+                      .addColumn(binding.family(), CONTROL_STATE_QUALIFIER))
+              .getValue(binding.family(), CONTROL_STATE_QUALIFIER));
+    }
+  }
+
+  private void assertCellScopedPermissionsCannotBeVerified(PlanContext context) throws Exception {
+    var binding = context.tableGroupPlan().system();
+    assertNotNull(cellAclProbeTable);
+    try (Admin permissionReader = descriptorConnection.getAdmin()) {
+      var failure =
+          assertThrows(
+              BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.class,
+              () ->
+                  BootstrapReadOnlyPermissionVerifier.requireReadOnlyScope(
+                      permissionReader,
+                      readOnlyConnection,
+                      cellAclProbeTable,
+                      binding.family(),
+                      CONTROL_STATE_QUALIFIER));
+      assertEquals(
+          BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.Reason.PERMISSION_UNVERIFIABLE,
+          failure.reason());
+      assertTrue(failure.getMessage().contains("cell-level"), failure.getMessage());
+    }
+  }
+
+  private BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluatePersistedEvidence(
+      PlanContext context,
+      BootstrapPlan plan,
+      BootstrapTargetBinding target,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    ReadSnapshot before = snapshot(context);
+    Map<TableName, TableDescriptor> descriptors = readTargetDescriptors(context);
+    Optional<String> backendClusterId;
+    try (Admin admin = descriptorConnection.getAdmin()) {
+      backendClusterId = Optional.ofNullable(admin.getClusterMetrics().getClusterId());
+    }
+    var evaluation =
+        BootstrapTableGroupCompatibilityEvaluator.evaluate(
+            context.tableGroupPlan(), plan, target, backendClusterId, descriptors, registry, control);
+    assertEquals(before, snapshot(context), "descriptor evaluation must not mutate HBase state");
+    return evaluation;
+  }
+
+  private BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> readControlEvidence(
+      PlanContext context) throws IOException {
+    byte[] encoded = readControlValue(context);
+    if (encoded == null) {
+      return BootstrapTableGroupCompatibilityEvaluator.Evidence.absent();
+    }
+    try {
+      return BootstrapTableGroupCompatibilityEvaluator.Evidence.present(
+          new ControlSnapshot(CommitControlMessages.decode(encoded), encoded));
+    } catch (IllegalArgumentException | IllegalStateException invalidState) {
+      return BootstrapTableGroupCompatibilityEvaluator.Evidence.unverifiable();
+    }
+  }
+
   private HBaseBootstrapTableGroupAdmissionReader.ReadOnlyResult readWithoutSideEffects(
       PlanContext context, BootstrapPlan plan, BootstrapTargetBinding target) throws Exception {
     ReadSnapshot before = snapshot(context);
-    HBaseBootstrapTableGroupAdmissionReader.ReadOnlyResult result;
-    try (Admin descriptorReader = descriptorConnection.getAdmin()) {
-      HBaseBootstrapRegistryReadOnlyReader registryReader =
-          HBaseBootstrapRegistryReadOnlyReader.open(
-              descriptorReader, registryReadOnlyConnection, registryConfiguration, target);
-      var reader =
-          new HBaseBootstrapTableGroupAdmissionReader(
-              descriptorReader, descriptorReader, readOnlyConnection, registryReader);
-      result = reader.read(context.tableGroupPlan(), plan, target);
+    try {
+      HBaseBootstrapTableGroupAdmissionReader.ReadOnlyResult result;
+      try (Admin descriptorReader = descriptorConnection.getAdmin()) {
+        HBaseBootstrapRegistryReadOnlyReader registryReader =
+            HBaseBootstrapRegistryReadOnlyReader.open(
+                descriptorReader, registryReadOnlyConnection, registryConfiguration, target);
+        var reader =
+            new HBaseBootstrapTableGroupAdmissionReader(
+                descriptorReader, descriptorReader, readOnlyConnection, registryReader);
+        result = reader.read(context.tableGroupPlan(), plan, target);
+      }
+      assertEquals(before, snapshot(context), "admission read must not mutate HBase state");
+      return result;
+    } catch (IOException admissionFailure) {
+      assertEquals(before, snapshot(context), "failed admission read must not mutate HBase state");
+      throw admissionFailure;
     }
-    assertEquals(before, snapshot(context), "admission read must not mutate HBase state");
-    return result;
+  }
+
+  private static void assertUnknownCapabilityFormat(
+      BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluation, String context) {
+    assertEquals(
+        BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        evaluation.readCompatibility(),
+        context);
+    assertEquals(
+        BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+        evaluation.writeCompatibility(),
+        context);
+    assertTrue(
+        evaluation.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN),
+        context);
   }
 
   private ReadSnapshot snapshot(PlanContext context) throws IOException {
@@ -560,14 +765,26 @@ class BootstrapTableGroupCompatibilityIT {
         descriptors.put(table.getNameAsString(), admin.getDescriptor(table));
       }
       descriptors.put(registryTable.getNameAsString(), admin.getDescriptor(registryTable));
+      if (cellAclProbeTable != null && admin.tableExists(cellAclProbeTable)) {
+        descriptors.put(
+            cellAclProbeTable.getNameAsString(), admin.getDescriptor(cellAclProbeTable));
+      }
     }
+    List<CellSnapshot> cellAclProbeCells =
+        cellAclProbeTable == null
+            ? List.of()
+            : readControlCells(
+                cellAclProbeTable,
+                CELL_ACL_PROBE_ROW,
+                context.tableGroupPlan().system().family());
     return new ReadSnapshot(
         tableNames,
         descriptors,
         readRegistryCells(),
         readControlCells(context.tableGroupPlan().system().table(),
             context.tableGroupPlan().system().controlRow(),
-            context.tableGroupPlan().system().family()));
+            context.tableGroupPlan().system().family()),
+        cellAclProbeCells);
   }
 
   private Map<TableName, TableDescriptor> readTargetDescriptors(PlanContext context)
@@ -775,6 +992,8 @@ class BootstrapTableGroupCompatibilityIT {
       BootstrapPlan bootstrapPlan,
       BootstrapTargetBinding target) {}
 
+  private record FormatMarker(String key) {}
+
   private record CellSnapshot(
       String row,
       String family,
@@ -787,7 +1006,8 @@ class BootstrapTableGroupCompatibilityIT {
       Set<String> tables,
       Map<String, TableDescriptor> descriptors,
       Map<String, List<CellSnapshot>> registryCells,
-      List<CellSnapshot> controlCells) {
+      List<CellSnapshot> controlCells,
+      List<CellSnapshot> cellAclProbeCells) {
     private ReadSnapshot {
       tables = Set.copyOf(tables);
       descriptors = Map.copyOf(descriptors);
@@ -795,6 +1015,7 @@ class BootstrapTableGroupCompatibilityIT {
           registryCells.entrySet().stream()
               .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> List.copyOf(entry.getValue())));
       controlCells = List.copyOf(controlCells);
+      cellAclProbeCells = List.copyOf(cellAclProbeCells);
     }
   }
 }

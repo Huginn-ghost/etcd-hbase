@@ -22,6 +22,9 @@ import org.apache.hadoop.hbase.client.TableDescriptor;
 /** Combines physical M3 comparison with persisted bootstrap and control-row evidence. */
 final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String RECORD_CATEGORIES = "etcdhbase.m0.record-categories";
+  private static final String AUXILIARY_FORMAT = "etcdhbase.m4.auxiliary-format";
+  private static final String EVENT_INDEX_FORMAT = "etcdhbase.m4.event-index-format";
+  private static final String COMPACTION_FORMAT = "etcdhbase.m5.compaction-format";
 
   private static final Set<String> KNOWN_CAPABILITIES =
       Arrays.stream(RecordCategory.values()).map(Enum::name).collect(Collectors.toUnmodifiableSet());
@@ -54,6 +57,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
 
     TableDescriptor systemDescriptor = descriptors.get(tableGroupPlan.system().table());
     compareCapabilities(tableGroupPlan, systemDescriptor, assessment);
+    compareCapabilityFormats(tableGroupPlan.system(), systemDescriptor, assessment);
     compareControlState(tableGroupPlan.system(), systemDescriptor, controlState, assessment);
 
     boolean hasBootstrapMarkers = hasBootstrapMarkers(tableGroupPlan, descriptors);
@@ -177,6 +181,53 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
       assessment.reject(
           BootstrapFormatDescriptorEvaluator.Reason.CONTROL_CAPABILITY_MISMATCH);
+    }
+  }
+
+  private static void compareCapabilityFormats(
+      SystemTableBinding binding, TableDescriptor descriptor, Assessment assessment) {
+    if (descriptor == null) {
+      return;
+    }
+
+    try {
+      String auxiliaryFormat = descriptor.getValue(AUXILIARY_FORMAT);
+      if (auxiliaryFormat != null) {
+        switch (auxiliaryFormat) {
+          case "1" -> requireCapability(binding.supportsAuxiliary(descriptor), assessment);
+          case "2" -> requireCapability(binding.supportsLeaseBindings(descriptor), assessment);
+          case "3" ->
+              requireCapability(binding.supportsLeaseExpiryCheckpoints(descriptor), assessment);
+          default -> assessment.unknown(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+        }
+      }
+
+      String eventIndexFormat = descriptor.getValue(EVENT_INDEX_FORMAT);
+      if (eventIndexFormat != null) {
+        if ("1".equals(eventIndexFormat)) {
+          requireCapability(binding.supportsEventRevisionIndex(descriptor), assessment);
+        } else {
+          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+        }
+      }
+
+      String compactionFormat = descriptor.getValue(COMPACTION_FORMAT);
+      if (compactionFormat != null) {
+        if ("1".equals(compactionFormat)) {
+          requireCapability(binding.supportsCompaction(descriptor), assessment);
+        } else {
+          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+        }
+      }
+    } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+    }
+  }
+
+  private static void requireCapability(boolean supported, Assessment assessment) {
+    if (!supported) {
+      assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
   }
 

@@ -8,6 +8,7 @@ import java.util.Objects;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.security.SecurityCapability;
 import org.apache.hadoop.hbase.security.access.GetUserPermissionsRequest;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.TablePermission;
@@ -19,7 +20,9 @@ public final class BootstrapReadOnlyPermissionVerifier {
 
   /**
    * Requires READ at the exact family or family/qualifier scope and rejects every other effective
-   * permission on the table. A null family and qualifier means the identity must have no table
+   * permission on the table. HBase does not expose cell ACLs through its table permission listing,
+   * so when the backend reports cell authorization this verifier cannot prove the identity is
+   * read-only and fails closed. A null family and qualifier means the identity must have no table
    * permissions at all.
    */
   public static void requireReadOnlyScope(
@@ -39,6 +42,7 @@ public final class BootstrapReadOnlyPermissionVerifier {
     byte[] qualifier = allowedQualifier == null ? null : allowedQualifier.clone();
 
     try (Admin identityAdmin = identityConnection.getAdmin()) {
+      verifyCellPermissionsAreVerifiable(permissionReader);
       verifyOwnPermissions(identityAdmin, table, family, qualifier);
       verifyEffectiveTablePermissions(permissionReader, identityAdmin, table, family, qualifier);
     } catch (ReadOnlyIdentityException failure) {
@@ -48,6 +52,19 @@ public final class BootstrapReadOnlyPermissionVerifier {
           ReadOnlyIdentityException.Reason.PERMISSION_UNVERIFIABLE,
           "bootstrap inspection identity permissions could not be verified",
           unreadablePermissions);
+    }
+  }
+
+  private static void verifyCellPermissionsAreVerifiable(Admin permissionReader)
+      throws IOException {
+    List<SecurityCapability> capabilities = permissionReader.getSecurityCapabilities();
+    if (capabilities == null) {
+      throw unverifiable();
+    }
+    if (capabilities.contains(SecurityCapability.CELL_AUTHORIZATION)) {
+      throw new ReadOnlyIdentityException(
+          ReadOnlyIdentityException.Reason.PERMISSION_UNVERIFIABLE,
+          "bootstrap inspection cell-level permissions cannot be verified when HBase reports cell authorization support");
     }
   }
 

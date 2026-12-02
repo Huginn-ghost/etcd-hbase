@@ -33,6 +33,11 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
           "secret://test/registry-reader",
           "env://TARGET_TABLE_DDL");
   private static final Duration PIN_LEASE = Duration.ofSeconds(60);
+  private static final List<FormatMarker> CAPABILITY_FORMATS =
+      List.of(
+          new FormatMarker("etcdhbase.m4.auxiliary-format", List.of("1", "2", "3")),
+          new FormatMarker("etcdhbase.m4.event-index-format", List.of("1")),
+          new FormatMarker("etcdhbase.m5.compaction-format", List.of("1")));
 
   @Test
   void completeBootstrapEvidenceIsCompatibleForBothHistoryLayouts() throws Exception {
@@ -123,6 +128,63 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
         unknownEvaluation.writeCompatibility());
     assertTrue(unknownEvaluation.reasons().contains(
         BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
+  }
+
+  @Test
+  void unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts() throws Exception {
+    for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixtureName, 17, true);
+      for (FormatMarker marker : CAPABILITY_FORMATS) {
+        Map<TableName, TableDescriptor> descriptors =
+            withSystemValue(value, marker.key(), "future-format");
+
+        var evaluation =
+            evaluate(
+                value,
+                value.bootstrapPlan(),
+                value.target(),
+                descriptors,
+                BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+                BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+        assertEquals(
+            BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+            evaluation.readCompatibility(),
+            fixtureName + " " + marker.key());
+        assertEquals(
+            BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+            evaluation.writeCompatibility(),
+            fixtureName + " " + marker.key());
+        assertTrue(
+            evaluation.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN),
+            fixtureName + " " + marker.key());
+      }
+    }
+  }
+
+  @Test
+  void knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities() throws Exception {
+    Fixture value = fixture("history-table.json", 17, true);
+    for (FormatMarker marker : CAPABILITY_FORMATS) {
+      for (String supportedValue : marker.supportedValues()) {
+        Map<TableName, TableDescriptor> descriptors =
+            withSystemValue(value, marker.key(), supportedValue);
+
+        var evaluation =
+            evaluate(
+                value,
+                value.bootstrapPlan(),
+                value.target(),
+                descriptors,
+                BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+                BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+
+        assertBothIncompatible(evaluation);
+        assertTrue(
+            evaluation.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH),
+            marker.key() + "=" + supportedValue);
+      }
+    }
   }
 
   @Test
@@ -268,6 +330,16 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
     return Map.copyOf(changed);
   }
 
+  private static Map<TableName, TableDescriptor> withSystemValue(
+      Fixture fixture, String key, String value) {
+    TableName table = fixture.tableGroupPlan().system().table();
+    Map<TableName, TableDescriptor> changed = new LinkedHashMap<>(fixture.descriptors());
+    changed.put(
+        table,
+        TableDescriptorBuilder.newBuilder(changed.get(table)).setValue(key, value).build());
+    return Map.copyOf(changed);
+  }
+
   private static String removeCategory(String encoded, String removed) {
     return Arrays.stream(encoded.split(",", -1))
         .filter(value -> !removed.equals(value))
@@ -289,4 +361,6 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       BootstrapRegistryRecord operation,
       Map<TableName, TableDescriptor> descriptors,
       ControlSnapshot controlState) {}
+
+  private record FormatMarker(String key, List<String> supportedValues) {}
 }
