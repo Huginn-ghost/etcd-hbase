@@ -4,12 +4,10 @@ import io.etcdhbase.admin.BootstrapReadOnlyPermissionVerifier;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
-import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Consistency;
-import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.Table;
@@ -154,12 +152,7 @@ public final class HBaseBootstrapRegistryReadOnlyReader {
     }
 
     TableDescriptor descriptor = descriptorReader.getDescriptor(tableName);
-    var family = descriptor.getColumnFamily(FAMILY);
-    if (descriptor.getDurability() != Durability.SYNC_WAL
-        || descriptor.getColumnFamilyCount() != 1
-        || family == null
-        || family.getMaxVersions() != BootstrapRegistryTableContract.REQUIRED_MAX_VERSIONS
-        || family.getTimeToLive() != HConstants.FOREVER) {
+    if (!HBaseBootstrapRegistryStore.DescriptorContract.matches(descriptor)) {
       throw new RegistryReadException(
           RegistryReadException.Reason.DESCRIPTOR_MISMATCH,
           "pre-provisioned bootstrap registry table descriptor is incompatible");

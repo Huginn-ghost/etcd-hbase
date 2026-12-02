@@ -2,7 +2,7 @@ package io.etcdhbase.admin;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.etcdhbase.admin.config.BootstrapPlanInput;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapPlanReference;
 import io.etcdhbase.hbase.codec.RowKeyCodec;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -17,6 +17,7 @@ import java.util.Set;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.util.Bytes;
 
@@ -294,115 +295,150 @@ final class BootstrapFormatDescriptorEvaluator {
 
   private static PlanSnapshot snapshot(BootstrapPlan bootstrapPlan) {
     try {
-      JsonNode root = PLAN_MAPPER.readTree(bootstrapPlan.canonicalSummary());
-      if (!"etcd-hbase/bootstrap-plan".equals(text(root, "format"))
-          || !Integer.valueOf(BootstrapPlan.FORMAT_VERSION).equals(integer(root, "format_version"))
-          || !Integer.valueOf(BootstrapPlanInput.CURRENT_SCHEMA_VERSION)
-              .equals(integer(root, "input_schema_version"))) {
+      BootstrapPlanReference reference = BootstrapPlanReference.from(bootstrapPlan);
+      JsonNode root = PLAN_MAPPER.readTree(reference.canonicalSummaryJson());
+      PlanHeader header = snapshotHeader(root);
+      if (header == null) {
         return null;
       }
-
-      Long generation = longInteger(root, "generation");
-      JsonNode group = root.path("table_group");
-      JsonNode salt = root.path("salt_profile");
-      String tableGroupId = text(group, "id");
-      String historyLayout = text(root, "history_layout");
-      Integer schemaVersion = integer(group, "schema_version");
-      String saltProfileId = text(salt, "id");
-      String saltStrategyId = text(salt, "strategy_id");
-      Integer saltEncodingVersion = integer(salt, "encoding_version");
-      Integer saltBucketCount = integer(salt, "bucket_count");
-      Integer saltWidthBytes = integer(salt, "salt_width_bytes");
-      String durability = text(root, "durability");
-      JsonNode tables = root.path("physical_tables");
-      if (generation == null || generation < 1 || tableGroupId == null
-          || historyLayout == null || schemaVersion == null || saltProfileId == null
-          || saltStrategyId == null || saltEncodingVersion == null || saltBucketCount == null
-          || saltWidthBytes == null || durability == null || !tables.isArray()
-          || tables.size() < 2) {
-        return null;
-      }
-      if (!"SEPARATE_HISTORY_TABLE".equals(historyLayout)
-          && !"NATIVE_CELL_VERSIONS".equals(historyLayout)) {
-        return null;
-      }
-      try {
-        org.apache.hadoop.hbase.client.Durability.valueOf(durability);
-      } catch (IllegalArgumentException unsupportedDurability) {
-        return null;
-      }
-
-      List<ExpectedTable> expectedTables = new ArrayList<>();
-      for (int index = 0; index < tables.size(); index++) {
-        JsonNode table = tables.get(index);
-        String name = text(table, "physical_name");
-        Integer tableSchemaVersion = integer(table, "schema_version");
-        Integer profileVersion = integer(table, "profile_version");
-        JsonNode categoriesNode = table.path("record_categories");
-        JsonNode familiesNode = table.path("column_families");
-        if (name == null || tableSchemaVersion == null || profileVersion == null
-            || !categoriesNode.isArray() || !familiesNode.isArray()
-            || familiesNode.size() == 0) {
-          return null;
-        }
-
-        Set<String> categories = new HashSet<>();
-        if (index > 0) {
-          for (JsonNode category : categoriesNode) {
-            if (!category.isTextual() || !categories.add(category.asText())) {
-              return null;
-            }
-          }
-        }
-        List<ExpectedFamily> families = new ArrayList<>();
-        Set<String> familyNames = new HashSet<>();
-        for (JsonNode family : familiesNode) {
-          String familyName = text(family, "name");
-          Integer minVersions = integer(family, "min_versions");
-          Integer maxVersions = integer(family, "max_versions");
-          Integer ttlSeconds = integer(family, "ttl_seconds");
-          String keepDeletedCells = text(family, "keep_deleted_cells");
-          if (familyName == null || !familyNames.add(familyName) || minVersions == null
-              || maxVersions == null || ttlSeconds == null || keepDeletedCells == null
-              || minVersions < 0 || maxVersions < 1 || minVersions > maxVersions
-              || (ttlSeconds < 0 && ttlSeconds != -1)) {
-            return null;
-          }
-          int hbaseTtl = ttlSeconds == -1 ? HConstants.FOREVER : ttlSeconds;
-          families.add(
-              new ExpectedFamily(
-                  familyName, minVersions, maxVersions, hbaseTtl, keepDeletedCells));
-        }
-
-        String storageLayout = index == 0 ? null : storageLayout(historyLayout, categories);
-        if (index > 0 && storageLayout == null) {
-          return null;
-        }
-        expectedTables.add(
-            new ExpectedTable(
-                TableName.valueOf(name),
-                tableSchemaVersion,
-                profileVersion,
-                List.copyOf(families),
-                storageLayout));
-      }
-      int expectedTableCount = "SEPARATE_HISTORY_TABLE".equals(historyLayout) ? 3 : 2;
-      if (expectedTables.size() != expectedTableCount) {
-        return null;
-      }
+      List<ExpectedTable> expectedTables =
+          snapshotTables(header, root.path("physical_tables"));
+      if (expectedTables == null) return null;
       return new PlanSnapshot(
-          tableGroupId,
-          schemaVersion,
-          historyLayout,
-          saltProfileId,
-          saltStrategyId,
-          saltEncodingVersion,
-          saltBucketCount,
-          saltWidthBytes,
-          durability,
-          List.copyOf(expectedTables));
+          header.tableGroupId(),
+          header.schemaVersion(),
+          header.historyLayout(),
+          header.saltProfileId(),
+          header.saltStrategyId(),
+          header.saltEncodingVersion(),
+          header.saltBucketCount(),
+          header.saltWidthBytes(),
+          header.durability(),
+          expectedTables);
     } catch (IOException | IllegalArgumentException invalidSummary) {
       return null;
+    }
+  }
+
+  private static PlanHeader snapshotHeader(JsonNode root) {
+    JsonNode group = root.path("table_group");
+    JsonNode salt = root.path("salt_profile");
+    String tableGroupId = text(group, "id");
+    String historyLayout = text(root, "history_layout");
+    Integer schemaVersion = integer(group, "schema_version");
+    String saltProfileId = text(salt, "id");
+    String saltStrategyId = text(salt, "strategy_id");
+    Integer saltEncodingVersion = integer(salt, "encoding_version");
+    Integer saltBucketCount = integer(salt, "bucket_count");
+    Integer saltWidthBytes = integer(salt, "salt_width_bytes");
+    String durability = text(root, "durability");
+    JsonNode tables = root.path("physical_tables");
+    if (tableGroupId == null || historyLayout == null || schemaVersion == null
+        || saltProfileId == null || saltStrategyId == null || saltEncodingVersion == null
+        || saltBucketCount == null || saltWidthBytes == null || durability == null
+        || !tables.isArray() || !supportsHistoryLayout(historyLayout)
+        || !supportsDurability(durability)) {
+      return null;
+    }
+
+    int expectedTableCount = "SEPARATE_HISTORY_TABLE".equals(historyLayout) ? 3 : 2;
+    if (tables.size() != expectedTableCount) return null;
+    return new PlanHeader(
+        tableGroupId,
+        schemaVersion,
+        historyLayout,
+        saltProfileId,
+        saltStrategyId,
+        saltEncodingVersion,
+        saltBucketCount,
+        saltWidthBytes,
+        durability);
+  }
+
+  private static List<ExpectedTable> snapshotTables(PlanHeader header, JsonNode tables) {
+    List<ExpectedTable> expectedTables = new ArrayList<>();
+    for (int index = 0; index < tables.size(); index++) {
+      ExpectedTable table = snapshotTable(header, index, tables.get(index));
+      if (table == null) return null;
+      expectedTables.add(table);
+    }
+    return List.copyOf(expectedTables);
+  }
+
+  private static ExpectedTable snapshotTable(
+      PlanHeader header, int index, JsonNode table) {
+    String name = text(table, "physical_name");
+    Integer tableSchemaVersion = integer(table, "schema_version");
+    Integer profileVersion = integer(table, "profile_version");
+    JsonNode categoriesNode = table.path("record_categories");
+    JsonNode familiesNode = table.path("column_families");
+    if (name == null || tableSchemaVersion == null || profileVersion == null
+        || !categoriesNode.isArray() || !familiesNode.isArray() || familiesNode.size() == 0) {
+      return null;
+    }
+
+    Set<String> categories = snapshotCategories(index, categoriesNode);
+    if (categories == null) return null;
+    List<ExpectedFamily> families = snapshotFamilies(familiesNode);
+    if (families == null) return null;
+
+    String storageLayout = index == 0 ? null : storageLayout(header.historyLayout(), categories);
+    if (index > 0 && storageLayout == null) return null;
+    return new ExpectedTable(
+        TableName.valueOf(name),
+        tableSchemaVersion,
+        profileVersion,
+        families,
+        storageLayout);
+  }
+
+  private static Set<String> snapshotCategories(int tableIndex, JsonNode categoriesNode) {
+    Set<String> categories = new HashSet<>();
+    if (tableIndex == 0) return categories;
+    for (JsonNode category : categoriesNode) {
+      if (!category.isTextual() || !categories.add(category.asText())) return null;
+    }
+    return Set.copyOf(categories);
+  }
+
+  private static List<ExpectedFamily> snapshotFamilies(JsonNode familiesNode) {
+    List<ExpectedFamily> families = new ArrayList<>();
+    Set<String> familyNames = new HashSet<>();
+    for (JsonNode familyNode : familiesNode) {
+      ExpectedFamily family = snapshotFamily(familyNode);
+      if (family == null || !familyNames.add(family.name())) return null;
+      families.add(family);
+    }
+    return List.copyOf(families);
+  }
+
+  private static ExpectedFamily snapshotFamily(JsonNode family) {
+    String familyName = text(family, "name");
+    Integer minVersions = integer(family, "min_versions");
+    Integer maxVersions = integer(family, "max_versions");
+    Integer ttlSeconds = integer(family, "ttl_seconds");
+    String keepDeletedCells = text(family, "keep_deleted_cells");
+    if (familyName == null || minVersions == null || maxVersions == null || ttlSeconds == null
+        || keepDeletedCells == null || minVersions < 0 || maxVersions < 1
+        || minVersions > maxVersions || (ttlSeconds < 0 && ttlSeconds != -1)) {
+      return null;
+    }
+    int hbaseTtl = ttlSeconds == -1 ? HConstants.FOREVER : ttlSeconds;
+    return new ExpectedFamily(
+        familyName, minVersions, maxVersions, hbaseTtl, keepDeletedCells);
+  }
+
+  private static boolean supportsHistoryLayout(String historyLayout) {
+    return "SEPARATE_HISTORY_TABLE".equals(historyLayout)
+        || "NATIVE_CELL_VERSIONS".equals(historyLayout);
+  }
+
+  private static boolean supportsDurability(String durability) {
+    try {
+      Durability.valueOf(durability);
+      return true;
+    } catch (IllegalArgumentException unsupportedDurability) {
+      return false;
     }
   }
 
@@ -429,11 +465,6 @@ final class BootstrapFormatDescriptorEvaluator {
   private static Integer integer(JsonNode parent, String field) {
     JsonNode value = parent.path(field);
     return value.isIntegralNumber() && value.canConvertToInt() ? value.intValue() : null;
-  }
-
-  private static Long longInteger(JsonNode parent, String field) {
-    JsonNode value = parent.path(field);
-    return value.isIntegralNumber() && value.canConvertToLong() ? value.longValue() : null;
   }
 
   enum Compatibility {
@@ -508,6 +539,17 @@ final class BootstrapFormatDescriptorEvaluator {
       return writeCompatibility == Compatibility.COMPATIBLE;
     }
   }
+
+  private record PlanHeader(
+      String tableGroupId,
+      int schemaVersion,
+      String historyLayout,
+      String saltProfileId,
+      String saltStrategyId,
+      int saltEncodingVersion,
+      int saltBucketCount,
+      int saltWidthBytes,
+      String durability) {}
 
   private record PlanSnapshot(
       String tableGroupId,

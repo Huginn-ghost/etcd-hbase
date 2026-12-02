@@ -208,15 +208,24 @@ public final class HBaseBootstrapRegistryStore {
     }
 
     TableDescriptor descriptor = descriptorReader.getDescriptor(tableName);
-    var family = descriptor.getColumnFamily(FAMILY);
-    if (descriptor.getDurability() != Durability.SYNC_WAL
-        || descriptor.getColumnFamilyCount() != 1
-        || family == null
-        || family.getMaxVersions() != BootstrapRegistryTableContract.REQUIRED_MAX_VERSIONS
-        || family.getTimeToLive() != HConstants.FOREVER) {
+    if (!DescriptorContract.matches(descriptor)) {
       throw new RegistryException(
           RegistryException.Reason.DESCRIPTOR_MISMATCH,
           "pre-provisioned bootstrap registry table descriptor is incompatible");
+    }
+  }
+
+  /** Shared descriptor validation for the registry writer and read-only admission reader. */
+  static final class DescriptorContract {
+    private DescriptorContract() {}
+
+    static boolean matches(TableDescriptor descriptor) {
+      var family = descriptor.getColumnFamily(FAMILY);
+      return descriptor.getDurability() == Durability.SYNC_WAL
+          && descriptor.getColumnFamilyCount() == 1
+          && family != null
+          && family.getMaxVersions() == BootstrapRegistryTableContract.REQUIRED_MAX_VERSIONS
+          && family.getTimeToLive() == HConstants.FOREVER;
     }
   }
 

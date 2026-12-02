@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.TableDescriptor;
@@ -280,8 +281,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     if (binding.supportsMaintenanceAlarms(descriptor)) {
       supported.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
     }
-    if (supportsRecordCapability(
-        descriptor, DEPLOYMENT_BINDING_FORMAT, DEPLOYMENT_BINDING_RECORD_CATEGORIES)) {
+    if (binding.supportsDeploymentBindings(descriptor)) {
       supported.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
     }
     return supported;
@@ -299,23 +299,6 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     known.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
     known.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
     return Set.copyOf(known);
-  }
-
-  private static boolean supportsRecordCapability(
-      TableDescriptor descriptor, String formatMarker, Set<String> requiredCategories) {
-    return "1".equals(descriptor.getValue(formatMarker))
-        && containsAllRecordCategories(descriptor, requiredCategories);
-  }
-
-  private static boolean containsAllRecordCategories(
-      TableDescriptor descriptor, Set<String> requiredCategories) {
-    String encoded = descriptor.getValue(RECORD_CATEGORIES);
-    if (encoded == null || encoded.isBlank()) {
-      return false;
-    }
-    Set<String> categories = Arrays.stream(encoded.split(",", -1))
-        .collect(Collectors.toUnmodifiableSet());
-    return categories.containsAll(requiredCategories);
   }
 
   private static void compareControlState(
@@ -378,90 +361,52 @@ final class BootstrapTableGroupCompatibilityEvaluator {
 
     boolean unknownFormat = false;
     try {
-      String auxiliaryFormat = descriptor.getValue(AUXILIARY_FORMAT);
-      if (auxiliaryFormat == null
-          && binding.supportsAuxiliary(
-              withCapabilityFormat(descriptor, AUXILIARY_FORMAT, "1"))) {
-        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
-      } else if (auxiliaryFormat != null) {
-        switch (auxiliaryFormat) {
-          case "1" -> requireCapability(binding.supportsAuxiliary(descriptor), assessment);
-          case "2" -> requireCapability(binding.supportsLeaseBindings(descriptor), assessment);
-          case "3" ->
-              requireCapability(binding.supportsLeaseExpiryCheckpoints(descriptor), assessment);
-          default -> {
-            assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
-            unknownFormat = true;
-          }
-        }
-      }
-
-      String eventIndexFormat = descriptor.getValue(EVENT_INDEX_FORMAT);
-      if (eventIndexFormat == null
-          && binding.supportsEventRevisionIndex(
-              withCapabilityFormat(descriptor, EVENT_INDEX_FORMAT, "1"))) {
-        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
-      } else if (eventIndexFormat != null) {
-        if ("1".equals(eventIndexFormat)) {
-          requireCapability(binding.supportsEventRevisionIndex(descriptor), assessment);
-        } else {
-          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
-          unknownFormat = true;
-        }
-      }
-
-      String compactionFormat = descriptor.getValue(COMPACTION_FORMAT);
-      if (compactionFormat == null
-          && binding.supportsCompaction(
-              withCapabilityFormat(descriptor, COMPACTION_FORMAT, "1"))) {
-        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
-      } else if (compactionFormat != null) {
-        if ("1".equals(compactionFormat)) {
-          requireCapability(binding.supportsCompaction(descriptor), assessment);
-        } else {
-          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
-          unknownFormat = true;
-        }
-      }
-
-      String maintenanceAlarmFormat = descriptor.getValue(MAINTENANCE_ALARM_FORMAT);
-      if (maintenanceAlarmFormat == null
-          && binding.supportsMaintenanceAlarms(
-              withCapabilityFormat(descriptor, MAINTENANCE_ALARM_FORMAT, "1"))) {
-        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
-      } else if (maintenanceAlarmFormat != null) {
-        if ("1".equals(maintenanceAlarmFormat)) {
-          requireCapability(binding.supportsMaintenanceAlarms(descriptor), assessment);
-        } else {
-          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
-          unknownFormat = true;
-        }
-      }
-
-      String deploymentBindingFormat = descriptor.getValue(DEPLOYMENT_BINDING_FORMAT);
-      if (deploymentBindingFormat == null
-          && supportsRecordCapability(
-              withCapabilityFormat(descriptor, DEPLOYMENT_BINDING_FORMAT, "1"),
-              DEPLOYMENT_BINDING_FORMAT,
-              DEPLOYMENT_BINDING_RECORD_CATEGORIES)) {
-        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
-      } else if (deploymentBindingFormat != null) {
-        if ("1".equals(deploymentBindingFormat)) {
-          requireCapability(
-              supportsRecordCapability(
-                  descriptor,
-                  DEPLOYMENT_BINDING_FORMAT,
-                  DEPLOYMENT_BINDING_RECORD_CATEGORIES),
-              assessment);
-        } else {
-          assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
-          unknownFormat = true;
-        }
+      for (CapabilityFormatRule rule : capabilityFormatRules(binding)) {
+        unknownFormat |= compareCapabilityFormat(descriptor, rule, assessment);
       }
     } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
     return unknownFormat;
+  }
+
+  private static List<CapabilityFormatRule> capabilityFormatRules(SystemTableBinding binding) {
+    return List.of(
+        new CapabilityFormatRule(
+            AUXILIARY_FORMAT,
+            Map.of(
+                "1", binding::supportsAuxiliary,
+                "2", binding::supportsLeaseBindings,
+                "3", binding::supportsLeaseExpiryCheckpoints)),
+        new CapabilityFormatRule(
+            EVENT_INDEX_FORMAT, Map.of("1", binding::supportsEventRevisionIndex)),
+        new CapabilityFormatRule(
+            COMPACTION_FORMAT, Map.of("1", binding::supportsCompaction)),
+        new CapabilityFormatRule(
+            MAINTENANCE_ALARM_FORMAT, Map.of("1", binding::supportsMaintenanceAlarms)),
+        new CapabilityFormatRule(
+            DEPLOYMENT_BINDING_FORMAT, Map.of("1", binding::supportsDeploymentBindings)));
+  }
+
+  private static boolean compareCapabilityFormat(
+      TableDescriptor descriptor, CapabilityFormatRule rule, Assessment assessment) {
+    String format = descriptor.getValue(rule.marker());
+    if (format == null) {
+      Predicate<TableDescriptor> versionOneSupport = rule.supportByVersion().get("1");
+      if (versionOneSupport != null
+          && versionOneSupport.test(withCapabilityFormat(descriptor, rule.marker(), "1"))) {
+        assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
+      }
+      return false;
+    }
+
+    Predicate<TableDescriptor> supportsFormat = rule.supportByVersion().get(format);
+    if (supportsFormat == null) {
+      assessment.unknown(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN);
+      return true;
+    }
+    requireCapability(supportsFormat.test(descriptor), assessment);
+    return false;
   }
 
   private static boolean hasCapabilityFormatMarker(TableDescriptor descriptor) {
@@ -479,6 +424,9 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH);
     }
   }
+
+  private record CapabilityFormatRule(
+      String marker, Map<String, Predicate<TableDescriptor>> supportByVersion) {}
 
   private static void compareRegistryOperation(
       BootstrapPlan bootstrapPlan,

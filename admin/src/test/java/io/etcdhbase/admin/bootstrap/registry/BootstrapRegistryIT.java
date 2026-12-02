@@ -583,39 +583,70 @@ class BootstrapRegistryIT {
 
   @Test
   void bootstrapUsesTheDedicatedDdlReferenceAndStopsAtTablesCreated() throws Exception {
-    TableName table = provisionRegistryTable();
+    BootstrapSetup setup = bootstrapSetup(2);
+    M3TableGroupInitializer.BootstrapTablesResult created =
+        createRegisteredBootstrapTables(setup, setup.context());
+    BootstrapRegistryRecord persisted =
+        assertInitialBootstrapStoppedAtTablesCreated(setup, created);
+    assertSameOperationResumesIdempotently(setup, created);
+    assertDifferentPlanIsRejectedBeforeTargetDdl(setup, persisted);
+    System.out.println(
+        "j55-mini-cluster bootstrap=separate-target-ddl-ref tables=exact-empty "
+            + "resume=same-operation different-plan=no-ddl terminal=TABLES_CREATED status=passed");
+  }
+
+  private BootstrapSetup bootstrapSetup(int pinShards) throws Exception {
+    TableName registryTable = provisionRegistryTable();
     String namespace = uniqueNamespace();
-    PlanContext context = planContext(namespace, 2);
-    BootstrapRegistryConfiguration configuration = registryConfiguration(table);
-    HBaseBootstrapRegistryStore store = openStore(table, context, registryWriterConnection);
+    PlanContext context = planContext(namespace, pinShards);
+    BootstrapRegistryConfiguration configuration = registryConfiguration(registryTable);
+    HBaseBootstrapRegistryStore store =
+        openStore(registryTable, context, registryWriterConnection);
     AtomicReference<String> credentialReference = new AtomicReference<>();
     AtomicReference<M3TableGroupInitializer.BootstrapTargetProfile> targetProfile =
         new AtomicReference<>();
-    AtomicInteger opens = new AtomicInteger();
+    AtomicInteger targetDdlConnectionOpens = new AtomicInteger();
     M3TableGroupInitializer.TargetTableDdlConnectionProvider targetConnections =
         (reference, profile) -> {
           credentialReference.set(reference);
           targetProfile.set(profile);
-          opens.incrementAndGet();
+          targetDdlConnectionOpens.incrementAndGet();
           return CompletableFuture.completedFuture(
               ConnectionFactory.createAsyncConnection(clusterConfiguration, descriptorUser.user())
                   .get(30, TimeUnit.SECONDS));
         };
+    return new BootstrapSetup(
+        context,
+        configuration,
+        store,
+        credentialReference,
+        targetProfile,
+        targetDdlConnectionOpens,
+        targetConnections);
+  }
 
-    M3TableGroupInitializer.BootstrapTablesResult created =
-        M3TableGroupInitializer.bootstrapTables(
-            context.tableGroupPlan(),
-            context.pinConfiguration(),
-            context.input(),
-            context.plan().digest(),
-            configuration,
-            store,
-            targetConnections);
+  private M3TableGroupInitializer.BootstrapTablesResult createRegisteredBootstrapTables(
+      BootstrapSetup setup, PlanContext context) throws Exception {
+    return M3TableGroupInitializer.bootstrapTables(
+        context.tableGroupPlan(),
+        context.pinConfiguration(),
+        context.input(),
+        context.plan().digest(),
+        setup.configuration(),
+        setup.store(),
+        setup.targetConnections());
+  }
 
+  private BootstrapRegistryRecord assertInitialBootstrapStoppedAtTablesCreated(
+      BootstrapSetup setup, M3TableGroupInitializer.BootstrapTablesResult created)
+      throws Exception {
+    PlanContext context = setup.context();
     BootstrapRegistryRecord persisted =
-        store.read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
-    assertEquals(configuration.targetTableDdlCredentialReference(), credentialReference.get());
-    assertEquals("target-data", targetProfile.get().id());
+        setup.store().read(BootstrapRegistryKey.forTarget(context.target())).orElseThrow();
+    assertEquals(
+        setup.configuration().targetTableDdlCredentialReference(),
+        setup.credentialReference().get());
+    assertEquals("target-data", setup.targetProfile().get().id());
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, created.phase());
     assertEquals(persisted.operationId(), created.operationId());
     assertEquals(context.plan().digest(), created.planDigest());
@@ -634,39 +665,33 @@ class BootstrapRegistryIT {
     try (Table system = descriptorConnection.getTable(context.tableGroupPlan().system().table())) {
       assertTrue(system.get(new Get(context.tableGroupPlan().system().controlRow())).isEmpty());
     }
+    return persisted;
+  }
 
+  private void assertSameOperationResumesIdempotently(
+      BootstrapSetup setup, M3TableGroupInitializer.BootstrapTablesResult created)
+      throws Exception {
     M3TableGroupInitializer.BootstrapTablesResult resumed =
-        M3TableGroupInitializer.bootstrapTables(
-            context.tableGroupPlan(),
-            context.pinConfiguration(),
-            context.input(),
-            context.plan().digest(),
-            configuration,
-            store,
-            targetConnections);
+        createRegisteredBootstrapTables(setup, setup.context());
     assertEquals(created.operationId(), resumed.operationId());
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
-    assertEquals(2, opens.get());
+    assertEquals(2, setup.targetDdlConnectionOpens().get());
+  }
 
-    PlanContext changedPlan = planContext(namespace, 3);
+  private void assertDifferentPlanIsRejectedBeforeTargetDdl(
+      BootstrapSetup setup, BootstrapRegistryRecord persisted) throws Exception {
+    PlanContext context = setup.context();
+    PlanContext changedPlan = planContext(context.tableGroupPlan().source().namespace(), 3);
     assertThrows(
         HBaseBootstrapRegistryStore.RegistryException.class,
-        () ->
-            M3TableGroupInitializer.bootstrapTables(
-                changedPlan.tableGroupPlan(),
-                changedPlan.pinConfiguration(),
-                changedPlan.input(),
-                changedPlan.plan().digest(),
-                configuration,
-                store,
-                targetConnections));
-    assertEquals(2, opens.get(), "a conflicting plan must fail before target DDL access");
+        () -> createRegisteredBootstrapTables(setup, changedPlan));
+    assertEquals(
+        2,
+        setup.targetDdlConnectionOpens().get(),
+        "a conflicting plan must fail before target DDL access");
     assertEquals(
         BootstrapRegistryPhase.TABLES_CREATED,
-        store.read(persisted.key()).orElseThrow().phase());
-    System.out.println(
-        "j55-mini-cluster bootstrap=separate-target-ddl-ref tables=exact-empty "
-            + "resume=same-operation different-plan=no-ddl terminal=TABLES_CREATED status=passed");
+        setup.store().read(persisted.key()).orElseThrow().phase());
   }
 
   @Test
@@ -1411,6 +1436,15 @@ class BootstrapRegistryIT {
     }
     return false;
   }
+
+  private record BootstrapSetup(
+      PlanContext context,
+      BootstrapRegistryConfiguration configuration,
+      HBaseBootstrapRegistryStore store,
+      AtomicReference<String> credentialReference,
+      AtomicReference<M3TableGroupInitializer.BootstrapTargetProfile> targetProfile,
+      AtomicInteger targetDdlConnectionOpens,
+      M3TableGroupInitializer.TargetTableDdlConnectionProvider targetConnections) {}
 
   private record PlanContext(
       BootstrapPlan plan,

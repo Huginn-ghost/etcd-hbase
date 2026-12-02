@@ -266,17 +266,41 @@ class BootstrapTableGroupCompatibilityIT {
       throws Exception {
     PlanContext context = planContext(fixture);
     initializeFreshTableGroup(context);
-    grantAndAwait(
-        "reader",
-        Permission.newBuilder(context.tableGroupPlan().system().table())
-            .withFamily(context.tableGroupPlan().system().family())
-            .withQualifier(CONTROL_STATE_QUALIFIER)
-            .withActions(Permission.Action.READ)
-            .build());
+    grantControlStateReadPermission(context);
 
     byte[] originalControlState = readControlValue(context);
     assertNotNull(originalControlState, "M3 initialization must create a real control row");
+    assertLegacyAdmissionIsReadOnly(context, fixture);
 
+    BootstrapRegistryRecord operation = registerBootstrapFormat(context);
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, operation.phase());
+    Map<TableName, TableDescriptor> bootstrapDescriptors = readTargetDescriptors(context);
+    assertCellPermissionsCannotAuthorizeAdmission(context);
+
+    var registryEvidence =
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(operation);
+    var controlEvidence = readControlEvidence(context);
+    assertRegisteredAdmissionIsCompatible(context, fixture, registryEvidence, controlEvidence);
+    assertDifferentGenerationAndPlanAreRejected(context, registryEvidence, controlEvidence);
+    assertCapabilityDescriptorChangesAreRejected(
+        context, fixture, bootstrapDescriptors, registryEvidence, controlEvidence);
+    assertMissingControlStateIsRejected(context, registryEvidence, originalControlState);
+    assertMissingRegistryOperationIsRejected(context);
+  }
+
+  private void grantControlStateReadPermission(PlanContext context) throws Exception {
+    var system = context.tableGroupPlan().system();
+    grantAndAwait(
+        "reader",
+        Permission.newBuilder(system.table())
+            .withFamily(system.family())
+            .withQualifier(CONTROL_STATE_QUALIFIER)
+            .withActions(Permission.Action.READ)
+            .build());
+  }
+
+  private void assertLegacyAdmissionIsReadOnly(PlanContext context, String fixture)
+      throws IOException {
     var legacyRegistry =
         BootstrapTableGroupCompatibilityEvaluator.Evidence.<BootstrapRegistryRecord>notRead();
     var legacyControl = readControlEvidence(context);
@@ -292,38 +316,41 @@ class BootstrapTableGroupCompatibilityIT {
         legacy.writeCompatibility(),
         fixture);
     assertTrue(
-        legacy.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY));
+        legacy.reasons().contains(
+            BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY));
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.NOT_READ,
         legacyRegistry.status());
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
         legacyControl.status());
+  }
 
-    BootstrapRegistryRecord operation = registerBootstrapFormat(context);
-    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, operation.phase());
-    Map<TableName, TableDescriptor> bootstrapDescriptors = readTargetDescriptors(context);
-
+  private void assertCellPermissionsCannotAuthorizeAdmission(PlanContext context)
+      throws Exception {
     assertReadOnlyIdentityCannotWrite(context);
     assertCellWriteAclIsEffective(context);
     assertCellScopedPermissionsCannotBeVerified(context);
+
     var admissionFailure =
         assertThrows(
             BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.class,
-            () ->
-                readWithoutSideEffects(
-                    context, context.bootstrapPlan(), context.target()));
+            () -> readWithoutSideEffects(context, context.bootstrapPlan(), context.target()));
     assertEquals(
         BootstrapReadOnlyPermissionVerifier.ReadOnlyIdentityException.Reason.PERMISSION_UNVERIFIABLE,
         admissionFailure.reason());
     assertTrue(admissionFailure.getMessage().contains("cell-level"), admissionFailure.getMessage());
+  }
 
-    var persistedRegistry =
-        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(operation);
-    var persistedControl = readControlEvidence(context);
+  private void assertRegisteredAdmissionIsCompatible(
+      PlanContext context,
+      String fixture,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
     var compatible =
         evaluatePersistedEvidence(
-            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
+            context, context.bootstrapPlan(), context.target(), registry, control);
     assertEquals(
         BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
         compatible.readCompatibility(),
@@ -335,17 +362,22 @@ class BootstrapTableGroupCompatibilityIT {
     assertTrue(compatible.reasons().isEmpty(), fixture);
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
-        persistedRegistry.status());
+        registry.status());
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.PRESENT,
-        persistedControl.status());
+        control.status());
+  }
 
+  private void assertDifferentGenerationAndPlanAreRejected(
+      PlanContext context,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
     BootstrapPlan nextGeneration =
         bootstrapPlan(context, context.target().generation() + 1, "next-generation-" + token());
-    BootstrapTargetBinding nextTarget =
-        target(context, context.target().generation() + 1);
+    BootstrapTargetBinding nextTarget = target(context, context.target().generation() + 1);
     var wrongGeneration =
-        evaluatePersistedEvidence(context, nextGeneration, nextTarget, persistedRegistry, persistedControl);
+        evaluatePersistedEvidence(context, nextGeneration, nextTarget, registry, control);
     assertBothIncompatible(wrongGeneration);
     assertTrue(
         wrongGeneration.reasons().contains(
@@ -361,7 +393,7 @@ class BootstrapTableGroupCompatibilityIT {
             context.input());
     assertNotEquals(context.bootstrapPlan().digest(), wrongPlan.digest());
     var mismatchedPlan =
-        evaluatePersistedEvidence(context, wrongPlan, context.target(), persistedRegistry, persistedControl);
+        evaluatePersistedEvidence(context, wrongPlan, context.target(), registry, control);
     assertBothIncompatible(mismatchedPlan);
     assertTrue(
         mismatchedPlan.reasons().contains(
@@ -369,116 +401,202 @@ class BootstrapTableGroupCompatibilityIT {
     assertTrue(
         mismatchedPlan.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH));
+  }
 
+  private void assertCapabilityDescriptorChangesAreRejected(
+      PlanContext context,
+      String fixture,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
     TableName systemTable = context.tableGroupPlan().system().table();
     String categories = bootstrapDescriptors.get(systemTable).getValue(RECORD_CATEGORIES);
     assertTrue(Arrays.asList(categories.split(",")).contains("RESULT"));
-    updateDescriptor(
-        systemTable,
-        descriptor ->
-            TableDescriptorBuilder.newBuilder(descriptor)
-                .setValue(RECORD_CATEGORIES, withoutCategory(categories, "RESULT"))
-                .build());
-    var missingCapability =
-        evaluatePersistedEvidence(
-            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
-    assertBothIncompatible(missingCapability);
-    assertTrue(
-        missingCapability.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING));
-    restoreDescriptors(bootstrapDescriptors);
 
-    updateDescriptor(
-        systemTable,
-        descriptor ->
-            TableDescriptorBuilder.newBuilder(descriptor)
-                .setValue(RECORD_CATEGORIES, categories + ",FUTURE_CAPABILITY")
-                .build());
-    var unknownCapability =
-        evaluatePersistedEvidence(
-            context, context.bootstrapPlan(), context.target(), persistedRegistry, persistedControl);
-    assertEquals(
-        BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
-        unknownCapability.readCompatibility());
-    assertEquals(
-        BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
-        unknownCapability.writeCompatibility());
-    assertTrue(
-        unknownCapability.reasons().contains(BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
-    restoreDescriptors(bootstrapDescriptors);
+    assertRemovingARequiredCategoryIsRejected(
+        context, bootstrapDescriptors, systemTable, categories, registry, control);
+    assertUnknownRecordCategoryIsNotAdmitted(
+        context, fixture, bootstrapDescriptors, systemTable, categories, registry, control);
+    assertUnknownCapabilityFormatsRemainUnknown(
+        context, fixture, bootstrapDescriptors, systemTable, registry, control);
+    assertMissingCapabilityFormatMarkerIsRejected(
+        context, bootstrapDescriptors, systemTable, categories, registry, control);
+    assertMisplacedCapabilityFormatMarkerIsRejected(
+        context,
+        bootstrapDescriptors,
+        context.tableGroupPlan().primary().table(),
+        registry,
+        control);
+  }
 
-    for (FormatMarker marker : CAPABILITY_FORMATS) {
+  private void assertRemovingARequiredCategoryIsRejected(
+      PlanContext context,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      TableName systemTable,
+      String categories,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    try {
       updateDescriptor(
           systemTable,
           descriptor ->
               TableDescriptorBuilder.newBuilder(descriptor)
-                  .setValue(marker.key(), "future-format")
+                  .setValue(RECORD_CATEGORIES, withoutCategory(categories, "RESULT"))
                   .build());
-      var unknownFormat =
+      var missingCapability =
           evaluatePersistedEvidence(
-              context,
-              context.bootstrapPlan(),
-              context.target(),
-              persistedRegistry,
-              persistedControl);
-      assertUnknownCapabilityFormat(unknownFormat, fixture + " " + marker.key());
+              context, context.bootstrapPlan(), context.target(), registry, control);
+      assertBothIncompatible(missingCapability);
+      assertTrue(
+          missingCapability.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISSING));
+    } finally {
       restoreDescriptors(bootstrapDescriptors);
     }
+  }
 
-    updateDescriptor(
-        systemTable,
-        descriptor ->
-            TableDescriptorBuilder.newBuilder(descriptor)
-                .setValue(RECORD_CATEGORIES, categories + ",COMPACTION")
-                .removeValue("etcdhbase.m5.compaction-format")
-                .build());
-    var missingFormatMarker =
-        evaluatePersistedEvidence(
-            context,
-            context.bootstrapPlan(),
-            context.target(),
-            persistedRegistry,
-            persistedControl);
-    assertBothIncompatible(missingFormatMarker);
-    assertTrue(
-        missingFormatMarker.reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
-    restoreDescriptors(bootstrapDescriptors);
+  private void assertUnknownRecordCategoryIsNotAdmitted(
+      PlanContext context,
+      String fixture,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      TableName systemTable,
+      String categories,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    try {
+      updateDescriptor(
+          systemTable,
+          descriptor ->
+              TableDescriptorBuilder.newBuilder(descriptor)
+                  .setValue(RECORD_CATEGORIES, categories + ",FUTURE_CAPABILITY")
+                  .build());
+      var unknownCapability =
+          evaluatePersistedEvidence(
+              context, context.bootstrapPlan(), context.target(), registry, control);
+      assertEquals(
+          BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+          unknownCapability.readCompatibility(),
+          fixture);
+      assertEquals(
+          BootstrapFormatDescriptorEvaluator.Compatibility.UNKNOWN,
+          unknownCapability.writeCompatibility(),
+          fixture);
+      assertTrue(
+          unknownCapability.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_UNKNOWN));
+    } finally {
+      restoreDescriptors(bootstrapDescriptors);
+    }
+  }
 
-    TableName dataTable = context.tableGroupPlan().primary().table();
-    updateDescriptor(
-        dataTable,
-        descriptor ->
-            TableDescriptorBuilder.newBuilder(descriptor)
-                .setValue("etcdhbase.m4.auxiliary-format", "1")
-                .build());
-    var misplacedFormatMarker =
-        evaluatePersistedEvidence(
-            context,
-            context.bootstrapPlan(),
-            context.target(),
-            persistedRegistry,
-            persistedControl);
-    assertBothIncompatible(misplacedFormatMarker);
-    assertTrue(
-        misplacedFormatMarker.reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
-    restoreDescriptors(bootstrapDescriptors);
+  private void assertUnknownCapabilityFormatsRemainUnknown(
+      PlanContext context,
+      String fixture,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      TableName systemTable,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    for (FormatMarker marker : CAPABILITY_FORMATS) {
+      try {
+        updateDescriptor(
+            systemTable,
+            descriptor ->
+                TableDescriptorBuilder.newBuilder(descriptor)
+                    .setValue(marker.key(), "future-format")
+                    .build());
+        var unknownFormat =
+            evaluatePersistedEvidence(
+                context, context.bootstrapPlan(), context.target(), registry, control);
+        assertUnknownCapabilityFormat(unknownFormat, fixture + " " + marker.key());
+      } finally {
+        restoreDescriptors(bootstrapDescriptors);
+      }
+    }
+  }
 
-    deleteControlRow(context);
-    var missingControlEvidence = readControlEvidence(context);
-    var missingControl =
-        evaluatePersistedEvidence(
-            context, context.bootstrapPlan(), context.target(), persistedRegistry, missingControlEvidence);
-    assertBothIncompatible(missingControl);
-    assertEquals(
-        BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.ABSENT,
-        missingControlEvidence.status());
-    assertTrue(
-        missingControl.reasons().contains(
-            BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_MISSING));
-    initializeControlRow(context);
-    assertArrayEquals(originalControlState, readControlValue(context));
+  private void assertMissingCapabilityFormatMarkerIsRejected(
+      PlanContext context,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      TableName systemTable,
+      String categories,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    try {
+      updateDescriptor(
+          systemTable,
+          descriptor ->
+              TableDescriptorBuilder.newBuilder(descriptor)
+                  .setValue(RECORD_CATEGORIES, categories + ",COMPACTION")
+                  .removeValue("etcdhbase.m5.compaction-format")
+                  .build());
+      var missingFormatMarker =
+          evaluatePersistedEvidence(
+              context, context.bootstrapPlan(), context.target(), registry, control);
+      assertBothIncompatible(missingFormatMarker);
+      assertTrue(
+          missingFormatMarker.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
+    } finally {
+      restoreDescriptors(bootstrapDescriptors);
+    }
+  }
 
+  private void assertMisplacedCapabilityFormatMarkerIsRejected(
+      PlanContext context,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      TableName dataTable,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    try {
+      updateDescriptor(
+          dataTable,
+          descriptor ->
+              TableDescriptorBuilder.newBuilder(descriptor)
+                  .setValue("etcdhbase.m4.auxiliary-format", "1")
+                  .build());
+      var misplacedFormatMarker =
+          evaluatePersistedEvidence(
+              context, context.bootstrapPlan(), context.target(), registry, control);
+      assertBothIncompatible(misplacedFormatMarker);
+      assertTrue(
+          misplacedFormatMarker.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CAPABILITY_MISMATCH));
+    } finally {
+      restoreDescriptors(bootstrapDescriptors);
+    }
+  }
+
+  private void assertMissingControlStateIsRejected(
+      PlanContext context,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      byte[] originalControlState)
+      throws Exception {
+    try {
+      deleteControlRow(context);
+      var missingControlEvidence = readControlEvidence(context);
+      var missingControl =
+          evaluatePersistedEvidence(
+              context, context.bootstrapPlan(), context.target(), registry, missingControlEvidence);
+      assertBothIncompatible(missingControl);
+      assertEquals(
+          BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.ABSENT,
+          missingControlEvidence.status());
+      assertTrue(
+          missingControl.reasons().contains(
+              BootstrapFormatDescriptorEvaluator.Reason.CONTROL_STATE_MISSING));
+    } finally {
+      initializeControlRow(context);
+      assertArrayEquals(originalControlState, readControlValue(context));
+    }
+  }
+
+  private void assertMissingRegistryOperationIsRejected(PlanContext context) throws IOException {
     deleteRegistryOperation(context);
     var missingRegistryEvidence =
         BootstrapTableGroupCompatibilityEvaluator.Evidence.<BootstrapRegistryRecord>absent();
@@ -492,8 +610,9 @@ class BootstrapTableGroupCompatibilityIT {
             missingRegistryEvidence,
             skippedControlEvidence);
     assertBothIncompatible(missingRegistry);
-    assertTrue(missingRegistry.reasons().contains(
-        BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING));
+    assertTrue(
+        missingRegistry.reasons().contains(
+            BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISSING));
     assertEquals(
         BootstrapTableGroupCompatibilityEvaluator.EvidenceStatus.ABSENT,
         missingRegistryEvidence.status());

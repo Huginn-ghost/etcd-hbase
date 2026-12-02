@@ -101,9 +101,7 @@ final class M3FreshTableCreator {
         planned.stream()
             .filter(table -> existingNames.contains(table.descriptor().getTableName()))
             .toList();
-    for (PlannedHBaseTable table : existing) {
-      verifyBootstrapTable(table, admin);
-    }
+    verifyExistingBootstrapTables(existing, admin);
 
     if (tablesCreated) {
       if (existing.size() != planned.size()) {
@@ -117,41 +115,75 @@ final class M3FreshTableCreator {
         .map(table -> table.descriptor().getTableName())
         .forEach(verifiedTables::add);
     for (PlannedHBaseTable table : planned) {
-      TableName name = table.descriptor().getTableName();
-      if (existingNames.contains(name)) {
-        continue;
-      }
-      try {
-        admin.createTable(table.descriptor(), table.splitKeys());
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw new PartialBootstrapCreationException(verifiedTables, interrupted);
-      } catch (Exception unknownCreateResult) {
-        try {
-          if (!admin.listTableNames(plan.source().namespace()).contains(name)) {
-            throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
-          }
-          verifyBootstrapTable(table, admin);
-          verifiedTables.add(name);
-          continue;
-        } catch (BootstrapConflictException conflict) {
-          conflict.addSuppressed(unknownCreateResult);
-          throw conflict;
-        } catch (PartialBootstrapCreationException unresolved) {
-          throw unresolved;
-        } catch (Exception readbackFailure) {
-          unknownCreateResult.addSuppressed(readbackFailure);
-          throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
-        }
+      createOrRecoverBootstrapTable(
+          plan.source().namespace(), table, existingNames, verifiedTables, admin);
+    }
+
+    verifyCompleteBootstrapGroup(planned, admin);
+    return planned.stream().map(table -> table.descriptor().getTableName()).toList();
+  }
+
+  private static void verifyExistingBootstrapTables(
+      List<PlannedHBaseTable> existing, TableGroupAdmin admin) throws Exception {
+    for (PlannedHBaseTable table : existing) {
+      verifyBootstrapTable(table, admin);
+    }
+  }
+
+  private static void createOrRecoverBootstrapTable(
+      String namespace,
+      PlannedHBaseTable table,
+      List<TableName> existingNames,
+      List<TableName> verifiedTables,
+      TableGroupAdmin admin)
+      throws Exception {
+    TableName name = table.descriptor().getTableName();
+    if (existingNames.contains(name)) {
+      return;
+    }
+    try {
+      admin.createTable(table.descriptor(), table.splitKeys());
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new PartialBootstrapCreationException(verifiedTables, interrupted);
+    } catch (Exception unknownCreateResult) {
+      recoverUnknownBootstrapCreate(namespace, table, verifiedTables, admin, unknownCreateResult);
+      return;
+    }
+    verifyBootstrapTable(table, admin);
+    verifiedTables.add(name);
+  }
+
+  private static void recoverUnknownBootstrapCreate(
+      String namespace,
+      PlannedHBaseTable table,
+      List<TableName> verifiedTables,
+      TableGroupAdmin admin,
+      Exception unknownCreateResult)
+      throws Exception {
+    TableName name = table.descriptor().getTableName();
+    try {
+      if (!admin.listTableNames(namespace).contains(name)) {
+        throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
       }
       verifyBootstrapTable(table, admin);
       verifiedTables.add(name);
+    } catch (BootstrapConflictException conflict) {
+      conflict.addSuppressed(unknownCreateResult);
+      throw conflict;
+    } catch (PartialBootstrapCreationException unresolved) {
+      throw unresolved;
+    } catch (Exception readbackFailure) {
+      unknownCreateResult.addSuppressed(readbackFailure);
+      throw new PartialBootstrapCreationException(verifiedTables, unknownCreateResult);
     }
+  }
 
+  private static void verifyCompleteBootstrapGroup(
+      List<PlannedHBaseTable> planned, TableGroupAdmin admin) throws Exception {
     for (PlannedHBaseTable table : planned) {
       verifyBootstrapTable(table, admin);
     }
-    return planned.stream().map(table -> table.descriptor().getTableName()).toList();
   }
 
   private static void ensureNamespace(String namespace, TableGroupAdmin admin) throws Exception {
@@ -166,20 +198,7 @@ final class M3FreshTableCreator {
   private static PlannedHBaseTable planned(M3TableGroupPlan plan,
       TableSchemaCandidate table, String clusterId) {
     PlannedHBaseTable base = PlannedHBaseTable.from(plan.source(), table, clusterId);
-    TableName name = base.descriptor().getTableName();
-    StorageTableBinding binding = name.equals(plan.primary().table()) ? plan.primary()
-        : plan.current().filter(value -> value.table().equals(name)).orElse(null);
-    if (binding == null) {
-      if (!name.equals(plan.system().table())) throw new IllegalArgumentException("unexpected M3 table");
-      return withSystemCapabilityManifest(base, table);
-    }
-    var descriptor = TableDescriptorBuilder.newBuilder(base.descriptor());
-    binding.descriptor().getValues().forEach((key, value) -> {
-      if (Bytes.toString(key.copyBytes()).startsWith(STORAGE_ATTRIBUTE_PREFIX)) {
-        descriptor.setValue(key, value);
-      }
-    });
-    return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
+    return addStorageAttributes(plan, table, base);
   }
 
   private static PlannedHBaseTable planned(
@@ -189,8 +208,13 @@ final class M3FreshTableCreator {
       BootstrapRegistryRecord operation) {
     PlannedHBaseTable base =
         PlannedHBaseTable.fromBootstrap(plan.source(), table, clusterId, operation);
+    return addStorageAttributes(plan, table, base);
+  }
+
+  private static PlannedHBaseTable addStorageAttributes(
+      M3TableGroupPlan plan, TableSchemaCandidate table, PlannedHBaseTable base) {
     TableName name = base.descriptor().getTableName();
-    var binding =
+    StorageTableBinding binding =
         name.equals(plan.primary().table())
             ? plan.primary()
             : plan.current().filter(value -> value.table().equals(name)).orElse(null);
@@ -200,7 +224,8 @@ final class M3FreshTableCreator {
       }
       return withSystemCapabilityManifest(base, table);
     }
-    var descriptor = org.apache.hadoop.hbase.client.TableDescriptorBuilder.newBuilder(base.descriptor());
+
+    TableDescriptorBuilder descriptor = TableDescriptorBuilder.newBuilder(base.descriptor());
     binding
         .descriptor()
         .getValues()
