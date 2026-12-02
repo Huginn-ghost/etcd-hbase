@@ -14,6 +14,8 @@ import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.SystemRecordAuxiliaryMaterializationStore;
 import io.etcdhbase.core.commit.TableGroupIdentityService;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.membership.MaintenanceAlarmService;
+import io.etcdhbase.core.membership.MaintenanceAlarmWriter;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.codec.LeaseBindingMessages;
@@ -24,6 +26,7 @@ import io.etcdhbase.hbase.storage.HBaseEventRevisionIndexRepository;
 import io.etcdhbase.hbase.storage.HBaseCommitDecisionRepository;
 import io.etcdhbase.hbase.storage.HBaseInvocationRepository;
 import io.etcdhbase.hbase.storage.HBaseManifestRepository;
+import io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStore;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseResultRepository;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
@@ -193,9 +196,16 @@ public final class TableGroupStores {
       HBaseSystemRecordStore records, HBaseCommitControlStore control) {
     return SnapshotPinManager.open(records, pinConfiguration, scope).thenCompose(pins ->
         HBaseMaterializationStore.openForTableGroup(
-            factory, identity, system, primary, current, scope).thenCompose(materialization ->
+            factory, identity, system, primary, current, maintenanceAlarmWriter(records), scope)
+            .thenCompose(materialization ->
                 readClusterIdentity(records, scope).thenApply(clusterId -> assemble(records, control,
                     materialization, pins, system, clusterId))));
+  }
+
+  static Optional<MaintenanceAlarmWriter> maintenanceAlarmWriter(HBaseSystemRecordStore records) {
+    Objects.requireNonNull(records, "records");
+    if (!records.supportsMaintenanceAlarms()) return Optional.empty();
+    return Optional.of(new MaintenanceAlarmService(new HBaseMaintenanceAlarmStore(records)));
   }
 
   private static CompletableFuture<Long> readClusterIdentity(

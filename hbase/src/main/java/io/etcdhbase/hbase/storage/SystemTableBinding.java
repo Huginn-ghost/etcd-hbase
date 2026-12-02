@@ -30,6 +30,9 @@ public final class SystemTableBinding {
   private static final String LEASE_BINDING_FORMAT_VALUE = "2";
   private static final String LEASE_EXPIRY_FORMAT_VALUE = "3";
   private static final String EVENT_INDEX_FORMAT_VALUE = "1";
+  private static final String MAINTENANCE_ALARM_FORMAT_VALUE = "1";
+  private static final String MAINTENANCE_ALARM_FORMAT_KEY =
+      "etcdhbase.m5.maintenance-alarm-format";
   private static final Set<String> REQUIRED_RECORD_CATEGORIES =
       Set.of("CONTROL", "INVOCATION", "CANDIDATE", "MANIFEST", "DECISION", "SNAPSHOT_PIN");
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES = Set.of(
@@ -39,6 +42,8 @@ public final class SystemTableBinding {
       Set.of("LEASE_EXPIRY_CHECKPOINT");
   private static final Set<String> EVENT_INDEX_RECORD_CATEGORIES =
       Set.of("EVENT_REVISION_INDEX", "EVENT_INDEX_BACKFILL_CHECKPOINT");
+  private static final Set<String> MAINTENANCE_ALARM_RECORD_CATEGORIES =
+      Set.of("MAINTENANCE_ALARM");
   private final TableName table;
   private final byte[] family;
   private final String tableGroupId;
@@ -172,6 +177,37 @@ public final class SystemTableBinding {
         && EVENT_INDEX_FORMAT_VALUE.equals(descriptor.getValue("etcdhbase.m4.event-index-format"))
         && containsAllCategories(descriptor.getValue("etcdhbase.m0.record-categories"),
             EVENT_INDEX_RECORD_CATEGORIES);
+  }
+
+  /** Descriptor capability only; older system tables remain readable without alarm access. */
+  public boolean supportsMaintenanceAlarms(TableDescriptor descriptor) {
+    validate(descriptor);
+    return MAINTENANCE_ALARM_FORMAT_VALUE.equals(descriptor.getValue(MAINTENANCE_ALARM_FORMAT_KEY))
+        && containsAllCategories(descriptor.getValue("etcdhbase.m0.record-categories"),
+            MAINTENANCE_ALARM_RECORD_CATEGORIES);
+  }
+
+  /** Adds the J54.5a category and format without changing data rows or family policy. */
+  public TableDescriptor withMaintenanceAlarmCapability(TableDescriptor descriptor) {
+    validate(descriptor);
+    if (supportsMaintenanceAlarms(descriptor)) return descriptor;
+    String format = descriptor.getValue(MAINTENANCE_ALARM_FORMAT_KEY);
+    if (format != null && !MAINTENANCE_ALARM_FORMAT_VALUE.equals(format)) {
+      throw new IllegalStateException(
+          "system table declares an unsupported maintenance alarm format");
+    }
+    var categories = new LinkedHashSet<>(Arrays.asList(
+        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
+    categories.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
+    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
+        .setValue(MAINTENANCE_ALARM_FORMAT_KEY, MAINTENANCE_ALARM_FORMAT_VALUE)
+        .build();
+    if (!supportsMaintenanceAlarms(upgraded)) {
+      throw new IllegalStateException(
+          "maintenance alarm descriptor capability could not be constructed");
+    }
+    return upgraded;
   }
 
   /** Declares event-index storage independently from Lease expiry support. */

@@ -135,6 +135,7 @@ class RestoreRootTest {
     assertNotEquals(
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).sourceDigest(),
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).targetDigest());
+    assertEquals(0, typeProofs.get(SystemRecordType.MAINTENANCE_ALARM.ordinal()).targetRowCount());
   }
 
   @Test
@@ -307,7 +308,7 @@ class RestoreRootTest {
     return new RestoreRoot.SystemTableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
         mapping.targetPhysicalTable(), mapping.sourceBindingFingerprint(),
         mapping.targetBindingFingerprint(), mapping.sourceKeyCodecFormat(),
-        mapping.targetKeyCodecFormat(), physical(23, 24, 2_300, 31),
+        mapping.targetKeyCodecFormat(), physical(24, 25, 2_400, 31),
         physical(18, 19, 1_900, 32), typeProofs);
   }
 

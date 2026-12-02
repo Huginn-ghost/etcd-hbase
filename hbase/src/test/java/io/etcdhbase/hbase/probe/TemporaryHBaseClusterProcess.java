@@ -69,6 +69,16 @@ public final class TemporaryHBaseClusterProcess implements AutoCloseable {
 
   private static TemporaryHBaseClusterProcess start(boolean secure, int regionServers)
       throws Exception {
+    return start(secure, regionServers, false);
+  }
+
+  /** Starts the disposable cluster with HBase space quotas enabled for integration tests. */
+  public static TemporaryHBaseClusterProcess startWithSpaceQuotas() throws Exception {
+    return start(false, 1, true);
+  }
+
+  private static TemporaryHBaseClusterProcess start(boolean secure, int regionServers,
+      boolean spaceQuotasEnabled) throws Exception {
     HBaseMiniClusterMain.validateRegionServerCount(regionServers);
     Path directory = Files.createTempDirectory(Path.of("target"), "m0-hbase-cluster-");
     Path configurationFile = directory.resolve("hbase-site.xml");
@@ -87,6 +97,7 @@ public final class TemporaryHBaseClusterProcess implements AutoCloseable {
                 failureFile.toString()));
     command.add(secure ? "kerberos" : "simple");
     command.add(Integer.toString(regionServers));
+    if (spaceQuotasEnabled) command.add("quota-enabled");
     Process process =
         new ProcessBuilder(command)
             .redirectErrorStream(true)

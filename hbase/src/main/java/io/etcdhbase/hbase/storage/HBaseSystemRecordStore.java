@@ -66,6 +66,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   private final boolean leaseBindingsSupported;
   private final boolean leaseExpiryCheckpointsSupported;
   private final boolean eventRevisionIndexSupported;
+  private final boolean maintenanceAlarmsSupported;
   private final boolean compactionSupported;
   private final boolean gcFencingSupported;
 
@@ -73,6 +74,16 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean resultsSupported, boolean auxiliarySupported, boolean leaseBindingsSupported,
       boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
       boolean compactionSupported, boolean gcFencingSupported) {
+    this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
+        leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
+        gcFencingSupported, false);
+  }
+
+  HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
+      boolean resultsSupported, boolean auxiliarySupported, boolean leaseBindingsSupported,
+      boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
+      boolean compactionSupported, boolean gcFencingSupported,
+      boolean maintenanceAlarmsSupported) {
     this.compactionSupported = compactionSupported;
     this.gcFencingSupported = gcFencingSupported;
     this.connection = connection;
@@ -82,12 +93,14 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     this.leaseBindingsSupported = leaseBindingsSupported;
     this.leaseExpiryCheckpointsSupported = leaseExpiryCheckpointsSupported;
     this.eventRevisionIndexSupported = eventRevisionIndexSupported;
+    this.maintenanceAlarmsSupported = maintenanceAlarmsSupported;
   }
 
   public boolean supportsAuxiliary() { return auxiliarySupported; }
   public boolean supportsLeaseBindings() { return leaseBindingsSupported; }
   public boolean supportsLeaseExpiryCheckpoints() { return leaseExpiryCheckpointsSupported; }
   public boolean supportsEventRevisionIndex() { return eventRevisionIndexSupported; }
+  public boolean supportsMaintenanceAlarms() { return maintenanceAlarmsSupported; }
 
   public boolean supportsCompaction() { return compactionSupported; }
 
@@ -128,10 +141,11 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
               boolean supportsLeaseBindings = binding.supportsLeaseBindings(descriptor);
               boolean supportsLeaseExpiryCheckpoints =
                   binding.supportsLeaseExpiryCheckpoints(descriptor);
+              boolean supportsMaintenanceAlarms = binding.supportsMaintenanceAlarms(descriptor);
               return new HBaseSystemRecordStore(connection, binding, supportsResults,
                   supportsAuxiliary, supportsLeaseBindings, supportsLeaseExpiryCheckpoints,
                   binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor),
-                  binding.supportsGcFencing(descriptor));
+                  binding.supportsGcFencing(descriptor), supportsMaintenanceAlarms);
             })).exceptionallyCompose(failure -> CompletableFuture.failedFuture(
                 HBaseFailures.classify(failure)));
   }
@@ -884,6 +898,10 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     if ((type == SystemRecordType.EVENT_REVISION_INDEX
         || type == SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT) && !eventRevisionIndexSupported) {
       throw new IllegalStateException("system table does not declare J44 event index capability");
+    }
+    if (type == SystemRecordType.MAINTENANCE_ALARM && !maintenanceAlarmsSupported) {
+      throw new IllegalStateException(
+          "system table does not declare J54.5a maintenance alarm capability");
     }
   }
 

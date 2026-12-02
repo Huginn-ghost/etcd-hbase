@@ -204,4 +204,20 @@ class HBaseSystemRecordStoreScanTest {
     assertThrows(IllegalStateException.class,
         () -> store.bucket(SystemRecordType.EVENT_REVISION_INDEX, identity));
   }
+
+  @Test
+  void rejectsMaintenanceAlarmAccessWithoutItsDescriptorCapability() {
+    var binding = new SystemTableBinding(TableName.valueOf("j54_legacy"), new byte[] {'s'},
+        "j54-legacy", "j54-salt", new HashSaltStrategy());
+    var store = new HBaseSystemRecordStore(mock(AsyncConnection.class), binding, true,
+        false, false, false, false, false, false);
+    ByteKey identity = ByteKey.copyOf(new byte[] {1});
+
+    assertThrows(IllegalStateException.class,
+        () -> store.bucket(SystemRecordType.MAINTENANCE_ALARM, identity));
+    try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(1))) {
+      assertThrows(IllegalStateException.class,
+          () -> store.read(SystemRecordType.MAINTENANCE_ALARM, identity, scope));
+    }
+  }
 }
