@@ -2,6 +2,7 @@ package io.etcdhbase.admin;
 
 import static io.etcdhbase.admin.HBaseOperationAwaiter.OPERATION_TIMEOUT;
 import static io.etcdhbase.admin.HBaseOperationAwaiter.await;
+import static io.etcdhbase.admin.HBaseOperationAwaiter.awaitOwned;
 
 import io.etcdhbase.admin.bootstrap.registry.BootstrapPlanReference;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
@@ -129,15 +130,13 @@ public final class M3TableGroupInitializer {
     }
 
     List<TableName> tables;
-    AsyncConnection connection =
-        await(
-            Objects.requireNonNull(
-                    targetConnections.open(
-                        registryConfiguration.targetTableDdlCredentialReference(),
-                        BootstrapTargetProfile.from(source.hbaseProfile())),
-                    "target DDL connection stage")
-                .toCompletableFuture(),
-            OPERATION_TIMEOUT);
+    CompletionStage<AsyncConnection> connectionOpening =
+        Objects.requireNonNull(
+            targetConnections.open(
+                registryConfiguration.targetTableDdlCredentialReference(),
+                BootstrapTargetProfile.from(source.hbaseProfile())),
+            "target DDL connection stage");
+    AsyncConnection connection = awaitOwned(connectionOpening, OPERATION_TIMEOUT);
     try (connection) {
       try {
         tables =
