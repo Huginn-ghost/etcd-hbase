@@ -32,10 +32,6 @@ public interface AuthSessionStore {
   /** Releases an active borrow only after its owner has proved that physical work has drained. */
   CompletionStage<Boolean> releaseBorrowIfUnchanged(AuthSessionBorrow observed, RequestScope scope);
 
-  /** Deletes an active borrow only after its exact runtime instance has been durably fenced. */
-  CompletionStage<Boolean> deleteActiveBorrowIfRuntimeFenced(
-      AuthSessionBorrow observed, AuthSessionRuntimeLease runtimeFence, RequestScope scope);
-
   CompletionStage<Optional<AuthSessionRuntimeLease>> readRuntimeLease(
       ByteKey runtimeInstanceId, RequestScope scope);
 

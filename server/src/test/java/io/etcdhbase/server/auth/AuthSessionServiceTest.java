@@ -307,33 +307,58 @@ class AuthSessionServiceTest {
   }
 
   @Test
-  void expiredRuntimeLeaseFencesAndReclaimsItsActiveBorrow() throws Exception {
+  void expiredRuntimeFenceRetainsBorrowUntilActivationPhysicallyDrains() throws Exception {
     FakeStore store = new FakeStore();
-    AuthSession session = gcSession(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
-    seedGcSession(store, session);
-    AuthSessionBorrow borrow = gcBorrow(session, AuthSessionBorrow.State.ACTIVE);
-    FakeStore.BorrowKey borrowKey = new FakeStore.BorrowKey(
-        borrow.tokenDigest(), borrow.borrowId());
-    store.borrows.put(borrowKey, borrow);
-    AuthSessionRuntimeLease expiredLease = AuthSessionRuntimeLease.start(
-        borrow.runtimeInstanceId(), 100);
-    store.runtimeLeases.put(expiredLease.runtimeInstanceId(), expiredLease);
-    Clock clock = Clock.fixed(Instant.ofEpochMilli(10_000), ZoneOffset.UTC);
+    FakeIdentityManager identities = new FakeIdentityManager();
+    var physicalProducer = new CompletableFuture<Void>();
+    var activation = new CompletableFuture<SessionIdentityLease>();
+    try (var keys = keyProvider("key-1", temporary.resolve("expiry-key.bin"));
+        var auth = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()),
+            identities, 1);
+        var login = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credentials = credentials();
+        var request = RequestScope.withTimeout(Duration.ofSeconds(30));
+        var gcRequest = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      var issued = auth.authenticate(credentials, login).toCompletableFuture().get();
+      AuthSession session = store.sessions.values().iterator().next();
+      identities.activation = activation;
+      request.trackPhysicalProducer(physicalProducer);
+      var resolving = auth.resolve(issued.tokenForResponse(), request).toCompletableFuture();
+      assertFalse(resolving.isDone());
+      AuthSessionBorrow borrow = store.borrows.values().iterator().next();
+      assertEquals(AuthSessionBorrow.State.ACTIVE, borrow.state());
+      AuthSessionRuntimeLease lease = store.runtimeLeases.get(borrow.runtimeInstanceId());
+      Clock clock = Clock.fixed(Instant.ofEpochMilli(Math.max(session.expiresAtEpochMillis(),
+          lease.leaseExpiresAtEpochMillis() + 5_001)), ZoneOffset.UTC);
 
-    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
-      for (int attempt = 0; attempt < 8; attempt++) {
-        runGcPageAtSessionBucket(store, session, clock, request);
-        if (store.retirementTodos.isEmpty()) break;
+      assertTrue(request.cancel());
+      for (int attempt = 0; attempt < 6; attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, gcRequest);
       }
-    }
+      assertEquals(AuthSessionRuntimeLease.State.FENCED,
+          store.runtimeLeases.get(borrow.runtimeInstanceId()).state());
+      assertFalse(physicalProducer.isDone());
+      assertFalse(resolving.isDone());
+      assertTrue(store.borrows.containsValue(borrow));
+      assertEquals(AuthSessionRetirementTodo.Phase.WAITING_FOR_BORROWS,
+          store.retirementTodos.get(session.tokenDigest()).phase());
+      assertNotNull(store.sessions.get(session.tokenDigest()).credentialEnvelope());
+      assertEquals(AuthSlot.State.RETIRING, store.slots.get(session.slotIndex()).state());
 
-    assertEquals(new AuthSessionRuntimeLease(expiredLease.runtimeInstanceId(),
-        expiredLease.generation() + 1, expiredLease.leaseExpiresAtEpochMillis(),
-        AuthSessionRuntimeLease.State.FENCED), store.runtimeLeases.get(expiredLease.runtimeInstanceId()));
-    assertFalse(store.borrows.containsKey(borrowKey));
-    assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
-    assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
-    assertTrue(store.retirementTodos.isEmpty());
+      physicalProducer.complete(null);
+      activation.completeExceptionally(new IllegalStateException("activation stopped"));
+      assertThrows(java.util.concurrent.ExecutionException.class, () -> resolving.get());
+      assertTrue(store.borrows.isEmpty());
+      for (int attempt = 0; attempt < 8 && !store.retirementTodos.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, gcRequest);
+      }
+      assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+      assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+      assertTrue(store.retirementTodos.isEmpty());
+    } finally {
+      physicalProducer.complete(null);
+      activation.completeExceptionally(new IllegalStateException("test cleanup"));
+    }
   }
 
   @Test
@@ -1924,20 +1949,6 @@ class AuthSessionServiceTest {
       if (observed.state() != AuthSessionBorrow.State.ACTIVE) {
         return CompletableFuture.failedFuture(new IllegalArgumentException(
             "only active borrows can be released after drain"));
-      }
-      return CompletableFuture.completedFuture(borrows.remove(
-          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
-    }
-    @Override public synchronized CompletionStage<Boolean> deleteActiveBorrowIfRuntimeFenced(
-        AuthSessionBorrow observed, AuthSessionRuntimeLease runtimeFence, RequestScope scope) {
-      if (observed.state() != AuthSessionBorrow.State.ACTIVE
-          || runtimeFence.state() != AuthSessionRuntimeLease.State.FENCED
-          || !observed.runtimeInstanceId().equals(runtimeFence.runtimeInstanceId())) {
-        return CompletableFuture.failedFuture(new IllegalArgumentException(
-            "active borrow deletion requires its runtime fence"));
-      }
-      if (!runtimeFence.equals(runtimeLeases.get(runtimeFence.runtimeInstanceId()))) {
-        return CompletableFuture.completedFuture(false);
       }
       return CompletableFuture.completedFuture(borrows.remove(
           new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));

@@ -118,7 +118,7 @@
         "unexpiredSessionDoesNotCreateRetirementTodo",
         "persistedRuntimeFenceWaitResumesAndCompletesRetirement",
         "tombstonesDoNotStarveLaterSessionsWhenTheRetirementBudgetIsReached",
-        "expiredRuntimeLeaseFencesAndReclaimsItsActiveBorrow",
+        "expiredRuntimeFenceRetainsBorrowUntilActivationPhysicallyDrains",
         "latePendingBorrowIsRevisitedAfterTheSessionTombstone",
         "nullActivationResultReleasesItsDurableBorrow"
       ]

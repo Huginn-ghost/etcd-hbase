@@ -232,9 +232,8 @@ final class AuthSessionGarbageCollector {
     AuthSessionBorrow borrow = page.borrows().get(index);
     if (!borrowMatches(todo, borrow)) return failed(unavailable());
     if (borrow.state() == AuthSessionBorrow.State.ACTIVE) {
-      return retireFencedRuntimeBorrow(borrow, scope, 0).thenCompose(retired -> retired
-          ? inspectBorrowPage(todo, page, index + 1, scope)
-          : advanceTodo(todo, todo.withPhase(AuthSessionRetirementTodo.Phase.WAITING_FOR_BORROWS),
+      return fenceExpiredRuntime(borrow, scope, 0).thenCompose(ignored ->
+          advanceTodo(todo, todo.withPhase(AuthSessionRetirementTodo.Phase.WAITING_FOR_BORROWS),
               scope, 0));
     }
     return deletePendingBorrow(todo, borrow, scope, 0).thenCompose(active -> active
@@ -244,22 +243,22 @@ final class AuthSessionGarbageCollector {
   }
 
   /**
-   * An ACTIVE borrow can be reclaimed only after its runtime lease has expired and a durable
-   * compare-and-set has made that runtime generation permanently fenced.
+   * Fencing prevents new admission, but does not prove that an existing borrow has physically
+   * drained. Only the owning request may release its ACTIVE borrow after that drain.
    */
-  private CompletionStage<Boolean> retireFencedRuntimeBorrow(
+  private CompletionStage<Void> fenceExpiredRuntime(
       AuthSessionBorrow borrow, RequestScope scope, int attempt) {
     return store.readRuntimeLease(borrow.runtimeInstanceId(), scope).thenCompose(found -> {
       if (found.isEmpty()) {
-        return CompletableFuture.completedFuture(false);
+        return CompletableFuture.completedFuture(null);
       }
       AuthSessionRuntimeLease lease = found.orElseThrow();
       if (lease.state() == AuthSessionRuntimeLease.State.FENCED) {
-        return deleteBorrowAfterRuntimeFence(borrow, lease, scope, 0);
+        return CompletableFuture.completedFuture(null);
       }
       Optional<AuthSessionRuntimeLease> fence = lease.fenceIfExpired(
           clock.millis(), RUNTIME_FENCE_CLOCK_SKEW_MILLIS);
-      if (fence.isEmpty()) return CompletableFuture.completedFuture(false);
+      if (fence.isEmpty()) return CompletableFuture.completedFuture(null);
       AuthSessionRuntimeLease fenced = fence.orElseThrow();
       CompletionStage<Boolean> changed;
       try {
@@ -269,44 +268,17 @@ final class AuthSessionGarbageCollector {
       }
       return changed.handle((updated, failure) -> {
         if (failure == null && Boolean.TRUE.equals(updated)) {
-          return deleteBorrowAfterRuntimeFence(borrow, fenced, scope, 0);
+          return CompletableFuture.<Void>completedFuture(null);
         }
         if (attempt > 0) {
-          return AuthSessionGarbageCollector.<Boolean>failed(
+          return AuthSessionGarbageCollector.<Void>failed(
               unavailableWithSuppressed(failure, null));
         }
-        return retireFencedRuntimeBorrow(borrow, scope, attempt + 1)
-            .exceptionallyCompose(readFailure -> AuthSessionGarbageCollector.<Boolean>failed(
+        return fenceExpiredRuntime(borrow, scope, attempt + 1)
+            .exceptionallyCompose(readFailure -> AuthSessionGarbageCollector.<Void>failed(
                 unavailableWithSuppressed(failure, unwrap(readFailure))));
       }).thenCompose(stage -> stage);
     });
-  }
-
-  private CompletionStage<Boolean> deleteBorrowAfterRuntimeFence(
-      AuthSessionBorrow borrow, AuthSessionRuntimeLease fence, RequestScope scope, int attempt) {
-    CompletionStage<Boolean> deleted;
-    try {
-      deleted = store.deleteActiveBorrowIfRuntimeFenced(borrow, fence, scope);
-    } catch (RuntimeException failure) {
-      deleted = CompletableFuture.failedFuture(failure);
-    }
-    return deleted.handle((removed, failure) -> {
-      if (failure == null && Boolean.TRUE.equals(removed)) {
-        return CompletableFuture.completedFuture(true);
-      }
-      return store.readBorrow(borrow.tokenDigest(), borrow.borrowId(), scope).thenCompose(found -> {
-        if (found.isEmpty()) return CompletableFuture.completedFuture(true);
-        AuthSessionBorrow current = found.orElseThrow();
-        if (!sameBorrow(borrow, current) || current.state() != AuthSessionBorrow.State.ACTIVE) {
-          return failed(unavailableWithSuppressed(failure, null));
-        }
-        if (attempt == 0 && current.equals(borrow)) {
-          return deleteBorrowAfterRuntimeFence(current, fence, scope, 1);
-        }
-        return failed(unavailableWithSuppressed(failure, null));
-      }).exceptionallyCompose(readFailure -> failed(
-          unavailableWithSuppressed(failure, unwrap(readFailure))));
-    }).thenCompose(stage -> stage);
   }
 
   private CompletionStage<Boolean> deletePendingBorrow(AuthSessionRetirementTodo todo,
@@ -617,17 +589,6 @@ final class AuthSessionGarbageCollector {
         && todo.sessionId().equals(borrow.sessionId())
         && todo.slotIndex() == borrow.slotIndex()
         && todo.slotGeneration() == borrow.slotGeneration();
-  }
-
-  private static boolean sameBorrow(AuthSessionBorrow left, AuthSessionBorrow right) {
-    return left.tokenDigest().equals(right.tokenDigest())
-        && left.sessionId().equals(right.sessionId())
-        && left.slotIndex() == right.slotIndex()
-        && left.slotGeneration() == right.slotGeneration()
-        && left.borrowId().equals(right.borrowId())
-        && left.runtimeInstanceId().equals(right.runtimeInstanceId())
-        && left.createdAtEpochMillis() == right.createdAtEpochMillis()
-        && left.state() == right.state();
   }
 
   private static boolean sameSessionGeneration(AuthSession left, AuthSession right) {

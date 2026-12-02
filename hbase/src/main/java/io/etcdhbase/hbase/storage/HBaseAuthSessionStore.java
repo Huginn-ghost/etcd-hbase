@@ -254,27 +254,6 @@ public final class HBaseAuthSessionStore
   }
 
   @Override
-  public CompletionStage<Boolean> deleteActiveBorrowIfRuntimeFenced(
-      AuthSessionBorrow observed, AuthSessionRuntimeLease runtimeFence, RequestScope scope) {
-    Objects.requireNonNull(observed, "observed");
-    Objects.requireNonNull(runtimeFence, "runtimeFence");
-    if (observed.state() != AuthSessionBorrow.State.ACTIVE
-        || runtimeFence.state() != AuthSessionRuntimeLease.State.FENCED
-        || !observed.runtimeInstanceId().equals(runtimeFence.runtimeInstanceId())) {
-      return CompletableFuture.failedFuture(new IllegalArgumentException(
-          "an active borrow may be removed only with its runtime fence"));
-    }
-    byte[] runtimeRow = binding.keyCodec().sessionRuntimeLease(runtimeFence.runtimeInstanceId());
-    return read(runtimeRow, scope).thenCompose(found -> {
-      if (found.isEmpty()) return CompletableFuture.completedFuture(false);
-      AuthSessionRuntimeLease current = AuthMessages.decodeRuntimeLease(found.orElseThrow());
-      if (!current.equals(runtimeFence)) return CompletableFuture.completedFuture(false);
-      return deleteExact(binding.keyCodec().sessionBorrow(
-          observed.tokenDigest(), observed.borrowId()), AuthMessages.encode(observed), scope);
-    });
-  }
-
-  @Override
   public CompletionStage<Optional<AuthSessionRuntimeLease>> readRuntimeLease(
       ByteKey runtimeInstanceId, RequestScope scope) {
     requireBytes(runtimeInstanceId, 16, "runtimeInstanceId");

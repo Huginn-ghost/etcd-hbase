@@ -53,3 +53,5 @@ scripts/dev/launch-server.sh auth-registry update --config /etc/etcd-hbase/opera
 ## 4. 持久借用协议升级边界
 
 持久会话借用协议为旧 session 记录保留读取兼容；新运行时解析这类记录时也会写入 durable borrow 和 runtime lease。早于该协议的运行时不会写这些记录，因此 J53 会话 GC 无法观察它们持有的在途请求。启用该 GC 前，必须先停止并排空所有旧运行时，再启动支持 durable borrow 的版本；旧、新运行时同时服务的滚动升级不在当前会话清理协议的安全保证内。
+
+runtime lease 过期并持久 fencing 只阻止后续准入，不能证明已有 ACTIVE borrow 的物理工作已经排空。GC 会保留该 borrow、会话凭据和槽位，直到持有者完成物理排空并归还借用。若运行时崩溃且未能归还借用，当前协议无法自动证明排空，这些记录会持续保留；不能仅按租约过期时间强制回收。

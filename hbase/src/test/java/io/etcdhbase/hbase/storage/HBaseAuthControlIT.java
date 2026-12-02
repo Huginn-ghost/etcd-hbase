@@ -232,24 +232,21 @@ class HBaseAuthControlIT {
         createdAt, AuthSessionBorrow.State.ACTIVE);
     assertTrue(store.createBorrowIfAbsent(stranded, scope).toCompletableFuture()
         .get(10, TimeUnit.SECONDS));
-    AuthSessionRuntimeLease unpersistedFence = initialLease.fenced();
-    assertFalse(store.deleteActiveBorrowIfRuntimeFenced(stranded, unpersistedFence, scope)
-        .toCompletableFuture().get(10, TimeUnit.SECONDS));
     assertEquals(Optional.of(stranded), store.readBorrow(session.tokenDigest(), stranded.borrowId(), scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS));
 
     AuthSessionRuntimeLease renewedLease = initialLease.renewed(createdAt + 2_000);
     assertTrue(store.compareAndSetRuntimeLease(initialLease, renewedLease, scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS));
-    assertFalse(store.deleteActiveBorrowIfRuntimeFenced(stranded, unpersistedFence, scope)
-        .toCompletableFuture().get(10, TimeUnit.SECONDS));
     AuthSessionRuntimeLease durableFence = renewedLease.fenced();
     assertTrue(store.compareAndSetRuntimeLease(renewedLease, durableFence, scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS));
     assertEquals(Optional.of(durableFence), store.readRuntimeLease(runtimeInstanceId, scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS));
-    assertTrue(store.deleteActiveBorrowIfRuntimeFenced(stranded, durableFence, scope)
+    assertEquals(Optional.of(stranded), store.readBorrow(session.tokenDigest(), stranded.borrowId(), scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS));
+    assertTrue(store.releaseBorrowIfUnchanged(stranded, scope).toCompletableFuture()
+        .get(10, TimeUnit.SECONDS));
     assertTrue(store.readBorrow(session.tokenDigest(), stranded.borrowId(), scope)
         .toCompletableFuture().get(10, TimeUnit.SECONDS).isEmpty());
 

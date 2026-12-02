@@ -686,22 +686,6 @@ class M5GatewayAuthenticationRpcTest {
     }
 
     @Override
-    public synchronized CompletionStage<Boolean> deleteActiveBorrowIfRuntimeFenced(
-        AuthSessionBorrow observed, AuthSessionRuntimeLease runtimeFence, RequestScope scope) {
-      if (observed.state() != AuthSessionBorrow.State.ACTIVE
-          || runtimeFence.state() != AuthSessionRuntimeLease.State.FENCED
-          || !observed.runtimeInstanceId().equals(runtimeFence.runtimeInstanceId())) {
-        return CompletableFuture.failedFuture(new IllegalArgumentException(
-            "active borrow deletion requires its runtime fence"));
-      }
-      if (!runtimeFence.equals(runtimeLeases.get(runtimeFence.runtimeInstanceId()))) {
-        return CompletableFuture.completedFuture(false);
-      }
-      return CompletableFuture.completedFuture(borrows.remove(
-          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
-    }
-
-    @Override
     public synchronized CompletionStage<Optional<AuthSessionRuntimeLease>> readRuntimeLease(
         ByteKey runtimeInstanceId, RequestScope scope) {
       return CompletableFuture.completedFuture(Optional.ofNullable(runtimeLeases.get(runtimeInstanceId)));
