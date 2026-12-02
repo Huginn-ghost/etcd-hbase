@@ -69,11 +69,11 @@
 | HBase client | <code>2.6.6-hadoop3</code>，当前直接依赖为 <code>hbase-shaded-client-byo-hadoop</code> | <code>hbase</code> 模块在本版本组合下编译并打包；本任务未执行 HBase 读写 | 当前版本读写及其他版本的读写/降级兼容均未验证 |
 | Hadoop | <code>3.4.3</code>，当前直接依赖含 <code>hadoop-common</code> | <code>Configuration</code> 只经 <code>hbase.api</code> 暴露；本任务未执行 Hadoop/HBase 读写 | 当前版本读写及其他版本的读写/降级兼容均未验证 |
 | JDK | Eclipse Temurin <code>21.0.12.1+1-LTS</code>，compiler release <code>21</code> | 该 JDK 完成 Maven 构建、<code>javap</code> 和 <code>jdeps</code> 检查 | 仅验证 JDK 21 工具链；跨 JDK 运行/二进制兼容未验证，数据格式读写不适用 |
-| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | J55.3 当前候选定向测试已通过：evaluator 8/8、MiniCluster 2/2；受影响检查待重新绑定到精确 HEAD，组收据/阶段验收尚未收口 | 最终 schema 准入结论待组收据闭环；HBase 持久格式读取、写入、降级兼容：**待证/未验证** |
+| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | J55.3 本地候选定向测试已通过：evaluator 8/8、MiniCluster 2/2；候选尚未与正式 PR head 对齐，受影响检查待重新绑定到精确 HEAD，组收据/阶段验收尚未收口 | 本地候选不构成正式依赖或 schema 准入；HBase 持久格式读取、写入、降级兼容：**待证/未验证** |
 | 外部备份清单格式 | J57.1 候选：versioned canonical JSON manifest v1 | 候选单测覆盖 writer 11、reader 9、strict plan 5、status 5，共 30 项；失败、错误、跳过均为 0，BUILD SUCCESS | 仅证明该候选的清单 JSON 写入/读取及 plan/status 路径；不证明旧版清单兼容或降级 |
 | Salt/profile | 源码候选 <code>crc32-bucket-v1</code>，encoding version <code>1</code>、16 桶、2 字节大端前缀 | <code>HashSaltStrategy.PUBLIC_PROFILE</code> 是代码级候选；目标 B01 与实际表组绑定未确认 | 持久读取、写入、降级：**待证/未提供** |
 
-未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。J55.3 当前候选定向测试虽已通过，受影响检查仍待重新绑定到精确 HEAD，组收据和阶段验收尚未收口；这不等同于持久格式读写或降级兼容通过。J57.1 的 manifest 单测只覆盖外部 JSON 清单路径，不提供 HBase schema 或 salt/profile 的兼容证据。
+未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。J55.3 本地候选定向测试虽已通过，但候选尚未与正式 PR head 对齐，受影响检查待重新绑定到精确 HEAD，组收据和阶段验收尚未收口；因此只记录为候选测试证据，不将其作为正式依赖或 schema/格式兼容通过。J57.1 的 manifest 单测只覆盖外部 JSON 清单路径，不提供 HBase schema 或 salt/profile 的兼容证据。
 
 HBase 持久格式结论仍需 J55.3 descriptor/准入检查在精确 HEAD 的组收据中闭环、salt/profile 与目标表组的绑定，以及对应格式的读取、写入和降级/回退验证。J57.1 的 manifest 单测不证明 HBase snapshot/export、完整 artifact digest verification、restore/import 或真实备份一致切点；这些能力须由实际备份与恢复结果另行证明。仅有枚举、源码默认值或计划文档不构成持久格式兼容证据。软件版本维度则需提供所声明版本组合对应的实际 artifact 与编译/加载/运行结果。
 
