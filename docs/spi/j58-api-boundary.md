@@ -61,21 +61,21 @@
 
 ## 3. 版本与持久格式矩阵
 
-| 维度 | 当前基线 | 本轮可证明范围 | 兼容结论 |
+| 维度 | 当前基线 | 本轮本地证据与候选摘要 | 兼容状态 |
 |---|---|---|---|
-| App | 根工程版本 <code>0.1.0-SNAPSHOT</code>；应用模块为 <code>server</code> | 本轮构建目标是 <code>spi</code>、<code>core</code>、<code>hbase</code>，没有构建 <code>server</code> artifact | 读取/写入/降级：当前组合与跨版本行为均未验证 |
-| SPI | <code>0.1.0-SNAPSHOT</code> | 实际 JAR、公开签名、JDK-only 依赖和源码/二进制一致性已检查 | 仅记录当前签名；SPI/provider 跨版本加载未验证。持久键编码的读写另见 Salt/profile 行 |
-| Provider | <code>HBaseBackendIdentityProvider</code> 位于 <code>hbase</code> 模块，不是单独 provider artifact | 源码由 <code>M3RuntimeGroups</code> 直接装配；本次 JAR 中没有 ServiceLoader 服务描述符 | 外部 provider 加载及跨版本读取/写入/降级未验证；发现与启动验证属于 J58.2 及后续任务 |
-| HBase client | <code>2.6.6-hadoop3</code>，当前直接依赖为 <code>hbase-shaded-client-byo-hadoop</code> | <code>hbase</code> 模块在本版本组合下编译并打包；本任务未执行 HBase 读写 | 当前版本读写及其他版本的读写/降级兼容均未验证 |
-| Hadoop | <code>3.4.3</code>，当前直接依赖含 <code>hadoop-common</code> | <code>Configuration</code> 只经 <code>hbase.api</code> 暴露；本任务未执行 Hadoop/HBase 读写 | 当前版本读写及其他版本的读写/降级兼容均未验证 |
-| JDK | Eclipse Temurin <code>21.0.12.1+1-LTS</code>，compiler release <code>21</code> | 该 JDK 完成 Maven 构建、<code>javap</code> 和 <code>jdeps</code> 检查 | 仅验证 JDK 21 工具链；跨 JDK 运行/二进制兼容未验证，数据格式读写不适用 |
-| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | J55.3 本地候选定向测试已通过：evaluator 8/8、MiniCluster 2/2；候选尚未与正式 PR head 对齐，受影响检查待重新绑定到精确 HEAD，组收据/阶段验收尚未收口 | 本地候选不构成正式依赖或 schema 准入；HBase 持久格式读取、写入、降级兼容：**待证/未验证** |
-| 外部备份清单格式 | J57.1 候选：versioned canonical JSON manifest v1 | 候选单测覆盖 writer 11、reader 9、strict plan 5、status 5，共 30 项；失败、错误、跳过均为 0，BUILD SUCCESS | 仅证明该候选的清单 JSON 写入/读取及 plan/status 路径；不证明旧版清单兼容或降级 |
-| Salt/profile | 源码候选 <code>crc32-bucket-v1</code>，encoding version <code>1</code>、16 桶、2 字节大端前缀 | <code>HashSaltStrategy.PUBLIC_PROFILE</code> 是代码级候选；目标 B01 与实际表组绑定未确认 | 持久读取、写入、降级：**待证/未提供** |
+| App | 根工程版本 <code>0.1.0-SNAPSHOT</code>；应用模块为 <code>server</code> | 本轮构建目标是 <code>spi</code>、<code>core</code>、<code>hbase</code>，没有构建 <code>server</code> artifact | <code>pending</code>：当前组合及跨版本读取/写入/降级行为均未验证 |
+| SPI | <code>0.1.0-SNAPSHOT</code> | 实际 JAR、公开签名、JDK-only 依赖和源码/二进制一致性已检查 | 当前签名基线 <code>verified</code>；前一正式 artifact 比较 <code>not-applicable</code>（未提供前版工件）；SPI/provider 跨版本加载 <code>pending</code>。持久键编码另见 Salt/profile 行 |
+| Provider | <code>HBaseBackendIdentityProvider</code> 位于 <code>hbase</code> 模块，不是单独 provider artifact | 源码由 <code>M3RuntimeGroups</code> 直接装配；本次 JAR 中没有 ServiceLoader 服务描述符 | 外部 provider 加载及跨版本读取/写入/降级 <code>pending</code>；发现与启动验证属于 J58.2 及后续任务 |
+| HBase client | <code>2.6.6-hadoop3</code>，当前直接依赖为 <code>hbase-shaded-client-byo-hadoop</code> | <code>hbase</code> 模块在本版本组合下编译并打包；本任务未执行 HBase 读写 | <code>pending</code>：当前版本读写及其他版本的读写/降级兼容未验证 |
+| Hadoop | <code>3.4.3</code>，当前直接依赖含 <code>hadoop-common</code> | <code>Configuration</code> 只经 <code>hbase.api</code> 暴露；本任务未执行 Hadoop/HBase 读写 | <code>pending</code>：当前版本读写及其他版本的读写/降级兼容未验证 |
+| JDK | Eclipse Temurin <code>21.0.12.1+1-LTS</code>，compiler release <code>21</code> | 该 JDK 完成 Maven 构建、<code>javap</code> 和 <code>jdeps</code> 检查 | 当前工具链 <code>verified</code>；跨 JDK 运行/二进制兼容 <code>pending</code>；数据格式读写不适用 |
+| HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍是原型 | 当前 checkout 未包含独立 J55.3 组收据。随任务材料提供的候选摘要报告 evaluator 8/8、MiniCluster 2/2；本轮未重跑，候选 <code>d570f0a2</code> 未与 PR #84 head 对齐 | <code>pending</code>：候选摘要不构成正式依赖或 schema 准入；组收据/阶段验收及 HBase 持久格式读写/降级兼容未完成 |
+| 外部备份清单格式 | J57.1 候选：versioned canonical JSON manifest v1 | 当前 checkout 未包含独立 J57.1 组收据。随任务材料提供的候选摘要报告 writer 11、reader 9、strict plan 5、status 5，共 30 项；本轮未重跑，也未绑定到当前 J58 候选 | <code>pending</code>：该摘要只描述候选清单 JSON 与 plan/status 测试范围；旧版清单兼容、降级及备份/恢复能力均未验证 |
+| Salt/profile | 源码候选 <code>crc32-bucket-v1</code>，encoding version <code>1</code>、16 桶、2 字节大端前缀 | <code>HashSaltStrategy.PUBLIC_PROFILE</code> 是代码级候选；[M0 SPI 契约](m0-spi-contract.md)记录目标 B01 尚未确认，实际表组绑定未确认 | <code>pending</code>：持久读取、写入、降级兼容未验证 |
 
-未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。J55.3 本地候选定向测试虽已通过，但候选尚未与正式 PR head 对齐，受影响检查待重新绑定到精确 HEAD，组收据和阶段验收尚未收口；因此只记录为候选测试证据，不将其作为正式依赖或 schema/格式兼容通过。J57.1 的 manifest 单测只覆盖外部 JSON 清单路径，不提供 HBase schema 或 salt/profile 的兼容证据。
+未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。表内 J55.3/J57.1 测试数量来自随任务材料提供的候选摘要；当前 <code>.artifacts/m5</code> 未包含对应的独立组收据，本轮也未重跑这些测试。因此这些数量仅描述候选摘要中的覆盖范围，不作为 J58.1b 的本地测试结果、正式依赖或 schema/格式兼容通过。缺少精确版本、组收据或实际读写/降级演练的矩阵格继续标为 <code>pending</code>。
 
-HBase 持久格式结论仍需 J55.3 descriptor/准入检查在精确 HEAD 的组收据中闭环、salt/profile 与目标表组的绑定，以及对应格式的读取、写入和降级/回退验证。J57.1 的 manifest 单测不证明 HBase snapshot/export、完整 artifact digest verification、restore/import 或真实备份一致切点；这些能力须由实际备份与恢复结果另行证明。仅有枚举、源码默认值或计划文档不构成持久格式兼容证据。软件版本维度则需提供所声明版本组合对应的实际 artifact 与编译/加载/运行结果。
+HBase 持久格式结论仍需 J55.3 descriptor/准入检查在精确 HEAD 的组收据中闭环、salt/profile 与目标表组的绑定，以及对应格式的读取、写入和降级/回退验证。J57.1 的候选摘要不证明 HBase snapshot/export、完整 artifact digest verification、restore/import 或真实备份一致切点；这些能力须由实际备份与恢复结果另行证明。仅有枚举、源码默认值或计划文档不构成持久格式兼容证据。软件版本维度则需提供所声明版本组合对应的实际 artifact 与编译/加载/运行结果。
 
 ## 4. 验证命令与限制
 
