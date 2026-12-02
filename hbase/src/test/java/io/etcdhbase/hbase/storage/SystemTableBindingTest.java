@@ -251,6 +251,17 @@ class SystemTableBindingTest {
     assertFalse(BINDING.supportsDeploymentBindings(unknownFormat));
     assertThrows(IllegalStateException.class,
         () -> BINDING.withDeploymentBindingCapability(unknownFormat));
+
+    var manifestLegacy =
+        withManifest(legacy, recordCapabilities(REQUIRED_CATEGORIES, 1, OptionalInt.of(1)));
+    var manifestEnabled = BINDING.withDeploymentBindingCapability(manifestLegacy);
+    assertTrue(BINDING.supportsDeploymentBindings(manifestEnabled));
+    assertManifestMatchesCategories(manifestEnabled);
+    assertEquals(manifestEnabled, BINDING.withDeploymentBindingCapability(manifestEnabled));
+
+    var manifestFreeUpgrade = BINDING.withDeploymentBindingCapability(legacy);
+    assertNull(manifestFreeUpgrade.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    assertTrue(BINDING.supportsDeploymentBindings(manifestFreeUpgrade));
   }
 
   @Test

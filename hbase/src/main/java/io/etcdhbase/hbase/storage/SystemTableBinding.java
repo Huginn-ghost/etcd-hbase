@@ -263,20 +263,18 @@ public final class SystemTableBinding {
 
   /** Declares type 36 without changing existing rows or family policy. */
   public TableDescriptor withDeploymentBindingCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsDeploymentBindings(descriptor)) return descriptor;
     String format = descriptor.getValue(DEPLOYMENT_BINDING_FORMAT_KEY);
     if (format != null && !DEPLOYMENT_BINDING_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException(
           "system table declares an unsupported deployment binding format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue(DEPLOYMENT_BINDING_FORMAT_KEY, DEPLOYMENT_BINDING_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, DEPLOYMENT_BINDING_RECORD_CATEGORIES))
+            .setValue(DEPLOYMENT_BINDING_FORMAT_KEY, DEPLOYMENT_BINDING_FORMAT_VALUE)
+            .build();
     if (!supportsDeploymentBindings(upgraded)) {
       throw new IllegalStateException(
           "deployment binding descriptor capability could not be constructed");
