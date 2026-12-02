@@ -308,7 +308,7 @@ class RestoreRootTest {
     return new RestoreRoot.SystemTableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
         mapping.targetPhysicalTable(), mapping.sourceBindingFingerprint(),
         mapping.targetBindingFingerprint(), mapping.sourceKeyCodecFormat(),
-        mapping.targetKeyCodecFormat(), physical(24, 25, 2_400, 31),
+        mapping.targetKeyCodecFormat(), physical(25, 26, 2_400, 31),
         physical(18, 19, 1_900, 32), typeProofs);
   }
 
