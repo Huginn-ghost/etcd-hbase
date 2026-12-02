@@ -3,12 +3,14 @@ package io.etcdhbase.hbase.storage;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -23,17 +25,20 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StorageMetadata;
 import io.etcdhbase.core.storage.StoredRecord;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
+import io.etcdhbase.hbase.codec.RevisionTimestamp;
 import io.etcdhbase.hbase.codec.RowFenceMessages;
 import io.etcdhbase.hbase.codec.StorageMessages;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
@@ -110,6 +115,201 @@ class HBaseMaterializationStoreTest {
     }
 
     assertEquals(MaintenanceAlarm.Type.CORRUPT, recorded.get().type());
+  }
+
+  @Test
+  void nativeGcBetweenReadsRetriesWithoutRecordingCorruption() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var older = candidate();
+    var latest = nextCandidate(older);
+    var beforeGc = new ArrayList<Cell>(nativeCells(primary, older, 0, false));
+    beforeGc.addAll(nativeCells(primary, latest, 0, false));
+    var table = mock(AsyncTable.class);
+    doReturn(CompletableFuture.completedFuture(Result.create(beforeGc)),
+        CompletableFuture.completedFuture(Result.create(nativeCells(primary, latest, 7, true))),
+        CompletableFuture.completedFuture(Result.create(nativeCells(primary, latest, 7, false))),
+        CompletableFuture.completedFuture(Result.create(nativeCells(primary, latest, 7, true))))
+        .when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+      assertDoesNotThrow(() -> store.preflight(latest, scope).join());
+    }
+
+    assertNull(recorded.get());
+    verify(table, times(4)).get(any(Get.class));
+  }
+
+  @Test
+  void nativeGcRemovingPreviouslyObservedVersionRetriesWithoutCorruption() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var older = candidate();
+    var latest = nextCandidate(older);
+    var table = mock(AsyncTable.class);
+    doReturn(CompletableFuture.completedFuture(Result.create(nativeCells(primary, older, 0, false))),
+        CompletableFuture.completedFuture(Result.EMPTY_RESULT),
+        CompletableFuture.completedFuture(Result.create(nativeCells(primary, latest, 7, false))),
+        CompletableFuture.completedFuture(Result.create(nativeCells(primary, latest, 7, true))))
+        .when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+      assertDoesNotThrow(() -> store.preflight(latest, scope).join());
+    }
+
+    assertNull(recorded.get());
+    verify(table, times(4)).get(any(Get.class));
+  }
+
+  @Test
+  void continuouslyChangingNativeFenceStopsWithoutRecordingCorruption() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var candidate = candidate();
+    var table = mock(AsyncTable.class);
+    var reads = new AtomicInteger();
+    org.mockito.Mockito.doAnswer(ignored -> CompletableFuture.completedFuture(Result.create(
+        nativeCells(primary, candidate, reads.getAndIncrement() % 2 == 0 ? 0 : 1, true))))
+        .when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+      var failure = assertThrows(CompletionException.class,
+          () -> store.preflight(candidate, scope).join());
+      assertEquals(BackendFailure.Category.RESOURCE_LIMIT,
+          assertInstanceOf(BackendFailure.class, failure.getCause()).category());
+    }
+
+    assertNull(recorded.get());
+    assertEquals(64, reads.get());
+  }
+
+  @Test
+  void stableNativeFenceWithMissingOrInvalidDataStillRecordsCorruption() {
+    for (int damage = 0; damage < 3; damage++) {
+      var salt = new HashSaltStrategy();
+      var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+          StorageTableBinding.Layout.NATIVE, salt);
+      var candidate = candidate();
+      var versions = Result.create(nativeCells(primary, candidate, 0, false));
+      var damaged = new ArrayList<Cell>(nativeCells(primary, candidate, 0, true));
+      if (damage == 0) damaged.remove(0);
+      if (damage == 1) damaged.remove(2);
+      if (damage == 2) {
+        var badRecord = StoredRecord.live(candidate.record().key(), candidate.record().metadata(),
+            new byte[] {8});
+        damaged.set(2, new KeyValue(primary.codec().encode(candidate.record().key(), 2),
+            primary.family(), HBaseMaterializationStore.VALUE, RevisionTimestamp.timestamp(2),
+            StorageMessages.value(badRecord)));
+      }
+      var table = mock(AsyncTable.class);
+      doReturn(CompletableFuture.completedFuture(versions),
+          CompletableFuture.completedFuture(Result.create(damaged)))
+          .when(table).get(any(Get.class));
+      var recorded = new AtomicReference<MaintenanceAlarm>();
+
+      try (var scope = RequestScope.withoutDeadline()) {
+        var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+        var failure = assertThrows(CompletionException.class,
+            () -> store.preflight(candidate, scope).join());
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+      }
+      assertEquals(MaintenanceAlarm.Type.CORRUPT, recorded.get().type());
+    }
+  }
+
+  @Test
+  void stableInvalidNativeFenceStillRecordsCorruption() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var candidate = candidate();
+    var cells = new ArrayList<Cell>(nativeCells(primary, candidate, 0, false));
+    cells.set(1, new KeyValue(primary.codec().encode(candidate.record().key(), 2),
+        primary.family(), HBaseMaterializationStore.CURRENT_FENCE, RevisionTimestamp.timestamp(2),
+        new byte[] {0}));
+    var table = mock(AsyncTable.class);
+    doReturn(CompletableFuture.completedFuture(Result.create(cells))).when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+      var failure = assertThrows(CompletionException.class,
+          () -> store.preflight(candidate, scope).join());
+      assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+    }
+    assertEquals(MaintenanceAlarm.Type.CORRUPT, recorded.get().type());
+  }
+
+  @Test
+  void nativeFenceRetiredBetweenReadsIsRejectedWithoutCorruptionAlarm() {
+    var salt = new HashSaltStrategy();
+    var primary = new StorageTableBinding(TableName.valueOf("group_kv"), new byte[] {'d'},
+        StorageTableBinding.Layout.NATIVE, salt);
+    var candidate = candidate();
+    var retired = new ArrayList<Cell>(nativeCells(primary, candidate, 0, false));
+    var fence = new RowFenceMessages.Fence(RowFenceMessages.RowKind.NATIVE,
+        RowFenceMessages.State.RETIRED, 1, candidate.transactionId(), 2,
+        candidate.contentDigest(), 1, candidate.ownerEpoch(), candidate.baseSequence());
+    retired.set(1, new KeyValue(primary.codec().encode(candidate.record().key(), 2),
+        primary.family(), HBaseMaterializationStore.CURRENT_FENCE, RevisionTimestamp.timestamp(2),
+        RowFenceMessages.encode(fence)));
+    var table = mock(AsyncTable.class);
+    doReturn(CompletableFuture.completedFuture(Result.create(nativeCells(primary, candidate, 0, false))),
+        CompletableFuture.completedFuture(Result.create(retired)),
+        CompletableFuture.completedFuture(Result.create(retired))).when(table).get(any(Get.class));
+    var recorded = new AtomicReference<MaintenanceAlarm>();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var store = openWithAlarmWriter(salt, primary, recordingWriter(recorded), table, scope);
+      var failure = assertThrows(CompletionException.class,
+          () -> store.preflight(candidate, scope).join());
+      assertInstanceOf(IllegalStateException.class, failure.getCause());
+    }
+    assertNull(recorded.get());
+  }
+
+  private static MaintenanceAlarmWriter recordingWriter(AtomicReference<MaintenanceAlarm> recorded) {
+    return (alarm, scope) -> {
+      recorded.set(alarm);
+      return CompletableFuture.completedFuture(alarm);
+    };
+  }
+
+  private static PreparedCandidate nextCandidate(PreparedCandidate previous) {
+    byte[] value = {10};
+    var record = StoredRecord.live(previous.record().key(),
+        new StorageMetadata(1, 3, 2, 0, StorageMetadata.State.LIVE, value.length), value);
+    return new PreparedCandidate(TransactionId.create(), 1, 1, 2, record);
+  }
+
+  private static List<Cell> nativeCells(StorageTableBinding binding, PreparedCandidate candidate,
+      long maintenanceGeneration, boolean includeValue) {
+    long revision = candidate.record().metadata().modificationRevision();
+    long timestamp = RevisionTimestamp.timestamp(revision);
+    byte[] row = binding.codec().encode(candidate.record().key(), revision);
+    var fence = new RowFenceMessages.Fence(RowFenceMessages.RowKind.NATIVE,
+        RowFenceMessages.State.PRESENT, candidate.baseSequence() + 1, candidate.transactionId(),
+        revision, candidate.contentDigest(), maintenanceGeneration, candidate.ownerEpoch(),
+        candidate.baseSequence());
+    List<Cell> cells = new ArrayList<>();
+    cells.add(new KeyValue(row, binding.family(), HBaseMaterializationStore.METADATA, timestamp,
+        StorageMessages.metadata(candidate.record().metadata())));
+    cells.add(new KeyValue(row, binding.family(), HBaseMaterializationStore.CURRENT_FENCE, timestamp,
+        RowFenceMessages.encode(fence)));
+    if (includeValue) {
+      cells.add(new KeyValue(row, binding.family(), HBaseMaterializationStore.VALUE, timestamp,
+          StorageMessages.value(candidate.record())));
+    }
+    return cells;
   }
 
   @Test

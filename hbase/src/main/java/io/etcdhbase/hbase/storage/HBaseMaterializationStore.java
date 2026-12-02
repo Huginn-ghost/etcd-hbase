@@ -355,6 +355,12 @@ public final class HBaseMaterializationStore implements MaterializationStore {
 
   CompletableFuture<NativeRowState> readNativeState(
       byte[] row, int versions, RequestScope scope) {
+    return readNativeState(row, versions, scope, 0);
+  }
+
+  private CompletableFuture<NativeRowState> readNativeState(
+      byte[] row, int versions, RequestScope scope, int attempt) {
+    if (attempt >= MAX_CAS_ATTEMPTS) return resourceLimit();
     CompletableFuture<Result> readVersions;
     try {
       Get get = new Get(row).setConsistency(Consistency.STRONG).readVersions(versions)
@@ -373,11 +379,18 @@ public final class HBaseMaterializationStore implements MaterializationStore {
                     new NativeRowState(result, Optional.empty()));
               }
               ObservedFence fence = observed.orElseThrow();
-              return readNativeVersion(row, fence.fence().revision(), scope).thenCompose(latest ->
-                  MaterializationAlarmSignals.observeIntegrity(() -> {
-                    verifyFenceData(primary, row, latest, fence.fence());
-                    return new NativeRowState(result, observed);
-                  }, row, maintenanceAlarms, scope));
+              return readNativeVersion(row, fence.fence().revision(), scope).thenCompose(latest -> {
+                long timestamp = RevisionTimestamp.timestamp(fence.fence().revision());
+                Cell laterFence = cellAt(latest, CURRENT_FENCE, timestamp);
+                // GC may replace or delete this fence between the two row snapshots.
+                if (laterFence == null || !CellUtil.matchingValue(laterFence, fence.encoded())) {
+                  return readNativeState(row, versions, scope, attempt + 1);
+                }
+                return MaterializationAlarmSignals.observeIntegrity(() -> {
+                  verifyFenceData(primary, row, latest, fence.fence());
+                  return new NativeRowState(result, observed);
+                }, row, maintenanceAlarms, scope);
+              });
             }));
   }
 
