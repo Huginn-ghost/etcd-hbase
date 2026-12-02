@@ -228,6 +228,9 @@ final class M3FreshTableCreator {
       admin.createNamespace(namespace);
     } catch (NamespaceExistException concurrent) {
       // Recheck before proceeding; a concurrent namespace creator is harmless.
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new PartialBootstrapCreationException(List.of(), interrupted);
     } catch (Exception unknownCreateResult) {
       try {
         if (admin.listNamespaces().contains(namespace)) {

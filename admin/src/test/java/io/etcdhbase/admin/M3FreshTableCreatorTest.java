@@ -108,6 +108,28 @@ class M3FreshTableCreatorTest {
   }
 
   @Test
+  void bootstrapDoesNotContinueAfterInterruptedNamespaceCreationEvenIfItExists() throws Exception {
+    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var operation = registration(plan, 2);
+    var admin = new MemoryAdmin();
+    admin.interruptAfterCreatingNamespace = true;
+
+    try {
+      var failure =
+          assertThrows(
+              M3FreshTableCreator.PartialBootstrapCreationException.class,
+              () -> M3FreshTableCreator.createBootstrap(plan, operation, admin));
+
+      assertTrue(failure.getCause() instanceof InterruptedException);
+      assertTrue(Thread.currentThread().isInterrupted());
+      assertTrue(admin.namespaces.contains(plan.source().namespace()));
+      assertEquals(0, admin.creates);
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test
   void bootstrapRejectsAConflictingPlanWithoutChangingExistingDescriptors() throws Exception {
     var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("native-cell-versions.json", true));
     var original = registration(plan, 2);
@@ -152,10 +174,17 @@ class M3FreshTableCreatorTest {
     private boolean failAfterFirstCreate;
     private boolean failAfterFirstBootstrapCreate;
     private boolean failNextDescriptorRead;
+    private boolean interruptAfterCreatingNamespace;
 
     @Override public String clusterId() { return "fixture-cluster"; }
     @Override public List<String> listNamespaces() { return List.copyOf(namespaces); }
-    @Override public void createNamespace(String namespace) { namespaces.add(namespace); }
+    @Override public void createNamespace(String namespace) throws Exception {
+      namespaces.add(namespace);
+      if (interruptAfterCreatingNamespace) {
+        interruptAfterCreatingNamespace = false;
+        throw new InterruptedException("fixture interrupted after namespace creation");
+      }
+    }
     @Override public List<TableName> listTableNames(String namespace) {
       return descriptors.keySet().stream()
           .filter(table -> table.getNamespaceAsString().equals(namespace)).sorted().toList();
