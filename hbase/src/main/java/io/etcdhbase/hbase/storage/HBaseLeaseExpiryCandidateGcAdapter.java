@@ -244,7 +244,7 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
     var pageCleanup = scope.registerScopedCleanup(pageScope, pageScope.physicalProducersCompletion());
     CompletableFuture<PageResult> work;
     try {
-      work = processWindow(pagePermit, pageScope, bucket, window, afterIdentity,
+      work = processReadyWindow(pagePermit, pageScope, bucket, window, afterIdentity,
           maximumEntries, maximumBytes, pageBudget);
     } catch (RuntimeException failure) {
       work = CompletableFuture.failedFuture(failure);
@@ -265,67 +265,90 @@ final class HBaseLeaseExpiryCandidateGcAdapter {
     });
   }
 
-  private CompletableFuture<PageResult> processWindow(SystemRecordRetirement.Permit permit,
+  private CompletableFuture<PageResult> processReadyWindow(SystemRecordRetirement.Permit permit,
       RequestScope scope, int bucket, LeaseExpiryCandidateGcPlanner.ExpiryWindow window,
       Optional<ByteKey> afterIdentity, int maximumEntries, long maximumBytes,
       PageBudget pageBudget) {
-    return records.controlStore().read(scope).thenCompose(found -> {
-      CommitState control = found.orElseThrow(
-          () -> new IllegalStateException("missing Lease expiry GC control state")).state();
-      if (!control.supportsLeaseExpiryCheckpoints() || !records.supportsLeaseExpiryCheckpoints()) {
-        return CompletableFuture.failedFuture(
-            new IllegalStateException("Lease expiry GC requires durable J43 checkpoints"));
-      }
-      if (control.ownerEpoch() != permit.authority().owner().epoch()
-          || control.ownerInstance().filter(permit.authority().owner().instance()::equals).isEmpty()) {
-        return CompletableFuture.failedFuture(
-            new io.etcdhbase.core.error.BackendFailure(
-                io.etcdhbase.core.error.BackendFailure.Category.UNAVAILABLE));
-      }
-      if (control.publication().isPresent()
-          || control.publishedSequence() > control.finalizedSequence()) {
-        return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
-            Optional.of(new LeaseExpiryCandidateGcPlanner.Assessment(
-                LeaseExpiryCandidateGcPlanner.Decision.RETAIN,
-                LeaseExpiryCandidateGcPlanner.Reason.PENDING_LEASE_WORK)), false, false));
-      }
-      if (permit.safeSequence() > control.finalizedSequence()) {
-        return CompletableFuture.failedFuture(new IllegalStateException(
-            "Lease expiry GC permit is ahead of finalized control state"));
-      }
+    return readControlState(scope).thenCompose(control ->
+        processControlState(control, permit, scope, bucket, window, afterIdentity,
+            maximumEntries, maximumBytes, pageBudget));
+  }
 
-      var authority = new SystemRecordGcAuthority(records);
-      return authority.validate(permit, scope).thenCompose(protections ->
-          readCheckpoint(control.finalizedSequence(), scope).thenCompose(checkpoint -> {
-            var windowBlock = assessWindow(checkpoint, window, control.ownerEpoch(),
-                control.finalizedSequence());
-            if (windowBlock.isPresent()) {
-              return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
-                  windowBlock, false, false));
-            }
-            Optional<ScanReservation> reservation = pageBudget.reserveScan(maximumEntries,
-                maximumBytes);
-            if (reservation.isEmpty()) {
-              return CompletableFuture.completedFuture(budgetResult(afterIdentity, 0, false));
-            }
-            ScanReservation scanReservation = reservation.orElseThrow();
-            return records.scanExpiryWindow(bucket, window.startInclusive(),
-                    window.stopExclusive(), afterIdentity, maximumEntries, maximumBytes, scope)
-                .thenCompose(page -> {
-                  ScanCost cost = new ScanCost(page.physicalRows(), page.encodedBytes(),
-                      page.scanRpcCalls());
-                  scanReservation.complete(cost);
-                  if (pageBudget.isExhausted()) {
-                    return CompletableFuture.completedFuture(
-                        budgetResult(afterIdentity, 0, false));
-                  }
-                  return processEntries(page, bucket, window, control, checkpoint,
-                      permit, protections, scope, 0, 0, afterIdentity, pageBudget);
-                }).whenComplete((ignored, failure) -> {
-                  if (failure != null) scanReservation.close();
-                });
-          }));
-    });
+  private CompletableFuture<CommitState> readControlState(RequestScope scope) {
+    return records.controlStore().read(scope).thenApply(found -> found.orElseThrow(
+        () -> new IllegalStateException("missing Lease expiry GC control state")).state());
+  }
+
+  private CompletableFuture<PageResult> processControlState(CommitState control,
+      SystemRecordRetirement.Permit permit, RequestScope scope, int bucket,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, Optional<ByteKey> afterIdentity,
+      int maximumEntries, long maximumBytes, PageBudget pageBudget) {
+    if (!control.supportsLeaseExpiryCheckpoints() || !records.supportsLeaseExpiryCheckpoints()) {
+      return CompletableFuture.failedFuture(
+          new IllegalStateException("Lease expiry GC requires durable J43 checkpoints"));
+    }
+    if (control.ownerEpoch() != permit.authority().owner().epoch()
+        || control.ownerInstance().filter(permit.authority().owner().instance()::equals).isEmpty()) {
+      return CompletableFuture.failedFuture(
+          new io.etcdhbase.core.error.BackendFailure(
+              io.etcdhbase.core.error.BackendFailure.Category.UNAVAILABLE));
+    }
+    if (control.publication().isPresent()
+        || control.publishedSequence() > control.finalizedSequence()) {
+      return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
+          Optional.of(new LeaseExpiryCandidateGcPlanner.Assessment(
+              LeaseExpiryCandidateGcPlanner.Decision.RETAIN,
+              LeaseExpiryCandidateGcPlanner.Reason.PENDING_LEASE_WORK)), false, false));
+    }
+    if (permit.safeSequence() > control.finalizedSequence()) {
+      return CompletableFuture.failedFuture(new IllegalStateException(
+          "Lease expiry GC permit is ahead of finalized control state"));
+    }
+    return validateAuthorityAndScan(control, permit, scope, bucket, window, afterIdentity,
+        maximumEntries, maximumBytes, pageBudget);
+  }
+
+  private CompletableFuture<PageResult> validateAuthorityAndScan(CommitState control,
+      SystemRecordRetirement.Permit permit, RequestScope scope, int bucket,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, Optional<ByteKey> afterIdentity,
+      int maximumEntries, long maximumBytes, PageBudget pageBudget) {
+    var authority = new SystemRecordGcAuthority(records);
+    return authority.validate(permit, scope).thenCompose(protections ->
+        readCheckpoint(control.finalizedSequence(), scope).thenCompose(checkpoint ->
+            scanEligibleWindow(control, checkpoint, protections, permit, scope, bucket, window,
+                afterIdentity, maximumEntries, maximumBytes, pageBudget)));
+  }
+
+  private CompletableFuture<PageResult> scanEligibleWindow(CommitState control,
+      LeaseExpiryCheckpoint checkpoint, List<SnapshotGcBoundary.Protection> protections,
+      SystemRecordRetirement.Permit permit, RequestScope scope, int bucket,
+      LeaseExpiryCandidateGcPlanner.ExpiryWindow window, Optional<ByteKey> afterIdentity,
+      int maximumEntries, long maximumBytes, PageBudget pageBudget) {
+    var windowBlock = assessWindow(checkpoint, window, control.ownerEpoch(),
+        control.finalizedSequence());
+    if (windowBlock.isPresent()) {
+      return CompletableFuture.completedFuture(new PageResult(afterIdentity, false, 0,
+          windowBlock, false, false));
+    }
+    Optional<ScanReservation> reservation = pageBudget.reserveScan(maximumEntries, maximumBytes);
+    if (reservation.isEmpty()) {
+      return CompletableFuture.completedFuture(budgetResult(afterIdentity, 0, false));
+    }
+    ScanReservation scanReservation = reservation.orElseThrow();
+    return records.scanExpiryWindow(bucket, window.startInclusive(), window.stopExclusive(),
+            afterIdentity, maximumEntries, maximumBytes, scope)
+        .thenCompose(page -> {
+          ScanCost cost = new ScanCost(page.physicalRows(), page.encodedBytes(),
+              page.scanRpcCalls());
+          scanReservation.complete(cost);
+          if (pageBudget.isExhausted()) {
+            return CompletableFuture.completedFuture(budgetResult(afterIdentity, 0, false));
+          }
+          return processEntries(page, bucket, window, control, checkpoint, permit,
+              protections, scope, 0, 0, afterIdentity, pageBudget);
+        }).whenComplete((ignored, failure) -> {
+          if (failure != null) scanReservation.close();
+        });
   }
 
   private CompletableFuture<LeaseExpiryCheckpoint> readCheckpoint(long finalizedSequence,
