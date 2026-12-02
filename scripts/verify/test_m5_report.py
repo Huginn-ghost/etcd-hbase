@@ -844,6 +844,7 @@ class M5J53ReportTest(unittest.TestCase):
         self.assertIn("restartAfterLostRetirementAcknowledgementAdvancesThroughDurableTombstone",
                       failsafe)
         self.assertIn("J53GenerationRebuildIT#", failsafe)
+        self.assertIn("rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot", failsafe)
         self.assertIn("refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress", failsafe)
         self.assertIn("durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry", failsafe)
         self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)

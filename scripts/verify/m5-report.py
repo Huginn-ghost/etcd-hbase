@@ -878,6 +878,7 @@ J53_REQUIRED_TESTS = {
         "importsRetainedClosureAcrossSaltProfilesAndPersistsVerifiedRestoreRoot",
         "refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress",
         "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites",
+        "rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot",
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
     },
     ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {

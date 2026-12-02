@@ -159,6 +159,7 @@
       "class": "io.etcdhbase.admin.J53GenerationRebuildIT",
       "methods": [
         "importsRetainedClosureAcrossSaltProfilesAndPersistsVerifiedRestoreRoot",
+        "rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot",
         "refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress",
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
         "durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry",
