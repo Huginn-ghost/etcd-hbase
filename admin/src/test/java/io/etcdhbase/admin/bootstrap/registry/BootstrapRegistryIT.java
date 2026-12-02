@@ -127,15 +127,20 @@ class BootstrapRegistryIT {
   void removeOnlyTablesCreatedByThisTest() throws Exception {
     try (Admin admin = descriptorConnection.getAdmin()) {
       for (TableName table : ownedTables) {
-        if (admin.tableExists(table)) {
-          if (admin.isTableEnabled(table)) {
-            admin.disableTable(table);
-          }
-          admin.deleteTable(table);
-        }
+        removeTableIfPresent(admin, table);
       }
     }
     ownedTables.clear();
+  }
+
+  private static void removeTableIfPresent(Admin admin, TableName table) throws IOException {
+    if (!admin.tableExists(table)) {
+      return;
+    }
+    if (admin.isTableEnabled(table)) {
+      admin.disableTable(table);
+    }
+    admin.deleteTable(table);
   }
 
   @AfterAll
@@ -383,15 +388,7 @@ class BootstrapRegistryIT {
 
     try (ExecutorService executor = Executors.newFixedThreadPool(contenders)) {
       for (int contender = 0; contender < contenders; contender++) {
-        claims.add(
-            executor.submit(
-                () -> {
-                  ready.countDown();
-                  if (!start.await(10, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("same-plan claim barrier timed out");
-                  }
-                  return store.claim(requested);
-                }));
+        claims.add(executor.submit(() -> samePlanAttempt(store, requested, ready, start)));
       }
       boolean allReady = ready.await(10, TimeUnit.SECONDS);
       start.countDown();
@@ -424,6 +421,19 @@ class BootstrapRegistryIT {
         "j55-mini-cluster concurrency=same-plan contenders="
             + contenders
             + " single-claim=true operationId-reused=true ddl-side-effects=none status=passed");
+  }
+
+  private static HBaseBootstrapRegistryStore.Claim samePlanAttempt(
+      HBaseBootstrapRegistryStore store,
+      BootstrapRegistryRecord requested,
+      CountDownLatch ready,
+      CountDownLatch start)
+      throws Exception {
+    ready.countDown();
+    if (!start.await(10, TimeUnit.SECONDS)) {
+      throw new IllegalStateException("same-plan claim barrier timed out");
+    }
+    return store.claim(requested);
   }
 
   @Test
@@ -560,6 +570,31 @@ class BootstrapRegistryIT {
   @Test
   void dataIdentityCanWriteItsTargetButCannotReadWriteOrEscalateOnRegistry() throws Exception {
     TableName registryTable = provisionRegistryTable();
+    TableName targetTable = provisionDataTarget();
+    assertDataIdentityCanReadAndWriteTarget(targetTable);
+    assertRegistryWriterCannotReadOrWriteTarget(targetTable);
+
+    PlanContext context = planContext(uniqueNamespace(), 2);
+    BootstrapRegistryRecord requested = record(registryTable, context);
+    TableDescriptor registryDescriptor = descriptor(registryTable);
+    TableDescriptor targetDescriptor = descriptor(targetTable);
+    Set<TableName> beforeTables = tableNames();
+    assertDataIdentityCannotOpenRegistry(registryTable, context);
+    assertDataIdentityCannotReadOrWriteRegistry(registryTable, requested);
+    assertRegistryWriterCannotDisableRegistry(registryTable);
+
+    assertTrue(tableExists(registryTable));
+    assertTrue(registryRow(registryTable, requested.key()).isEmpty());
+    assertTrue(tableExists(targetTable));
+    assertEquals(registryDescriptor, descriptor(registryTable));
+    assertEquals(targetDescriptor, descriptor(targetTable));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster acl=cell-scoped-registry-writer data-identity-target-write=true"
+            + " registry-write-denied=true writer-ddl-denied=true status=passed");
+  }
+
+  private TableName provisionDataTarget() throws Exception {
     TableName targetTable = TableName.valueOf("j55_target_" + token());
     createTable(
         targetTable,
@@ -574,7 +609,10 @@ class BootstrapRegistryIT {
             .withQualifier(DATA_QUALIFIER)
             .withActions(Permission.Action.READ, Permission.Action.WRITE)
             .build());
+    return targetTable;
+  }
 
+  private void assertDataIdentityCanReadAndWriteTarget(TableName targetTable) throws IOException {
     try (Table target = dataConnection.getTable(targetTable)) {
       target.put(new Put(DATA_ROW).addColumn(DATA_FAMILY, DATA_QUALIFIER, DATA_VALUE));
       assertArrayEquals(
@@ -583,7 +621,10 @@ class BootstrapRegistryIT {
               .get(new Get(DATA_ROW).addColumn(DATA_FAMILY, DATA_QUALIFIER))
               .getValue(DATA_FAMILY, DATA_QUALIFIER));
     }
+  }
 
+  private void assertRegistryWriterCannotReadOrWriteTarget(TableName targetTable)
+      throws IOException {
     IOException writerDeniedTargetRead;
     IOException writerDeniedTargetWrite;
     try (Table target = registryWriterConnection.getTable(targetTable)) {
@@ -604,12 +645,9 @@ class BootstrapRegistryIT {
     }
     assertTrue(containsAccessDenied(writerDeniedTargetRead));
     assertTrue(containsAccessDenied(writerDeniedTargetWrite));
+  }
 
-    PlanContext context = planContext(uniqueNamespace(), 2);
-    BootstrapRegistryRecord requested = record(registryTable, context);
-    TableDescriptor registryDescriptor = descriptor(registryTable);
-    TableDescriptor targetDescriptor = descriptor(targetTable);
-    Set<TableName> beforeTables = tableNames();
+  private void assertDataIdentityCannotOpenRegistry(TableName registryTable, PlanContext context) {
     HBaseBootstrapRegistryStore.RegistryException failure =
         assertThrows(
             HBaseBootstrapRegistryStore.RegistryException.class,
@@ -617,7 +655,10 @@ class BootstrapRegistryIT {
     assertEquals(
         HBaseBootstrapRegistryStore.RegistryException.Reason.INSUFFICIENT_WRITER_PERMISSION,
         failure.reason());
+  }
 
+  private void assertDataIdentityCannotReadOrWriteRegistry(
+      TableName registryTable, BootstrapRegistryRecord requested) throws IOException {
     IOException deniedRead;
     IOException deniedWrite;
     try (Table registry = dataConnection.getTable(registryTable)) {
@@ -640,21 +681,15 @@ class BootstrapRegistryIT {
     }
     assertTrue(containsAccessDenied(deniedRead));
     assertTrue(containsAccessDenied(deniedWrite));
+  }
+
+  private void assertRegistryWriterCannotDisableRegistry(TableName registryTable)
+      throws IOException {
     try (Admin writerAdmin = registryWriterConnection.getAdmin()) {
       IOException deniedDdl =
           assertThrows(IOException.class, () -> writerAdmin.disableTable(registryTable));
       assertTrue(containsAccessDenied(deniedDdl));
     }
-
-    assertTrue(tableExists(registryTable));
-    assertTrue(registryRow(registryTable, requested.key()).isEmpty());
-    assertTrue(tableExists(targetTable));
-    assertEquals(registryDescriptor, descriptor(registryTable));
-    assertEquals(targetDescriptor, descriptor(targetTable));
-    assertEquals(beforeTables, tableNames());
-    System.out.println(
-        "j55-mini-cluster acl=cell-scoped-registry-writer data-identity-target-write=true"
-            + " registry-write-denied=true writer-ddl-denied=true status=passed");
   }
 
   private Attempt simultaneousAttempt(

@@ -35,6 +35,7 @@ public final class BootstrapPlanReference {
           "format_version",
           "input_schema_version",
           "generation",
+          M3_PLAN_FINGERPRINT,
           "table_group",
           "hbase_profile",
           "history_layout",
@@ -70,8 +71,6 @@ public final class BootstrapPlanReference {
       Set.of("name", "min_versions", "max_versions", "ttl_seconds", "keep_deleted_cells");
   private static final Set<String> PIN_REGISTRY_FIELDS =
       Set.of("shard_count", "slots_per_shard", "lease_millis");
-  private static final Set<String> SENSITIVE_FIELDS =
-      Set.of("connection_string", "credential_reference", "password", "quorum", "secret", "token");
   private static final ObjectMapper CANONICAL_JSON =
       JsonMapper.builder(
               JsonFactory.builder()
@@ -196,16 +195,10 @@ public final class BootstrapPlanReference {
   }
 
   private static void requireSupportedCredentialFreeSummary(Map<?, ?> summary) {
-    // Version 1 exists both before and after J55.1a added the descriptor fingerprint.
-    if (summary.containsKey(M3_PLAN_FINGERPRINT)) {
-      if (summary.size() != SUMMARY_FIELDS.size() + 1
-          || !summary.keySet().containsAll(SUMMARY_FIELDS)
-          || !(summary.get(M3_PLAN_FINGERPRINT) instanceof String fingerprint)
-          || !SHA256_FINGERPRINT.matcher(fingerprint).matches()) {
-        throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
-      }
-    } else {
-      requireFields(summary, SUMMARY_FIELDS);
+    requireFields(summary, SUMMARY_FIELDS);
+    if (!(summary.get(M3_PLAN_FINGERPRINT) instanceof String fingerprint)
+        || !SHA256_FINGERPRINT.matcher(fingerprint).matches()) {
+      throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
     }
     Map<?, ?> tableGroup = requireObject(summary.get("table_group"), TABLE_GROUP_FIELDS);
     Map<?, ?> hbaseProfile = requireObject(summary.get("hbase_profile"), HBASE_PROFILE_FIELDS);
@@ -245,8 +238,6 @@ public final class BootstrapPlanReference {
         requireInteger(columnFamily, "ttl_seconds");
       }
     }
-
-    requireNoSensitiveFields(summary);
   }
 
   private static void requireFields(Map<?, ?> value, Set<String> expectedFields) {
@@ -287,19 +278,6 @@ public final class BootstrapPlanReference {
 
   private static void requireInteger(Map<?, ?> value, String field) {
     integer(value, field);
-  }
-
-  private static void requireNoSensitiveFields(Object value) {
-    if (value instanceof Map<?, ?> object) {
-      for (Map.Entry<?, ?> entry : object.entrySet()) {
-        if (entry.getKey() instanceof String field && SENSITIVE_FIELDS.contains(field)) {
-          throw new IllegalArgumentException("bootstrap plan summary contains a sensitive field");
-        }
-        requireNoSensitiveFields(entry.getValue());
-      }
-    } else if (value instanceof List<?> array) {
-      array.forEach(BootstrapPlanReference::requireNoSensitiveFields);
-    }
   }
 
   private static void requireString(Map<?, ?> values, String name, String expected) {

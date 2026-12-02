@@ -302,14 +302,7 @@ class BootstrapRegistryBindingTest {
   void planReferenceAcceptsM3FingerprintAndValidatesPersistedRecords() throws Exception {
     PlanContext context = context(7, "bootstrap-request", 2);
     ObjectNode summary = (ObjectNode) JSON.readTree(context.plan().canonicalSummary());
-    if (summary.has("m3_plan_fingerprint")) {
-      assertEquals(context.m3Fingerprint(), summary.get("m3_plan_fingerprint").textValue());
-    }
-    // The prior J55.1a summary remains readable after the producer adds the fingerprint.
-    summary.remove("m3_plan_fingerprint");
-    planReference(canonicalJson(summary));
-
-    summary.put("m3_plan_fingerprint", context.m3Fingerprint());
+    assertEquals(context.m3Fingerprint(), summary.get("m3_plan_fingerprint").textValue());
     String canonicalSummary = canonicalJson(summary);
     BootstrapPlanReference reference = planReference(canonicalSummary);
     BootstrapRegistryRecord record =
@@ -360,11 +353,11 @@ class BootstrapRegistryBindingTest {
         IllegalArgumentException.class,
         () -> codec.decode(canonicalJson(wire).getBytes(StandardCharsets.UTF_8)));
 
-    summary.put("m3_plan_fingerprint", context.m3Fingerprint());
-    summary.put("future_root_field", "unsupported");
+    summary.remove("m3_plan_fingerprint");
     assertThrows(
         IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
-    summary.remove("m3_plan_fingerprint");
+    summary.put("m3_plan_fingerprint", context.m3Fingerprint());
+    summary.put("future_root_field", "unsupported");
     assertThrows(
         IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
   }
