@@ -299,6 +299,77 @@ class BootstrapRegistryBindingTest {
   }
 
   @Test
+  void planReferenceAcceptsM3FingerprintAndValidatesPersistedRecords() throws Exception {
+    PlanContext context = context(7, "bootstrap-request", 2);
+    ObjectNode summary = (ObjectNode) JSON.readTree(context.plan().canonicalSummary());
+    if (summary.has("m3_plan_fingerprint")) {
+      assertEquals(context.m3Fingerprint(), summary.get("m3_plan_fingerprint").textValue());
+    }
+    // The prior J55.1a summary remains readable after the producer adds the fingerprint.
+    summary.remove("m3_plan_fingerprint");
+    planReference(canonicalJson(summary));
+
+    summary.put("m3_plan_fingerprint", context.m3Fingerprint());
+    String canonicalSummary = canonicalJson(summary);
+    BootstrapPlanReference reference = planReference(canonicalSummary);
+    BootstrapRegistryRecord record =
+        BootstrapRegistryRecord.newRegistration(configuration(), context.target(), reference);
+    BootstrapRegistryRecordCodec codec = new BootstrapRegistryRecordCodec();
+    byte[] encoded = codec.encode(record);
+    assertEquals(record, codec.decode(encoded));
+    assertEquals(canonicalSummary, codec.decode(encoded).plan().canonicalSummaryJson());
+
+    ObjectNode wire = (ObjectNode) JSON.readTree(encoded);
+    ObjectNode tampered = summary.deepCopy();
+    tampered.put("m3_plan_fingerprint", changeLastHexCharacter(context.m3Fingerprint()));
+    wire.put("bootstrap_plan_summary_json", canonicalJson(tampered));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> codec.decode(canonicalJson(wire).getBytes(StandardCharsets.UTF_8)));
+  }
+
+  @Test
+  void planReferenceRejectsMalformedM3FingerprintsAndUnknownRootFields() throws Exception {
+    PlanContext context = context(7, "bootstrap-request", 2);
+    ObjectNode summary = (ObjectNode) JSON.readTree(context.plan().canonicalSummary());
+    for (String invalid :
+        List.of(
+            "",
+            "sha256:" + "a".repeat(63),
+            "sha256:" + "A".repeat(64),
+            "sha512:" + "a".repeat(64),
+            "sha256:" + "g".repeat(64))) {
+      summary.put("m3_plan_fingerprint", invalid);
+      assertThrows(
+          IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
+    }
+    summary.putNull("m3_plan_fingerprint");
+    assertThrows(
+        IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
+    summary.put("m3_plan_fingerprint", 123);
+    assertThrows(
+        IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
+    BootstrapRegistryRecordCodec codec = new BootstrapRegistryRecordCodec();
+    BootstrapRegistryRecord record =
+        BootstrapRegistryRecord.newRegistration(configuration(), context.target(), context.plan());
+    ObjectNode wire = (ObjectNode) JSON.readTree(codec.encode(record));
+    String malformedSummary = canonicalJson(summary);
+    wire.put("bootstrap_plan_summary_json", malformedSummary);
+    wire.put("bootstrap_plan_digest", sha256Digest(malformedSummary));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> codec.decode(canonicalJson(wire).getBytes(StandardCharsets.UTF_8)));
+
+    summary.put("m3_plan_fingerprint", context.m3Fingerprint());
+    summary.put("future_root_field", "unsupported");
+    assertThrows(
+        IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
+    summary.remove("m3_plan_fingerprint");
+    assertThrows(
+        IllegalArgumentException.class, () -> planReference(canonicalJson(summary)));
+  }
+
+  @Test
   void planReferenceRejectsUnknownFieldsEvenWhenTheSummaryDigestMatches() throws Exception {
     PlanContext context = context(7, "bootstrap-request", 2);
     ObjectNode summary =
@@ -450,7 +521,7 @@ class BootstrapRegistryBindingTest {
     var target =
         new BootstrapTargetBinding(
             source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), generation);
-    return new PlanContext(plan, target);
+    return new PlanContext(plan, target, "sha256:" + source.fingerprint());
   }
 
   private static ObjectNode initializationConfiguration() throws Exception {
@@ -469,13 +540,20 @@ class BootstrapRegistryBindingTest {
     return planReference(CANONICAL_JSON.writeValueAsString(summary));
   }
 
+  private static String canonicalJson(ObjectNode value) throws Exception {
+    return CANONICAL_JSON.writeValueAsString(JSON.convertValue(value, Object.class));
+  }
+
   private static BootstrapPlanReference planReference(String summary) throws Exception {
-    String digest =
-        HexFormat.of()
+    return BootstrapPlanReference.fromStored(summary, sha256Digest(summary));
+  }
+
+  private static String sha256Digest(String summary) throws Exception {
+    return "sha256:"
+        + HexFormat.of()
             .formatHex(
                 MessageDigest.getInstance("SHA-256")
                     .digest(summary.getBytes(StandardCharsets.UTF_8)));
-    return BootstrapPlanReference.fromStored(summary, "sha256:" + digest);
   }
 
   private static String changeLastHexCharacter(String value) {
@@ -484,5 +562,6 @@ class BootstrapRegistryBindingTest {
     return value.substring(0, lastIndex) + replacement;
   }
 
-  private record PlanContext(BootstrapPlan plan, BootstrapTargetBinding target) {}
+  private record PlanContext(
+      BootstrapPlan plan, BootstrapTargetBinding target, String m3Fingerprint) {}
 }

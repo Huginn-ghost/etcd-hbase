@@ -19,11 +19,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Validated, credential-free reference to the exact J55.1a plan output. */
 public final class BootstrapPlanReference {
   private static final String SUMMARY_FORMAT = "etcd-hbase/bootstrap-plan";
   private static final String DIGEST_PREFIX = "sha256:";
+  private static final String M3_PLAN_FINGERPRINT = "m3_plan_fingerprint";
+  private static final Pattern SHA256_FINGERPRINT = Pattern.compile("sha256:[0-9a-f]{64}");
   private static final String OPERATION_ID_CANDIDATE_PREFIX = "bootstrap-candidate-v1-";
   private static final int MAX_SUMMARY_BYTES = 64 * 1024;
   private static final Set<String> SUMMARY_FIELDS =
@@ -193,8 +196,17 @@ public final class BootstrapPlanReference {
   }
 
   private static void requireSupportedCredentialFreeSummary(Map<?, ?> summary) {
-    // J55.1a version 1 is a closed schema; additions need a format-version change.
-    requireFields(summary, SUMMARY_FIELDS);
+    // Version 1 exists both before and after J55.1a added the descriptor fingerprint.
+    if (summary.containsKey(M3_PLAN_FINGERPRINT)) {
+      if (summary.size() != SUMMARY_FIELDS.size() + 1
+          || !summary.keySet().containsAll(SUMMARY_FIELDS)
+          || !(summary.get(M3_PLAN_FINGERPRINT) instanceof String fingerprint)
+          || !SHA256_FINGERPRINT.matcher(fingerprint).matches()) {
+        throw new IllegalArgumentException("bootstrap plan summary schema is unsupported");
+      }
+    } else {
+      requireFields(summary, SUMMARY_FIELDS);
+    }
     Map<?, ?> tableGroup = requireObject(summary.get("table_group"), TABLE_GROUP_FIELDS);
     Map<?, ?> hbaseProfile = requireObject(summary.get("hbase_profile"), HBASE_PROFILE_FIELDS);
     Map<?, ?> saltProfile = requireObject(summary.get("salt_profile"), SALT_PROFILE_FIELDS);
