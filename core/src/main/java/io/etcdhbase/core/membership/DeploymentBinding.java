@@ -136,7 +136,11 @@ public record DeploymentBinding(
     return value;
   }
 
-  private static List<URI> immutableClientUrls(List<URI> values) {
+  /**
+   * Validates and snapshots client endpoints shared by trusted deployment configuration and the
+   * persisted binding value.
+   */
+  public static List<URI> immutableClientUrls(List<URI> values) {
     List<URI> copy = List.copyOf(Objects.requireNonNull(values, "clientUrls"));
     if (copy.isEmpty()) {
       throw new IllegalArgumentException("deployment binding must include a client URL");

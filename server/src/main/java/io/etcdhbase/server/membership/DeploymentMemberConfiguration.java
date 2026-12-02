@@ -4,7 +4,6 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.membership.DeploymentBinding;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import java.net.URI;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -43,7 +42,7 @@ public record DeploymentMemberConfiguration(
     datasetDigest = copyDigest(datasetDigest, "datasetDigest");
     instanceDigest = copyDigest(instanceDigest, "instanceDigest");
     permissions = Set.copyOf(Objects.requireNonNull(permissions, "permissions"));
-    clientUrls = validateClientUrls(clientUrls);
+    clientUrls = DeploymentBinding.immutableClientUrls(clientUrls);
     if (bindingTtlMillis < 1 || bindingTtlMillis > MAX_BINDING_TTL_MILLIS) {
       throw new IllegalArgumentException("deployment binding TTL is outside its configured bounds");
     }
@@ -79,26 +78,6 @@ public record DeploymentMemberConfiguration(
       throw new IllegalArgumentException(name + " must contain a 32-byte SHA-256 digest");
     }
     return ByteKey.copyOf(value.bytes());
-  }
-
-  private static List<URI> validateClientUrls(List<URI> values) {
-    List<URI> copy = List.copyOf(Objects.requireNonNull(values, "clientUrls"));
-    if (copy.isEmpty()) {
-      throw new IllegalArgumentException("deployment member must configure a client URL");
-    }
-    var distinct = new HashSet<URI>();
-    for (URI clientUrl : copy) {
-      Objects.requireNonNull(clientUrl, "clientUrl");
-      String scheme = clientUrl.getScheme();
-      if (!clientUrl.isAbsolute() || scheme == null
-          || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
-          || clientUrl.getHost() == null || clientUrl.getHost().isBlank()
-          || clientUrl.getRawUserInfo() != null || clientUrl.getRawQuery() != null
-          || clientUrl.getRawFragment() != null || !distinct.add(clientUrl)) {
-        throw new IllegalArgumentException("deployment member client URL is invalid");
-      }
-    }
-    return copy;
   }
 
   private static String requireIdentifier(String value, String name) {
