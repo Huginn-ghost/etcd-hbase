@@ -18,7 +18,13 @@ from build_process import run_logged
 
 ROOT = Path(__file__).resolve().parents[2]
 MAVEN_WRAPPER_STARTUP_ATTEMPTS = 4
-ARTIFACT_ONLY_SKIP_ARGUMENTS = ("-DskipTests=true", "-DskipITs=true")
+# m0-public sets j03.skipWire=false; the server Failsafe configuration binds
+# skipITs to that property, so artifact-only builds must override it explicitly.
+ARTIFACT_ONLY_SKIP_ARGUMENTS = (
+    "-DskipTests=true",
+    "-DskipITs=true",
+    "-Dj03.skipWire=true",
+)
 TEST_REPORT_DIRECTORIES = ("surefire-reports", "failsafe-reports")
 TEST_RUN_SUMMARY = re.compile(
     r"\bTests run:\s*\d+\s*,\s*Failures:\s*\d+\s*,\s*Errors:\s*\d+\s*,\s*Skipped:\s*\d+\b",

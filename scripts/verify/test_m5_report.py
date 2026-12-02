@@ -483,7 +483,7 @@ class M5J56PackageReportTest(unittest.TestCase):
             "checkout": self.head,
             "source_tree": self.tree,
             "command": ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
-                        "clean", "install"],
+                        "-Dj03.skipWire=true", "clean", "install"],
             "builds": [
                 {"run": run_number, "test_execution": "not-run",
                  "test_report_files": [], "test_summary_lines": 0}
@@ -582,6 +582,13 @@ class M5J56PackageReportTest(unittest.TestCase):
 
     def test_artifact_only_contract_rejects_missing_failsafe_skip_flag(self):
         self.build["command"].remove("-DskipITs=true")
+        self._write("reproducible/summary.json", self.build)
+        with mock.patch.object(m5_report, "validate_j09_runtime"):
+            with self.assertRaisesRegex(m5_report.ReportError, "skip Surefire and Failsafe"):
+                m5_report._verify_j56_package(self.repo, self.task, self.run, self.artifact_root)
+
+    def test_artifact_only_contract_rejects_missing_server_failsafe_override(self):
+        self.build["command"].remove("-Dj03.skipWire=true")
         self._write("reproducible/summary.json", self.build)
         with mock.patch.object(m5_report, "validate_j09_runtime"):
             with self.assertRaisesRegex(m5_report.ReportError, "skip Surefire and Failsafe"):

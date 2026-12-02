@@ -1342,7 +1342,8 @@ def _validate_j56_build(run: dict[str, object], artifact_root: Path) -> dict[str
             or summary.get("tracked_dirty") is not False or summary.get("checkout") != source.get("head")
             or summary.get("source_tree") != source.get("tree")):
         raise ReportError("J56 artifact build is not reproducible evidence for this clean checkout")
-    expected_command = ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true", "clean", "install"]
+    expected_command = ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+                        "-Dj03.skipWire=true", "clean", "install"]
     if summary.get("command") != expected_command:
         raise ReportError("J56 artifact-only Maven command must skip Surefire and Failsafe execution")
     expected_builds = [

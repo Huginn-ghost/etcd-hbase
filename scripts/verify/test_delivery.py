@@ -98,10 +98,10 @@ class DeliveryTest(unittest.TestCase):
     def test_artifact_only_build_skips_test_collection_and_records_that_status(self):
         command = repro.maven_command(["m0-public"], "install", artifact_only=True)
         self.assertEqual(["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
-                          "clean", "install"], command[1:])
+                          "-Dj03.skipWire=true", "clean", "install"], command[1:])
         normal_command = repro.maven_command(["m0-public"], "install")
-        self.assertNotIn("-DskipTests=true", normal_command)
-        self.assertNotIn("-DskipITs=true", normal_command)
+        for argument in repro.ARTIFACT_ONLY_SKIP_ARGUMENTS:
+            self.assertNotIn(argument, normal_command)
         jars = {"server-0.1.0-SNAPSHOT.jar": "a" * 64}
         artifact_root = self.root / "artifacts"
         artifact_root.mkdir()
@@ -111,6 +111,7 @@ class DeliveryTest(unittest.TestCase):
             return 0
 
         with mock.patch.object(repro, "run_logged", side_effect=successful_build) as build, \
+                mock.patch.object(repro, "ROOT", self.root), \
                 mock.patch.object(repro, "require_unchanged_source"), \
                 mock.patch.object(repro, "packaged_jars", return_value=jars), \
                 mock.patch.object(repro, "java_reports", side_effect=AssertionError("tests must not be reported")):
@@ -123,7 +124,7 @@ class DeliveryTest(unittest.TestCase):
         self.assertFalse({"tests", "failures", "errors", "skipped", "suites"} & result.keys())
         self.assertEqual(result, json.loads((self.root / "artifacts/run-1/summary.json").read_text()))
 
-    def test_artifact_only_build_requires_both_test_execution_skip_flags(self):
+    def test_artifact_only_build_requires_all_test_execution_skip_controls(self):
         command = repro.maven_command(["m0-public"], "install", artifact_only=True)
         for missing in repro.ARTIFACT_ONLY_SKIP_ARGUMENTS:
             with self.subTest(missing=missing):
