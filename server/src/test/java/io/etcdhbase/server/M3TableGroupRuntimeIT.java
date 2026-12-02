@@ -20,7 +20,9 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
+import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.scan.ScanScheduler;
@@ -38,9 +40,11 @@ import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -50,6 +54,8 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -59,6 +65,10 @@ import org.junit.jupiter.api.Timeout;
 class M3TableGroupRuntimeIT {
   private static final SnapshotPinConfiguration PINS =
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
+  private static final ByteKey SNAPSHOT_PIN_CONFIGURATION_ID = ByteKey.copyOf(
+      new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x00});
+  private static final ByteKey SNAPSHOT_PIN_INITIALIZATION_ID = ByteKey.copyOf(
+      new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x01});
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
       new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0);
 
@@ -184,6 +194,16 @@ class M3TableGroupRuntimeIT {
     }
 
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+      HBaseSystemRecordStore records = HBaseSystemRecordStore.open(
+          provider, identity, plan.system(), scope).get(30, TimeUnit.SECONDS);
+      ByteKey pinConfiguration = records.read(
+          SystemRecordType.SNAPSHOT_PIN, SNAPSHOT_PIN_CONFIGURATION_ID, scope)
+          .get(30, TimeUnit.SECONDS).orElseThrow();
+      ByteKey pinInitialization = records.read(
+          SystemRecordType.SNAPSHOT_PIN, SNAPSHOT_PIN_INITIALIZATION_ID, scope)
+          .get(30, TimeUnit.SECONDS).orElseThrow();
+      deleteSnapshotPinMarkers(configuration, plan);
+
       CompletionException missingMarker = assertThrows(CompletionException.class,
           () -> TableGroupStores.openConfigured(provider, identity, plan, PINS, scope).join());
       Throwable rootCause = missingMarker;
@@ -192,16 +212,40 @@ class M3TableGroupRuntimeIT {
       }
       assertTrue(rootCause.getMessage().contains("bootstrap ACTIVE marker is missing"));
 
-      HBaseSystemRecordStore records = HBaseSystemRecordStore.open(
-          provider, identity, plan.system(), scope).get(30, TimeUnit.SECONDS);
       assertTrue(BootstrapActivationStore.read(records, target, scope)
           .get(30, TimeUnit.SECONDS).isEmpty());
+      assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+          SNAPSHOT_PIN_CONFIGURATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
+      assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+          SNAPSHOT_PIN_INITIALIZATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
+
+      assertEquals(HBaseSystemRecordStore.CreateResult.CREATED,
+          records.createIfAbsent(SystemRecordType.SNAPSHOT_PIN,
+              SNAPSHOT_PIN_CONFIGURATION_ID, pinConfiguration, scope)
+              .get(30, TimeUnit.SECONDS));
+      assertEquals(HBaseSystemRecordStore.CreateResult.CREATED,
+          records.createIfAbsent(SystemRecordType.SNAPSHOT_PIN,
+              SNAPSHOT_PIN_INITIALIZATION_ID, pinInitialization, scope)
+              .get(30, TimeUnit.SECONDS));
       assertEquals(active, BootstrapActivationStore.publish(records, active, scope)
           .get(30, TimeUnit.SECONDS));
 
       TableGroupStores admitted = TableGroupStores.openConfigured(
           provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS);
       assertEquals(expectedClusterId, admitted.clusterId());
+    }
+  }
+
+  private static void deleteSnapshotPinMarkers(
+      org.apache.hadoop.conf.Configuration configuration, M3TableGroupPlan plan)
+      throws IOException {
+    try (Connection connection = ConnectionFactory.createConnection(configuration);
+         Table table = connection.getTable(plan.system().table())) {
+      table.delete(new ArrayList<>(List.of(
+          new Delete(plan.system().row(SystemRecordType.SNAPSHOT_PIN,
+              SNAPSHOT_PIN_CONFIGURATION_ID)),
+          new Delete(plan.system().row(SystemRecordType.SNAPSHOT_PIN,
+              SNAPSHOT_PIN_INITIALIZATION_ID)))));
     }
   }
 
