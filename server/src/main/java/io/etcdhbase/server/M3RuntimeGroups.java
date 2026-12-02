@@ -443,7 +443,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       throw new IllegalArgumentException("secure client profile does not select a credentialed backend");
     }
     Configuration configuration = secureHBaseConfiguration(profile, client);
-    HBaseCredentialAuthenticator authenticator = authenticator(client);
+    HBaseCredentialAuthenticator authenticator = authenticator(client, configuration);
     if (userCredentials && !client.credentialVersions().isEmpty()) {
       authenticator = new VersionedHBaseAuthenticator(authenticator,
           client.credentialVersions(), secretDirectory, System.getenv());
@@ -485,11 +485,12 @@ final class M3RuntimeGroups implements AutoCloseable {
     return configuration;
   }
 
-  private static HBaseCredentialAuthenticator authenticator(ClientProfile client) {
+  private static HBaseCredentialAuthenticator authenticator(ClientProfile client,
+      Configuration configuration) {
     return switch (client.authenticatorId()) {
       case "kerberos-password" -> HBaseAuthenticators.kerberosPassword();
-      case "delegation-token" -> HBaseAuthenticators.delegationToken(client.clusterId());
-      case "digest-password" -> HBaseAuthenticators.digestPassword(client.clusterId());
+      case "delegation-token" -> HBaseAuthenticators.delegationToken(client.clusterId(), configuration);
+      case "digest-password" -> HBaseAuthenticators.digestPassword(client.clusterId(), configuration);
       default -> throw new IllegalArgumentException("configured HBase authenticator is unavailable");
     };
   }

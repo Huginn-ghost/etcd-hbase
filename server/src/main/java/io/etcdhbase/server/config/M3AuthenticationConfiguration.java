@@ -295,11 +295,6 @@ public record M3AuthenticationConfiguration(
         || clientProfile == null || !clientProfile.hbaseProfileId().equals(profileId)) {
       throw new IllegalArgumentException("M5 client security profile does not match its HBase profile");
     }
-    if ((clientProfile.authenticatorId().equals("delegation-token")
-        || clientProfile.authenticatorId().equals("digest-password"))
-        && (clientProfile.clusterId() == null || clientProfile.clusterId().isBlank())) {
-      throw new IllegalArgumentException("selected HBase authenticator requires the actual cluster ID");
-    }
   }
 
   private static void requireSecretDirectoryForReferences(String directory, String... references) {

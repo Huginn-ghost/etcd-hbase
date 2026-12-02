@@ -55,6 +55,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real HBase RPC authentication and ACL checks; no target environment credentials are used. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -280,8 +282,10 @@ class SecureHBaseAuthenticationIT {
                 Path.of(configuration.get(TemporaryKerberosSecurity.PREFIX + "ticket.cache"))));
   }
 
-  @Test
-  void serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected(boolean discover)
+      throws Exception {
     Token<AuthenticationTokenIdentifier> token;
     try (var credentials =
             new BackendCredentials(
@@ -294,7 +298,8 @@ class SecureHBaseAuthenticationIT {
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
           var context =
-              HBaseAuthenticators.delegationToken(clusterId).authenticate(credentials, scope);
+              HBaseAuthenticators.delegationToken(discover ? null : clusterId, configuration)
+                  .authenticate(credentials, scope);
           assertFalse(
               context.user().getUGI().hasKerberosCredentials(),
               "token authentication must not silently use a Kerberos TGT");
@@ -305,6 +310,10 @@ class SecureHBaseAuthenticationIT {
           authenticate(provider, "alice@" + realm, token.encodeToUrlString().toCharArray());
       verifyOperations(provider, identity, "delegation-token", "alice", "TOKEN");
     }
+    token.setService(new Text("other-cluster"));
+    assertAuthenticationFailure(authenticator, "alice@" + realm,
+        token.encodeToUrlString().toCharArray(), Reason.INVALID_CREDENTIALS);
+    token.setService(new Text(clusterId));
     token.getPassword()[0] ^= 1;
     assertAuthenticationFailure(
         authenticator,
@@ -355,13 +364,15 @@ class SecureHBaseAuthenticationIT {
     System.out.println("secure-hbase negative=simple-on-secure-server status=passed");
   }
 
-  @Test
-  void customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials()
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials(boolean discover)
       throws Exception {
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
           var context =
-              HBaseAuthenticators.digestPassword(clusterId).authenticate(credentials, scope);
+              HBaseAuthenticators.digestPassword(discover ? null : clusterId, configuration)
+                  .authenticate(credentials, scope);
           assertFalse(context.user().getUGI().hasKerberosCredentials());
           context
               .user()
@@ -397,6 +408,15 @@ class SecureHBaseAuthenticationIT {
         TemporaryKerberosSecurity.PASSWORD.toCharArray(),
         Reason.INVALID_CREDENTIALS);
     System.out.println("secure-hbase negative=password-digest-on-standard-server status=passed");
+  }
+
+  @Test
+  void missingClusterIdZnodeFailsClosedBeforeBackendAuthentication() throws Exception {
+    var missing = new Configuration(configuration);
+    missing.set("zookeeper.znode.parent", "/missing-" + UUID.randomUUID());
+    assertAuthenticationFailure(HBaseAuthenticators.digestPassword(null, missing),
+        "alice@" + realm, TemporaryKerberosSecurity.PASSWORD.toCharArray(),
+        Reason.BACKEND_UNAVAILABLE);
   }
 
   private void verifyTrustedSource(

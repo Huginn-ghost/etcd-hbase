@@ -35,6 +35,12 @@ J04 提供统一后端认证入口、有界身份连接管理和真实临时 HBa
 
 标准 HBase 的 DIGEST 用于 delegation token，不能接受任意账号密码。`digestPassword` 和 `delegationToken` 是不同的凭据适配器，不能互相替代。两者都使用实际后端 cluster ID，且不获取或伪造服务器签发的 delegation token。
 
+服务端 client profile 的 HBase `cluster_id` 可以省略。使用 ZooKeeper 注册表时，服务在创建身份连接前从同一 HBase 配置对应的 cluster ID znode 读取 ID；密码载体使用该 ID，delegation token 的 service 必须与之匹配。发现失败、token 不匹配或实际访问校验失败时均拒绝身份。若显式配置 `cluster_id`，仍按该值绑定并在权限检查后核对实际集群。这里的 HBase cluster ID 与 etcd-hbase 表组的逻辑 cluster ID 是两个不同标识。
+
+`cluster_id` 属于认证配置指纹；已有部署改为省略时，须按认证登记与副本升级流程同步生效，不能混用不同配置。该自动发现路径使用 HBase 2.6.6 的 ZooKeeper 注册表格式；其他注册表和发行版须单独验证。
+
+省略该值时每次认证都会读取 ZooKeeper，客户端需有读取对应 znode 的权限。发现遇到连接中断时本次认证失败，调用方可重试；该路径不会在一次发现中自动重试。使用自定义 SASL selector 时，其实现必须按实际 cluster ID 和 token kind 选择凭据；它的认证语义仍需在目标环境验证。
+
 安全路径采用公开 HBase client 的 SASL 配置，并禁止 `hbase.ipc.client.fallback-to-simple-auth-allowed`；认证失败不会换用其他适配器或降级为 SIMPLE。公开 client 的 `hbase.security.authentication=kerberos` 开启 SASL，也用于 delegation-token/DIGEST 用户，不应为其自行发明 `digest` 配置值。TLS、SASL QOP、服务 principal 和信任材料按实际后端受控配置设置。
 
 Keytab/票据缓存是服务端受控身份来源，不能把“客户端提交一个用户名”当作借用这些凭据的授权。`activateTrusted(() -> KerberosUserContext.fromKeytab(...))` 只用于已获授权的初始化/后台激活；仍须经过相同的后端权限检查。网络 Authenticate 始终走客户端凭据验证路径。
