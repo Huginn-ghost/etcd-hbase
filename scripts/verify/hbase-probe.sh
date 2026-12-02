@@ -35,9 +35,10 @@ Path(sys.argv[1], "execution.json").write_text(json.dumps({
 PY
 }
 trap 'record_exit "$?"' EXIT
+python3 -B "$REPO_ROOT/scripts/verify/test_j04_secure_report.py"
 "$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl hbase -am clean verify -Pj04-hbase-local
 
-python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
+python3 -B - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
 import hashlib
 import json
 import re
@@ -83,19 +84,12 @@ secure_integration = root / "hbase/target/failsafe-reports/TEST-io.etcdhbase.hba
 if not secure_integration.is_file():
     raise SystemExit("J04 real secure HBase integration report is required")
 secure_suite = ET.parse(secure_integration).getroot()
-required_secure_cases = {
-    "kerberosPasswordPerformsRealOperationsAndRejectsWrongCredentialsAndInsufficientPermissions",
-    "keytabAndTicketCacheIdentitiesPerformRealOperations",
-    "serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected",
-    "secureServerRejectsASimpleClientWithoutFallback",
-    "customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials",
-    "accountPasswordDigestCannotImpersonateAStandardDelegationToken",
-}
-secure_cases = secure_suite.findall("testcase")
-if (len(secure_cases) != int(secure_suite.attrib.get("tests", "0"))
-        or not required_secure_cases <= {case.get("name") for case in secure_cases}
-        or any(case.find(tag) is not None for case in secure_cases for tag in ("failure", "error", "skipped"))):
-    raise SystemExit("J04 secure HBase must pass every required integration scenario")
+sys.path.insert(0, str(root / "scripts/verify"))
+from j04_secure_report import validate_secure_report
+try:
+    validate_secure_report(root)
+except ValueError as failure:
+    raise SystemExit("J04 secure HBase report is incomplete: " + str(failure)) from failure
 secure_output = "\n".join(item.text or "" for item in secure_suite.iter("system-out"))
 mechanisms = dict(re.findall(
     r"secure-hbase authentication=(\S+) observed=(\S+) operations=put,get,cas,scan independentRead=true permissions=read-write status=passed",

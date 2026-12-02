@@ -55,8 +55,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real HBase RPC authentication and ACL checks; no target environment credentials are used. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -282,10 +280,17 @@ class SecureHBaseAuthenticationIT {
                 Path.of(configuration.get(TemporaryKerberosSecurity.PREFIX + "ticket.cache"))));
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected(boolean discover)
-      throws Exception {
+  @Test
+  void serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected() throws Exception {
+    verifyServerIssuedDelegationToken(false);
+  }
+
+  @Test
+  void discoveredClusterIdSupportsServerIssuedDelegationToken() throws Exception {
+    verifyServerIssuedDelegationToken(true);
+  }
+
+  private void verifyServerIssuedDelegationToken(boolean discover) throws Exception {
     Token<AuthenticationTokenIdentifier> token;
     try (var credentials =
             new BackendCredentials(
@@ -364,10 +369,18 @@ class SecureHBaseAuthenticationIT {
     System.out.println("secure-hbase negative=simple-on-secure-server status=passed");
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials(boolean discover)
+  @Test
+  void customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials()
       throws Exception {
+    verifyCustomPasswordDigestExtension(false);
+  }
+
+  @Test
+  void discoveredClusterIdSupportsCustomPasswordDigestExtension() throws Exception {
+    verifyCustomPasswordDigestExtension(true);
+  }
+
+  private void verifyCustomPasswordDigestExtension(boolean discover) throws Exception {
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
           var context =
