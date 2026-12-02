@@ -282,6 +282,15 @@ class SecureHBaseAuthenticationIT {
 
   @Test
   void serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected() throws Exception {
+    verifyServerIssuedDelegationToken(false);
+  }
+
+  @Test
+  void discoveredClusterIdSupportsServerIssuedDelegationToken() throws Exception {
+    verifyServerIssuedDelegationToken(true);
+  }
+
+  private void verifyServerIssuedDelegationToken(boolean discover) throws Exception {
     Token<AuthenticationTokenIdentifier> token;
     try (var credentials =
             new BackendCredentials(
@@ -294,7 +303,8 @@ class SecureHBaseAuthenticationIT {
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
           var context =
-              HBaseAuthenticators.delegationToken(clusterId).authenticate(credentials, scope);
+              HBaseAuthenticators.delegationToken(discover ? null : clusterId, configuration)
+                  .authenticate(credentials, scope);
           assertFalse(
               context.user().getUGI().hasKerberosCredentials(),
               "token authentication must not silently use a Kerberos TGT");
@@ -305,6 +315,10 @@ class SecureHBaseAuthenticationIT {
           authenticate(provider, "alice@" + realm, token.encodeToUrlString().toCharArray());
       verifyOperations(provider, identity, "delegation-token", "alice", "TOKEN");
     }
+    token.setService(new Text("other-cluster"));
+    assertAuthenticationFailure(authenticator, "alice@" + realm,
+        token.encodeToUrlString().toCharArray(), Reason.INVALID_CREDENTIALS);
+    token.setService(new Text(clusterId));
     token.getPassword()[0] ^= 1;
     assertAuthenticationFailure(
         authenticator,
@@ -358,10 +372,20 @@ class SecureHBaseAuthenticationIT {
   @Test
   void customPasswordDigestExtensionPerformsRealOperationsAndRejectsBadCredentials()
       throws Exception {
+    verifyCustomPasswordDigestExtension(false);
+  }
+
+  @Test
+  void discoveredClusterIdSupportsCustomPasswordDigestExtension() throws Exception {
+    verifyCustomPasswordDigestExtension(true);
+  }
+
+  private void verifyCustomPasswordDigestExtension(boolean discover) throws Exception {
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
           var context =
-              HBaseAuthenticators.digestPassword(clusterId).authenticate(credentials, scope);
+              HBaseAuthenticators.digestPassword(discover ? null : clusterId, configuration)
+                  .authenticate(credentials, scope);
           assertFalse(context.user().getUGI().hasKerberosCredentials());
           context
               .user()
@@ -397,6 +421,15 @@ class SecureHBaseAuthenticationIT {
         TemporaryKerberosSecurity.PASSWORD.toCharArray(),
         Reason.INVALID_CREDENTIALS);
     System.out.println("secure-hbase negative=password-digest-on-standard-server status=passed");
+  }
+
+  @Test
+  void missingClusterIdZnodeFailsClosedBeforeBackendAuthentication() throws Exception {
+    var missing = new Configuration(configuration);
+    missing.set("zookeeper.znode.parent", "/missing-" + UUID.randomUUID());
+    assertAuthenticationFailure(HBaseAuthenticators.digestPassword(null, missing),
+        "alice@" + realm, TemporaryKerberosSecurity.PASSWORD.toCharArray(),
+        Reason.BACKEND_UNAVAILABLE);
   }
 
   private void verifyTrustedSource(

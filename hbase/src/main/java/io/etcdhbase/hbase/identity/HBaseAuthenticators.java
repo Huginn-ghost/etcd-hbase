@@ -6,6 +6,7 @@ import io.etcdhbase.hbase.connection.DevelopmentConnectionConfiguration;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import java.util.Arrays;
+import java.util.Objects;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -62,10 +63,28 @@ public final class HBaseAuthenticators {
     return (credentials, scope) -> DelegationTokenUser.create(credentials, expectedClusterId);
   }
 
+  /** Discovers the cluster through the configured ZooKeeper registry when no ID is supplied. */
+  public static HBaseCredentialAuthenticator delegationToken(
+      String expectedClusterId, Configuration configuration) {
+    if (expectedClusterId != null) return delegationToken(expectedClusterId);
+    Configuration snapshot = new Configuration(Objects.requireNonNull(configuration, "configuration"));
+    return (credentials, scope) ->
+        DelegationTokenUser.create(credentials, ZookeeperClusterId.discover(snapshot));
+  }
+
   /** Select only for a backend explicitly implementing account-password DIGEST semantics. */
   public static HBaseCredentialAuthenticator digestPassword(String expectedClusterId) {
     requirePrincipal(expectedClusterId);
     return (credentials, scope) -> DigestPasswordUser.create(credentials, expectedClusterId);
+  }
+
+  /** Discovers the cluster through the configured ZooKeeper registry when no ID is supplied. */
+  public static HBaseCredentialAuthenticator digestPassword(
+      String expectedClusterId, Configuration configuration) {
+    if (expectedClusterId != null) return digestPassword(expectedClusterId);
+    Configuration snapshot = new Configuration(Objects.requireNonNull(configuration, "configuration"));
+    return (credentials, scope) ->
+        DigestPasswordUser.create(credentials, ZookeeperClusterId.discover(snapshot));
   }
 
   static void requirePrincipal(String principal) {

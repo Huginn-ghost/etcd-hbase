@@ -1,0 +1,101 @@
+package io.etcdhbase.hbase.identity;
+
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.HBaseConfiguration;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+class ZookeeperClusterIdTest {
+  @Test
+  void rejectsOtherRegistriesAndInvalidTimeoutBeforeConnecting() {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.set("hbase.client.registry.impl", "other.registry");
+    assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration));
+    configuration.set("hbase.client.registry.impl",
+        "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
+    configuration.setInt("zookeeper.registry.async.get.timeout", 0);
+    assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration));
+  }
+
+  @Test
+  @Timeout(15)
+  void timesOutWhenZooKeeperDoesNotRespond() throws Exception {
+    assertUnresponsiveDiscovery(false);
+  }
+
+  @Test
+  @Timeout(15)
+  void interruptionStopsDiscoveryAndPreservesInterruptStatus() throws Exception {
+    assertUnresponsiveDiscovery(true);
+  }
+
+  private static void assertUnresponsiveDiscovery(boolean interrupt) throws Exception {
+    try (var server = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))) {
+      server.setSoTimeout(5_000);
+      Configuration configuration = unresponsiveZooKeeper(server.getLocalPort());
+      configuration.setInt("zookeeper.registry.async.get.timeout", interrupt ? 10_000 : 2_000);
+      var failure = new AtomicReference<Throwable>();
+      var interrupted = new AtomicBoolean();
+      String workerName = "discovery-test-" + UUID.randomUUID();
+      Thread worker = Thread.ofPlatform().daemon().name(workerName).start(() -> {
+        try {
+          ZookeeperClusterId.discover(configuration);
+        } catch (Throwable caught) {
+          failure.set(caught);
+          interrupted.set(Thread.currentThread().isInterrupted());
+        }
+      });
+      try (var accepted = server.accept()) {
+        // The accepted connection confirms that the client was actually constructed.
+        assertTrue(hasDiscoveryThreads(workerName));
+        if (interrupt) worker.interrupt();
+        worker.join(8_000);
+        assertTrue(!worker.isAlive(), "discovery did not finish");
+        if (interrupt) {
+          assertInstanceOf(InterruptedException.class, failure.get());
+          assertTrue(interrupted.get(), "interrupt status was lost");
+        } else {
+          assertInstanceOf(TimeoutException.class, failure.get());
+        }
+        awaitDiscoveryClientClose(workerName);
+      } finally {
+        worker.interrupt();
+        worker.join(5_000);
+      }
+    }
+  }
+
+  private static Configuration unresponsiveZooKeeper(int port) {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.set("hbase.zookeeper.quorum", "127.0.0.1");
+    configuration.setInt("hbase.zookeeper.property.clientPort", port);
+    return configuration;
+  }
+
+  private static boolean hasDiscoveryThreads(String workerName) {
+    return Thread.getAllStackTraces().keySet().stream().anyMatch(thread -> thread.isAlive()
+        && (thread.getName().startsWith(workerName + "-SendThread")
+            || thread.getName().equals(workerName + "-EventThread")));
+  }
+
+  private static void awaitDiscoveryClientClose(String workerName) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      if (!hasDiscoveryThreads(workerName)) return;
+      Thread.sleep(20);
+    }
+    throw new AssertionError("ZooKeeper discovery client did not close");
+  }
+}
