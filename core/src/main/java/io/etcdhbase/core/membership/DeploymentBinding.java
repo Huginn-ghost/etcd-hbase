@@ -51,6 +51,26 @@ public record DeploymentBinding(
     REVOKED
   }
 
+  /** Stable storage and directory identity; incarnation and version live in the value. */
+  public record Key(String trustDomain, String tableGroupId, long memberId) {
+    public Key {
+      trustDomain = requireIdentifier(trustDomain, "trustDomain");
+      tableGroupId = requireIdentifier(tableGroupId, "tableGroupId");
+      if (memberId == 0) {
+        throw new IllegalArgumentException("deployment binding member ID must be non-zero");
+      }
+    }
+
+    @Override
+    public String toString() {
+      return "DeploymentBinding.Key[identifiers=<redacted>, memberId=<redacted>]";
+    }
+  }
+
+  public Key key() {
+    return new Key(trustDomain, tableGroupId, memberId);
+  }
+
   public boolean isExpiredAt(long nowEpochMillis) {
     return nowEpochMillis >= expiresAtEpochMillis;
   }

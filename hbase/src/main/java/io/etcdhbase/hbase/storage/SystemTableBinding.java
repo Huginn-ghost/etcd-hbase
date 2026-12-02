@@ -33,6 +33,9 @@ public final class SystemTableBinding {
   private static final String MAINTENANCE_ALARM_FORMAT_VALUE = "1";
   private static final String MAINTENANCE_ALARM_FORMAT_KEY =
       "etcdhbase.m5.maintenance-alarm-format";
+  private static final String DEPLOYMENT_BINDING_FORMAT_VALUE = "1";
+  private static final String DEPLOYMENT_BINDING_FORMAT_KEY =
+      "etcdhbase.m5.deployment-binding-format";
   private static final Set<String> REQUIRED_RECORD_CATEGORIES =
       Set.of("CONTROL", "INVOCATION", "CANDIDATE", "MANIFEST", "DECISION", "SNAPSHOT_PIN");
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES = Set.of(
@@ -44,6 +47,8 @@ public final class SystemTableBinding {
       Set.of("EVENT_REVISION_INDEX", "EVENT_INDEX_BACKFILL_CHECKPOINT");
   private static final Set<String> MAINTENANCE_ALARM_RECORD_CATEGORIES =
       Set.of("MAINTENANCE_ALARM");
+  private static final Set<String> DEPLOYMENT_BINDING_RECORD_CATEGORIES =
+      Set.of("DEPLOYMENT_BINDING");
   private final TableName table;
   private final byte[] family;
   private final String tableGroupId;
@@ -185,6 +190,37 @@ public final class SystemTableBinding {
     return MAINTENANCE_ALARM_FORMAT_VALUE.equals(descriptor.getValue(MAINTENANCE_ALARM_FORMAT_KEY))
         && containsAllCategories(descriptor.getValue("etcdhbase.m0.record-categories"),
             MAINTENANCE_ALARM_RECORD_CATEGORIES);
+  }
+
+  /** Older system tables remain readable but cannot access deployment-binding records. */
+  public boolean supportsDeploymentBindings(TableDescriptor descriptor) {
+    validate(descriptor);
+    return DEPLOYMENT_BINDING_FORMAT_VALUE.equals(descriptor.getValue(DEPLOYMENT_BINDING_FORMAT_KEY))
+        && containsAllCategories(descriptor.getValue("etcdhbase.m0.record-categories"),
+            DEPLOYMENT_BINDING_RECORD_CATEGORIES);
+  }
+
+  /** Declares type 36 without changing existing rows or family policy. */
+  public TableDescriptor withDeploymentBindingCapability(TableDescriptor descriptor) {
+    validate(descriptor);
+    if (supportsDeploymentBindings(descriptor)) return descriptor;
+    String format = descriptor.getValue(DEPLOYMENT_BINDING_FORMAT_KEY);
+    if (format != null && !DEPLOYMENT_BINDING_FORMAT_VALUE.equals(format)) {
+      throw new IllegalStateException(
+          "system table declares an unsupported deployment binding format");
+    }
+    var categories = new LinkedHashSet<>(Arrays.asList(
+        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
+    categories.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
+    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
+        .setValue(DEPLOYMENT_BINDING_FORMAT_KEY, DEPLOYMENT_BINDING_FORMAT_VALUE)
+        .build();
+    if (!supportsDeploymentBindings(upgraded)) {
+      throw new IllegalStateException(
+          "deployment binding descriptor capability could not be constructed");
+    }
+    return upgraded;
   }
 
   /** Adds the J54.5a category and format without changing data rows or family policy. */

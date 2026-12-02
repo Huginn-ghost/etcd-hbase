@@ -67,6 +67,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   private final boolean leaseExpiryCheckpointsSupported;
   private final boolean eventRevisionIndexSupported;
   private final boolean maintenanceAlarmsSupported;
+  private final boolean deploymentBindingsSupported;
   private final boolean compactionSupported;
   private final boolean gcFencingSupported;
 
@@ -76,7 +77,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean compactionSupported, boolean gcFencingSupported) {
     this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
         leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
-        gcFencingSupported, false);
+        gcFencingSupported, false, false);
   }
 
   HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
@@ -84,6 +85,16 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
       boolean compactionSupported, boolean gcFencingSupported,
       boolean maintenanceAlarmsSupported) {
+    this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
+        leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
+        gcFencingSupported, maintenanceAlarmsSupported, false);
+  }
+
+  HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
+      boolean resultsSupported, boolean auxiliarySupported, boolean leaseBindingsSupported,
+      boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
+      boolean compactionSupported, boolean gcFencingSupported,
+      boolean maintenanceAlarmsSupported, boolean deploymentBindingsSupported) {
     this.compactionSupported = compactionSupported;
     this.gcFencingSupported = gcFencingSupported;
     this.connection = connection;
@@ -94,6 +105,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     this.leaseExpiryCheckpointsSupported = leaseExpiryCheckpointsSupported;
     this.eventRevisionIndexSupported = eventRevisionIndexSupported;
     this.maintenanceAlarmsSupported = maintenanceAlarmsSupported;
+    this.deploymentBindingsSupported = deploymentBindingsSupported;
   }
 
   public boolean supportsAuxiliary() { return auxiliarySupported; }
@@ -101,12 +113,21 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   public boolean supportsLeaseExpiryCheckpoints() { return leaseExpiryCheckpointsSupported; }
   public boolean supportsEventRevisionIndex() { return eventRevisionIndexSupported; }
   public boolean supportsMaintenanceAlarms() { return maintenanceAlarmsSupported; }
+  public boolean supportsDeploymentBindings() { return deploymentBindingsSupported; }
+  public String tableGroupId() { return binding.tableGroupId(); }
 
   public boolean supportsCompaction() { return compactionSupported; }
 
   /** Rejects GC activation on an older table without modifying its descriptor or records. */
   public void requireGcFencing() {
     if (!gcFencingSupported) throw new IllegalStateException("system table requires isolated GC fence capability");
+  }
+
+  public void requireDeploymentBindings() {
+    if (!deploymentBindingsSupported) {
+      throw new IllegalStateException(
+          "system table does not declare J54.3 deployment binding capability");
+    }
   }
 
   /** Re-reads mutable administrative metadata before starting GC work in this scope. */
@@ -142,10 +163,12 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
               boolean supportsLeaseExpiryCheckpoints =
                   binding.supportsLeaseExpiryCheckpoints(descriptor);
               boolean supportsMaintenanceAlarms = binding.supportsMaintenanceAlarms(descriptor);
+              boolean supportsDeploymentBindings = binding.supportsDeploymentBindings(descriptor);
               return new HBaseSystemRecordStore(connection, binding, supportsResults,
                   supportsAuxiliary, supportsLeaseBindings, supportsLeaseExpiryCheckpoints,
                   binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor),
-                  binding.supportsGcFencing(descriptor), supportsMaintenanceAlarms);
+                  binding.supportsGcFencing(descriptor), supportsMaintenanceAlarms,
+                  supportsDeploymentBindings);
             })).exceptionallyCompose(failure -> CompletableFuture.failedFuture(
                 HBaseFailures.classify(failure)));
   }
@@ -902,6 +925,10 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     if (type == SystemRecordType.MAINTENANCE_ALARM && !maintenanceAlarmsSupported) {
       throw new IllegalStateException(
           "system table does not declare J54.5a maintenance alarm capability");
+    }
+    if (type == SystemRecordType.DEPLOYMENT_BINDING && !deploymentBindingsSupported) {
+      throw new IllegalStateException(
+          "system table does not declare J54.3 deployment binding capability");
     }
   }
 
