@@ -144,10 +144,16 @@ class J53GenerationRebuildIT {
     if (targetClusterId == 0) targetClusterId = 1;
     Fixture fixture = createFixture(16, "complete", targetClusterId);
     assertNotEquals(sourceEnvironment.clusterId(), fixture.plan().target().clusterId());
+    RestoreRoot root = importAndReopenVerifiedRoot(fixture);
+    assertStorageBindingsUseTargetSalt(fixture);
+    assertRetainedAndExcludedSystemRecords(fixture, root);
+    assertDeleteMarkerAndRejectTimestampTampering(fixture);
+  }
+
+  private RestoreRoot importAndReopenVerifiedRoot(Fixture fixture) throws Exception {
     RestoreRoot root = importer(fixture, fixture.progressStore()).importAndVerify(
         fixture.plan(), fixture.sourceCut(), fixture.storagePairs(), sourceSystem,
         fixture.targetSystem());
-
     assertEquals(3, root.tableProofs().size());
     assertEquals(4, root.pageCheckpoints().size());
     RestoreRoot.SystemRecordTypeProof identityProof = systemProof(
@@ -172,7 +178,10 @@ class J53GenerationRebuildIT {
         fixture.targetSystem());
     assertArrayEquals(durableRoot.encode(), resumedRoot.encode(),
         "reopening a verified operation must validate and return the same root");
+    return root;
+  }
 
+  private void assertStorageBindingsUseTargetSalt(Fixture fixture) {
     for (StorageTablePair pair : fixture.storagePairs()) {
       ByteKey sourceRow = ByteKey.copyOf(pair.source().codec().encode(
           ByteKey.copyOf(new byte[] {'j', '5', '3', '-', pair.tableId().getBytes()[0]}), 2));
@@ -186,7 +195,10 @@ class J53GenerationRebuildIT {
     ByteKey targetLeaseRow = ByteKey.copyOf(fixture.targetSystem().row(
         SystemRecordType.LEASE_STATE, leaseStateIdentity));
     assertNotEquals(sourceLeaseRow, targetLeaseRow);
+  }
 
+  private void assertRetainedAndExcludedSystemRecords(Fixture fixture, RestoreRoot root)
+      throws Exception {
     try (RequestScope scope = RequestScope.withTimeout(FIXTURE_TIMEOUT)) {
       HBaseSystemRecordStore targetRecords = await(HBaseSystemRecordStore.open(
           sourceEnvironment.factory(), sourceEnvironment.identity(), fixture.targetSystem(), scope));
@@ -215,13 +227,14 @@ class J53GenerationRebuildIT {
           excluded + " must not enter the retained target closure");
       assertEquals(0, systemProof(root, excluded).targetRowCount());
     }
+  }
 
-    byte[] importedDeleteRow = fixture.storagePairs().stream()
+  private void assertDeleteMarkerAndRejectTimestampTampering(Fixture fixture) throws Exception {
+    StorageTableBinding nativeTarget = fixture.storagePairs().stream()
         .filter(pair -> pair.tableId().equals("native"))
-        .findFirst().orElseThrow().target().codec().encode(deleteMarkerKey, 4);
-    List<Cell> deleteCells = rawCells(fixture.storagePairs().stream()
-        .filter(pair -> pair.tableId().equals("native"))
-        .findFirst().orElseThrow().target().table(), importedDeleteRow, DATA_FAMILY);
+        .findFirst().orElseThrow().target();
+    byte[] importedDeleteRow = nativeTarget.codec().encode(deleteMarkerKey, 4);
+    List<Cell> deleteCells = rawCells(nativeTarget.table(), importedDeleteRow, DATA_FAMILY);
     assertTrue(deleteCells.stream().anyMatch(cell ->
         cell.getType().getCode() == KeyValue.Type.Delete.getCode()));
 

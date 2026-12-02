@@ -42,6 +42,13 @@ public final class RestoreRoot {
   private static final int MAX_ENCODED_BYTES = 1 << 20;
   private static final Pattern TABLE_ID = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,127}");
 
+  private record RootHeader(ByteKey planDigest, long targetGenerationId, long targetClusterId,
+      ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut) {}
+
+  private record DecodedRoot(RootHeader header, List<TableProof> tableProofs,
+      SystemTableProof systemTableProof,
+      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints) {}
+
   /** Caller-supplied closed control cut; this record validates its shape, not its authenticity. */
   public record SourceCut(long clusterId, long ownerEpoch, long stateVersion,
       long publishedSequence, long publishedRevision, long finalizedSequence,
@@ -255,6 +262,25 @@ public final class RestoreRoot {
   public static RestoreRoot decode(byte[] encoded, GenerationRebuildPlan expectedPlan) {
     Objects.requireNonNull(encoded, "encoded");
     Objects.requireNonNull(expectedPlan, "expectedPlan");
+    byte[] payload = checkedPayload(encoded);
+    int payloadLength = encoded.length - DIGEST_BYTES;
+    ByteKey suppliedDigest = ByteKey.copyOf(
+        Arrays.copyOfRange(encoded, payloadLength, encoded.length));
+    try (var input = new DataInputStream(new ByteArrayInputStream(payload))) {
+      DecodedRoot decoded = readRoot(input);
+      RootHeader header = decoded.header();
+      RestoreRoot root = new RestoreRoot(header.planDigest(), header.targetGenerationId(),
+          header.targetClusterId(), header.targetProfileFingerprint(),
+          header.targetDescriptorDigest(), header.sourceCut(), decoded.tableProofs(),
+          decoded.systemTableProof(), decoded.pageCheckpoints(), suppliedDigest);
+      verifyCanonicalRoot(root, expectedPlan, encoded);
+      return root;
+    } catch (IOException malformed) {
+      throw new IllegalArgumentException("invalid restore-root encoding", malformed);
+    }
+  }
+
+  private static byte[] checkedPayload(byte[] encoded) {
     if (encoded.length <= DIGEST_BYTES || encoded.length > MAX_ENCODED_BYTES) {
       throw new IllegalArgumentException("invalid restore-root length");
     }
@@ -265,71 +291,91 @@ public final class RestoreRoot {
     if (!MessageDigest.isEqual(sha256(payload).bytes(), suppliedDigest.bytes())) {
       throw new IllegalArgumentException("restore-root digest mismatch");
     }
-    try (var input = new DataInputStream(new ByteArrayInputStream(payload))) {
-      byte[] magic = new byte[MAGIC.length];
-      input.readFully(magic);
-      int version = input.readInt();
-      int transformationVersion = input.readInt();
-      if (!Arrays.equals(magic, MAGIC) || version != FORMAT_VERSION
-          || transformationVersion != TRANSFORMATION_VERSION) {
-        throw new IllegalArgumentException("unsupported restore-root format or transformation");
+    return payload;
+  }
+
+  private static DecodedRoot readRoot(DataInputStream input) throws IOException {
+    RootHeader header = readRootHeader(input);
+    List<TableProof> tableProofs = readTableProofs(input);
+    SystemTableProof systemTableProof = readSystemTableProof(input);
+    List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints = readPageCheckpoints(input);
+    if (input.available() != 0) throw new IllegalArgumentException("trailing restore-root data");
+    return new DecodedRoot(header, tableProofs, systemTableProof, pageCheckpoints);
+  }
+
+  private static RootHeader readRootHeader(DataInputStream input) throws IOException {
+    byte[] magic = new byte[MAGIC.length];
+    input.readFully(magic);
+    int version = input.readInt();
+    int transformationVersion = input.readInt();
+    if (!Arrays.equals(magic, MAGIC) || version != FORMAT_VERSION
+        || transformationVersion != TRANSFORMATION_VERSION) {
+      throw new IllegalArgumentException("unsupported restore-root format or transformation");
+    }
+    return new RootHeader(readBytes(input, DIGEST_BYTES), input.readLong(), input.readLong(),
+        readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES), readSourceCut(input));
+  }
+
+  private static List<TableProof> readTableProofs(DataInputStream input) throws IOException {
+    int tableCount = input.readInt();
+    if (tableCount < 1 || tableCount >= MAX_TABLES) {
+      throw new IllegalArgumentException("invalid restore-root table count");
+    }
+    List<TableProof> proofs = new ArrayList<>(tableCount);
+    for (int index = 0; index < tableCount; index++) {
+      proofs.add(readTableProof(input));
+    }
+    return List.copyOf(proofs);
+  }
+
+  private static TableProof readTableProof(DataInputStream input) throws IOException {
+    String tableId = readTableId(input);
+    ByteKey source = readBytes(input, MAX_IDENTITY_BYTES);
+    ByteKey target = readBytes(input, MAX_IDENTITY_BYTES);
+    PhysicalProof sourcePhysical = readPhysicalProof(input);
+    PhysicalProof targetPhysical = readPhysicalProof(input);
+    LogicalProof logical = new LogicalProof(input.readInt(), input.readLong(), input.readLong(),
+        readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES));
+    return new TableProof(tableId, source, target, sourcePhysical, targetPhysical, logical,
+        readDerivedProofs(input));
+  }
+
+  private static List<DerivedProof> readDerivedProofs(DataInputStream input) throws IOException {
+    int derivedCount = input.readInt();
+    if (derivedCount < 0 || derivedCount > MAX_DERIVED_PROOFS) {
+      throw new IllegalArgumentException("invalid restore-root derived proof count");
+    }
+    List<DerivedProof> proofs = new ArrayList<>(derivedCount);
+    for (int index = 0; index < derivedCount; index++) {
+      int domainId = input.readInt();
+      if (domainId < 0 || domainId >= DerivedDomain.values().length) {
+        throw new IllegalArgumentException("unknown restore-root derived domain");
       }
-      ByteKey planDigest = readBytes(input, DIGEST_BYTES);
-      long targetGenerationId = input.readLong();
-      long targetClusterId = input.readLong();
-      ByteKey targetProfileFingerprint = readBytes(input, DIGEST_BYTES);
-      ByteKey targetDescriptorDigest = readBytes(input, DIGEST_BYTES);
-      SourceCut sourceCut = readSourceCut(input);
-      int tableCount = input.readInt();
-      if (tableCount < 1 || tableCount >= MAX_TABLES) {
-        throw new IllegalArgumentException("invalid restore-root table count");
-      }
-      List<TableProof> proofs = new ArrayList<>(tableCount);
-      for (int index = 0; index < tableCount; index++) {
-        String tableId = readTableId(input);
-        ByteKey source = readBytes(input, MAX_IDENTITY_BYTES);
-        ByteKey target = readBytes(input, MAX_IDENTITY_BYTES);
-        PhysicalProof sourcePhysical = readPhysicalProof(input);
-        PhysicalProof targetPhysical = readPhysicalProof(input);
-        LogicalProof logical = new LogicalProof(input.readInt(), input.readLong(),
-            input.readLong(), readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES));
-        int derivedCount = input.readInt();
-        if (derivedCount < 0 || derivedCount > MAX_DERIVED_PROOFS) {
-          throw new IllegalArgumentException("invalid restore-root derived proof count");
-        }
-        List<DerivedProof> derived = new ArrayList<>(derivedCount);
-        for (int derivedIndex = 0; derivedIndex < derivedCount; derivedIndex++) {
-          int domainId = input.readInt();
-          if (domainId < 0 || domainId >= DerivedDomain.values().length) {
-            throw new IllegalArgumentException("unknown restore-root derived domain");
-          }
-          derived.add(new DerivedProof(DerivedDomain.values()[domainId], input.readLong(),
-              input.readLong(), input.readLong(), input.readLong(), input.readLong(),
-              input.readLong(), readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES)));
-        }
-        proofs.add(new TableProof(tableId, source, target, sourcePhysical, targetPhysical,
-            logical, derived));
-      }
-      SystemTableProof systemProof = readSystemTableProof(input);
-      int pageCount = input.readInt();
-      if (pageCount < 1 || pageCount > GenerationRebuildProgress.MAX_PAGE_STREAMS) {
-        throw new IllegalArgumentException("invalid restore-root page receipt count");
-      }
-      List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints = new ArrayList<>(pageCount);
-      for (int index = 0; index < pageCount; index++) {
-        pageCheckpoints.add(readPageCheckpoint(input));
-      }
-      if (input.available() != 0) throw new IllegalArgumentException("trailing restore-root data");
-      RestoreRoot root = new RestoreRoot(planDigest, targetGenerationId, targetClusterId,
-          targetProfileFingerprint, targetDescriptorDigest, sourceCut, proofs, systemProof,
-          pageCheckpoints, suppliedDigest);
-      root.verify(expectedPlan);
-      if (!Arrays.equals(root.encode(), encoded)) {
-        throw new IllegalArgumentException("restore-root encoding is not canonical");
-      }
-      return root;
-    } catch (IOException malformed) {
-      throw new IllegalArgumentException("invalid restore-root encoding", malformed);
+      proofs.add(new DerivedProof(DerivedDomain.values()[domainId], input.readLong(),
+          input.readLong(), input.readLong(), input.readLong(), input.readLong(),
+          input.readLong(), readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES)));
+    }
+    return List.copyOf(proofs);
+  }
+
+  private static List<GenerationRebuildProgress.PageCheckpoint> readPageCheckpoints(
+      DataInputStream input) throws IOException {
+    int pageCount = input.readInt();
+    if (pageCount < 1 || pageCount > GenerationRebuildProgress.MAX_PAGE_STREAMS) {
+      throw new IllegalArgumentException("invalid restore-root page receipt count");
+    }
+    List<GenerationRebuildProgress.PageCheckpoint> checkpoints = new ArrayList<>(pageCount);
+    for (int index = 0; index < pageCount; index++) {
+      checkpoints.add(readPageCheckpoint(input));
+    }
+    return List.copyOf(checkpoints);
+  }
+
+  private static void verifyCanonicalRoot(RestoreRoot root, GenerationRebuildPlan expectedPlan,
+      byte[] encoded) {
+    root.verify(expectedPlan);
+    if (!Arrays.equals(root.encode(), encoded)) {
+      throw new IllegalArgumentException("restore-root encoding is not canonical");
     }
   }
 

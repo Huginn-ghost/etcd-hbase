@@ -122,25 +122,6 @@ public final class HBaseStorageTableImporter {
     }
   }
 
-  /**
-   * Imports one table and returns proof only after raw and logical target readbacks match. A
-   * failure can leave partial target rows; the caller must keep that target out of service and
-   * must not retry against it as though it were empty. The caller must fence source writers and
-   * hold exclusive write ownership of the target through readback; the initial empty-table check
-   * does not serialize concurrent writers.
-   */
-  public static RestoreRoot.TableProof importTable(AsyncConnection connection,
-      GenerationRebuildPlan.TableMapping mapping, StorageTableBinding source,
-      StorageTableBinding target, TableDescriptor sourceDescriptor,
-      TableDescriptor targetDescriptor, Limits limits) throws IOException {
-    Objects.requireNonNull(connection, "connection");
-    Objects.requireNonNull(limits, "limits");
-    validateMapping(mapping, source, target, sourceDescriptor, targetDescriptor);
-    requireRawEmpty(connection, target, limits);
-    return proveImportedTable(connection, mapping, source, target, sourceDescriptor,
-        targetDescriptor, limits, true);
-  }
-
   /** Reconstructs the import proof without mutating a previously started target. */
   public static RestoreRoot.TableProof verifyImportedTable(AsyncConnection connection,
       GenerationRebuildPlan.TableMapping mapping, StorageTableBinding source,
@@ -149,8 +130,8 @@ public final class HBaseStorageTableImporter {
     Objects.requireNonNull(connection, "connection");
     Objects.requireNonNull(limits, "limits");
     validateMapping(mapping, source, target, sourceDescriptor, targetDescriptor);
-    return proveImportedTable(connection, mapping, source, target, sourceDescriptor,
-        targetDescriptor, limits, false);
+    return buildImportedProof(connection, mapping, source, target, sourceDescriptor,
+        targetDescriptor, limits);
   }
 
   /**
@@ -259,58 +240,87 @@ public final class HBaseStorageTableImporter {
     }
   }
 
-  private static RestoreRoot.TableProof proveImportedTable(AsyncConnection connection,
+  private static RestoreRoot.TableProof buildImportedProof(AsyncConnection connection,
       GenerationRebuildPlan.TableMapping mapping, StorageTableBinding source,
       StorageTableBinding target, TableDescriptor sourceDescriptor,
-      TableDescriptor targetDescriptor, Limits limits, boolean writeTarget) throws IOException {
+      TableDescriptor targetDescriptor, Limits limits) throws IOException {
+    SourceExpectedEvidence expected = collectSourceExpectedEvidence(connection, source, target,
+        limits);
+    TargetObservedEvidence observed = collectTargetObservedEvidence(connection, target, limits);
+    requireTargetEvidenceMatches(expected, observed);
+
+    LogicalEvidence sourceLogical = logicalEvidence(connection, source, sourceDescriptor, limits);
+    LogicalEvidence targetLogical = logicalEvidence(connection, target, targetDescriptor, limits);
+    requireLogicalEvidenceMatches(sourceLogical, targetLogical);
+
+    RestoreRoot.DerivedProof derived = new RestoreRoot.DerivedProof(guardDomain(target.layout()),
+        expected.targetGuards().rows(), observed.guards().rows(),
+        expected.targetGuards().cells(), observed.guards().cells(),
+        expected.targetGuards().encodedBytes(), observed.guards().encodedBytes(),
+        expected.targetGuards().digest(), observed.guards().digest());
+    RestoreRoot.LogicalProof logical = new RestoreRoot.LogicalProof(
+        RestoreRoot.LOGICAL_NORMALIZATION_VERSION, sourceLogical.recordCount(),
+        targetLogical.recordCount(), sourceLogical.digest(), targetLogical.digest());
+    return new RestoreRoot.TableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
+        mapping.targetPhysicalTable(), expected.sourcePhysical().physicalProof(),
+        observed.physical().physicalProof(), logical, List.of(derived));
+  }
+
+  private static SourceExpectedEvidence collectSourceExpectedEvidence(AsyncConnection connection,
+      StorageTableBinding source, StorageTableBinding target, Limits limits) throws IOException {
     var sourcePhysical = new EvidenceAccumulator(PHYSICAL_DOMAIN);
     var expectedTarget = new EvidenceAccumulator(PHYSICAL_DOMAIN);
     var expectedDerived = new EvidenceAccumulator(derivedDomain(source.layout()));
+    SourceEvidenceAccumulators evidence = new SourceEvidenceAccumulators(sourcePhysical,
+        expectedTarget, expectedDerived);
     AsyncTable<?> sourceTable = table(connection, source.table(), limits.operationTimeout());
-    AsyncTable<?> targetMutationTable = writeTarget
-        ? table(connection, target.table(), limits.operationTimeout()) : null;
-    scanRows(sourceTable, source, true, 1, limits, row -> {
-      DecodedPhysicalRow decoded = decodePhysicalRow(source, row.row(), target);
-      List<KeyValue> targetCells = new ArrayList<>(row.cells().size());
-      var targetCellSet = new MultisetAccumulator();
-      var targetGuardSet = new MultisetAccumulator();
-      long targetBytes = 0;
-      long targetGuardBytes = 0;
-      long guardCellCount = 0;
-      for (KeyValue cell : row.cells()) {
-        KeyValue transformed = transformCell(cell, source, target, decoded);
-        targetCells.add(transformed);
-        byte[] canonical = canonicalCell(transformed, decoded.targetRow(), target.family());
-        targetCellSet.addCanonical(canonical);
-        targetBytes = Math.addExact(targetBytes, canonical.length);
-        if (isGuardPut(transformed, target)) {
-          targetGuardSet.addCanonical(canonical);
-          targetGuardBytes = Math.addExact(targetGuardBytes, canonical.length);
-          guardCellCount++;
-        }
-      }
-      validateRecordCells(source, decoded.key(), decoded.sourceRevision(), row.cells());
-      if (targetBytes > limits.maxRowBytes()) {
-        throw new IllegalArgumentException("re-encoded HBase row exceeds the configured byte bound");
-      }
-      if (Math.addExact(expectedTarget.encodedBytes(), targetBytes) > limits.maxTableBytes()) {
-        throw new IllegalArgumentException("re-encoded HBase table exceeds the configured byte bound");
-      }
-      RowMutations mutation = mutation(decoded.targetRow(), targetCells);
-      if (writeTarget) {
-        awaitWrite(targetMutationTable.mutateRow(mutation), limits.operationTimeout());
-      }
+    scanRows(sourceTable, source, true, 1, limits,
+        row -> addSourceRowExpectedEvidence(source, target, limits, row, evidence));
+    return new SourceExpectedEvidence(sourcePhysical.finish(), expectedTarget.finish(),
+        expectedDerived.finish());
+  }
 
-      sourcePhysical.addRow(row.row(), row.cellCount(), row.encodedBytes(),
-          row.cellSet().finish(new byte[] {'S'}));
-      expectedTarget.addRow(decoded.targetRow(), row.cellCount(), targetBytes,
-          targetCellSet.finish(new byte[] {'T'}));
-      if (guardCellCount > 0) {
-        expectedDerived.addRow(decoded.targetRow(), guardCellCount, targetGuardBytes,
-            targetGuardSet.finish(new byte[] {'G'}));
+  private static void addSourceRowExpectedEvidence(StorageTableBinding source,
+      StorageTableBinding target, Limits limits, RowBuffer row,
+      SourceEvidenceAccumulators evidence) {
+    DecodedPhysicalRow decoded = decodePhysicalRow(source, row.row(), target);
+    var targetCellSet = new MultisetAccumulator();
+    var targetGuardSet = new MultisetAccumulator();
+    long targetBytes = 0;
+    long targetGuardBytes = 0;
+    long guardCellCount = 0;
+    for (KeyValue cell : row.cells()) {
+      KeyValue transformed = transformCell(cell, source, target, decoded);
+      byte[] canonical = canonicalCell(transformed, decoded.targetRow(), target.family());
+      targetCellSet.addCanonical(canonical);
+      targetBytes = Math.addExact(targetBytes, canonical.length);
+      if (isGuardPut(transformed, target)) {
+        targetGuardSet.addCanonical(canonical);
+        targetGuardBytes = Math.addExact(targetGuardBytes, canonical.length);
+        guardCellCount++;
       }
-    });
+    }
+    validateRecordCells(source, decoded.key(), decoded.sourceRevision(), row.cells());
+    if (targetBytes > limits.maxRowBytes()) {
+      throw new IllegalArgumentException("re-encoded HBase row exceeds the configured byte bound");
+    }
+    if (Math.addExact(evidence.targetPhysical().encodedBytes(), targetBytes)
+        > limits.maxTableBytes()) {
+      throw new IllegalArgumentException("re-encoded HBase table exceeds the configured byte bound");
+    }
 
+    evidence.sourcePhysical().addRow(row.row(), row.cellCount(), row.encodedBytes(),
+        row.cellSet().finish(new byte[] {'S'}));
+    evidence.targetPhysical().addRow(decoded.targetRow(), row.cellCount(), targetBytes,
+        targetCellSet.finish(new byte[] {'T'}));
+    if (guardCellCount > 0) {
+      evidence.targetGuards().addRow(decoded.targetRow(), guardCellCount, targetGuardBytes,
+          targetGuardSet.finish(new byte[] {'G'}));
+    }
+  }
+
+  private static TargetObservedEvidence collectTargetObservedEvidence(AsyncConnection connection,
+      StorageTableBinding target, Limits limits) throws IOException {
     EvidenceAccumulator observedTarget = new EvidenceAccumulator(PHYSICAL_DOMAIN);
     EvidenceAccumulator observedDerived = new EvidenceAccumulator(derivedDomain(target.layout()));
     AsyncTable<?> targetTable = table(connection, target.table(), limits.operationTimeout());
@@ -325,37 +335,25 @@ public final class HBaseStorageTableImporter {
             guards.cellSet().finish(new byte[] {'G'}));
       }
     });
+    return new TargetObservedEvidence(observedTarget.finish(), observedDerived.finish());
+  }
 
-    Evidence sourceEvidence = sourcePhysical.finish();
-    Evidence expectedTargetEvidence = expectedTarget.finish();
-    Evidence observedTargetEvidence = observedTarget.finish();
-    Evidence expectedGuardEvidence = expectedDerived.finish();
-    Evidence observedGuardEvidence = observedDerived.finish();
-    if (!sameEvidence(expectedTargetEvidence, observedTargetEvidence)) {
+  private static void requireTargetEvidenceMatches(SourceExpectedEvidence expected,
+      TargetObservedEvidence observed) {
+    if (!sameEvidence(expected.targetPhysical(), observed.physical())) {
       throw new IllegalStateException("target raw strong readback differs from imported cells");
     }
-    if (!sameEvidence(expectedGuardEvidence, observedGuardEvidence)) {
+    if (!sameEvidence(expected.targetGuards(), observed.guards())) {
       throw new IllegalStateException("target guard strong readback differs from rebuilt guards");
     }
+  }
 
-    LogicalEvidence sourceLogical = logicalEvidence(connection, source, sourceDescriptor, limits);
-    LogicalEvidence targetLogical = logicalEvidence(connection, target, targetDescriptor, limits);
+  private static void requireLogicalEvidenceMatches(LogicalEvidence sourceLogical,
+      LogicalEvidence targetLogical) {
     if (sourceLogical.recordCount() != targetLogical.recordCount()
         || !sourceLogical.digest().equals(targetLogical.digest())) {
       throw new IllegalStateException("source and target normalized logical records differ");
     }
-
-    RestoreRoot.DerivedProof derived = new RestoreRoot.DerivedProof(guardDomain(target.layout()),
-        expectedGuardEvidence.rows(), observedGuardEvidence.rows(),
-        expectedGuardEvidence.cells(), observedGuardEvidence.cells(),
-        expectedGuardEvidence.encodedBytes(), observedGuardEvidence.encodedBytes(),
-        expectedGuardEvidence.digest(), observedGuardEvidence.digest());
-    RestoreRoot.LogicalProof logical = new RestoreRoot.LogicalProof(
-        RestoreRoot.LOGICAL_NORMALIZATION_VERSION, sourceLogical.recordCount(),
-        targetLogical.recordCount(), sourceLogical.digest(), targetLogical.digest());
-    return new RestoreRoot.TableProof(mapping.tableId(), mapping.sourcePhysicalTable(),
-        mapping.targetPhysicalTable(), sourceEvidence.physicalProof(),
-        observedTargetEvidence.physicalProof(), logical, List.of(derived));
   }
 
   private static LogicalEvidence logicalEvidence(AsyncConnection connection,
@@ -489,6 +487,18 @@ public final class HBaseStorageTableImporter {
 
   private static List<StoredRecordProof> validateRecordCells(StorageTableBinding binding,
       ByteKey logicalKey, Optional<Long> rowRevision, List<KeyValue> cells) {
+    Map<Long, TimestampCells> byTimestamp = groupPutCellsByTimestamp(binding, cells);
+    long currentTombstoneTimestamp = latestCurrentTombstoneTimestamp(binding, byTimestamp);
+    List<StoredRecordProof> records = new ArrayList<>();
+    for (Map.Entry<Long, TimestampCells> entry : byTimestamp.entrySet()) {
+      validateTimestampGroup(binding, logicalKey, rowRevision, currentTombstoneTimestamp,
+          entry.getKey(), entry.getValue()).ifPresent(records::add);
+    }
+    return List.copyOf(records);
+  }
+
+  private static Map<Long, TimestampCells> groupPutCellsByTimestamp(
+      StorageTableBinding binding, List<KeyValue> cells) {
     Map<Long, TimestampCells> byTimestamp = new HashMap<>();
     for (KeyValue cell : cells) {
       requireKnownCell(binding, cell, true);
@@ -506,86 +516,121 @@ public final class HBaseStorageTableImporter {
         group.guards.add(cell);
       }
     }
+    return byTimestamp;
+  }
 
-    long currentTombstoneTimestamp = -1;
-    if (binding.layout() == StorageTableBinding.Layout.CURRENT) {
-      for (Map.Entry<Long, TimestampCells> entry : byTimestamp.entrySet()) {
-        if (entry.getValue().metadata.size() != 1) continue;
-        StorageMetadata metadata = StorageMessages.decodeMetadata(
-            CellUtil.cloneValue(entry.getValue().metadata.getFirst()));
-        if (metadata.state() == StorageMetadata.State.TOMBSTONE) {
-          currentTombstoneTimestamp = Math.max(currentTombstoneTimestamp, entry.getKey());
-        }
-      }
-    }
-
-    List<StoredRecordProof> records = new ArrayList<>();
+  private static long latestCurrentTombstoneTimestamp(StorageTableBinding binding,
+      Map<Long, TimestampCells> byTimestamp) {
+    if (binding.layout() != StorageTableBinding.Layout.CURRENT) return -1;
+    long latestTombstone = -1;
     for (Map.Entry<Long, TimestampCells> entry : byTimestamp.entrySet()) {
-      long timestamp = entry.getKey();
-      TimestampCells group = entry.getValue();
-      if (group.metadata.size() > 1 || group.value.size() > 1) {
-        throw new IllegalArgumentException("duplicate storage cells share a revision timestamp");
-      }
-      if (binding.layout() == StorageTableBinding.Layout.CURRENT
-          && group.metadata.isEmpty() && group.value.size() == 1 && group.guards.isEmpty()
-          && timestamp < currentTombstoneTimestamp) {
-        // A CURRENT tombstone supersedes its prior live value. VALUE is not deleted on every
-        // materialization, so its old timestamp can remain after the newer metadata and fence.
-        continue;
-      }
-      if (group.metadata.isEmpty() && group.value.isEmpty()) {
-        if (group.guards.stream().map(HBaseStorageTableImporter::decodeFence)
-            .anyMatch(fence -> fence.state() == RowFenceMessages.State.PRESENT)) {
-          throw new IllegalArgumentException("present row fence has no metadata cell");
-        }
-        continue;
-      }
-      if (group.metadata.isEmpty() || group.guards.isEmpty()) {
-        throw new IllegalArgumentException("materialized " + binding.layout()
-            + " row data is missing its metadata or guard at timestamp " + timestamp
-            + " (metadata=" + group.metadata.size() + ", guards=" + group.guards.size() + ")");
-      }
-
-      byte[] metadataBytes = CellUtil.cloneValue(group.metadata.getFirst());
-      StorageMetadata metadata = StorageMessages.decodeMetadata(metadataBytes);
-      long revision = RevisionTimestamp.revision(timestamp);
-      if (metadata.modificationRevision() != revision
-          || rowRevision.filter(value -> value != revision).isPresent()) {
-        throw new IllegalArgumentException("storage metadata revision differs from its physical row");
-      }
-      Optional<byte[]> valueBytes = group.value.isEmpty()
-          ? Optional.empty() : Optional.of(CellUtil.cloneValue(group.value.getFirst()));
-      if ((metadata.state() == StorageMetadata.State.LIVE) != valueBytes.isPresent()) {
-        throw new IllegalArgumentException("storage value presence differs from record metadata");
-      }
-      StoredRecord record = StorageMessages.decode(logicalKey, metadataBytes, valueBytes);
-      if (!Arrays.equals(metadataBytes, StorageMessages.metadata(record.metadata()))) {
-        throw new IllegalArgumentException("storage metadata encoding is not canonical");
-      }
-      if (record.hasValue()
-          && !Arrays.equals(valueBytes.orElseThrow(), StorageMessages.value(record))) {
-        throw new IllegalArgumentException("storage value encoding is not canonical");
-      }
-
-      boolean present = false;
-      for (KeyValue guard : group.guards) {
-        RowFenceMessages.Fence fence = decodeFence(guard);
-        DecodedPhysicalRow decoded = new DecodedPhysicalRow(logicalKey, rowRevision,
-            new byte[0]);
-        validateFenceCoordinate(binding, decoded, timestamp, fence);
-        PreparedCandidate reconstructed = new PreparedCandidate(fence.transactionId(),
-            fence.ownerEpoch(), fence.baseSequence(), fence.revision() - 1, record);
-        if (!reconstructed.contentDigest().equals(fence.contentDigest())) {
-          throw new IllegalArgumentException("row fence content digest differs from stored data");
-        }
-        present |= fence.state() == RowFenceMessages.State.PRESENT;
-      }
-      if (present) {
-        RowFenceMessages.Fence fence = decodeFence(group.guards.getFirst());
-        records.add(new StoredRecordProof(logicalKey, fence.revision(), record));
+      if (entry.getValue().metadata.size() != 1) continue;
+      StorageMetadata metadata = StorageMessages.decodeMetadata(
+          CellUtil.cloneValue(entry.getValue().metadata.getFirst()));
+      if (metadata.state() == StorageMetadata.State.TOMBSTONE) {
+        latestTombstone = Math.max(latestTombstone, entry.getKey());
       }
     }
-    return List.copyOf(records);
+    return latestTombstone;
+  }
+
+  private static Optional<StoredRecordProof> validateTimestampGroup(StorageTableBinding binding,
+      ByteKey logicalKey, Optional<Long> rowRevision, long currentTombstoneTimestamp,
+      long timestamp, TimestampCells group) {
+    requireUniqueRecordCells(group);
+    if (isSupersededCurrentValue(binding, timestamp, currentTombstoneTimestamp, group)) {
+      return Optional.empty();
+    }
+    if (hasNoRecordData(group)) {
+      requireNoPresentFenceWithoutMetadata(group);
+      return Optional.empty();
+    }
+    requireMaterializedMetadataAndGuard(binding, timestamp, group);
+    StoredRecord record = decodeAndValidateRecord(logicalKey, rowRevision, timestamp, group);
+    if (!guardsContainPresentRecord(binding, logicalKey, rowRevision, timestamp, record, group)) {
+      return Optional.empty();
+    }
+    RowFenceMessages.Fence firstFence = decodeFence(group.guards.getFirst());
+    return Optional.of(new StoredRecordProof(logicalKey, firstFence.revision(), record));
+  }
+
+  private static void requireUniqueRecordCells(TimestampCells group) {
+    if (group.metadata.size() > 1 || group.value.size() > 1) {
+      throw new IllegalArgumentException("duplicate storage cells share a revision timestamp");
+    }
+  }
+
+  private static boolean isSupersededCurrentValue(StorageTableBinding binding, long timestamp,
+      long currentTombstoneTimestamp, TimestampCells group) {
+    // A CURRENT tombstone supersedes its prior live value. VALUE is not deleted on every
+    // materialization, so its old timestamp can remain after the newer metadata and fence.
+    return binding.layout() == StorageTableBinding.Layout.CURRENT
+        && group.metadata.isEmpty() && group.value.size() == 1 && group.guards.isEmpty()
+        && timestamp < currentTombstoneTimestamp;
+  }
+
+  private static boolean hasNoRecordData(TimestampCells group) {
+    return group.metadata.isEmpty() && group.value.isEmpty();
+  }
+
+  private static void requireNoPresentFenceWithoutMetadata(TimestampCells group) {
+    if (group.guards.stream().map(HBaseStorageTableImporter::decodeFence)
+        .anyMatch(fence -> fence.state() == RowFenceMessages.State.PRESENT)) {
+      throw new IllegalArgumentException("present row fence has no metadata cell");
+    }
+  }
+
+  private static void requireMaterializedMetadataAndGuard(StorageTableBinding binding,
+      long timestamp, TimestampCells group) {
+    if (group.metadata.isEmpty() || group.guards.isEmpty()) {
+      throw new IllegalArgumentException("materialized " + binding.layout()
+          + " row data is missing its metadata or guard at timestamp " + timestamp
+          + " (metadata=" + group.metadata.size() + ", guards=" + group.guards.size() + ")");
+    }
+  }
+
+  private static StoredRecord decodeAndValidateRecord(ByteKey logicalKey,
+      Optional<Long> rowRevision, long timestamp, TimestampCells group) {
+    byte[] metadataBytes = CellUtil.cloneValue(group.metadata.getFirst());
+    StorageMetadata metadata = StorageMessages.decodeMetadata(metadataBytes);
+    long revision = RevisionTimestamp.revision(timestamp);
+    if (metadata.modificationRevision() != revision
+        || rowRevision.filter(value -> value != revision).isPresent()) {
+      throw new IllegalArgumentException("storage metadata revision differs from its physical row");
+    }
+    Optional<byte[]> valueBytes = group.value.isEmpty()
+        ? Optional.empty() : Optional.of(CellUtil.cloneValue(group.value.getFirst()));
+    if ((metadata.state() == StorageMetadata.State.LIVE) != valueBytes.isPresent()) {
+      throw new IllegalArgumentException("storage value presence differs from record metadata");
+    }
+    StoredRecord record = StorageMessages.decode(logicalKey, metadataBytes, valueBytes);
+    if (!Arrays.equals(metadataBytes, StorageMessages.metadata(record.metadata()))) {
+      throw new IllegalArgumentException("storage metadata encoding is not canonical");
+    }
+    if (record.hasValue()
+        && !Arrays.equals(valueBytes.orElseThrow(), StorageMessages.value(record))) {
+      throw new IllegalArgumentException("storage value encoding is not canonical");
+    }
+    return record;
+  }
+
+  private static boolean guardsContainPresentRecord(StorageTableBinding binding,
+      ByteKey logicalKey, Optional<Long> rowRevision, long timestamp, StoredRecord record,
+      TimestampCells group) {
+    boolean present = false;
+    for (KeyValue guard : group.guards) {
+      RowFenceMessages.Fence fence = decodeFence(guard);
+      DecodedPhysicalRow decoded = new DecodedPhysicalRow(logicalKey, rowRevision,
+          new byte[0]);
+      validateFenceCoordinate(binding, decoded, timestamp, fence);
+      PreparedCandidate reconstructed = new PreparedCandidate(fence.transactionId(),
+          fence.ownerEpoch(), fence.baseSequence(), fence.revision() - 1, record);
+      if (!reconstructed.contentDigest().equals(fence.contentDigest())) {
+        throw new IllegalArgumentException("row fence content digest differs from stored data");
+      }
+      present |= fence.state() == RowFenceMessages.State.PRESENT;
+    }
+    return present;
   }
 
   private static void validateFenceCoordinate(StorageTableBinding binding,
@@ -828,6 +873,14 @@ public final class HBaseStorageTableImporter {
       return new RestoreRoot.PhysicalProof(rows, cells, encodedBytes, digest);
     }
   }
+
+  private record SourceExpectedEvidence(Evidence sourcePhysical, Evidence targetPhysical,
+      Evidence targetGuards) {}
+
+  private record SourceEvidenceAccumulators(EvidenceAccumulator sourcePhysical,
+      EvidenceAccumulator targetPhysical, EvidenceAccumulator targetGuards) {}
+
+  private record TargetObservedEvidence(Evidence physical, Evidence guards) {}
 
   private static final class RowBuffer {
     private final byte[] row;

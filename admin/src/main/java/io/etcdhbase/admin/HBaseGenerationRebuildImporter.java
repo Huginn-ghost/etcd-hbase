@@ -56,6 +56,14 @@ public final class HBaseGenerationRebuildImporter {
   private record DescriptorSnapshot(List<ResolvedTable> storageTables,
       TableDescriptor sourceSystemDescriptor, TableDescriptor targetSystemDescriptor) {}
 
+  private record ImportContext(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
+      List<GenerationRebuildPlan.TableMapping> mappings, List<StorageTablePair> orderedPairs,
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
+      DescriptorSnapshot descriptors) {}
+
+  private record ImportedStreams(GenerationRebuildProgress progress,
+      List<RestoreRoot.TableProof> tableProofs, RestoreRoot.SystemTableProof systemProof) {}
+
   private final AsyncConnection connection;
   private final GenerationRebuildProgressStore progressStore;
   private final HBaseStorageTableImporter.Limits limits;
@@ -74,6 +82,22 @@ public final class HBaseGenerationRebuildImporter {
   public RestoreRoot importAndVerify(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
       SystemTableBinding targetSystem) throws IOException {
+    ImportContext context = prepareImportContext(plan, sourceCut, storagePairs,
+        sourceSystem, targetSystem);
+    GenerationRebuildProgress progress = loadOrStartImport(context);
+    RestoreRoot root;
+    if (progress.completedStage().orElse(null) == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
+      ImportedStreams imported = importStreams(context, progress);
+      root = persistRestoreRoot(context, imported);
+    } else {
+      root = loadRootForResume(context, progress);
+    }
+    return verifyReadbackAndConfirm(context, root);
+  }
+
+  private ImportContext prepareImportContext(GenerationRebuildPlan plan,
+      RestoreRoot.SourceCut sourceCut, List<StorageTablePair> storagePairs,
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem) throws IOException {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(sourceCut, "sourceCut");
     Objects.requireNonNull(storagePairs, "storagePairs");
@@ -91,12 +115,18 @@ public final class HBaseGenerationRebuildImporter {
     // This strong read happens before progress creation or any write to the target generation.
     HBaseSystemTableImporter.validateSourceIdentity(connection, sourceSystem,
         plan.source().clusterId(), limits.operationTimeout());
+    return new ImportContext(plan, sourceCut, mappings, orderedPairs, sourceSystem,
+        targetSystem, descriptors);
+  }
 
+  private GenerationRebuildProgress loadOrStartImport(ImportContext context) throws IOException {
+    GenerationRebuildPlan plan = context.plan();
+    RestoreRoot.SourceCut sourceCut = context.sourceCut();
     Optional<GenerationRebuildProgress> loaded = progressStore.load(plan, sourceCut);
     GenerationRebuildProgress progress;
     boolean targetEmptyChecked = false;
     if (loaded.isEmpty()) {
-      requireAllTargetsRawEmpty(descriptors, targetSystem);
+      requireAllTargetsRawEmpty(context);
       targetEmptyChecked = true;
       GenerationRebuildProgress initial = GenerationRebuildProgress.begin(plan, sourceCut);
       if (!progressStore.createIfAbsent(initial)) {
@@ -113,89 +143,102 @@ public final class HBaseGenerationRebuildImporter {
 
     GenerationRebuildProgress.Stage stage = progress.completedStage().orElse(null);
     if (stage == null) {
-      if (!targetEmptyChecked) requireAllTargetsRawEmpty(descriptors, targetSystem);
+      if (!targetEmptyChecked) requireAllTargetsRawEmpty(context);
       progress = advance(progress, progress.targetValidatedEmpty(), plan, sourceCut);
       targetEmptyChecked = true;
       stage = progress.completedStage().orElseThrow();
     }
     if (stage == GenerationRebuildProgress.Stage.TARGET_VALIDATED_EMPTY) {
-      if (!targetEmptyChecked) requireAllTargetsRawEmpty(descriptors, targetSystem);
+      if (!targetEmptyChecked) requireAllTargetsRawEmpty(context);
       progress = advance(progress, progress.importStarted(), plan, sourceCut);
-      stage = progress.completedStage().orElseThrow();
+    }
+    return progress;
+  }
+
+  private ImportedStreams importStreams(ImportContext context,
+      GenerationRebuildProgress progress) throws IOException {
+    List<RestoreRoot.TableProof> tableProofs = new ArrayList<>(context.orderedPairs().size());
+    for (int index = 0; index < context.orderedPairs().size(); index++) {
+      StorageTablePair pair = context.orderedPairs().get(index);
+      ResolvedTable resolved = context.descriptors().storageTables().get(index);
+      HBaseStorageTableImporter.ResumableImport imported =
+          HBaseStorageTableImporter.importTableResumable(connection, resolved.mapping(),
+              pair.source(), pair.target(), resolved.sourceDescriptor(),
+              resolved.targetDescriptor(), limits, progress, progressStore);
+      progress = imported.progress();
+      tableProofs.add(imported.proof());
     }
 
-    RestoreRoot root;
+    HBaseSystemTableImporter.ResumableImport systemImport =
+        HBaseSystemTableImporter.importTableResumable(connection,
+            context.plan().systemTableMapping(), context.sourceSystem(), context.targetSystem(),
+            context.descriptors().sourceSystemDescriptor(),
+            context.descriptors().targetSystemDescriptor(), limits, progress, progressStore);
+    progress = progressStore.load(context.plan(), context.sourceCut())
+        .orElseThrow(() -> new IOException("generation rebuild progress disappeared after import"));
+    if (progress.completedStage().orElse(null) != GenerationRebuildProgress.Stage.IMPORT_STARTED) {
+      throw new IOException("generation rebuild progress advanced outside this importer");
+    }
+    return new ImportedStreams(progress, List.copyOf(tableProofs), systemImport.proof());
+  }
+
+  private RestoreRoot persistRestoreRoot(ImportContext context,
+      ImportedStreams imported) throws IOException {
+    readAndValidateDescriptors(context.plan(), context.mappings(), context.orderedPairs(),
+        context.sourceSystem(), context.targetSystem());
+    RestoreRoot candidate = RestoreRoot.create(context.plan(), context.sourceCut(),
+        imported.tableProofs(), imported.systemProof(), imported.progress().pageCheckpoints());
+    if (!progressStore.createRootIfAbsent(context.plan(), context.sourceCut(), candidate)) {
+      throw new IOException("another restore root already owns this generation rebuild operation");
+    }
+    RestoreRoot root = progressStore.loadRoot(context.plan(), context.sourceCut())
+        .orElseThrow(() -> new IOException("restore root is not durable after creation"));
+    if (!Arrays.equals(candidate.encode(), root.encode())) {
+      throw new IOException("restore root differs from the imported closure proof");
+    }
+    GenerationRebuildProgress progress = progressStore.load(context.plan(), context.sourceCut())
+        .orElseThrow(() -> new IOException("generation rebuild progress disappeared after root creation"));
+    GenerationRebuildProgress.Stage stage = progress.completedStage().orElse(null);
     if (stage == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
-      List<RestoreRoot.TableProof> tableProofs = new ArrayList<>(orderedPairs.size());
-      for (int index = 0; index < orderedPairs.size(); index++) {
-        StorageTablePair pair = orderedPairs.get(index);
-        ResolvedTable resolved = descriptors.storageTables().get(index);
-        HBaseStorageTableImporter.ResumableImport imported =
-            HBaseStorageTableImporter.importTableResumable(connection, resolved.mapping(),
-                pair.source(), pair.target(), resolved.sourceDescriptor(),
-                resolved.targetDescriptor(), limits, progress, progressStore);
-        progress = imported.progress();
-        tableProofs.add(imported.proof());
-      }
-
-      HBaseSystemTableImporter.ResumableImport systemImport =
-          HBaseSystemTableImporter.importTableResumable(connection, plan.systemTableMapping(),
-              sourceSystem, targetSystem, descriptors.sourceSystemDescriptor(),
-              descriptors.targetSystemDescriptor(), limits, progress, progressStore);
-      progress = systemImport.progress();
-      progress = progressStore.load(plan, sourceCut)
-          .orElseThrow(() -> new IOException("generation rebuild progress disappeared after import"));
-      if (progress.completedStage().orElse(null) != GenerationRebuildProgress.Stage.IMPORT_STARTED) {
-        throw new IOException("generation rebuild progress advanced outside this importer");
-      }
-
-      readAndValidateDescriptors(plan, mappings, orderedPairs, sourceSystem, targetSystem);
-      RestoreRoot candidate = RestoreRoot.create(plan, sourceCut, tableProofs,
-          systemImport.proof(), progress.pageCheckpoints());
-      if (!progressStore.createRootIfAbsent(plan, sourceCut, candidate)) {
-        throw new IOException("another restore root already owns this generation rebuild operation");
-      }
-      root = progressStore.loadRoot(plan, sourceCut)
-          .orElseThrow(() -> new IOException("restore root is not durable after creation"));
-      if (!Arrays.equals(candidate.encode(), root.encode())) {
-        throw new IOException("restore root differs from the imported closure proof");
-      }
-      progress = progressStore.load(plan, sourceCut)
-          .orElseThrow(() -> new IOException("generation rebuild progress disappeared after root creation"));
-      if (progress.completedStage().orElse(null) == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
-        progress = advance(progress, progress.dataImported(root), plan, sourceCut);
-      } else if (progress.completedStage().orElse(null)
-          != GenerationRebuildProgress.Stage.DATA_IMPORTED
-          && progress.completedStage().orElse(null)
-              != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
-        throw new IOException("generation rebuild progress has an unexpected stage after root creation");
-      }
-    } else {
-      if (stage != GenerationRebuildProgress.Stage.DATA_IMPORTED
-          && stage != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
-        throw new IOException("generation rebuild progress has an unsupported stage");
-      }
-      root = progressStore.loadRoot(plan, sourceCut)
-          .orElseThrow(() -> new IOException("completed import stage has no durable restore root"));
+      advance(progress, progress.dataImported(root), context.plan(), context.sourceCut());
+    } else if (stage != GenerationRebuildProgress.Stage.DATA_IMPORTED
+        && stage != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
+      throw new IOException("generation rebuild progress has an unexpected stage after root creation");
     }
+    return root;
+  }
 
-    root.verify(plan, sourceCut);
-    requireImportedProofsMatchRoot(descriptors, plan, orderedPairs, sourceSystem, targetSystem, root);
+  private RestoreRoot loadRootForResume(ImportContext context,
+      GenerationRebuildProgress progress) throws IOException {
+    GenerationRebuildProgress.Stage stage = progress.completedStage().orElse(null);
+    if (stage != GenerationRebuildProgress.Stage.DATA_IMPORTED
+        && stage != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
+      throw new IOException("generation rebuild progress has an unsupported stage");
+    }
+    return progressStore.loadRoot(context.plan(), context.sourceCut())
+        .orElseThrow(() -> new IOException("completed import stage has no durable restore root"));
+  }
+
+  private RestoreRoot verifyReadbackAndConfirm(ImportContext context, RestoreRoot root)
+      throws IOException {
+    root.verify(context.plan(), context.sourceCut());
+    requireImportedProofsMatchRoot(context, root);
     // Re-read descriptor state after the content scans and before publishing verification.
-    readAndValidateDescriptors(plan, mappings, orderedPairs, sourceSystem, targetSystem);
+    readAndValidateDescriptors(context.plan(), context.mappings(), context.orderedPairs(),
+        context.sourceSystem(), context.targetSystem());
 
-    progress = progressStore.load(plan, sourceCut)
+    GenerationRebuildProgress progress = progressStore.load(context.plan(), context.sourceCut())
         .orElseThrow(() -> new IOException("generation rebuild progress disappeared after readback"));
-    stage = progress.completedStage().orElse(null);
+    GenerationRebuildProgress.Stage stage = progress.completedStage().orElse(null);
     if (stage == GenerationRebuildProgress.Stage.DATA_IMPORTED) {
-      progress = advance(progress, progress.targetVerified(root), plan, sourceCut);
+      advance(progress, progress.targetVerified(root), context.plan(), context.sourceCut());
     } else if (stage == GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
       // Recheck both durable root receipts when resuming an already verified operation.
       progress = progress.targetVerified(root);
     } else {
       throw new IOException("generation rebuild progress is not ready for target verification");
     }
-    RestoreRoot durableRoot = progressStore.loadRoot(plan, sourceCut)
+    RestoreRoot durableRoot = progressStore.loadRoot(context.plan(), context.sourceCut())
         .orElseThrow(() -> new IOException("verified generation rebuild has no durable restore root"));
     if (!Arrays.equals(root.encode(), durableRoot.encode())) {
       throw new IOException("durable restore root changed after target verification");
@@ -331,23 +374,21 @@ public final class HBaseGenerationRebuildImporter {
     }
   }
 
-  private void requireAllTargetsRawEmpty(DescriptorSnapshot descriptors,
-      SystemTableBinding targetSystem) throws IOException {
-    for (ResolvedTable table : descriptors.storageTables()) {
+  private void requireAllTargetsRawEmpty(ImportContext context) throws IOException {
+    for (ResolvedTable table : context.descriptors().storageTables()) {
       HBaseStorageTableImporter.requireRawEmpty(connection, table.target(), limits);
     }
-    HBaseSystemTableImporter.requireRawEmpty(connection, targetSystem, limits);
+    HBaseSystemTableImporter.requireRawEmpty(connection, context.targetSystem(), limits);
   }
 
-  private void requireImportedProofsMatchRoot(DescriptorSnapshot descriptors,
-      GenerationRebuildPlan plan, List<StorageTablePair> pairs, SystemTableBinding sourceSystem,
-      SystemTableBinding targetSystem, RestoreRoot root) throws IOException {
+  private void requireImportedProofsMatchRoot(ImportContext context, RestoreRoot root)
+      throws IOException {
     Map<String, RestoreRoot.TableProof> expected = new HashMap<>();
     for (RestoreRoot.TableProof proof : root.tableProofs()) {
       expected.put(proof.tableId(), proof);
     }
-    for (int index = 0; index < pairs.size(); index++) {
-      ResolvedTable table = descriptors.storageTables().get(index);
+    for (int index = 0; index < context.orderedPairs().size(); index++) {
+      ResolvedTable table = context.descriptors().storageTables().get(index);
       RestoreRoot.TableProof actual = HBaseStorageTableImporter.verifyImportedTable(connection,
           table.mapping(), table.source(), table.target(), table.sourceDescriptor(),
           table.targetDescriptor(), limits);
@@ -360,8 +401,9 @@ public final class HBaseGenerationRebuildImporter {
       throw new IllegalStateException("restore root contains an unplanned storage proof");
     }
     RestoreRoot.SystemTableProof systemProof = HBaseSystemTableImporter.verifyImportedTable(
-        connection, plan, sourceSystem, targetSystem, descriptors.sourceSystemDescriptor(),
-        descriptors.targetSystemDescriptor(), limits);
+        connection, context.plan(), context.sourceSystem(), context.targetSystem(),
+        context.descriptors().sourceSystemDescriptor(),
+        context.descriptors().targetSystemDescriptor(), limits);
     if (!systemProof.equals(root.systemTableProof())) {
       throw new IllegalStateException("system-table readback differs from the restore root");
     }
