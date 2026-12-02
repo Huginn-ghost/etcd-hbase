@@ -46,6 +46,7 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -56,6 +57,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -67,6 +69,85 @@ class AuthSessionServiceTest {
   private static final ByteKey REPLACEMENT_CONFIGURATION = key(32, 78);
 
   @TempDir Path temporary;
+
+  @Test
+  void unknownRuntimeLeaseCreateIsConfirmedByStrongRead() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 31);
+    store.failRuntimeLeaseCreateAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+            Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), runtimeInstanceId);
+        RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(request, true).toCompletableFuture().get();
+
+      assertTrue(leases.isUsable());
+      assertEquals(AuthSessionRuntimeLease.start(runtimeInstanceId, 121_000),
+          store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void unknownRuntimeLeaseRenewalIsConfirmedByStrongRead() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 32);
+    AuthSessionRuntimeLease current = AuthSessionRuntimeLease.start(runtimeInstanceId, 120_000);
+    store.runtimeLeases.put(runtimeInstanceId, current);
+    store.failRuntimeLeaseCasAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+            Clock.fixed(Instant.ofEpochMilli(90_000), ZoneOffset.UTC), runtimeInstanceId);
+        RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(request, true).toCompletableFuture().get();
+
+      assertTrue(leases.isUsable());
+      assertEquals(new AuthSessionRuntimeLease(runtimeInstanceId, 2, 210_000,
+          AuthSessionRuntimeLease.State.ACTIVE), store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void unknownRuntimeLeaseFenceIsConfirmedByStrongRead() {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 33);
+    store.runtimeLeases.put(runtimeInstanceId,
+        AuthSessionRuntimeLease.start(runtimeInstanceId, 120_000));
+    store.failRuntimeLeaseCasAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+        Clock.fixed(Instant.ofEpochMilli(90_000), ZoneOffset.UTC), runtimeInstanceId)) {
+      leases.close();
+
+      assertEquals(new AuthSessionRuntimeLease(runtimeInstanceId, 2, 120_000,
+          AuthSessionRuntimeLease.State.FENCED), store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void failedRuntimeLeaseRenewalClosesAdmissionAndCancelsBorrowScopes() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 34);
+    MutableClock clock = new MutableClock(1_000);
+    store.runtimeLeases.put(runtimeInstanceId,
+        AuthSessionRuntimeLease.start(runtimeInstanceId, 121_000));
+
+    try (AuthRuntimeLeaseCoordinator leases =
+            new AuthRuntimeLeaseCoordinator(store, clock, runtimeInstanceId);
+        RequestScope refreshRequest = RequestScope.withTimeout(Duration.ofSeconds(10));
+        RequestScope borrowRequest = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(refreshRequest, true).toCompletableFuture().get();
+      assertTrue(leases.isUsable());
+      leases.trackBorrowScope(key(16, 35), borrowRequest);
+
+      clock.setMillis(92_000);
+      store.failRuntimeLeaseCasWithoutWriteCount = 4;
+      assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> leases.ensureAvailable(refreshRequest, true).toCompletableFuture().get());
+
+      assertFalse(leases.isUsable());
+      assertTrue(borrowRequest.isCancelled());
+    }
+  }
 
   @Test
   void expiredSessionRetirementFollowsAConcurrentTerminalRevocation() throws Exception {
@@ -1716,6 +1797,44 @@ class AuthSessionServiceTest {
     }
   }
 
+  private static final class MutableClock extends Clock {
+    private final AtomicLong currentMillis;
+    private final ZoneId zone;
+
+    private MutableClock(long initialMillis) {
+      this(new AtomicLong(initialMillis), ZoneOffset.UTC);
+    }
+
+    private MutableClock(AtomicLong currentMillis, ZoneId zone) {
+      this.currentMillis = currentMillis;
+      this.zone = zone;
+    }
+
+    private void setMillis(long millis) {
+      currentMillis.set(millis);
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return zone;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return new MutableClock(currentMillis, zone);
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochMilli(currentMillis.get());
+    }
+
+    @Override
+    public long millis() {
+      return currentMillis.get();
+    }
+  }
+
   private static final class FakeStore implements AuthSessionStore {
     private final FakeDeploymentRegistry registry = new FakeDeploymentRegistry(
         AuthDeploymentRegistry.initial("milvus", java.util.List.of(new AuthDeploymentRegistry.Group(
@@ -1730,6 +1849,9 @@ class AuthSessionServiceTest {
     private final Map<ByteKey, SubjectAuthority> authorities = new HashMap<>();
     private AuthSessionGcCheckpoint sessionGcCheckpoint;
     private boolean failSessionCreateWithoutWriting;
+    private boolean failRuntimeLeaseCreateAfterWrite;
+    private boolean failRuntimeLeaseCasAfterWrite;
+    private int failRuntimeLeaseCasWithoutWriteCount;
     private int failAuthorityCasAfterWrite;
     private Runnable beforeNextSessionCas;
     private Runnable afterNextBorrowScan;
@@ -1832,6 +1954,10 @@ class AuthSessionServiceTest {
       }
       if (runtimeLeases.containsKey(lease.runtimeInstanceId())) return CompletableFuture.completedFuture(false);
       runtimeLeases.put(lease.runtimeInstanceId(), lease);
+      if (failRuntimeLeaseCreateAfterWrite) {
+        failRuntimeLeaseCreateAfterWrite = false;
+        return CompletableFuture.failedFuture(new UnresolvedAuthSessionWrite());
+      }
       return CompletableFuture.completedFuture(true);
     }
     @Override public synchronized CompletionStage<Boolean> compareAndSetRuntimeLease(
@@ -1842,7 +1968,15 @@ class AuthSessionServiceTest {
       if (!observed.equals(runtimeLeases.get(observed.runtimeInstanceId()))) {
         return CompletableFuture.completedFuture(false);
       }
+      if (failRuntimeLeaseCasWithoutWriteCount > 0) {
+        failRuntimeLeaseCasWithoutWriteCount--;
+        return CompletableFuture.completedFuture(false);
+      }
       runtimeLeases.put(observed.runtimeInstanceId(), replacement);
+      if (failRuntimeLeaseCasAfterWrite) {
+        failRuntimeLeaseCasAfterWrite = false;
+        return CompletableFuture.failedFuture(new UnresolvedAuthSessionWrite());
+      }
       return CompletableFuture.completedFuture(true);
     }
     @Override public synchronized CompletionStage<AuthSessionBorrowPage> scanBorrows(

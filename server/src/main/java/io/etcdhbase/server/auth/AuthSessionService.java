@@ -9,7 +9,6 @@ import io.etcdhbase.core.auth.AuthConfigurationUpdateExecutor;
 import io.etcdhbase.core.auth.AuthorizationRevocationExecutor;
 import io.etcdhbase.core.auth.RegistryAuthConfigurationStore;
 import io.etcdhbase.core.auth.AuthSessionException;
-import io.etcdhbase.core.auth.AuthSessionRuntimeLease;
 import io.etcdhbase.core.auth.AuthSessionStore;
 import io.etcdhbase.core.auth.AuthSlot;
 import io.etcdhbase.core.auth.AuthToken;
@@ -27,14 +26,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -48,13 +45,6 @@ public final class AuthSessionService implements AutoCloseable {
   private static final int MAX_TOKEN_COLLISIONS = 4;
   private static final int SESSION_ID_BYTES = 16;
   private static final int OPERATION_ID_BYTES = 16;
-  private static final int MAX_RUNTIME_LEASE_CAS_RETRIES = 3;
-  private static final long RUNTIME_LEASE_TTL_MILLIS = Duration.ofMinutes(2).toMillis();
-  private static final long RUNTIME_LEASE_RENEW_AHEAD_MILLIS = Duration.ofSeconds(30).toMillis();
-  private static final Duration RUNTIME_LEASE_CLOSE_TIMEOUT = Duration.ofSeconds(10);
-  private static final Executor RUNTIME_CLEANUP = task ->
-      Thread.ofVirtual().name("auth-session-runtime-cleanup").start(task);
-
   private final AuthSessionStore store;
   private final AuthSessionGarbageCollector sessionGarbageCollector;
   private final CredentialEnvelopeProtector protector;
@@ -72,14 +62,7 @@ public final class AuthSessionService implements AutoCloseable {
   private final ByteKey configurationDigest;
   private final DeploymentRevocationCoordinator deploymentCoordinator;
   private final DeploymentAuthorizationAdmission deploymentAdmission;
-  private final ByteKey runtimeInstanceId;
-  private final AtomicReference<AuthSessionRuntimeLease> runtimeLease = new AtomicReference<>();
-  private final AtomicReference<CompletableFuture<Void>> runtimeLeaseRefresh = new AtomicReference<>();
-  private final AtomicBoolean runtimeLeaseAvailable = new AtomicBoolean();
-  private final AtomicBoolean runtimeLeaseFenced = new AtomicBoolean();
-  private final AtomicBoolean closed = new AtomicBoolean();
-  private final ConcurrentHashMap<ByteKey, RequestScope> activeBorrowScopes = new ConcurrentHashMap<>();
-  private volatile boolean closeComplete;
+  private final AuthRuntimeLeaseCoordinator runtimeLeaseCoordinator;
 
   /** Creates an all-target worker backed by the pre-provisioned deployment registry. */
   public AuthSessionService(AuthSessionStore store, CredentialEnvelopeProtector protector,
@@ -137,9 +120,7 @@ public final class AuthSessionService implements AutoCloseable {
     this.clock = Objects.requireNonNull(clock, "clock");
     this.random = Objects.requireNonNull(random, "random");
     this.sessionGarbageCollector = new AuthSessionGarbageCollector(store, this.clock);
-    byte[] runtimeIdentity = new byte[16];
-    this.random.nextBytes(runtimeIdentity);
-    this.runtimeInstanceId = ByteKey.copyOf(runtimeIdentity);
+    this.runtimeLeaseCoordinator = new AuthRuntimeLeaseCoordinator(store, this.clock, this.random);
     this.configurationStore = new RegistryAuthConfigurationStore(registry);
     this.configurationDigest = requireDigest(configurationDigest, "configurationDigest");
     this.deploymentCoordinator = Objects.requireNonNull(deploymentCoordinator, "deploymentCoordinator");
@@ -148,275 +129,19 @@ public final class AuthSessionService implements AutoCloseable {
         this.configurationDigest);
   }
 
-  private CompletionStage<Void> ensureRuntimeLease(RequestScope requestScope, boolean forceRead) {
-    if (closed.get() || runtimeLeaseFenced.get()
-        || requestScope.isClosed() || requestScope.isDeadlineExceeded()) {
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    CompletableFuture<Void> inFlight = runtimeLeaseRefresh.get();
-    if (inFlight != null) return inFlight.minimalCompletionStage();
-
-    AuthSessionRuntimeLease known = runtimeLease.get();
-    long now = clock.millis();
-    if (!forceRead && runtimeLeaseAvailable.get() && known != null
-        && known.state() == AuthSessionRuntimeLease.State.ACTIVE
-        && known.leaseExpiresAtEpochMillis() > saturatingAdd(now,
-            RUNTIME_LEASE_RENEW_AHEAD_MILLIS)) {
-      return CompletableFuture.completedFuture(null);
-    }
-
-    CompletableFuture<Void> refresh = new CompletableFuture<>();
-    if (!runtimeLeaseRefresh.compareAndSet(null, refresh)) {
-      CompletableFuture<Void> raced = runtimeLeaseRefresh.get();
-      return raced == null ? ensureRuntimeLease(requestScope, forceRead)
-          : raced.minimalCompletionStage();
-    }
-    if (closed.get() || runtimeLeaseFenced.get()) {
-      runtimeLeaseRefresh.compareAndSet(refresh, null);
-      refresh.completeExceptionally(dependencyUnavailable(null));
-      return refresh.minimalCompletionStage();
-    }
-
-    CompletionStage<Void> operation;
-    try {
-      operation = refreshRuntimeLease(requestScope, 0);
-    } catch (RuntimeException failure) {
-      operation = CompletableFuture.failedFuture(failure);
-    }
-    operation.whenComplete((ignored, failure) -> {
-      Throwable cause = failure == null ? null : unwrap(failure);
-      if (cause == null && !closed.get() && !runtimeLeaseFenced.get()) {
-        runtimeLeaseAvailable.set(true);
-      } else if (cause != null) {
-        markRuntimeLeaseUnavailable();
-      }
-      runtimeLeaseRefresh.compareAndSet(refresh, null);
-      if (cause == null) refresh.complete(null);
-      else refresh.completeExceptionally(cause);
-    });
-    return refresh.minimalCompletionStage();
-  }
-
-  private CompletionStage<Void> refreshRuntimeLease(RequestScope requestScope, int attempt) {
-    if (runtimeLeaseFenced.get()) {
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    AuthSessionRuntimeLease known = runtimeLease.get();
-    if (known == null) {
-      long now = clock.millis();
-      if (now <= 0) return CompletableFuture.failedFuture(dependencyUnavailable(null));
-      AuthSessionRuntimeLease initial = AuthSessionRuntimeLease.start(runtimeInstanceId,
-          saturatingAdd(now, RUNTIME_LEASE_TTL_MILLIS));
-      CompletionStage<Boolean> created;
-      try {
-        created = store.createRuntimeLeaseIfAbsent(initial, requestScope);
-      } catch (RuntimeException failure) {
-        created = CompletableFuture.failedFuture(failure);
-      }
-      return created.handle((inserted, failure) -> {
-        if (failure == null && Boolean.TRUE.equals(inserted)) {
-          runtimeLease.set(initial);
-          return CompletableFuture.<Void>completedFuture(null);
-        }
-        return store.readRuntimeLease(runtimeInstanceId, requestScope).handle((found, readFailure) -> {
-          if (readFailure != null || found.isEmpty()) {
-            return CompletableFuture.<Void>failedFuture(
-                dependencyUnavailable(combineFailures(failure, readFailure)));
-          }
-          return acceptRuntimeLease(found.orElseThrow(), requestScope, attempt);
-        }).thenCompose(Function.identity());
-      }).thenCompose(Function.identity());
-    }
-
-    CompletionStage<Optional<AuthSessionRuntimeLease>> read;
-    try {
-      read = store.readRuntimeLease(runtimeInstanceId, requestScope);
-    } catch (RuntimeException failure) {
-      read = CompletableFuture.failedFuture(failure);
-    }
-    return read.thenCompose(found -> {
-      if (found.isEmpty()) {
-        markRuntimeFenced();
-        return CompletableFuture.failedFuture(dependencyUnavailable(null));
-      }
-      return acceptRuntimeLease(found.orElseThrow(), requestScope, attempt);
-    });
-  }
-
-  private CompletionStage<Void> acceptRuntimeLease(
-      AuthSessionRuntimeLease current, RequestScope requestScope, int attempt) {
-    if (!runtimeInstanceId.equals(current.runtimeInstanceId())) {
-      markRuntimeFenced();
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    if (current.state() == AuthSessionRuntimeLease.State.FENCED) {
-      runtimeLease.set(current);
-      markRuntimeFenced();
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    AuthSessionRuntimeLease previous = runtimeLease.get();
-    if (previous != null && (current.generation() < previous.generation()
-        || current.generation() == previous.generation()
-            && current.leaseExpiresAtEpochMillis() != previous.leaseExpiresAtEpochMillis()
-        || current.generation() > previous.generation()
-            && current.leaseExpiresAtEpochMillis() < previous.leaseExpiresAtEpochMillis())) {
-      markRuntimeFenced();
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    runtimeLease.set(current);
-    return refreshRuntimeLeaseFrom(current, requestScope, attempt);
-  }
-
-  private CompletionStage<Void> refreshRuntimeLeaseFrom(
-      AuthSessionRuntimeLease observed, RequestScope requestScope, int attempt) {
-    if (observed.state() == AuthSessionRuntimeLease.State.FENCED) {
-      runtimeLease.set(observed);
-      markRuntimeFenced();
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    long now = clock.millis();
-    if (now <= 0) return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    if (observed.leaseExpiresAtEpochMillis() > saturatingAdd(
-        now, RUNTIME_LEASE_RENEW_AHEAD_MILLIS)) {
-      runtimeLease.set(observed);
-      return CompletableFuture.completedFuture(null);
-    }
-
-    long renewedUntil = saturatingAdd(now, RUNTIME_LEASE_TTL_MILLIS);
-    if (renewedUntil <= observed.leaseExpiresAtEpochMillis()) {
-      return CompletableFuture.failedFuture(dependencyUnavailable(null));
-    }
-    AuthSessionRuntimeLease renewed;
-    try {
-      renewed = observed.renewed(renewedUntil);
-    } catch (RuntimeException failure) {
-      return CompletableFuture.failedFuture(dependencyUnavailable(failure));
-    }
-    CompletionStage<Boolean> changed;
-    try {
-      changed = store.compareAndSetRuntimeLease(observed, renewed, requestScope);
-    } catch (RuntimeException failure) {
-      changed = CompletableFuture.failedFuture(failure);
-    }
-    return changed.handle((updated, writeFailure) -> {
-      if (writeFailure == null && Boolean.TRUE.equals(updated)) {
-        runtimeLease.set(renewed);
-        return CompletableFuture.<Void>completedFuture(null);
-      }
-      if (attempt >= MAX_RUNTIME_LEASE_CAS_RETRIES) {
-        return CompletableFuture.<Void>failedFuture(dependencyUnavailable(writeFailure));
-      }
-      return store.readRuntimeLease(runtimeInstanceId, requestScope).handle((found, readFailure) -> {
-        if (readFailure != null || found.isEmpty()) {
-          return CompletableFuture.<Void>failedFuture(
-              dependencyUnavailable(combineFailures(writeFailure, readFailure)));
-        }
-        return acceptRuntimeLease(found.orElseThrow(), requestScope, attempt + 1);
-      }).thenCompose(Function.identity());
-    }).thenCompose(Function.identity());
-  }
-
-  private CompletionStage<Void> fenceRuntimeLease(RequestScope requestScope, int attempt) {
-    CompletionStage<Optional<AuthSessionRuntimeLease>> read;
-    try {
-      read = store.readRuntimeLease(runtimeInstanceId, requestScope);
-    } catch (RuntimeException failure) {
-      read = CompletableFuture.failedFuture(failure);
-    }
-    return read.thenCompose(found -> {
-      if (found.isEmpty()) {
-        if (runtimeLease.get() == null) return CompletableFuture.completedFuture(null);
-        markRuntimeFenced();
-        return CompletableFuture.failedFuture(dependencyUnavailable(null));
-      }
-      AuthSessionRuntimeLease current = found.orElseThrow();
-      if (!runtimeInstanceId.equals(current.runtimeInstanceId())) {
-        markRuntimeFenced();
-        return CompletableFuture.failedFuture(dependencyUnavailable(null));
-      }
-      if (current.state() == AuthSessionRuntimeLease.State.FENCED) {
-        runtimeLease.set(current);
-        markRuntimeFenced();
-        return CompletableFuture.completedFuture(null);
-      }
-      AuthSessionRuntimeLease fenced;
-      try {
-        fenced = current.fenced();
-      } catch (RuntimeException failure) {
-        return CompletableFuture.failedFuture(dependencyUnavailable(failure));
-      }
-      CompletionStage<Boolean> changed;
-      try {
-        changed = store.compareAndSetRuntimeLease(current, fenced, requestScope);
-      } catch (RuntimeException failure) {
-        changed = CompletableFuture.failedFuture(failure);
-      }
-      return changed.handle((updated, failure) -> {
-        if (failure == null && Boolean.TRUE.equals(updated)) {
-          runtimeLease.set(fenced);
-          markRuntimeFenced();
-          return CompletableFuture.<Void>completedFuture(null);
-        }
-        if (attempt >= MAX_RUNTIME_LEASE_CAS_RETRIES) {
-          return CompletableFuture.<Void>failedFuture(dependencyUnavailable(failure));
-        }
-        return fenceRuntimeLease(requestScope, attempt + 1);
-      }).thenCompose(Function.identity());
-    });
-  }
-
-  private void markRuntimeLeaseUnavailable() {
-    runtimeLeaseAvailable.set(false);
-    cancelTrackedBorrowScopes();
-  }
-
-  private void markRuntimeFenced() {
-    runtimeLeaseFenced.set(true);
-    markRuntimeLeaseUnavailable();
-  }
-
-  private void cancelTrackedBorrowScopes() {
-    activeBorrowScopes.values().forEach(scope -> scope.cancelAsync(RUNTIME_CLEANUP));
-  }
-
   public boolean runtimeLeaseUsable() {
-    return !closed.get() && !runtimeLeaseFenced.get() && runtimeLeaseAvailable.get();
+    return runtimeLeaseCoordinator.isUsable();
   }
 
   @Override
-  public synchronized void close() {
-    if (closeComplete) return;
-    closed.set(true);
-    runtimeLeaseAvailable.set(false);
-    cancelTrackedBorrowScopes();
-    RequestScope cleanupScope = RequestScope.withTimeout(RUNTIME_LEASE_CLOSE_TIMEOUT);
-    try {
-      CompletableFuture<Void> refresh = runtimeLeaseRefresh.get();
-      if (refresh != null) {
-        try {
-          refresh.get(RUNTIME_LEASE_CLOSE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ignored) {
-          // Still try to persist the fence after an uncertain renewal result.
-        }
-      }
-      fenceRuntimeLease(cleanupScope, 0).toCompletableFuture()
-          .get(RUNTIME_LEASE_CLOSE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-      closeComplete = true;
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException("authentication runtime lease fencing was interrupted", interrupted);
-    } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
-      throw new IllegalStateException("authentication runtime lease could not be durably fenced",
-          unwrap(failure));
-    } finally {
-      cleanupScope.close();
-    }
+  public void close() {
+    runtimeLeaseCoordinator.close();
   }
 
   /** Advances deployment recovery and one bounded session-retirement page for this group. */
   public CompletionStage<Void> resumePendingDeploymentRevocation(RequestScope requestScope) {
     Objects.requireNonNull(requestScope, "requestScope");
-    return ensureRuntimeLease(requestScope, true).thenCompose(ignored -> {
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true).thenCompose(ignored -> {
       CompletionStage<Void> deploymentRecovery;
       try {
         deploymentRecovery = Objects.requireNonNull(
@@ -432,7 +157,7 @@ public final class AuthSessionService implements AutoCloseable {
                 if (combined != null) throw new CompletionException(combined);
                 return null;
               }));
-    }).thenCompose(ignored -> ensureRuntimeLease(requestScope, true));
+    }).thenCompose(ignored -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true));
   }
 
   /** Reads the exact persisted bridge configuration; absence or a stale runtime is unavailable. */
@@ -459,10 +184,10 @@ public final class AuthSessionService implements AutoCloseable {
     } catch (RuntimeException invalid) {
       return CompletableFuture.failedFuture(invalid);
     }
-    return ensureRuntimeLease(requestScope, true)
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true)
         .thenCompose(ignored -> reserveSlot(requestScope).thenCompose(reservation ->
             authenticateReserved(credentials, requestScope, reservation)))
-        .thenCompose(issued -> ensureRuntimeLease(requestScope, true)
+        .thenCompose(issued -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true)
             .handle((ignored, failure) -> {
               if (failure == null) return CompletableFuture.completedFuture(issued);
               AuthSessionException unavailable = dependencyUnavailable(unwrap(failure));
@@ -526,7 +251,7 @@ public final class AuthSessionService implements AutoCloseable {
     if (digest.length() != AuthToken.DIGEST_BYTES) {
       return CompletableFuture.failedFuture(invalidToken());
     }
-    return ensureRuntimeLease(requestScope, true).thenCompose(leaseReady ->
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true).thenCompose(leaseReady ->
         store.readSession(digest, requestScope).thenCompose(found -> {
       AuthSession session = found.orElseThrow(() -> invalidToken());
       long now = clock.millis();
@@ -565,23 +290,25 @@ public final class AuthSessionService implements AutoCloseable {
       if (createdAt <= 0) throw new IllegalStateException("auth session clock is invalid");
       pending = new AuthSessionBorrow(session.tokenDigest(), session.sessionId(),
           session.slotIndex(), session.slotGeneration(), ByteKey.copyOf(borrowId),
-          runtimeInstanceId, createdAt, AuthSessionBorrow.State.PENDING);
+          runtimeLeaseCoordinator.runtimeInstanceId(), createdAt, AuthSessionBorrow.State.PENDING);
     } catch (RuntimeException failure) {
       return CompletableFuture.failedFuture(new AuthSessionException(
           AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
     }
     AuthSessionBorrow expected = pending;
-    return ensureRuntimeLease(requestScope, false)
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, false)
         .thenCompose(ignored -> createPendingBorrow(expected, requestScope))
         .thenCompose(stored -> {
-          trackBorrowScope(stored, requestScope);
+          runtimeLeaseCoordinator.trackBorrowScope(stored.borrowId(), requestScope);
           return verifyResolvedSessionStillActive(session, requestScope)
               .thenCompose(ignored -> admitPendingBorrow(stored, requestScope))
               .thenCompose(active -> verifyResolvedSessionStillActive(session, requestScope)
                   .thenApply(ignored -> active));
         }).exceptionallyCompose(failure -> failBorrowAdmission(expected, unwrap(failure))
             .whenComplete((ignored, cleanupFailure) -> {
-              if (cleanupFailure == null) untrackBorrowScope(expected);
+              if (cleanupFailure == null) {
+                runtimeLeaseCoordinator.untrackBorrowScope(expected.borrowId());
+              }
             }));
   }
 
@@ -743,7 +470,7 @@ public final class AuthSessionService implements AutoCloseable {
           return currentAuthority;
         }).thenCompose(authority -> checkDeploymentAdmission(expected.subjectDigest(),
             authority.revocationConfigurationGeneration(), requestScope))
-        .thenCompose(ignored -> ensureRuntimeLease(requestScope, true));
+        .thenCompose(ignored -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true));
   }
 
   /** An activated handle is not published to the request until all durable fences are rechecked. */
@@ -794,7 +521,7 @@ public final class AuthSessionService implements AutoCloseable {
                   ? deletePendingBorrow(current, cleanupScope, 0)
                   : releaseActiveBorrow(current, cleanupScope, 0);
             })).whenComplete((ignored, failure) -> {
-              if (failure == null) untrackBorrowScope(expected);
+              if (failure == null) runtimeLeaseCoordinator.untrackBorrowScope(expected.borrowId());
             });
   }
 
@@ -805,7 +532,7 @@ public final class AuthSessionService implements AutoCloseable {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
           "only an active request borrow can be released after drain"));
     }
-    untrackBorrowScope(borrow);
+    runtimeLeaseCoordinator.untrackBorrowScope(borrow == null ? null : borrow.borrowId());
     return withBorrowCleanupScope(cleanupScope -> releaseActiveBorrow(borrow, cleanupScope, 0));
   }
 
@@ -888,27 +615,6 @@ public final class AuthSessionService implements AutoCloseable {
       throw fatal;
     }
     return stage.whenComplete((ignored, failure) -> cleanupScope.close());
-  }
-
-  private void trackBorrowScope(AuthSessionBorrow borrow, RequestScope requestScope) {
-    if (closed.get() || runtimeLeaseFenced.get() || !runtimeLeaseAvailable.get()
-        || requestScope.isClosed() || requestScope.isDeadlineExceeded()) {
-      requestScope.cancelAsync(RUNTIME_CLEANUP);
-      throw dependencyUnavailable(null);
-    }
-    RequestScope previous = activeBorrowScopes.putIfAbsent(borrow.borrowId(), requestScope);
-    if (previous != null && previous != requestScope) {
-      throw dependencyUnavailable(null);
-    }
-    if (closed.get() || runtimeLeaseFenced.get() || !runtimeLeaseAvailable.get()) {
-      activeBorrowScopes.remove(borrow.borrowId(), requestScope);
-      requestScope.cancelAsync(RUNTIME_CLEANUP);
-      throw dependencyUnavailable(null);
-    }
-  }
-
-  private void untrackBorrowScope(AuthSessionBorrow borrow) {
-    if (borrow != null) activeBorrowScopes.remove(borrow.borrowId());
   }
 
   private static boolean sameBorrowMetadata(AuthSessionBorrow left, AuthSessionBorrow right) {
