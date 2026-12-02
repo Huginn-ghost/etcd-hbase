@@ -1255,7 +1255,9 @@ J55_REQUIRED_TESTS = {
     ("admin", "failsafe", "io.etcdhbase.admin.M3BootstrapMetadataIT"):
         {"resumesPartialMetadataAndPreservesExistingStateForBothLayouts"},
     ("hbase", "failsafe", "io.etcdhbase.hbase.storage.J44EventIndexControlStoreIT"):
-        {"requiresDescriptorAndReopenedStoreForFencedControlUpgrade"},
+        {"eventRegistryUpgradeResolvesLostAcknowledgementAfterStrongReadAndStoreReopen",
+         "rejectsEventRegistryFormatDowngradeOnRealHBaseStore",
+         "requiresDescriptorAndReopenedStoreForFencedControlUpgrade"},
     ("server", "failsafe", "io.etcdhbase.server.M3TableGroupRuntimeIT"):
         {"activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
          "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"},

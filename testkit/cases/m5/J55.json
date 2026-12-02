@@ -93,6 +93,8 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.hbase.storage.J44EventIndexControlStoreIT",
       "methods": [
+        "eventRegistryUpgradeResolvesLostAcknowledgementAfterStrongReadAndStoreReopen",
+        "rejectsEventRegistryFormatDowngradeOnRealHBaseStore",
         "requiresDescriptorAndReopenedStoreForFencedControlUpgrade"
       ]
     },
