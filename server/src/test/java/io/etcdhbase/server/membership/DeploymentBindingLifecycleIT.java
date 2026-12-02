@@ -2,10 +2,10 @@ package io.etcdhbase.server.membership;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
@@ -18,7 +18,6 @@ import io.etcdhbase.hbase.storage.HBaseDeploymentBindingStore;
 import io.etcdhbase.hbase.storage.M3TestEnvironment;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.server.auth.J50DeploymentBindingAuthorizer;
-import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
@@ -37,14 +36,14 @@ import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** MiniCluster evidence for J54.2b/2c descriptor gating, CAS, and ambiguous write recovery. */
+/** MiniCluster evidence for J54.3 descriptor gating, deployment identity, CAS, and recovery. */
 @Timeout(600)
 class DeploymentBindingLifecycleIT {
   private static final Duration REQUEST_TIMEOUT = Duration.ofMinutes(2);
   private static final long TTL_MILLIS = 60_000;
 
   @Test
-  void usesTheDescriptorFenceAndReadsBackTheExactBindingAfterUnknownCasResponse() throws Exception {
+  void gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement() throws Exception {
     try (var fixture = M3TestEnvironment.start(StorageTableBinding.Layout.NATIVE);
         var scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
       var identityProvider = assertInstanceOf(
@@ -52,64 +51,93 @@ class DeploymentBindingLifecycleIT {
       var authorizer = new J50DeploymentBindingAuthorizer(identityProvider);
       AsyncConnection connection = await(
           fixture.factory().connectionFor(fixture.identity()));
-      TableDescriptor before = await(connection.getAdmin().getDescriptor(fixture.system().table()));
-      assertFalse(fixture.system().supportsDeploymentBindings(before));
-      CompletionException disabled = assertThrows(CompletionException.class,
-          () -> HBaseDeploymentBindingStore.open(fixture.factory(), fixture.identity(),
-              fixture.system(), scope).join());
-      assertInstanceOf(IllegalStateException.class, disabled.getCause());
-
-      TableDescriptor enabled = fixture.system().withDeploymentBindingCapability(before);
-      await(connection.getAdmin().modifyTable(enabled));
-      TableDescriptor persistedDescriptor = await(
-          connection.getAdmin().getDescriptor(fixture.system().table()));
-      assertTrue(fixture.system().supportsDeploymentBindings(persistedDescriptor));
-
-      HBaseDeploymentBindingStore store = HBaseDeploymentBindingStore.open(
-          fixture.factory(), fixture.identity(), fixture.system(), scope).join();
+      HBaseDeploymentBindingStore store = enableBindingStore(fixture, connection, scope);
       var now = new AtomicLong(System.currentTimeMillis());
       DeploymentMemberConfiguration configuration = configuration(2);
-      DeploymentBindingLifecycle lifecycle = lifecycle(store, authorizer, configuration, now);
-      DeploymentBindingFence registered = lifecycle.register(fixture.identity(), scope)
-          .toCompletableFuture().join();
-      DeploymentBinding active = store.read(configuration.key(), scope).join().orElseThrow();
-      assertEquals(DeploymentBinding.Phase.ACTIVE, active.phase());
-      assertEquals(registered, DeploymentBindingFence.from(active));
-
-      var staleConfiguration = configuration(1);
-      var staleLifecycle = lifecycle(store, authorizer, staleConfiguration, now);
-      CompletionException stale = assertThrows(CompletionException.class,
-          () -> staleLifecycle.renew(fixture.identity(), scope).toCompletableFuture().join());
-      assertEquals(DeploymentBindingLifecycleException.Reason.STALE_INCARNATION,
-          assertInstanceOf(DeploymentBindingLifecycleException.class, stale.getCause()).reason());
-
-      DeploymentBinding renewed = active.renew(active.expiresAtEpochMillis() + 5_000);
-      DeploymentBinding revoking = active.beginRevocation();
-      CompletableFuture<Boolean> renewalCas = store.compareAndSet(configuration.key(),
-          Optional.of(active), renewed, scope).toCompletableFuture();
-      CompletableFuture<Boolean> revocationCas = store.compareAndSet(configuration.key(),
-          Optional.of(active), revoking, scope).toCompletableFuture();
-      CompletableFuture.allOf(renewalCas, revocationCas).join();
-      assertNotEquals(renewalCas.join(), revocationCas.join());
-
-      DeploymentBinding competingWinner = store.read(configuration.key(), scope).join().orElseThrow();
-      assertTrue(competingWinner.equals(renewed) || competingWinner.equals(revoking));
-      var unknownResponseStore = new CommitThenUnknownBindingStore(store);
-      var recoveryLifecycle = lifecycle(unknownResponseStore, authorizer, configuration, now);
-      DeploymentBindingFence recovered;
-      if (competingWinner.phase() == DeploymentBinding.Phase.ACTIVE) {
-        recovered = recoveryLifecycle.beginRevocation(fixture.identity(), scope)
-            .toCompletableFuture().join();
-      } else {
-        recovered = recoveryLifecycle.completeRevocation(fixture.identity(),
-            DeploymentBindingFence.from(competingWinner), scope).toCompletableFuture().join();
-      }
-      DeploymentBinding durable = store.read(configuration.key(), scope).join().orElseThrow();
-      assertEquals(1, unknownResponseStore.lostAcknowledgements());
-      assertEquals(recovered, DeploymentBindingFence.from(durable));
-      assertEquals(competingWinner.phase() == DeploymentBinding.Phase.ACTIVE
-          ? DeploymentBinding.Phase.REVOKING : DeploymentBinding.Phase.REVOKED, durable.phase());
+      DeploymentBinding active = registerAndRejectStaleIncarnation(
+          fixture, store, authorizer, configuration, now, scope);
+      DeploymentBinding winner = raceRenewalAgainstRevocation(store, configuration, active, scope);
+      recoverCommittedMutationAfterUnknownAcknowledgement(
+          fixture, store, authorizer, configuration, now, winner, scope);
     }
+  }
+
+  private static HBaseDeploymentBindingStore enableBindingStore(M3TestEnvironment fixture,
+      AsyncConnection connection, RequestScope scope) throws Exception {
+    TableDescriptor before = await(connection.getAdmin().getDescriptor(fixture.system().table()));
+    assertFalse(fixture.system().supportsDeploymentBindings(before));
+    CompletionException disabled = assertThrows(CompletionException.class,
+        () -> HBaseDeploymentBindingStore.open(fixture.factory(), fixture.identity(),
+            fixture.system(), scope).join());
+    assertInstanceOf(IllegalStateException.class, disabled.getCause());
+
+    TableDescriptor enabled = fixture.system().withDeploymentBindingCapability(before);
+    await(connection.getAdmin().modifyTable(enabled));
+    TableDescriptor persistedDescriptor = await(
+        connection.getAdmin().getDescriptor(fixture.system().table()));
+    assertTrue(fixture.system().supportsDeploymentBindings(persistedDescriptor));
+    return HBaseDeploymentBindingStore.open(
+        fixture.factory(), fixture.identity(), fixture.system(), scope).join();
+  }
+
+  private static DeploymentBinding registerAndRejectStaleIncarnation(
+      M3TestEnvironment fixture, DeploymentBindingStore store,
+      DeploymentBindingAuthorizer authorizer, DeploymentMemberConfiguration configuration,
+      AtomicLong now, RequestScope scope) {
+    DeploymentBindingLifecycle lifecycle = lifecycle(store, authorizer, configuration, now);
+    DeploymentBindingFence registered = lifecycle.register(fixture.identity(), scope)
+        .toCompletableFuture().join();
+    DeploymentBinding active = store.read(configuration.key(), scope)
+        .toCompletableFuture().join().orElseThrow();
+    assertEquals(DeploymentBinding.Phase.ACTIVE, active.phase());
+    assertEquals(registered, DeploymentBindingFence.from(active));
+
+    var staleLifecycle = lifecycle(store, authorizer, configuration(1), now);
+    CompletionException stale = assertThrows(CompletionException.class,
+        () -> staleLifecycle.renew(fixture.identity(), scope).toCompletableFuture().join());
+    DeploymentBindingLifecycleException failure = assertInstanceOf(
+        DeploymentBindingLifecycleException.class, stale.getCause());
+    assertEquals(DeploymentBindingLifecycleException.Reason.STALE_INCARNATION, failure.reason());
+    return active;
+  }
+
+  private static DeploymentBinding raceRenewalAgainstRevocation(DeploymentBindingStore store,
+      DeploymentMemberConfiguration configuration, DeploymentBinding active, RequestScope scope) {
+    DeploymentBinding renewed = active.renew(active.expiresAtEpochMillis() + 5_000);
+    DeploymentBinding revoking = active.beginRevocation();
+    CompletableFuture<Boolean> renewalCas = store.compareAndSet(configuration.key(),
+        Optional.of(active), renewed, scope).toCompletableFuture();
+    CompletableFuture<Boolean> revocationCas = store.compareAndSet(configuration.key(),
+        Optional.of(active), revoking, scope).toCompletableFuture();
+    CompletableFuture.allOf(renewalCas, revocationCas).join();
+    assertNotEquals(renewalCas.join(), revocationCas.join());
+
+    DeploymentBinding winner = store.read(configuration.key(), scope)
+        .toCompletableFuture().join().orElseThrow();
+    assertTrue(winner.equals(renewed) || winner.equals(revoking));
+    return winner;
+  }
+
+  private static void recoverCommittedMutationAfterUnknownAcknowledgement(
+      M3TestEnvironment fixture, DeploymentBindingStore store,
+      DeploymentBindingAuthorizer authorizer, DeploymentMemberConfiguration configuration,
+      AtomicLong now, DeploymentBinding winner, RequestScope scope) {
+    var unknownResponseStore = new CommitThenUnknownBindingStore(store);
+    var recoveryLifecycle = lifecycle(unknownResponseStore, authorizer, configuration, now);
+    DeploymentBindingFence recovered;
+    if (winner.phase() == DeploymentBinding.Phase.ACTIVE) {
+      recovered = recoveryLifecycle.beginRevocation(fixture.identity(), scope)
+          .toCompletableFuture().join();
+    } else {
+      recovered = recoveryLifecycle.completeRevocation(fixture.identity(),
+          DeploymentBindingFence.from(winner), scope).toCompletableFuture().join();
+    }
+    DeploymentBinding durable = store.read(configuration.key(), scope)
+        .toCompletableFuture().join().orElseThrow();
+    assertEquals(1, unknownResponseStore.lostAcknowledgements());
+    assertEquals(recovered, DeploymentBindingFence.from(durable));
+    assertEquals(winner.phase() == DeploymentBinding.Phase.ACTIVE
+        ? DeploymentBinding.Phase.REVOKING : DeploymentBinding.Phase.REVOKED, durable.phase());
   }
 
   private static DeploymentBindingLifecycle lifecycle(DeploymentBindingStore store,
