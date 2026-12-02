@@ -21,6 +21,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.security.UserGroupInformation;
 
 /** Starts the unshaded HBase testing server in its own JVM, isolated from the shaded client. */
 public final class TemporaryHBaseClusterProcess implements AutoCloseable {
@@ -67,18 +68,34 @@ public final class TemporaryHBaseClusterProcess implements AutoCloseable {
     return start(true, 1);
   }
 
+  /** Starts a SIMPLE cluster with real ACL checks and the current test user as superuser. */
+  public static TemporaryHBaseClusterProcess startWithSimpleAuthorization() throws Exception {
+    return startWithSimpleAuthorization(UserGroupInformation.getCurrentUser().getShortUserName());
+  }
+
+  /** Starts a SIMPLE cluster with real ACL checks and the named test user as superuser. */
+  public static TemporaryHBaseClusterProcess startWithSimpleAuthorization(String superuser)
+      throws Exception {
+    return start(false, 1, false, requireSimpleAuthorizationSuperuser(superuser));
+  }
+
   private static TemporaryHBaseClusterProcess start(boolean secure, int regionServers)
       throws Exception {
-    return start(secure, regionServers, false);
+    return start(secure, regionServers, false, null);
   }
 
   /** Starts the disposable cluster with HBase space quotas enabled for integration tests. */
   public static TemporaryHBaseClusterProcess startWithSpaceQuotas() throws Exception {
-    return start(false, 1, true);
+    return start(false, 1, true, null);
   }
 
   private static TemporaryHBaseClusterProcess start(boolean secure, int regionServers,
       boolean spaceQuotasEnabled) throws Exception {
+    return start(secure, regionServers, spaceQuotasEnabled, null);
+  }
+
+  private static TemporaryHBaseClusterProcess start(boolean secure, int regionServers,
+      boolean spaceQuotasEnabled, String authorizationSuperuser) throws Exception {
     HBaseMiniClusterMain.validateRegionServerCount(regionServers);
     Path directory = Files.createTempDirectory(Path.of("target"), "m0-hbase-cluster-");
     Path configurationFile = directory.resolve("hbase-site.xml");
@@ -98,6 +115,10 @@ public final class TemporaryHBaseClusterProcess implements AutoCloseable {
     command.add(secure ? "kerberos" : "simple");
     command.add(Integer.toString(regionServers));
     if (spaceQuotasEnabled) command.add("quota-enabled");
+    if (authorizationSuperuser != null) {
+      command.add("authorization-enabled");
+      command.add("authorization-superuser=" + authorizationSuperuser);
+    }
     Process process =
         new ProcessBuilder(command)
             .redirectErrorStream(true)
@@ -154,6 +175,15 @@ public final class TemporaryHBaseClusterProcess implements AutoCloseable {
           "temporary HBase cluster did not become ready to clients; server log is " + logFile,
           readinessFailure);
     }
+  }
+
+  private static String requireSimpleAuthorizationSuperuser(String superuser) {
+    if (superuser == null || superuser.isBlank() || superuser.length() > 256
+        || superuser.indexOf(',') >= 0
+        || superuser.codePoints().anyMatch(Character::isISOControl)) {
+      throw new IllegalArgumentException("temporary HBase superuser is invalid");
+    }
+    return superuser;
   }
 
   private static void refreshKerberosConfiguration(String principal, Path keytab)

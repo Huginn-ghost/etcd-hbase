@@ -1,6 +1,7 @@
 package io.etcdhbase.server;
 
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
+import io.etcdhbase.grpc.service.MaintenanceService;
 import io.etcdhbase.core.lease.LeaseTimeSource;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
@@ -65,6 +66,7 @@ public final class RuntimeServer implements AutoCloseable {
         opened.add(Bootstrap.startConfigured(listener, configuration.resources(),
             groups.service(listener.tableGroupId()), groups.leaseService(listener.tableGroupId()),
             groups.watchService(listener.tableGroupId()), groups.authService(listener.tableGroupId()),
+            groups.clusterService(listener.tableGroupId()), new MaintenanceService(),
             groups.metrics(listener.tableGroupId())));
       }
       if (!groups.isReady()) throw new IllegalStateException("M3 table group lost readiness during startup");

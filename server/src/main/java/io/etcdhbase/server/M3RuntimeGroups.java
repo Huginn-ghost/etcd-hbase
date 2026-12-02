@@ -20,6 +20,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.scan.ScanScheduler;
 import io.etcdhbase.grpc.service.KvService;
+import io.etcdhbase.grpc.service.ClusterService;
 import io.etcdhbase.grpc.service.LeaseService;
 import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.grpc.service.AuthService;
@@ -620,6 +621,12 @@ final class M3RuntimeGroups implements AutoCloseable {
     ManagedGroup managed = groups.get(group);
     if (managed == null || closing.get()) throw new IllegalArgumentException("table group is not active");
     return managed.runtime().authService();
+  }
+
+  ClusterService clusterService(String group) {
+    ManagedGroup managed = groups.get(group);
+    if (managed == null || closing.get()) throw new IllegalArgumentException("table group is not active");
+    return managed.runtime().clusterService();
   }
 
   RequestMetrics metrics(String group) {

@@ -1,0 +1,39 @@
+syntax = "proto3";
+package etcdhbase.membership.v1;
+option java_package = "io.etcdhbase.hbase.membership.proto";
+option java_outer_classname = "MemberDirectoryProtos";
+
+// Internal persisted format for one atomically published member-directory root or page.
+message MemberDirectoryEnvelope {
+  optional bytes content = 1;
+  optional bytes sha256 = 2;
+}
+
+message MemberDirectoryRootRecord {
+  optional uint32 format_version = 1;
+  optional string table_group_id = 2;
+  optional int64 generation = 3;
+  optional bytes generation_id = 4;
+  optional uint32 page_count = 5;
+  optional uint32 member_count = 6;
+  optional int64 expires_at_epoch_second = 7;
+  optional uint32 expires_at_nano = 8;
+  optional bytes digest = 9;
+}
+
+message MemberDirectoryPageRecord {
+  optional uint32 format_version = 1;
+  optional string table_group_id = 2;
+  optional int64 generation = 3;
+  optional bytes generation_id = 4;
+  optional uint32 page_index = 5;
+  optional uint32 page_count = 6;
+  repeated MemberDirectoryBindingFence bindings = 7;
+}
+
+message MemberDirectoryBindingFence {
+  optional string trust_domain = 1;
+  optional sint64 member_id = 2;
+  optional int64 incarnation = 3;
+  optional int64 version = 4;
+}

@@ -32,6 +32,7 @@ import io.etcdhbase.core.commit.SharedEventTailer;
 import io.etcdhbase.core.commit.SelectedSequenceReader;
 import io.etcdhbase.core.commit.UnchangedRangeProof;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.lease.LeaseIdAllocator;
 import io.etcdhbase.core.lease.LeaseCostAdmission;
 import io.etcdhbase.core.lease.LeaseTimeRules;
@@ -41,6 +42,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.scan.ScanScheduler;
 import io.etcdhbase.grpc.service.KvService;
+import io.etcdhbase.grpc.service.ClusterService;
 import io.etcdhbase.grpc.service.LeaseService;
 import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.grpc.service.AuthService;
@@ -51,6 +53,8 @@ import io.etcdhbase.hbase.codec.LeaseBindingMessages;
 import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseDeploymentBindingStore;
+import io.etcdhbase.hbase.storage.HBaseMemberDirectoryStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordClosure;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
@@ -101,19 +105,21 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   private final LeaseService leaseService;
   private final WatchService watchService;
   private final AuthService authService;
+  private final ClusterService clusterService;
   private final Optional<LeaseTimeSource> leaseTime;
   private final long clusterId;
   private final long memberId;
   private final RequestMetrics metrics;
 
   private M3TableGroupRuntime(Pending resources, KvService kvService, LeaseService leaseService,
-      WatchService watchService, AuthService authService,
+      WatchService watchService, AuthService authService, ClusterService clusterService,
       Optional<LeaseTimeSource> leaseTime, long clusterId, long memberId, RequestMetrics metrics) {
     this.resources = resources;
     this.kvService = kvService;
     this.leaseService = leaseService;
     this.watchService = watchService;
     this.authService = Objects.requireNonNull(authService, "authService");
+    this.clusterService = Objects.requireNonNull(clusterService, "clusterService");
     this.leaseTime = Objects.requireNonNull(leaseTime, "leaseTime");
     this.clusterId = clusterId;
     this.memberId = memberId;
@@ -309,7 +315,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
       return new M3TableGroupRuntime(pending, services.kvService(), services.leaseService(),
-          services.watchService(), services.authService(),
+          services.watchService(), services.authService(), services.clusterService(),
           leaseTime, stores.clusterId(), activation.memberIdBits(), business.metrics());
     } catch (Exception failure) {
       throw new StartupException(failure, abort(startup, pending, failure));
@@ -636,7 +642,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       LeaseTimeSource time, LeaseBindingMutationPlanner bindingPlanner) {}
 
   private record ServiceComponents(KvService kvService, LeaseService leaseService,
-      WatchService watchService, AuthService authService) {}
+      WatchService watchService, AuthService authService, ClusterService clusterService) {}
 
   record CacheLimits(long maximumBytes, int maximumEntries, int maximumRecords,
       int maximumDecisions, long maximumCandidateBytes, BudgetManager.Reservation proofReservation,
@@ -943,11 +949,30 @@ public final class M3TableGroupRuntime implements AutoCloseable {
                   return ResponseHeaderFactory.create(stores.clusterId(), activation.memberIdBits(),
                       snapshot.state().publishedRevision(), 0);
                 })));
+    var memberListReadTables = new java.util.ArrayList<org.apache.hadoop.hbase.TableName>();
+    memberListReadTables.add(plan.system().table());
+    memberListReadTables.add(plan.primary().table());
+    plan.current().ifPresent(current -> memberListReadTables.add(current.table()));
+    var memberList = new MemberListGateway(plan.source().tableGroupId(), identity, authorization,
+        stores.clusterId(), activation.memberIdBits(), stores.control(),
+        memberDirectoryLifecycle(stores), connections, memberListReadTables, authSessions);
+    ClusterService clusterService = new ClusterService(memberList);
     return new ServiceComponents(new KvService(gateway, txnGateway, txnGateway::deleteRange,
         txnGateway::range).withCompact(assembleCompactGateway(activation, stores, pending, owner,
             compactAuthorization, compactions, physicalHistory, ownerForwarding == null ? Optional.empty()
                 : Optional.of(new CompactForwarder(plan.source().tableGroupId(), plan.system().profileFingerprint(),
-                    compactAuthorization, stores.control(), relay, budgets)))), leaseService, watchService, authService);
+                    compactAuthorization, stores.control(), relay, budgets)))), leaseService, watchService,
+        authService, clusterService);
+  }
+
+  private static Optional<MemberDirectoryLifecycle> memberDirectoryLifecycle(TableGroupStores stores) {
+    var records = stores.records();
+    if (!records.supportsMemberDirectory() || !records.supportsDeploymentBindings()) {
+      return Optional.empty();
+    }
+    return Optional.of(new MemberDirectoryLifecycle(
+        new HBaseMemberDirectoryStore(records), new HBaseDeploymentBindingStore(records),
+        Clock.systemUTC()));
   }
 
   private static Optional<CompactGateway.PhysicalCompletion> assembleHistoryGc(M3TableGroupPlan plan,
@@ -1051,6 +1076,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public LeaseService leaseService() { return leaseService; }
   public WatchService watchService() { return watchService; }
   public AuthService authService() { return authService; }
+  public ClusterService clusterService() { return clusterService; }
   public CompletableFuture<SharedEventTailer> eventTailerReady() { return resources.eventTailerReady(); }
   public Optional<SharedEventTailer> eventTailer() { return resources.eventTailer(); }
   public long clusterId() { return clusterId; }

@@ -45,6 +45,10 @@ public final class DeploymentBindingLifecycle {
     this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis, "currentTimeMillis");
   }
 
+  boolean usesConfiguration(DeploymentMemberConfiguration expected) {
+    return configuration.equals(Objects.requireNonNull(expected, "expected"));
+  }
+
   /** Creates the first active binding or a newer incarnation after the previous one is fenced. */
   public CompletionStage<DeploymentBindingFence> register(
       AuthorizedBackendIdentity identity, RequestScope scope) {

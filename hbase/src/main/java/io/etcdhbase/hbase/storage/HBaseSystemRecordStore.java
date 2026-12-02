@@ -68,6 +68,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   private final boolean eventRevisionIndexSupported;
   private final boolean maintenanceAlarmsSupported;
   private final boolean deploymentBindingsSupported;
+  private final boolean memberDirectorySupported;
   private final boolean compactionSupported;
   private final boolean gcFencingSupported;
 
@@ -77,7 +78,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean compactionSupported, boolean gcFencingSupported) {
     this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
         leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
-        gcFencingSupported, false, false);
+        gcFencingSupported, false, false, false);
   }
 
   HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
@@ -87,7 +88,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean maintenanceAlarmsSupported) {
     this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
         leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
-        gcFencingSupported, maintenanceAlarmsSupported, false);
+        gcFencingSupported, maintenanceAlarmsSupported, false, false);
   }
 
   HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
@@ -95,6 +96,17 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
       boolean compactionSupported, boolean gcFencingSupported,
       boolean maintenanceAlarmsSupported, boolean deploymentBindingsSupported) {
+    this(connection, binding, resultsSupported, auxiliarySupported, leaseBindingsSupported,
+        leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported,
+        gcFencingSupported, maintenanceAlarmsSupported, deploymentBindingsSupported, false);
+  }
+
+  HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
+      boolean resultsSupported, boolean auxiliarySupported, boolean leaseBindingsSupported,
+      boolean leaseExpiryCheckpointsSupported, boolean eventRevisionIndexSupported,
+      boolean compactionSupported, boolean gcFencingSupported,
+      boolean maintenanceAlarmsSupported, boolean deploymentBindingsSupported,
+      boolean memberDirectorySupported) {
     this.compactionSupported = compactionSupported;
     this.gcFencingSupported = gcFencingSupported;
     this.connection = connection;
@@ -106,6 +118,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     this.eventRevisionIndexSupported = eventRevisionIndexSupported;
     this.maintenanceAlarmsSupported = maintenanceAlarmsSupported;
     this.deploymentBindingsSupported = deploymentBindingsSupported;
+    this.memberDirectorySupported = memberDirectorySupported;
   }
 
   public boolean supportsAuxiliary() { return auxiliarySupported; }
@@ -114,6 +127,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   public boolean supportsEventRevisionIndex() { return eventRevisionIndexSupported; }
   public boolean supportsMaintenanceAlarms() { return maintenanceAlarmsSupported; }
   public boolean supportsDeploymentBindings() { return deploymentBindingsSupported; }
+  public boolean supportsMemberDirectory() { return memberDirectorySupported; }
   public String tableGroupId() { return binding.tableGroupId(); }
 
   public boolean supportsCompaction() { return compactionSupported; }
@@ -127,6 +141,13 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     if (!deploymentBindingsSupported) {
       throw new IllegalStateException(
           "system table does not declare J54.3 deployment binding capability");
+    }
+  }
+
+  public void requireMemberDirectory() {
+    if (!memberDirectorySupported) {
+      throw new IllegalStateException(
+          "system table does not declare J54 member directory capability");
     }
   }
 
@@ -164,11 +185,12 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
                   binding.supportsLeaseExpiryCheckpoints(descriptor);
               boolean supportsMaintenanceAlarms = binding.supportsMaintenanceAlarms(descriptor);
               boolean supportsDeploymentBindings = binding.supportsDeploymentBindings(descriptor);
+              boolean supportsMemberDirectory = binding.supportsMemberDirectory(descriptor);
               return new HBaseSystemRecordStore(connection, binding, supportsResults,
                   supportsAuxiliary, supportsLeaseBindings, supportsLeaseExpiryCheckpoints,
                   binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor),
                   binding.supportsGcFencing(descriptor), supportsMaintenanceAlarms,
-                  supportsDeploymentBindings);
+                  supportsDeploymentBindings, supportsMemberDirectory);
             })).exceptionallyCompose(failure -> CompletableFuture.failedFuture(
                 HBaseFailures.classify(failure)));
   }
@@ -929,6 +951,11 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     if (type == SystemRecordType.DEPLOYMENT_BINDING && !deploymentBindingsSupported) {
       throw new IllegalStateException(
           "system table does not declare J54.3 deployment binding capability");
+    }
+    if ((type == SystemRecordType.MEMBER_DIRECTORY_ROOT
+        || type == SystemRecordType.MEMBER_DIRECTORY_PAGE) && !memberDirectorySupported) {
+      throw new IllegalStateException(
+          "system table does not declare J54 member directory capability");
     }
   }
 

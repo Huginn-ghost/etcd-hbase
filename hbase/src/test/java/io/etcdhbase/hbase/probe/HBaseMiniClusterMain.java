@@ -13,18 +13,53 @@ import org.apache.hadoop.hbase.util.VersionInfo;
 
 /** Disposable SIMPLE or Kerberos HBase server, isolated from the application's client runtime. */
 public final class HBaseMiniClusterMain {
+  private static final String ACCESS_CONTROLLER =
+      "org.apache.hadoop.hbase.security.access.AccessController";
+  private static final String AUTHORIZATION_SUPERUSER_PREFIX = "authorization-superuser=";
+
   private HBaseMiniClusterMain() {}
 
   public static void main(String[] args) throws Exception {
-    if (args.length < 3 || args.length > 6) {
+    if (args.length < 3 || args.length > 8) {
       throw new IllegalArgumentException(
           "expected configuration, readiness, failure files, optional simple/kerberos profile"
-              + ", region-server count, and quota-enabled flag");
+              + ", region-server count, quota-enabled flag, and SIMPLE authorization options");
+    }
+    String securityProfile = args.length >= 4 ? args[3] : "simple";
+    if (!securityProfile.equals("kerberos") && !securityProfile.equals("simple")) {
+      throw new IllegalArgumentException("unknown temporary HBase security profile");
     }
     int regionServers = validateRegionServerCount(args.length >= 5 ? Integer.parseInt(args[4]) : 1);
-    boolean spaceQuotasEnabled = args.length == 6;
-    if (spaceQuotasEnabled && !args[5].equals("quota-enabled")) {
-      throw new IllegalArgumentException("unknown temporary HBase quota profile");
+    boolean spaceQuotasEnabled = false;
+    boolean authorizationEnabled = false;
+    String authorizationSuperuser = null;
+    for (int index = 5; index < args.length; index++) {
+      String option = args[index];
+      if (option.equals("quota-enabled")) {
+        if (spaceQuotasEnabled) {
+          throw new IllegalArgumentException("duplicate temporary HBase quota profile");
+        }
+        spaceQuotasEnabled = true;
+      } else if (option.equals("authorization-enabled")) {
+        if (authorizationEnabled) {
+          throw new IllegalArgumentException("duplicate SIMPLE authorization profile");
+        }
+        authorizationEnabled = true;
+      } else if (option.startsWith(AUTHORIZATION_SUPERUSER_PREFIX)) {
+        if (authorizationSuperuser != null) {
+          throw new IllegalArgumentException("duplicate SIMPLE authorization superuser");
+        }
+        authorizationSuperuser = validateAuthorizationSuperuser(
+            option.substring(AUTHORIZATION_SUPERUSER_PREFIX.length()));
+      } else {
+        throw new IllegalArgumentException("unknown temporary HBase profile option");
+      }
+    }
+    if (authorizationEnabled != (authorizationSuperuser != null)) {
+      throw new IllegalArgumentException("SIMPLE authorization requires exactly one superuser");
+    }
+    if (authorizationEnabled && !securityProfile.equals("simple")) {
+      throw new IllegalArgumentException("SIMPLE authorization cannot use the Kerberos profile");
     }
 
     Configuration configuration = HBaseConfiguration.create();
@@ -42,16 +77,12 @@ public final class HBaseMiniClusterMain {
     configuration.set(
         "hbase.client.registry.impl", "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
     if (spaceQuotasEnabled) enableSpaceQuotaTestSupport(configuration);
+    if (authorizationEnabled) enableSimpleAuthorization(configuration, authorizationSuperuser);
     TemporaryKerberosSecurity security = null;
-    if (args.length >= 4) {
-      if (!args[3].equals("kerberos") && !args[3].equals("simple")) {
-        throw new IllegalArgumentException("unknown temporary HBase security profile");
-      }
-      if (args[3].equals("kerberos")) {
-        security =
-            TemporaryKerberosSecurity.start(
-                configuration, Path.of(args[0]).toAbsolutePath().getParent().resolve("security"));
-      }
+    if (securityProfile.equals("kerberos")) {
+      security =
+          TemporaryKerberosSecurity.start(
+              configuration, Path.of(args[0]).toAbsolutePath().getParent().resolve("security"));
     }
     TestingHBaseClusterOption option =
         TestingHBaseClusterOption.builder()
@@ -196,5 +227,25 @@ public final class HBaseMiniClusterMain {
     configuration.setInt("hbase.regionserver.quotas.region.size.reporting.chore.delay", 1_000);
     configuration.setInt("hbase.regionserver.quotas.region.size.reporting.chore.period", 1_000);
     configuration.setInt("hbase.hfile.compaction.discharger.interval", 5_000);
+  }
+
+  private static void enableSimpleAuthorization(Configuration configuration, String superuser) {
+    configuration.setBoolean("hbase.security.authorization", true);
+    configuration.set("hbase.superuser", superuser);
+    configuration.set("hbase.coprocessor.master.classes", ACCESS_CONTROLLER);
+    configuration.set("hbase.coprocessor.regionserver.classes", ACCESS_CONTROLLER);
+    configuration.setStrings(
+        "hbase.coprocessor.region.classes",
+        ACCESS_CONTROLLER,
+        "org.apache.hadoop.hbase.security.token.TokenProvider");
+    configuration.setInt("hfile.format.version", 3);
+  }
+
+  private static String validateAuthorizationSuperuser(String superuser) {
+    if (superuser.isBlank() || superuser.length() > 256 || superuser.indexOf(',') >= 0
+        || superuser.codePoints().anyMatch(Character::isISOControl)) {
+      throw new IllegalArgumentException("temporary HBase superuser is invalid");
+    }
+    return superuser;
   }
 }
