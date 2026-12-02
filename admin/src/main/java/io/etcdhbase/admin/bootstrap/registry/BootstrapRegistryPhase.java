@@ -4,5 +4,6 @@ package io.etcdhbase.admin.bootstrap.registry;
 public enum BootstrapRegistryPhase {
   NEW,
   TABLES_CREATED,
-  METADATA_READY
+  METADATA_READY,
+  ACTIVE
 }

@@ -95,7 +95,8 @@ final class M3FreshTableCreator {
 
     boolean tablesCreated =
         operation.phase() == BootstrapRegistryPhase.TABLES_CREATED
-            || operation.phase() == BootstrapRegistryPhase.METADATA_READY;
+            || operation.phase() == BootstrapRegistryPhase.METADATA_READY
+            || operation.phase() == BootstrapRegistryPhase.ACTIVE;
     ensureBootstrapNamespace(plan.source().namespace(), tablesCreated, admin);
     List<TableName> existingNames = admin.listTableNames(plan.source().namespace());
     verifyNamespaceScope(plan, existingNames);

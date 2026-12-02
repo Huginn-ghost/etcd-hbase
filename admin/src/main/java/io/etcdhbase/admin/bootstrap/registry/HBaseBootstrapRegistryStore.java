@@ -149,7 +149,8 @@ public final class HBaseBootstrapRegistryStore {
 
     try (Table table = tableProvider.open(tableName)) {
       if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED
-          || expected.phase() == BootstrapRegistryPhase.METADATA_READY) {
+          || expected.phase() == BootstrapRegistryPhase.METADATA_READY
+          || expected.phase() == BootstrapRegistryPhase.ACTIVE) {
         return resolvePhaseTransition(
             table, key, expected, advanced, expectedBytes, advancedBytes, null);
       }
@@ -199,7 +200,8 @@ public final class HBaseBootstrapRegistryStore {
     byte[] advancedBytes = codec.encode(advanced);
 
     try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.METADATA_READY) {
+      if (expected.phase() == BootstrapRegistryPhase.METADATA_READY
+          || expected.phase() == BootstrapRegistryPhase.ACTIVE) {
         return resolvePhaseTransition(
             table, key, expected, advanced, expectedBytes, advancedBytes, null);
       }
@@ -228,6 +230,50 @@ public final class HBaseBootstrapRegistryStore {
             expectedBytes,
             advancedBytes,
             unknownMutationResult);
+      }
+      return resolvePhaseTransition(
+          table, key, expected, advanced, expectedBytes, advancedBytes, null);
+    }
+  }
+
+  /**
+   * Advances the exact v2 METADATA_READY row to v3 ACTIVE. An ambiguous acknowledgement is
+   * accepted only after a strong read returns the exact active record.
+   */
+  public BootstrapRegistryRecord markActive(BootstrapRegistryRecord expected)
+      throws IOException {
+    Objects.requireNonNull(expected, "expected");
+    requireBoundTo(expected.targetBinding());
+    BootstrapRegistryKey key = expected.key();
+    byte[] row = key.rowKeyBytes();
+    BootstrapRegistryRecord advanced = expected.markActive();
+    byte[] expectedBytes = codec.encode(expected);
+    byte[] advancedBytes = codec.encode(advanced);
+
+    try (Table table = tableProvider.open(tableName)) {
+      if (expected.phase() == BootstrapRegistryPhase.ACTIVE) {
+        return resolvePhaseTransition(
+            table, key, expected, advanced, expectedBytes, advancedBytes, null);
+      }
+      if (expected.recordVersion() != BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION
+          || expected.phase() != BootstrapRegistryPhase.METADATA_READY) {
+        throw new IllegalArgumentException(
+            "only a METADATA_READY bootstrap operation can become ACTIVE");
+      }
+
+      Put put =
+          new Put(row)
+              .addColumn(FAMILY, QUALIFIER, advancedBytes)
+              .setDurability(Durability.SYNC_WAL);
+      CheckAndMutate compareAndSet =
+          CheckAndMutate.newBuilder(row).ifEquals(FAMILY, QUALIFIER, expectedBytes).build(put);
+      try {
+        if (table.checkAndMutate(compareAndSet).isSuccess()) {
+          return advanced;
+        }
+      } catch (IOException unknownMutationResult) {
+        return resolvePhaseTransition(
+            table, key, expected, advanced, expectedBytes, advancedBytes, unknownMutationResult);
       }
       return resolvePhaseTransition(
           table, key, expected, advanced, expectedBytes, advancedBytes, null);
@@ -472,7 +518,8 @@ public final class HBaseBootstrapRegistryStore {
       BootstrapRegistryRecord stored, BootstrapRegistryRecord requested) {
     return requested.phase() == BootstrapRegistryPhase.NEW
         && (stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
-            || stored.phase() == BootstrapRegistryPhase.METADATA_READY)
+            || stored.phase() == BootstrapRegistryPhase.METADATA_READY
+            || stored.phase() == BootstrapRegistryPhase.ACTIVE)
         && stored.operationId().equals(requested.operationId());
   }
 

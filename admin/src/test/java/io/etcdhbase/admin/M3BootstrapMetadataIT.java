@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.admin.bootstrap.BootstrapAuthControlContext;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
@@ -434,7 +435,7 @@ class M3BootstrapMetadataIT {
 
                   BootstrapRegistryRecord persistedReady =
                       registry.read(claimed.key()).orElseThrow();
-                  assertEquals(BootstrapRegistryRecord.CURRENT_RECORD_VERSION,
+                  assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION,
                       persistedReady.recordVersion());
                   assertEquals(BootstrapRegistryPhase.METADATA_READY, persistedReady.phase());
                   assertEquals(ready.authControlBindingFingerprint(),
@@ -515,6 +516,96 @@ class M3BootstrapMetadataIT {
                   }
                   assertArrayEquals(readyBytes, recordCodec.encode(
                       registry.read(claimed.key()).orElseThrow()));
+
+                  await(HBaseAuthControlInitializer.initializeOrVerify(
+                      authControlAdministratorConnections,
+                      authControlAdministratorIdentity,
+                      authBinding,
+                      restartedScope));
+                  HBaseAuthSessionStore restoredAuthStore = await(HBaseAuthSessionStore.open(
+                      authControlConnections,
+                      authControlIdentity,
+                      authBinding,
+                      restartedScope));
+                  assertTrue(await(restoredAuthStore.readRegistry(restartedScope)
+                      .toCompletableFuture()).isEmpty());
+
+                  M3TableGroupInitializer.BootstrapStatusResult beforeActivation =
+                      M3TableGroupInitializer.statusBootstrap(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          registryConfiguration,
+                          registry,
+                          authContext);
+                  assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.METADATA_READY,
+                      beforeActivation.status());
+                  assertEquals(BootstrapRegistryPhase.METADATA_READY,
+                      beforeActivation.registryPhase());
+                  assertTrue(await(BootstrapActivationStore.read(
+                      restartedRecords, context.target(), restartedScope)).isEmpty());
+                  assertArrayEquals(readyBytes, recordCodec.encode(
+                      registry.read(claimed.key()).orElseThrow()),
+                      "status must leave the external operation unchanged");
+
+                  M3TableGroupInitializer.BootstrapActivationResult activated =
+                      M3TableGroupInitializer.resumeBootstrap(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          context.plan().digest(),
+                          registryConfiguration,
+                          registry,
+                          authContext);
+                  assertEquals(BootstrapRegistryPhase.ACTIVE, activated.phase());
+                  assertEquals(initialized.clusterId(), activated.clusterId());
+                  BootstrapRegistryRecord persistedActive =
+                      registry.read(claimed.key()).orElseThrow();
+                  assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION,
+                      persistedActive.recordVersion());
+                  assertEquals(BootstrapRegistryPhase.ACTIVE, persistedActive.phase());
+                  assertEquals(activated.operationId(), persistedActive.operationId());
+                  assertEquals(Optional.of(persistedActive), await(BootstrapActivationStore.read(
+                      restartedRecords, context.target(), restartedScope)));
+                  byte[] activeBytes = recordCodec.encode(persistedActive);
+                  assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.ACTIVE,
+                      M3TableGroupInitializer.statusBootstrap(
+                          context.physicalPlan(),
+                          context.pins(),
+                          context.input(),
+                          registryConfiguration,
+                          registry,
+                          authContext).status());
+                  assertArrayEquals(beforeRestart.comparisonToken(),
+                      await(restartedControl.read(restartedScope)).orElseThrow().comparisonToken());
+                  assertEquals(kvBoundaryBeforeRestart, await(SnapshotPinManager.open(
+                      restartedRecords, context.pins(), restartedScope)
+                      .thenCompose(manager -> manager.readBoundary(restartedScope))));
+                  assertEquals(eventBoundaryBeforeRestart, await(EventHistoryPinManager.openSelected(
+                      restartedRecords,
+                      restartedControl,
+                      context.pins(),
+                      Clock.systemUTC(),
+                      restartedScope).thenCompose(manager -> manager.readBoundary(restartedScope))));
+                  assertEquals(leaseValue, await(restartedRecords.read(
+                      SystemRecordType.LEASE_STATE, leaseIdentity, restartedScope)).orElseThrow());
+
+                  assertActiveAfterProcessRestart(
+                      backend,
+                      realm,
+                      context,
+                      registryConfiguration,
+                      registry,
+                      authBinding,
+                      persistedActive,
+                      activeBytes,
+                      beforeRestart.comparisonToken(),
+                      kvBoundaryBeforeRestart,
+                      eventBoundaryBeforeRestart,
+                      selectedNamespace,
+                      leaseIdentity,
+                      leaseValue,
+                      initialized.clusterId());
                 }
               }
             } finally {
@@ -543,6 +634,100 @@ class M3BootstrapMetadataIT {
         registry,
         identity,
         connections);
+  }
+
+  private static void assertActiveAfterProcessRestart(
+      Configuration backend,
+      String realm,
+      PlanContext context,
+      BootstrapRegistryConfiguration registryConfiguration,
+      HBaseBootstrapRegistryStore registry,
+      AuthControlBinding authBinding,
+      BootstrapRegistryRecord expectedActive,
+      byte[] expectedActiveBytes,
+      byte[] expectedControlToken,
+      SnapshotGcBoundary expectedKvBoundary,
+      SnapshotGcBoundary expectedEventBoundary,
+      ByteKey selectedNamespace,
+      ByteKey leaseIdentity,
+      ByteKey leaseValue,
+      long expectedClusterId)
+      throws Exception {
+    try (var connections = dataIdentityProvider(backend, context.source());
+         var scope = RequestScope.withTimeout(TIMEOUT);
+         var authControlAdministratorProvider = authControlAdministratorIdentityProvider(backend);
+         var authControlProvider = authControlIdentityProvider(backend)) {
+      var identity = activateAdminIdentity(connections, backend, realm);
+      var authControlAdministratorIdentity =
+          activateAuthControlIdentity(authControlAdministratorProvider, backend, realm);
+      var authControlIdentity = activateAuthControlIdentity(authControlProvider, backend, realm);
+      var managementConnections = new ObservedConnectionFactory(connections);
+      var authControlAdministratorConnections =
+          new ObservedConnectionFactory(authControlAdministratorProvider);
+      var authControlConnections = new ObservedConnectionFactory(authControlProvider);
+      BootstrapAuthControlContext authContext = bootstrapAuthControlContext(
+          context,
+          managementConnections,
+          identity,
+          authControlAdministratorConnections,
+          authControlAdministratorIdentity,
+          authControlConnections,
+          authControlIdentity,
+          authBinding);
+
+      M3TableGroupInitializer.BootstrapStatusResult status =
+          M3TableGroupInitializer.statusBootstrap(
+              context.physicalPlan(),
+              context.pins(),
+              context.input(),
+              registryConfiguration,
+              registry,
+              authContext);
+      assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.ACTIVE, status.status());
+      assertEquals(BootstrapRegistryPhase.ACTIVE, status.registryPhase());
+      assertEquals(expectedActive.operationId(), status.operationId());
+
+      assertArrayEquals(
+          expectedActiveBytes,
+          new BootstrapRegistryRecordCodec().encode(
+              registry.read(expectedActive.key()).orElseThrow()));
+      M3TableGroupInitializer.BootstrapActivationResult resumed =
+          M3TableGroupInitializer.resumeBootstrap(
+              context.physicalPlan(),
+              context.pins(),
+              context.input(),
+              context.plan().digest(),
+              registryConfiguration,
+              registry,
+              authContext);
+      assertEquals(expectedActive.operationId(), resumed.operationId());
+      assertEquals(expectedActive.plan().digest(), resumed.planDigest());
+      assertEquals(expectedClusterId, resumed.clusterId());
+      assertArrayEquals(
+          expectedActiveBytes,
+          new BootstrapRegistryRecordCodec().encode(
+              registry.read(expectedActive.key()).orElseThrow()));
+
+      HBaseSystemRecordStore records = await(HBaseSystemRecordStore.open(
+          connections, identity, context.physicalPlan().system(), scope));
+      assertEquals(Optional.of(expectedActive), await(BootstrapActivationStore.read(
+          records, context.target(), scope)));
+      HBaseCommitControlStore control = await(HBaseCommitControlStore.open(
+          connections, identity, context.physicalPlan().system(), scope));
+      ControlSnapshot afterRestart = await(control.read(scope)).orElseThrow();
+      assertArrayEquals(expectedControlToken, afterRestart.comparisonToken());
+      assertEquals(selectedNamespace,
+          afterRestart.state().eventRegistryNamespace().orElseThrow());
+      assertEquals(expectedClusterId,
+          await(new TableGroupIdentityService(records).readExisting(scope)));
+      assertEquals(expectedKvBoundary, await(SnapshotPinManager.open(
+          records, context.pins(), scope).thenCompose(manager -> manager.readBoundary(scope))));
+      EventHistoryPinManager eventPins = await(EventHistoryPinManager.openSelected(
+          records, control, context.pins(), Clock.systemUTC(), scope));
+      assertEquals(expectedEventBoundary, await(eventPins.readBoundary(scope)));
+      assertEquals(leaseValue, await(records.read(
+          SystemRecordType.LEASE_STATE, leaseIdentity, scope)).orElseThrow());
+    }
   }
 
   private static ControlSnapshot installAdvancedControlState(

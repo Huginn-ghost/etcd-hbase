@@ -10,9 +10,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.protobuf.ByteString;
 import etcdserverpb.KVGrpc;
 import etcdserverpb.Rpc;
+import io.etcdhbase.admin.BootstrapPlan;
 import io.etcdhbase.admin.M3TableGroupInitializer;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.request.RequestScope;
@@ -22,6 +28,8 @@ import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
+import io.etcdhbase.server.commit.TableGroupStores;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
@@ -36,7 +44,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -89,6 +103,105 @@ class M3TableGroupRuntimeIT {
       for (String file : List.of("history-table.json", "native-cell-versions.json")) {
         runTransactionLayout(cluster, file);
       }
+    }
+  }
+
+  @Test
+  void configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      for (String file : List.of("history-table.json", "native-cell-versions.json")) {
+        M3TableGroupPlan plan = plan(
+            file,
+            cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1));
+        AuthenticationScope authentication = new AuthenticationScope(
+            plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+        try (var provider = new HBaseBackendIdentityProvider(
+                plan.source().identityProviderId(),
+                authentication,
+                cluster.clientConfiguration(),
+                HBaseAuthenticators.simpleDevelopment(),
+                (connection, ignored) ->
+                    connection.getAdmin().listNamespaces().thenApply(names -> null),
+                1,
+                1,
+                Duration.ofSeconds(30));
+             var credentials = new BackendCredentials("m5-bootstrap-runtime", new char[0])) {
+          var identity = provider.authenticate(credentials, authentication)
+              .toCompletableFuture().get(30, TimeUnit.SECONDS);
+          var initialized = M3TableGroupInitializer.initializeFresh(
+              plan,
+              "sha256:" + plan.source().fingerprint(),
+              identity,
+              provider,
+              PINS);
+
+          assertBootstrapRuntimeAdmission(plan, cluster.clientConfiguration(), provider,
+              identity, initialized.clusterId());
+        }
+      }
+    }
+  }
+
+  private static void assertBootstrapRuntimeAdmission(
+      M3TableGroupPlan plan,
+      org.apache.hadoop.conf.Configuration configuration,
+      HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      long expectedClusterId)
+      throws Exception {
+    BootstrapPlanInput input = new BootstrapPlanInput(
+        BootstrapPlanInput.CURRENT_SCHEMA_VERSION, "runtime-admission-test", 1);
+    BootstrapPlan bootstrapPlan = BootstrapPlan.create(plan, PINS, input);
+    BootstrapTargetBinding target = new BootstrapTargetBinding(
+        plan.source().hbaseProfile().id(),
+        plan.source().namespace(),
+        plan.source().tableGroupId(),
+        input.generation());
+    BootstrapRegistryConfiguration registryConfiguration = new BootstrapRegistryConfiguration(
+        "runtime-registry",
+        "bootstrap_operations",
+        "secret://test/runtime-registry",
+        "env://TARGET_TABLE_DDL");
+    BootstrapRegistryRecord active = BootstrapRegistryRecord
+        .newRegistration(registryConfiguration, target, bootstrapPlan)
+        .markTablesCreated()
+        .markMetadataReady("sha256:" + "ab".repeat(32))
+        .markActive();
+
+    try (Connection connection = ConnectionFactory.createConnection(configuration);
+         Admin admin = connection.getAdmin()) {
+      for (var table : plan.source().tables()) {
+        TableName name = TableName.valueOf(plan.source().namespace(), table.tableName());
+        var descriptor = admin.getDescriptor(name);
+        admin.modifyTable(TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue("etcdhbase.bootstrap.format-version", "1")
+            .setValue("etcdhbase.bootstrap.target-profile-id", target.targetProfileId())
+            .setValue("etcdhbase.bootstrap.generation", Long.toString(target.generation()))
+            .setValue("etcdhbase.bootstrap.plan-digest", bootstrapPlan.digest())
+            .setValue("etcdhbase.bootstrap.operation-id", active.operationId())
+            .build());
+      }
+    }
+
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+      CompletionException missingMarker = assertThrows(CompletionException.class,
+          () -> TableGroupStores.openConfigured(provider, identity, plan, PINS, scope).join());
+      Throwable rootCause = missingMarker;
+      while (rootCause.getCause() != null) {
+        rootCause = rootCause.getCause();
+      }
+      assertTrue(rootCause.getMessage().contains("bootstrap ACTIVE marker is missing"));
+
+      HBaseSystemRecordStore records = HBaseSystemRecordStore.open(
+          provider, identity, plan.system(), scope).get(30, TimeUnit.SECONDS);
+      assertTrue(BootstrapActivationStore.read(records, target, scope)
+          .get(30, TimeUnit.SECONDS).isEmpty());
+      assertEquals(active, BootstrapActivationStore.publish(records, active, scope)
+          .get(30, TimeUnit.SECONDS));
+
+      TableGroupStores admitted = TableGroupStores.openConfigured(
+          provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS);
+      assertEquals(expectedClusterId, admitted.clusterId());
     }
   }
 

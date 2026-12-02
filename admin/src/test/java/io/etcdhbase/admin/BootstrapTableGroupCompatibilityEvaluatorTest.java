@@ -1,6 +1,7 @@
 package io.etcdhbase.admin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
@@ -124,6 +125,57 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
       assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
           evaluation.writeCompatibility(), fixture);
       assertTrue(evaluation.reasons().isEmpty(), fixture);
+    }
+  }
+
+  @Test
+  void runtimeAdmissionRequiresTheExactActiveMarkerForBothHistoryLayouts() throws Exception {
+    String authControlFingerprint = "sha256:" + "ab".repeat(32);
+    for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixture, 17, true);
+      BootstrapRegistryRecord active = value.operation()
+          .markMetadataReady(authControlFingerprint)
+          .markActive();
+      SnapshotPinConfiguration pins = new SnapshotPinConfiguration(2, 16, PIN_LEASE);
+
+      assertThrows(IllegalStateException.class, () ->
+          BootstrapRuntimeAdmission.requireRuntimeAdmission(
+              value.tableGroupPlan(),
+              pins,
+              Optional.of(CLUSTER_ID),
+              value.descriptors(),
+              Optional.empty(),
+              Optional.of(value.controlState()),
+              17L),
+          fixture + " must reject a missing ACTIVE marker");
+
+      BootstrapRegistryRecord mismatched = new BootstrapRegistryRecord(
+          active.recordVersion(),
+          active.targetBinding(),
+          active.plan(),
+          active.operationId() + ":other",
+          active.phase(),
+          active.registryTableContract(),
+          active.authControlBindingFingerprint());
+      assertThrows(IllegalStateException.class, () ->
+          BootstrapRuntimeAdmission.requireRuntimeAdmission(
+              value.tableGroupPlan(),
+              pins,
+              Optional.of(CLUSTER_ID),
+              value.descriptors(),
+              Optional.of(mismatched),
+              Optional.of(value.controlState()),
+              17L),
+          fixture + " must reject an ACTIVE marker for another operation");
+
+      BootstrapRuntimeAdmission.requireRuntimeAdmission(
+          value.tableGroupPlan(),
+          pins,
+          Optional.of(CLUSTER_ID),
+          value.descriptors(),
+          Optional.of(active),
+          Optional.of(value.controlState()),
+          17L);
     }
   }
 
