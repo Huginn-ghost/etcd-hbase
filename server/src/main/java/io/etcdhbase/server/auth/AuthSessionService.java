@@ -1,6 +1,7 @@
 package io.etcdhbase.server.auth;
 
 import io.etcdhbase.core.auth.AuthSession;
+import io.etcdhbase.core.auth.AuthSessionBorrow;
 import io.etcdhbase.core.auth.AuthConfigurationRecord;
 import io.etcdhbase.core.auth.AuthConfigurationStore;
 import io.etcdhbase.core.auth.AuthDeploymentRegistryStore;
@@ -32,17 +33,20 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 /** Persistent Authenticate/session service; the returned token is never written to auth-control. */
-public final class AuthSessionService {
+public final class AuthSessionService implements AutoCloseable {
   public static final int MAX_SESSION_SLOTS = 1024;
   public static final int MAX_PRINCIPAL_CODE_POINTS = 256;
   public static final int MAX_SECRET_CHARACTERS = CredentialMaterialCodec.MAX_SECRET_CHARS;
   private static final int MAX_TOKEN_COLLISIONS = 4;
   private static final int SESSION_ID_BYTES = 16;
   private static final int OPERATION_ID_BYTES = 16;
-
   private final AuthSessionStore store;
+  private final AuthSessionGarbageCollector sessionGarbageCollector;
   private final CredentialEnvelopeProtector protector;
   private final SessionIdentityManager identities;
   private final String trustDomain;
@@ -58,6 +62,7 @@ public final class AuthSessionService {
   private final ByteKey configurationDigest;
   private final DeploymentRevocationCoordinator deploymentCoordinator;
   private final DeploymentAuthorizationAdmission deploymentAdmission;
+  private final AuthRuntimeLeaseCoordinator runtimeLeaseCoordinator;
 
   /** Creates an all-target worker backed by the pre-provisioned deployment registry. */
   public AuthSessionService(AuthSessionStore store, CredentialEnvelopeProtector protector,
@@ -114,6 +119,8 @@ public final class AuthSessionService {
     this.sessionSlots = sessionSlots;
     this.clock = Objects.requireNonNull(clock, "clock");
     this.random = Objects.requireNonNull(random, "random");
+    this.sessionGarbageCollector = new AuthSessionGarbageCollector(store, this.clock);
+    this.runtimeLeaseCoordinator = new AuthRuntimeLeaseCoordinator(store, this.clock, this.random);
     this.configurationStore = new RegistryAuthConfigurationStore(registry);
     this.configurationDigest = requireDigest(configurationDigest, "configurationDigest");
     this.deploymentCoordinator = Objects.requireNonNull(deploymentCoordinator, "deploymentCoordinator");
@@ -122,10 +129,35 @@ public final class AuthSessionService {
         this.configurationDigest);
   }
 
-  /** Advances any pending deployment operation for this runtime's group. */
+  public boolean runtimeLeaseUsable() {
+    return runtimeLeaseCoordinator.isUsable();
+  }
+
+  @Override
+  public void close() {
+    runtimeLeaseCoordinator.close();
+  }
+
+  /** Advances deployment recovery and one bounded session-retirement page for this group. */
   public CompletionStage<Void> resumePendingDeploymentRevocation(RequestScope requestScope) {
     Objects.requireNonNull(requestScope, "requestScope");
-    return deploymentCoordinator.resumePending(providerId, scope, requestScope);
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true).thenCompose(ignored -> {
+      CompletionStage<Void> deploymentRecovery;
+      try {
+        deploymentRecovery = Objects.requireNonNull(
+            deploymentCoordinator.resumePending(providerId, scope, requestScope),
+            "deployment recovery stage");
+      } catch (RuntimeException failure) {
+        deploymentRecovery = CompletableFuture.failedFuture(failure);
+      }
+      return deploymentRecovery.handle((unused, failure) -> failure)
+          .thenCompose(deploymentFailure -> sessionGarbageCollector.runOnePage(requestScope)
+              .handle((unused, gcFailure) -> {
+                Throwable combined = combineFailures(deploymentFailure, gcFailure);
+                if (combined != null) throw new CompletionException(combined);
+                return null;
+              }));
+    }).thenCompose(ignored -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true));
   }
 
   /** Reads the exact persisted bridge configuration; absence or a stale runtime is unavailable. */
@@ -152,8 +184,18 @@ public final class AuthSessionService {
     } catch (RuntimeException invalid) {
       return CompletableFuture.failedFuture(invalid);
     }
-    return reserveSlot(requestScope).thenCompose(reservation ->
-        authenticateReserved(credentials, requestScope, reservation));
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true)
+        .thenCompose(ignored -> reserveSlot(requestScope).thenCompose(reservation ->
+            authenticateReserved(credentials, requestScope, reservation)))
+        .thenCompose(issued -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true)
+            .handle((ignored, failure) -> {
+              if (failure == null) return CompletableFuture.completedFuture(issued);
+              AuthSessionException unavailable = dependencyUnavailable(unwrap(failure));
+              return discardUndelivered(issued).handle((unused, cleanupFailure) -> {
+                if (cleanupFailure != null) unavailable.addSuppressed(unwrap(cleanupFailure));
+                return CompletableFuture.<IssuedToken>failedFuture(unavailable);
+              }).thenCompose(Function.identity());
+            }).thenCompose(Function.identity()));
   }
 
   /**
@@ -209,7 +251,8 @@ public final class AuthSessionService {
     if (digest.length() != AuthToken.DIGEST_BYTES) {
       return CompletableFuture.failedFuture(invalidToken());
     }
-    return store.readSession(digest, requestScope).thenCompose(found -> {
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, true).thenCompose(leaseReady ->
+        store.readSession(digest, requestScope).thenCompose(found -> {
       AuthSession session = found.orElseThrow(() -> invalidToken());
       long now = clock.millis();
       if (!session.trustDomain().equals(trustDomain) || !session.providerId().equals(providerId)
@@ -232,20 +275,120 @@ public final class AuthSessionService {
             return current;
           }).thenCompose(authority -> checkDeploymentAdmission(session.subjectDigest(),
               authority.revocationConfigurationGeneration(), requestScope))
-          .thenCompose(ignored -> activate(session, requestScope));
-    });
+          .thenCompose(ignored -> beginDurableBorrow(session, requestScope)
+              .thenCompose(borrow -> activate(session, requestScope, borrow)));
+    }));
   }
 
-  private CompletionStage<ResolvedIdentity> activate(AuthSession session, RequestScope requestScope) {
+  private CompletionStage<AuthSessionBorrow> beginDurableBorrow(
+      AuthSession session, RequestScope requestScope) {
+    AuthSessionBorrow pending;
+    try {
+      byte[] borrowId = new byte[16];
+      random.nextBytes(borrowId);
+      long createdAt = clock.millis();
+      if (createdAt <= 0) throw new IllegalStateException("auth session clock is invalid");
+      pending = new AuthSessionBorrow(session.tokenDigest(), session.sessionId(),
+          session.slotIndex(), session.slotGeneration(), ByteKey.copyOf(borrowId),
+          runtimeLeaseCoordinator.runtimeInstanceId(), createdAt, AuthSessionBorrow.State.PENDING);
+    } catch (RuntimeException failure) {
+      return CompletableFuture.failedFuture(new AuthSessionException(
+          AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+    }
+    AuthSessionBorrow expected = pending;
+    return runtimeLeaseCoordinator.ensureAvailable(requestScope, false)
+        .thenCompose(ignored -> createPendingBorrow(expected, requestScope))
+        .thenCompose(stored -> {
+          runtimeLeaseCoordinator.trackBorrowScope(stored.borrowId(), requestScope);
+          return verifyResolvedSessionStillActive(session, requestScope)
+              .thenCompose(ignored -> admitPendingBorrow(stored, requestScope))
+              .thenCompose(active -> verifyResolvedSessionStillActive(session, requestScope)
+                  .thenApply(ignored -> active));
+        }).exceptionallyCompose(failure -> failBorrowAdmission(expected, unwrap(failure))
+            .whenComplete((ignored, cleanupFailure) -> {
+              if (cleanupFailure == null) {
+                runtimeLeaseCoordinator.untrackBorrowScope(expected.borrowId());
+              }
+            }));
+  }
+
+  private CompletionStage<AuthSessionBorrow> createPendingBorrow(AuthSessionBorrow pending,
+      RequestScope requestScope) {
+    CompletionStage<Boolean> created;
+    try {
+      created = store.createBorrowIfAbsent(pending, requestScope);
+    } catch (RuntimeException failure) {
+      created = CompletableFuture.failedFuture(failure);
+    }
+    return created.handle((inserted, failure) -> {
+      if (failure == null && Boolean.TRUE.equals(inserted)) {
+        return CompletableFuture.completedFuture(pending);
+      }
+      return store.readBorrow(pending.tokenDigest(), pending.borrowId(), requestScope)
+          .handle((found, readFailure) -> {
+            if (readFailure == null && found.filter(pending::equals).isPresent()) {
+              return CompletableFuture.completedFuture(pending);
+            }
+            return CompletableFuture.<AuthSessionBorrow>failedFuture(
+                unavailableWithSuppressed(failure, readFailure));
+          }).thenCompose(Function.identity());
+    }).thenCompose(Function.identity());
+  }
+
+  private CompletionStage<AuthSessionBorrow> admitPendingBorrow(AuthSessionBorrow pending,
+      RequestScope requestScope) {
+    AuthSessionBorrow active = pending.admitted();
+    CompletionStage<Boolean> admitted;
+    try {
+      admitted = store.compareAndSetBorrow(pending, active, requestScope);
+    } catch (RuntimeException failure) {
+      admitted = CompletableFuture.failedFuture(failure);
+    }
+    return admitted.handle((changed, failure) -> {
+      if (failure == null && Boolean.TRUE.equals(changed)) {
+        return CompletableFuture.completedFuture(active);
+      }
+      return store.readBorrow(pending.tokenDigest(), pending.borrowId(), requestScope)
+          .handle((found, readFailure) -> {
+            if (readFailure == null && found.filter(active::equals).isPresent()) {
+              return CompletableFuture.completedFuture(active);
+            }
+            return CompletableFuture.<AuthSessionBorrow>failedFuture(
+                unavailableWithSuppressed(failure, readFailure));
+          }).thenCompose(Function.identity());
+    }).thenCompose(Function.identity());
+  }
+
+  private CompletionStage<AuthSessionBorrow> failBorrowAdmission(
+      AuthSessionBorrow pending, Throwable failure) {
+    return discardBorrowAfterNoActiveIdentity(pending).handle((ignored, cleanupFailure) -> {
+      if (cleanupFailure == null) {
+        return CompletableFuture.<AuthSessionBorrow>failedFuture(failure);
+      }
+      AuthSessionException unavailable = new AuthSessionException(
+          AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+      unavailable.addSuppressed(failure);
+      unavailable.addSuppressed(unwrap(cleanupFailure));
+      return CompletableFuture.<AuthSessionBorrow>failedFuture(unavailable);
+    }).thenCompose(Function.identity());
+  }
+
+  private CompletionStage<ResolvedIdentity> activate(AuthSession session,
+      RequestScope requestScope, AuthSessionBorrow borrow) {
     CredentialEnvelopeContext context = envelopeContext(session.sessionId(),
         session.credentialGeneration(), session.expiresAtEpochMillis());
-    byte[] plaintext = protector.decrypt(session.credentialEnvelope(), context);
+    byte[] plaintext;
+    try {
+      plaintext = protector.decrypt(session.credentialEnvelope(), context);
+    } catch (RuntimeException failure) {
+      return failBeforeIdentityActivation(borrow, failure);
+    }
     BackendCredentials credentials;
     try {
       credentials = CredentialMaterialCodec.decode(plaintext);
     } catch (RuntimeException malformed) {
       Arrays.fill(plaintext, (byte) 0);
-      return CompletableFuture.failedFuture(new AuthSessionException(
+      return failBeforeIdentityActivation(borrow, new AuthSessionException(
           AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
     }
     Arrays.fill(plaintext, (byte) 0);
@@ -254,25 +397,44 @@ public final class AuthSessionService {
       activated = identities.activate(session, credentials);
     } catch (RuntimeException failure) {
       credentials.close();
-      return CompletableFuture.failedFuture(failure);
+      return failBeforeIdentityActivation(borrow, failure);
     }
     return activated.handle((identity, failure) -> {
       credentials.close();
       if (failure != null) {
         Throwable cause = unwrap(failure);
         if (cause instanceof Error fatal) throw fatal;
-        throw new CompletionException(mapIdentityFailure(cause));
+        return failBeforeIdentityActivation(borrow, mapIdentityFailure(cause));
+      }
+      if (identity == null) {
+        return failBeforeIdentityActivation(borrow, new AuthSessionException(
+            AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
       }
       if (!identityMatches(identity.identity(), session)) {
-        return discardResolvedIdentity(identity, new AuthSessionException(
+        return discardResolvedIdentity(identity, borrow, new AuthSessionException(
             AuthSessionException.Reason.PERMISSION_DENIED));
       }
       return verifyResolvedSessionStillActive(session, requestScope)
           .handle((ignored, verificationFailure) -> verificationFailure == null
-              ? CompletableFuture.completedFuture(new ResolvedIdentity(session, identity))
-              : discardResolvedIdentity(identity, mapIdentityFailure(unwrap(verificationFailure))))
+              ? CompletableFuture.completedFuture(new ResolvedIdentity(this, session, identity, borrow))
+              : discardResolvedIdentity(identity, borrow,
+                  mapIdentityFailure(unwrap(verificationFailure))))
           .thenCompose(stage -> stage);
     }).thenCompose(stage -> stage);
+  }
+
+  private CompletionStage<ResolvedIdentity> failBeforeIdentityActivation(
+      AuthSessionBorrow borrow, Throwable failure) {
+    Throwable cause = unwrap(failure);
+    if (borrow == null) return CompletableFuture.failedFuture(cause);
+    return discardBorrowAfterNoActiveIdentity(borrow).handle((ignored, cleanupFailure) -> {
+      if (cleanupFailure == null) return CompletableFuture.<ResolvedIdentity>failedFuture(cause);
+      AuthSessionException unavailable = new AuthSessionException(
+          AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+      unavailable.addSuppressed(cause);
+      unavailable.addSuppressed(unwrap(cleanupFailure));
+      return CompletableFuture.<ResolvedIdentity>failedFuture(unavailable);
+    }).thenCompose(Function.identity());
   }
 
   /** Rechecks persistent fences after asynchronous activation, before exposing the local identity. */
@@ -307,12 +469,13 @@ public final class AuthSessionService {
           }
           return currentAuthority;
         }).thenCompose(authority -> checkDeploymentAdmission(expected.subjectDigest(),
-            authority.revocationConfigurationGeneration(), requestScope));
+            authority.revocationConfigurationGeneration(), requestScope))
+        .thenCompose(ignored -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true));
   }
 
   /** An activated handle is not published to the request until all durable fences are rechecked. */
   private CompletionStage<ResolvedIdentity> discardResolvedIdentity(
-      SessionIdentityLease lease, RuntimeException failure) {
+      SessionIdentityLease lease, AuthSessionBorrow borrow, RuntimeException failure) {
     if (lease == null) return CompletableFuture.failedFuture(failure);
     CompletionStage<Void> released;
     try {
@@ -330,8 +493,147 @@ public final class AuthSessionService {
         unavailable.addSuppressed(unwrap(cleanupFailure));
         return CompletableFuture.<ResolvedIdentity>failedFuture(unavailable);
       }
-      return CompletableFuture.<ResolvedIdentity>failedFuture(failure);
+      return releaseBorrowAfterPhysicalDrain(borrow).handle((releasedBorrow, borrowFailure) -> {
+        if (borrowFailure != null) {
+          AuthSessionException unavailable = new AuthSessionException(
+              AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+          unavailable.addSuppressed(failure);
+          unavailable.addSuppressed(unwrap(borrowFailure));
+          return CompletableFuture.<ResolvedIdentity>failedFuture(unavailable);
+        }
+        return CompletableFuture.<ResolvedIdentity>failedFuture(failure);
+      }).thenCompose(Function.identity());
     }).thenCompose(stage -> stage);
+  }
+
+  private CompletionStage<Void> discardBorrowAfterNoActiveIdentity(AuthSessionBorrow expected) {
+    if (expected == null) return CompletableFuture.completedFuture(null);
+    return withBorrowCleanupScope(cleanupScope ->
+        store.readBorrow(expected.tokenDigest(), expected.borrowId(), cleanupScope)
+            .thenCompose(found -> {
+              if (found.isEmpty()) return CompletableFuture.completedFuture(null);
+              AuthSessionBorrow current = found.orElseThrow();
+              if (!sameBorrowMetadata(expected, current)) {
+                return CompletableFuture.failedFuture(new AuthSessionException(
+                    AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+              }
+              return current.state() == AuthSessionBorrow.State.PENDING
+                  ? deletePendingBorrow(current, cleanupScope, 0)
+                  : releaseActiveBorrow(current, cleanupScope, 0);
+            })).whenComplete((ignored, failure) -> {
+              if (failure == null) runtimeLeaseCoordinator.untrackBorrowScope(expected.borrowId());
+            });
+  }
+
+  /** Called only after the request identity lease reports that its physical work has drained. */
+  private CompletionStage<Void> releaseBorrowAfterPhysicalDrain(AuthSessionBorrow borrow) {
+    if (borrow == null) return CompletableFuture.completedFuture(null);
+    if (borrow.state() != AuthSessionBorrow.State.ACTIVE) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "only an active request borrow can be released after drain"));
+    }
+    runtimeLeaseCoordinator.untrackBorrowScope(borrow == null ? null : borrow.borrowId());
+    return withBorrowCleanupScope(cleanupScope -> releaseActiveBorrow(borrow, cleanupScope, 0));
+  }
+
+  private CompletionStage<Void> deletePendingBorrow(AuthSessionBorrow pending,
+      RequestScope cleanupScope, int attempt) {
+    if (pending.state() != AuthSessionBorrow.State.PENDING) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "only a pending request borrow can be discarded without an active identity"));
+    }
+    CompletionStage<Boolean> deletion;
+    try {
+      deletion = store.deletePendingBorrowIfUnchanged(pending, cleanupScope);
+    } catch (RuntimeException failure) {
+      deletion = CompletableFuture.failedFuture(failure);
+    }
+    return deletion.handle((deleted, failure) -> {
+      if (failure == null && Boolean.TRUE.equals(deleted)) {
+        return CompletableFuture.<Void>completedFuture(null);
+      }
+      return store.readBorrow(pending.tokenDigest(), pending.borrowId(), cleanupScope)
+          .thenCompose(found -> {
+            if (found.isEmpty()) return CompletableFuture.completedFuture(null);
+            AuthSessionBorrow current = found.orElseThrow();
+            if (!sameBorrowMetadata(pending, current)) {
+              return CompletableFuture.failedFuture(unavailableWithSuppressed(failure, null));
+            }
+            if (current.state() == AuthSessionBorrow.State.ACTIVE) {
+              // No backend identity has escaped resolveByDigest at this point.
+              return releaseActiveBorrow(current, cleanupScope, 0);
+            }
+            if (attempt == 0) return deletePendingBorrow(pending, cleanupScope, 1);
+            return CompletableFuture.failedFuture(unavailableWithSuppressed(failure, null));
+          }).exceptionallyCompose(readFailure -> CompletableFuture.failedFuture(
+              unavailableWithSuppressed(failure, unwrap(readFailure))));
+    }).thenCompose(Function.identity());
+  }
+
+  private CompletionStage<Void> releaseActiveBorrow(AuthSessionBorrow active,
+      RequestScope cleanupScope, int attempt) {
+    if (active.state() != AuthSessionBorrow.State.ACTIVE) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "only an active request borrow can be released"));
+    }
+    CompletionStage<Boolean> release;
+    try {
+      release = store.releaseBorrowIfUnchanged(active, cleanupScope);
+    } catch (RuntimeException failure) {
+      release = CompletableFuture.failedFuture(failure);
+    }
+    return release.handle((released, failure) -> {
+      if (failure == null && Boolean.TRUE.equals(released)) {
+        return CompletableFuture.<Void>completedFuture(null);
+      }
+      return store.readBorrow(active.tokenDigest(), active.borrowId(), cleanupScope)
+          .thenCompose(found -> {
+            if (found.isEmpty()) return CompletableFuture.completedFuture(null);
+            AuthSessionBorrow current = found.orElseThrow();
+            if (!active.equals(current)) {
+              return CompletableFuture.failedFuture(unavailableWithSuppressed(failure, null));
+            }
+            if (attempt == 0) return releaseActiveBorrow(active, cleanupScope, 1);
+            return CompletableFuture.failedFuture(unavailableWithSuppressed(failure, null));
+          }).exceptionallyCompose(readFailure -> CompletableFuture.failedFuture(
+              unavailableWithSuppressed(failure, unwrap(readFailure))));
+    }).thenCompose(Function.identity());
+  }
+
+  private CompletionStage<Void> withBorrowCleanupScope(
+      Function<RequestScope, CompletionStage<Void>> cleanup) {
+    RequestScope cleanupScope = RequestScope.withTimeout(Duration.ofSeconds(10));
+    CompletionStage<Void> stage;
+    try {
+      stage = Objects.requireNonNull(cleanup.apply(cleanupScope), "borrow cleanup stage");
+    } catch (RuntimeException failure) {
+      cleanupScope.close();
+      return CompletableFuture.failedFuture(new AuthSessionException(
+          AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+    } catch (Error fatal) {
+      cleanupScope.close();
+      throw fatal;
+    }
+    return stage.whenComplete((ignored, failure) -> cleanupScope.close());
+  }
+
+  private static boolean sameBorrowMetadata(AuthSessionBorrow left, AuthSessionBorrow right) {
+    return left.tokenDigest().equals(right.tokenDigest())
+        && left.sessionId().equals(right.sessionId())
+        && left.slotIndex() == right.slotIndex()
+        && left.slotGeneration() == right.slotGeneration()
+        && left.borrowId().equals(right.borrowId())
+        && left.runtimeInstanceId().equals(right.runtimeInstanceId())
+        && left.createdAtEpochMillis() == right.createdAtEpochMillis();
+  }
+
+  private static AuthSessionException unavailableWithSuppressed(
+      Throwable writeFailure, Throwable readFailure) {
+    AuthSessionException unavailable = new AuthSessionException(
+        AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+    if (writeFailure != null) unavailable.addSuppressed(unwrap(writeFailure));
+    if (readFailure != null) unavailable.addSuppressed(unwrap(readFailure));
+    return unavailable;
   }
 
   private CompletionStage<IssuedToken> authenticateReserved(BackendCredentials credentials,
@@ -435,7 +737,7 @@ public final class AuthSessionService {
           subjectDigest(identity.subject()), trustDomain, providerId, scope, datasetDigest,
           identity.credentialGeneration(), authority.authorizationGeneration(), createdAt, expiresAt,
           reservation.slot().index(), reservation.slot().generation(), AuthSession.Status.PREPARING,
-          envelope);
+          envelope, AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
     }
     AuthSession attempt = preparing;
     String issuedValue = responseToken;
@@ -753,11 +1055,7 @@ public final class AuthSessionService {
   }
 
   private static AuthSession withStatus(AuthSession session, AuthSession.Status status) {
-    return new AuthSession(session.sessionId(), session.tokenDigest(), session.subjectDigest(),
-        session.trustDomain(), session.providerId(), session.scope(), session.datasetDigest(),
-        session.credentialGeneration(), session.authorizationGeneration(), session.createdAtEpochMillis(),
-        session.expiresAtEpochMillis(), session.slotIndex(), session.slotGeneration(), status,
-        session.credentialEnvelope());
+    return session.withStatus(status);
   }
 
   private static ByteKey requireDigest(ByteKey value, String name) {
@@ -779,6 +1077,14 @@ public final class AuthSessionService {
       failure = failure.getCause();
     }
     return failure;
+  }
+
+  private static Throwable combineFailures(Throwable first, Throwable second) {
+    Throwable primary = first == null ? null : unwrap(first);
+    Throwable additional = second == null ? null : unwrap(second);
+    if (primary == null) return additional;
+    if (additional != null && additional != primary) primary.addSuppressed(additional);
+    return primary;
   }
 
   private static RuntimeException mapIdentityFailure(Throwable failure) {
@@ -804,6 +1110,21 @@ public final class AuthSessionService {
     return new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN);
   }
 
+  private static AuthSessionException dependencyUnavailable(Throwable failure) {
+    AuthSessionException unavailable = new AuthSessionException(
+        AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+    if (failure != null && failure != unavailable) unavailable.addSuppressed(unwrap(failure));
+    return unavailable;
+  }
+
+  private static long saturatingAdd(long value, long increment) {
+    try {
+      return Math.addExact(value, increment);
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
+  }
+
   private static boolean isUnresolved(Throwable failure) {
     return failure instanceof UnresolvedAuthSessionWrite;
   }
@@ -814,17 +1135,48 @@ public final class AuthSessionService {
       Optional<AuthSession> session, Optional<SubjectAuthority> authority) {}
 
   public static final class ResolvedIdentity {
+    private final AuthSessionService owner;
     private final AuthSession session;
     private final SessionIdentityLease identityLease;
+    private final AuthSessionBorrow borrow;
+    private final AtomicReference<CompletableFuture<Void>> release = new AtomicReference<>();
 
-    private ResolvedIdentity(AuthSession session, SessionIdentityLease identityLease) {
+    private ResolvedIdentity(AuthSessionService owner, AuthSession session,
+        SessionIdentityLease identityLease, AuthSessionBorrow borrow) {
+      this.owner = Objects.requireNonNull(owner, "owner");
       this.session = Objects.requireNonNull(session, "session");
       this.identityLease = Objects.requireNonNull(identityLease, "identityLease");
+      this.borrow = borrow;
     }
 
     public AuthSession session() { return session; }
     public AuthorizedBackendIdentity identity() { return identityLease.identity(); }
-    public CompletionStage<Void> release() { return identityLease.release(); }
+    public CompletionStage<Void> release() {
+      CompletableFuture<Void> completion = release.get();
+      if (completion == null) {
+        CompletableFuture<Void> created = new CompletableFuture<>();
+        if (release.compareAndSet(null, created)) {
+          completion = created;
+          CompletionStage<Void> released;
+          try {
+            released = identityLease.release().thenCompose(ignored ->
+                owner.releaseBorrowAfterPhysicalDrain(borrow));
+          } catch (RuntimeException failure) {
+            released = CompletableFuture.failedFuture(failure);
+          } catch (Error fatal) {
+            created.completeExceptionally(fatal);
+            throw fatal;
+          }
+          released.whenComplete((ignored, failure) -> {
+            if (failure == null) created.complete(null);
+            else created.completeExceptionally(failure);
+          });
+        } else {
+          completion = release.get();
+        }
+      }
+      return completion.minimalCompletionStage();
+    }
     public CompletionStage<Void> retire() { return identityLease.retire(); }
   }
 

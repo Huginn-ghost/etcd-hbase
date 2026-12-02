@@ -22,6 +22,70 @@ message AuthSessionRecord {
   optional int64 slot_generation = 15;
   optional AuthSessionStatus status = 16;
   optional CredentialEnvelope credential_envelope = 17;
+  optional uint32 borrow_protocol_version = 18;
+}
+
+message AuthSessionBorrowRecord {
+  optional uint32 format_version = 1;
+  optional bytes token_digest = 2;
+  optional bytes session_id = 3;
+  optional uint32 slot_index = 4;
+  optional int64 slot_generation = 5;
+  optional bytes borrow_id = 6;
+  optional bytes runtime_instance_id = 7;
+  optional int64 created_at_epoch_millis = 8;
+  optional AuthSessionBorrowStatus status = 9;
+}
+
+enum AuthSessionBorrowStatus {
+  AUTH_SESSION_BORROW_STATUS_UNSPECIFIED = 0;
+  AUTH_SESSION_BORROW_PENDING = 1;
+  AUTH_SESSION_BORROW_ACTIVE = 2;
+}
+
+message AuthSessionGcCheckpointRecord {
+  optional uint32 format_version = 1;
+  optional uint32 bucket = 2;
+  optional bytes after_token_digest = 3;
+  optional int64 completed_cycles = 4;
+  optional int64 completed_pages = 5;
+}
+
+message AuthSessionRetirementTodoRecord {
+  optional uint32 format_version = 1;
+  optional bytes token_digest = 2;
+  optional bytes session_id = 3;
+  optional uint32 slot_index = 4;
+  optional int64 slot_generation = 5;
+  optional uint32 borrow_protocol_version = 6;
+  optional AuthSessionStatus terminal_status = 7;
+  optional AuthSessionRetirementPhase phase = 8;
+  optional bytes after_borrow_id = 9;
+  optional bool active_borrow_seen = 10;
+}
+
+message AuthSessionRuntimeLeaseRecord {
+  optional uint32 format_version = 1;
+  optional bytes runtime_instance_id = 2;
+  optional int64 generation = 3;
+  optional int64 lease_expires_at_epoch_millis = 4;
+  optional AuthSessionRuntimeLeaseStatus status = 5;
+}
+
+enum AuthSessionRuntimeLeaseStatus {
+  AUTH_SESSION_RUNTIME_LEASE_STATUS_UNSPECIFIED = 0;
+  AUTH_SESSION_RUNTIME_LEASE_ACTIVE = 1;
+  AUTH_SESSION_RUNTIME_LEASE_FENCED = 2;
+}
+
+enum AuthSessionRetirementPhase {
+  AUTH_SESSION_RETIREMENT_PHASE_UNSPECIFIED = 0;
+  AUTH_SESSION_RETIREMENT_PREPARED = 1;
+  AUTH_SESSION_RETIREMENT_WAITING_FOR_RUNTIME_FENCE = 2;
+  AUTH_SESSION_RETIREMENT_SCANNING_BORROWS = 3;
+  AUTH_SESSION_RETIREMENT_WAITING_FOR_BORROWS = 4;
+  AUTH_SESSION_RETIREMENT_BORROWS_DRAINED = 5;
+  AUTH_SESSION_RETIREMENT_TOMBSTONED = 6;
 }
 
 message CredentialEnvelope {

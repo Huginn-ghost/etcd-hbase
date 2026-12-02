@@ -293,6 +293,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         scope, dataset, Duration.ofMillis(auth.sessionTtlMillis()), auth.sessionSlots(), Clock.systemUTC(),
         new SecureRandom(), store, revocationBarriers, identityDomain, fingerprint, Set.of(group),
         configurationBarriers);
+    resources.configureAuthSessionService(sessions);
     resources.configureRecovery(sessions::resumePendingDeploymentRevocation);
     return sessions;
   }
@@ -728,9 +729,17 @@ final class M3RuntimeGroups implements AutoCloseable {
     private ProviderSessionIdentityManager sessionIdentities;
     private HBaseConnectionRouter router;
     private CredentialKeyProvider credentialKeys;
+    private AuthSessionService authSessionService;
     private Function<RequestScope, CompletionStage<Void>> recoveryCycle;
     private AuthDeploymentRecoveryWorker recovery;
     private boolean closed;
+
+    void configureAuthSessionService(AuthSessionService service) {
+      if (authSessionService != null || closed) {
+        throw new IllegalStateException("authentication session service already configured or closed");
+      }
+      authSessionService = Objects.requireNonNull(service, "service");
+    }
 
     void configureRecovery(Function<RequestScope, CompletionStage<Void>> cycle) {
       if (recoveryCycle != null || recovery != null) throw new IllegalStateException("auth recovery already configured");
@@ -747,7 +756,10 @@ final class M3RuntimeGroups implements AutoCloseable {
 
     void stopRecovery() { if (recovery != null) recovery.stop(); }
 
-    boolean recoveryReady() { return recoveryCycle == null || recovery != null && recovery.isReady(); }
+    boolean recoveryReady() {
+      return recoveryCycle == null || recovery != null && recovery.isReady()
+          && (authSessionService == null || authSessionService.runtimeLeaseUsable());
+    }
 
     CompletableFuture<Void> recoveryDrained() {
       return recovery == null ? CompletableFuture.completedFuture(null) : recovery.drained();
@@ -765,6 +777,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       }
       if (recovery != null) recovery.drained().join();
       Throwable first = null;
+      first = closeComponent(first, authSessionService == null ? null : authSessionService::close);
       first = closeComponent(first, sessionIdentities == null ? null : sessionIdentities::close);
       first = closeComponent(first, router == null ? null : router::close);
       first = closeComponent(first, authControlProvider == null ? null : authControlProvider::close);

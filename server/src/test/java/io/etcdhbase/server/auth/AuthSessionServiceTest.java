@@ -9,6 +9,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import etcdserverpb.Rpc;
 import io.etcdhbase.core.auth.AuthSession;
+import io.etcdhbase.core.auth.AuthSessionBorrow;
+import io.etcdhbase.core.auth.AuthSessionBorrowPage;
+import io.etcdhbase.core.auth.AuthSessionGcCheckpoint;
+import io.etcdhbase.core.auth.AuthSessionPage;
+import io.etcdhbase.core.auth.AuthSessionRetirementTodo;
+import io.etcdhbase.core.auth.AuthSessionRuntimeLease;
+import io.etcdhbase.core.auth.AuthSessionScanCursor;
 import io.etcdhbase.core.auth.AuthDeploymentRegistry;
 import io.etcdhbase.core.auth.AuthorizationRevocation;
 import io.etcdhbase.core.auth.AuthDeploymentRegistryStore;
@@ -39,15 +46,18 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -59,6 +69,327 @@ class AuthSessionServiceTest {
   private static final ByteKey REPLACEMENT_CONFIGURATION = key(32, 78);
 
   @TempDir Path temporary;
+
+  @Test
+  void unknownRuntimeLeaseCreateIsConfirmedByStrongRead() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 31);
+    store.failRuntimeLeaseCreateAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+            Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), runtimeInstanceId);
+        RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(request, true).toCompletableFuture().get();
+
+      assertTrue(leases.isUsable());
+      assertEquals(AuthSessionRuntimeLease.start(runtimeInstanceId, 121_000),
+          store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void unknownRuntimeLeaseRenewalIsConfirmedByStrongRead() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 32);
+    AuthSessionRuntimeLease current = AuthSessionRuntimeLease.start(runtimeInstanceId, 120_000);
+    store.runtimeLeases.put(runtimeInstanceId, current);
+    store.failRuntimeLeaseCasAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+            Clock.fixed(Instant.ofEpochMilli(90_000), ZoneOffset.UTC), runtimeInstanceId);
+        RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(request, true).toCompletableFuture().get();
+
+      assertTrue(leases.isUsable());
+      assertEquals(new AuthSessionRuntimeLease(runtimeInstanceId, 2, 210_000,
+          AuthSessionRuntimeLease.State.ACTIVE), store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void unknownRuntimeLeaseFenceIsConfirmedByStrongRead() {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 33);
+    store.runtimeLeases.put(runtimeInstanceId,
+        AuthSessionRuntimeLease.start(runtimeInstanceId, 120_000));
+    store.failRuntimeLeaseCasAfterWrite = true;
+
+    try (AuthRuntimeLeaseCoordinator leases = new AuthRuntimeLeaseCoordinator(store,
+        Clock.fixed(Instant.ofEpochMilli(90_000), ZoneOffset.UTC), runtimeInstanceId)) {
+      leases.close();
+
+      assertEquals(new AuthSessionRuntimeLease(runtimeInstanceId, 2, 120_000,
+          AuthSessionRuntimeLease.State.FENCED), store.runtimeLeases.get(runtimeInstanceId));
+    }
+  }
+
+  @Test
+  void failedRuntimeLeaseRenewalClosesAdmissionAndCancelsBorrowScopes() throws Exception {
+    FakeStore store = new FakeStore();
+    ByteKey runtimeInstanceId = key(16, 34);
+    MutableClock clock = new MutableClock(1_000);
+    store.runtimeLeases.put(runtimeInstanceId,
+        AuthSessionRuntimeLease.start(runtimeInstanceId, 121_000));
+
+    try (AuthRuntimeLeaseCoordinator leases =
+            new AuthRuntimeLeaseCoordinator(store, clock, runtimeInstanceId);
+        RequestScope refreshRequest = RequestScope.withTimeout(Duration.ofSeconds(10));
+        RequestScope borrowRequest = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      leases.ensureAvailable(refreshRequest, true).toCompletableFuture().get();
+      assertTrue(leases.isUsable());
+      leases.trackBorrowScope(key(16, 35), borrowRequest);
+
+      clock.setMillis(92_000);
+      store.failRuntimeLeaseCasWithoutWriteCount = 4;
+      assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> leases.ensureAvailable(refreshRequest, true).toCompletableFuture().get());
+
+      assertFalse(leases.isUsable());
+      assertTrue(borrowRequest.isCancelled());
+    }
+  }
+
+  @Test
+  void expiredSessionRetirementFollowsAConcurrentTerminalRevocation() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
+    seedGcSession(store, session);
+    store.beforeNextSessionCas = () ->
+        store.sessions.put(session.tokenDigest(), session.withStatus(AuthSession.Status.REVOKED));
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(300), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      runGcPageAtSessionBucket(store, session, clock, request);
+      assertEquals(AuthSession.Status.REVOKED,
+          store.retirementTodos.get(session.tokenDigest()).terminalStatus());
+
+      for (int attempt = 0; attempt < 8 && !store.retirementTodos.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, request);
+      }
+    }
+
+    AuthSession retired = store.sessions.get(session.tokenDigest());
+    assertEquals(AuthSession.Status.REVOKED, retired.status());
+    assertTrue(retired.isTombstone());
+    assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+    assertTrue(store.retirementTodos.isEmpty());
+  }
+
+  @Test
+  void expiredSessionWaitsForAnActiveBorrowToDrainBeforeTombstoning() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
+    seedGcSession(store, session);
+    AuthSessionBorrow borrow = gcBorrow(session, AuthSessionBorrow.State.ACTIVE);
+    FakeStore.BorrowKey borrowKey = new FakeStore.BorrowKey(
+        borrow.tokenDigest(), borrow.borrowId());
+    store.borrows.put(borrowKey, borrow);
+    AuthSessionRuntimeLease liveLease = AuthSessionRuntimeLease.start(
+        borrow.runtimeInstanceId(), 20_000);
+    store.runtimeLeases.put(liveLease.runtimeInstanceId(), liveLease);
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(10_000), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      runGcPageAtSessionBucket(store, session, clock, request);
+      runGcPageAtSessionBucket(store, session, clock, request);
+      assertEquals(AuthSessionRetirementTodo.Phase.WAITING_FOR_BORROWS,
+          store.retirementTodos.get(session.tokenDigest()).phase());
+      assertEquals(AuthSession.Status.RETIRING,
+          store.sessions.get(session.tokenDigest()).status());
+      assertNotNull(store.sessions.get(session.tokenDigest()).credentialEnvelope());
+      assertEquals(AuthSlot.State.RETIRING, store.slots.get(session.slotIndex()).state());
+      assertEquals(borrow, store.borrows.get(borrowKey));
+      assertEquals(liveLease, store.runtimeLeases.get(liveLease.runtimeInstanceId()));
+
+      store.borrows.remove(borrowKey);
+      for (int attempt = 0; attempt < 8 && !store.retirementTodos.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, request);
+      }
+    }
+
+    assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+    assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+    assertTrue(store.retirementTodos.isEmpty());
+  }
+
+  @Test
+  void expiredLegacySessionWithoutBorrowsCanReleaseItsSlot() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(0);
+    seedGcSession(store, session);
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(10_000), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      for (int attempt = 0; attempt < 8; attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, request);
+        if (store.retirementTodos.isEmpty()) break;
+      }
+    }
+
+    assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+    assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+    assertTrue(store.retirementTodos.isEmpty());
+  }
+
+  @Test
+  void unexpiredSessionDoesNotCreateRetirementTodo() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
+    seedGcSession(store, session);
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(150), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      runGcPageAtSessionBucket(store, session, clock, request);
+    }
+
+    assertEquals(AuthSession.Status.ACTIVE, store.sessions.get(session.tokenDigest()).status());
+    assertNotNull(store.sessions.get(session.tokenDigest()).credentialEnvelope());
+    assertEquals(AuthSlot.State.ACTIVE, store.slots.get(session.slotIndex()).state());
+    assertTrue(store.retirementTodos.isEmpty());
+  }
+
+  @Test
+  void persistedRuntimeFenceWaitResumesAndCompletesRetirement() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(0);
+    AuthSession retiring = session.withStatus(AuthSession.Status.RETIRING);
+    store.sessions.put(session.tokenDigest(), retiring);
+    store.slots.put(session.slotIndex(), new AuthSlot(session.slotIndex(), session.slotGeneration(),
+        session.sessionId(), "A".repeat(22), AuthSlot.State.RETIRING));
+    AuthSessionRetirementTodo waiting = AuthSessionRetirementTodo.start(
+        session, AuthSession.Status.EXPIRED)
+        .withPhase(AuthSessionRetirementTodo.Phase.WAITING_FOR_RUNTIME_FENCE);
+    store.retirementTodos.put(session.tokenDigest(), waiting);
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(10_000), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      for (int attempt = 0; attempt < 8 && !store.retirementTodos.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, request);
+      }
+    }
+
+    assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+    assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+    assertTrue(store.retirementTodos.isEmpty());
+  }
+
+  @Test
+  void tombstonesDoNotStarveLaterSessionsWhenTheRetirementBudgetIsReached() throws Exception {
+    FakeStore store = new FakeStore();
+    for (int tokenIndex = 1; tokenIndex <= 5; tokenIndex++) {
+      AuthSession session = gcSessionForPage(tokenIndex);
+      seedGcSession(store, session);
+      AuthSession tombstone = session.asTombstone(AuthSession.Status.EXPIRED);
+      store.sessions.put(tombstone.tokenDigest(), tombstone);
+      store.slots.put(tombstone.slotIndex(), new AuthSlot(tombstone.slotIndex(),
+          tombstone.slotGeneration(), tombstone.sessionId(), "A".repeat(22),
+          AuthSlot.State.RETIRING));
+    }
+    AuthSession laterSession = gcSessionForPage(6);
+    seedGcSession(store, laterSession);
+    int bucket = FakeStore.sessionBucket(gcSessionForPage(1).tokenDigest());
+    store.sessionGcCheckpoint = new AuthSessionGcCheckpoint(
+        new AuthSessionScanCursor(bucket, Optional.empty()), 0, 0);
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(300), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      AuthSessionGarbageCollector collector = new AuthSessionGarbageCollector(store, clock);
+      collector.runOnePage(request).toCompletableFuture()
+          .get(3, java.util.concurrent.TimeUnit.SECONDS);
+      assertEquals(gcSessionForPage(4).tokenDigest(),
+          store.sessionGcCheckpoint.cursor().afterTokenDigest().orElseThrow());
+      collector.runOnePage(request).toCompletableFuture()
+          .get(3, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    assertEquals(AuthSession.Status.RETIRING,
+        store.sessions.get(laterSession.tokenDigest()).status());
+  }
+
+  @Test
+  void expiredRuntimeFenceRetainsBorrowUntilActivationPhysicallyDrains() throws Exception {
+    FakeStore store = new FakeStore();
+    FakeIdentityManager identities = new FakeIdentityManager();
+    var physicalProducer = new CompletableFuture<Void>();
+    var activation = new CompletableFuture<SessionIdentityLease>();
+    try (var keys = keyProvider("key-1", temporary.resolve("expiry-key.bin"));
+        var auth = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()),
+            identities, 1);
+        var login = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credentials = credentials();
+        var request = RequestScope.withTimeout(Duration.ofSeconds(30));
+        var gcRequest = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      var issued = auth.authenticate(credentials, login).toCompletableFuture().get();
+      AuthSession session = store.sessions.values().iterator().next();
+      identities.activation = activation;
+      request.trackPhysicalProducer(physicalProducer);
+      var resolving = auth.resolve(issued.tokenForResponse(), request).toCompletableFuture();
+      assertFalse(resolving.isDone());
+      AuthSessionBorrow borrow = store.borrows.values().iterator().next();
+      assertEquals(AuthSessionBorrow.State.ACTIVE, borrow.state());
+      AuthSessionRuntimeLease lease = store.runtimeLeases.get(borrow.runtimeInstanceId());
+      Clock clock = Clock.fixed(Instant.ofEpochMilli(Math.max(session.expiresAtEpochMillis(),
+          lease.leaseExpiresAtEpochMillis() + 5_001)), ZoneOffset.UTC);
+
+      assertTrue(request.cancel());
+      for (int attempt = 0; attempt < 6; attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, gcRequest);
+      }
+      assertEquals(AuthSessionRuntimeLease.State.FENCED,
+          store.runtimeLeases.get(borrow.runtimeInstanceId()).state());
+      assertFalse(physicalProducer.isDone());
+      assertFalse(resolving.isDone());
+      assertTrue(store.borrows.containsValue(borrow));
+      assertEquals(AuthSessionRetirementTodo.Phase.WAITING_FOR_BORROWS,
+          store.retirementTodos.get(session.tokenDigest()).phase());
+      assertNotNull(store.sessions.get(session.tokenDigest()).credentialEnvelope());
+      assertEquals(AuthSlot.State.RETIRING, store.slots.get(session.slotIndex()).state());
+
+      physicalProducer.complete(null);
+      activation.completeExceptionally(new IllegalStateException("activation stopped"));
+      assertThrows(java.util.concurrent.ExecutionException.class, () -> resolving.get());
+      assertTrue(store.borrows.isEmpty());
+      for (int attempt = 0; attempt < 8 && !store.retirementTodos.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, gcRequest);
+      }
+      assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+      assertEquals(AuthSlot.State.EMPTY, store.slots.get(session.slotIndex()).state());
+      assertTrue(store.retirementTodos.isEmpty());
+    } finally {
+      physicalProducer.complete(null);
+      activation.completeExceptionally(new IllegalStateException("test cleanup"));
+    }
+  }
+
+  @Test
+  void latePendingBorrowIsRevisitedAfterTheSessionTombstone() throws Exception {
+    FakeStore store = new FakeStore();
+    AuthSession session = gcSession(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
+    seedGcSession(store, session);
+    AuthSessionBorrow latePending = gcBorrow(session, AuthSessionBorrow.State.PENDING);
+    FakeStore.BorrowKey borrowKey = new FakeStore.BorrowKey(
+        latePending.tokenDigest(), latePending.borrowId());
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(300), ZoneOffset.UTC);
+
+    try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+      runGcPageAtSessionBucket(store, session, clock, request);
+      store.afterNextBorrowScan = () -> store.borrows.put(borrowKey, latePending);
+      runGcPageAtSessionBucket(store, session, clock, request);
+      assertEquals(AuthSessionRetirementTodo.Phase.BORROWS_DRAINED,
+          store.retirementTodos.get(session.tokenDigest()).phase());
+      runGcPageAtSessionBucket(store, session, clock, request);
+      runGcPageAtSessionBucket(store, session, clock, request);
+      assertTrue(store.sessions.get(session.tokenDigest()).isTombstone());
+      assertTrue(store.retirementTodos.isEmpty());
+      assertEquals(latePending, store.borrows.get(borrowKey));
+
+      for (int attempt = 0; attempt < 8 && !store.borrows.isEmpty(); attempt++) {
+        runGcPageAtSessionBucket(store, session, clock, request);
+      }
+    }
+
+    assertTrue(store.borrows.isEmpty());
+  }
 
   @Test
   void changedIdentityDomainStartsItsOwnCredentialVersionsAndNeverRevivesOldTokens() throws Exception {
@@ -464,9 +795,15 @@ class AuthSessionServiceTest {
       assertEquals(1, store.sessions.size());
       AuthSession persisted = store.sessions.values().iterator().next();
       assertEquals(AuthSession.Status.ACTIVE, persisted.status());
+      assertEquals(AuthSession.DURABLE_BORROW_PROTOCOL_VERSION,
+          persisted.borrowProtocolVersion());
       assertEquals(AuthSlot.State.ACTIVE, store.slots.get(persisted.slotIndex()).state());
       assertFalse(persisted.credentialEnvelope().toString().contains("password"));
       assertEquals(1, firstIdentities.restorableVerifications);
+
+      AuthSession legacy = asLegacyBorrowProtocol(persisted);
+      store.sessions.put(legacy.tokenDigest(), legacy);
+      assertEquals(0, legacy.borrowProtocolVersion());
 
       FakeIdentityManager secondIdentities = new FakeIdentityManager();
       AuthSessionService secondReplica = service(store, protector, secondIdentities, 2);
@@ -474,12 +811,19 @@ class AuthSessionServiceTest {
         var resolved = secondReplica.resolve(issued.tokenForResponse(), request)
             .toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
         assertEquals("milvus-service", resolved.identity().subject());
-        assertEquals(persisted.subjectDigest(), resolved.session().subjectDigest());
+        assertEquals(legacy.subjectDigest(), resolved.session().subjectDigest());
+        assertEquals(1, store.borrows.size(),
+            "resolving a legacy session must still persist an active borrow");
+        AuthSessionBorrow activeBorrow = store.borrows.values().iterator().next();
+        assertEquals(AuthSessionBorrow.State.ACTIVE, activeBorrow.state());
+        assertEquals(AuthSessionRuntimeLease.State.ACTIVE,
+            store.runtimeLeases.get(activeBorrow.runtimeInstanceId()).state());
         resolved.release().toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
         resolved.release().toCompletableFuture().get(3, java.util.concurrent.TimeUnit.SECONDS);
       }
       assertEquals(1, secondIdentities.activations);
       assertEquals(1, secondIdentities.releasedIdentityLeases);
+      assertTrue(store.borrows.isEmpty());
       assertEquals(0, secondIdentities.providerCloses,
           "releasing one request identity must not close the shared provider");
       assertTrue(issued.toString().contains("redacted"));
@@ -1153,6 +1497,31 @@ class AuthSessionServiceTest {
   }
 
   @Test
+  void nullActivationResultReleasesItsDurableBorrow() throws Exception {
+    FakeStore store = new FakeStore();
+    try (var keys = keyProvider("key-1", temporary.resolve("null-activation-key.bin"))) {
+      var protector = new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom());
+      FakeIdentityManager identities = new FakeIdentityManager();
+      AuthSessionService auth = service(store, protector, identities, 1);
+      AuthSessionService.IssuedToken issued;
+      try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(3));
+          var credentials = credentials()) {
+        issued = auth.authenticate(credentials, request).toCompletableFuture()
+            .get(3, java.util.concurrent.TimeUnit.SECONDS);
+      }
+      identities.activation = CompletableFuture.completedFuture(null);
+      try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(3))) {
+        var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+            () -> auth.resolve(issued.tokenForResponse(), request).toCompletableFuture()
+                .get(3, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+            ((AuthSessionException) failure.getCause()).reason());
+      }
+      assertTrue(store.borrows.isEmpty());
+    }
+  }
+
+  @Test
   void cancelledRequestReleasesIdentityThatActivatesLate() throws Exception {
     FakeStore store = new FakeStore();
     try (var keys = keyProvider("key-1", temporary.resolve("key.bin"))) {
@@ -1307,6 +1676,56 @@ class AuthSessionServiceTest {
     return new BackendCredentials("milvus-service", "password-1".toCharArray());
   }
 
+  private static AuthSession gcSession(int borrowProtocolVersion) {
+    return new AuthSession(key(16, 1), key(32, 2), key(32, 3), "milvus", "hbase-provider",
+        SCOPE, DATASET, 1, 1, 100, 200, 0, 1, AuthSession.Status.ACTIVE,
+        new CredentialEnvelope("key-1", CredentialEnvelope.CURRENT_AAD_VERSION,
+            new byte[CredentialEnvelope.NONCE_BYTES], new byte[CredentialEnvelope.TAG_BYTES]),
+        borrowProtocolVersion);
+  }
+
+  private static AuthSession gcSessionForPage(int tokenIndex) {
+    byte[] digest = new byte[32];
+    digest[1] = 1;
+    digest[digest.length - 1] = (byte) tokenIndex;
+    return new AuthSession(key(16, tokenIndex), ByteKey.copyOf(digest), key(32, tokenIndex + 20),
+        "milvus", "hbase-provider", SCOPE, DATASET, 1, 1, 100, 200, tokenIndex, 1,
+        AuthSession.Status.ACTIVE,
+        new CredentialEnvelope("key-1", CredentialEnvelope.CURRENT_AAD_VERSION,
+            new byte[CredentialEnvelope.NONCE_BYTES], new byte[CredentialEnvelope.TAG_BYTES]),
+        AuthSession.DURABLE_BORROW_PROTOCOL_VERSION);
+  }
+
+  private static AuthSession asLegacyBorrowProtocol(AuthSession session) {
+    return new AuthSession(session.sessionId(), session.tokenDigest(), session.subjectDigest(),
+        session.trustDomain(), session.providerId(), session.scope(), session.datasetDigest(),
+        session.credentialGeneration(), session.authorizationGeneration(),
+        session.createdAtEpochMillis(), session.expiresAtEpochMillis(), session.slotIndex(),
+        session.slotGeneration(), session.status(), session.credentialEnvelope());
+  }
+
+  private static AuthSessionBorrow gcBorrow(AuthSession session, AuthSessionBorrow.State state) {
+    return new AuthSessionBorrow(session.tokenDigest(), session.sessionId(), session.slotIndex(),
+        session.slotGeneration(), key(16, 4), key(16, 5), 150, state);
+  }
+
+  private static void seedGcSession(FakeStore store, AuthSession session) {
+    store.sessions.put(session.tokenDigest(), session);
+    store.slots.put(session.slotIndex(), new AuthSlot(session.slotIndex(),
+        session.slotGeneration(), session.sessionId(), "A".repeat(22), AuthSlot.State.ACTIVE));
+  }
+
+  private static void runGcPageAtSessionBucket(FakeStore store, AuthSession session,
+      Clock clock, RequestScope request) throws Exception {
+    AuthSessionGcCheckpoint checkpoint = store.sessionGcCheckpoint;
+    store.sessionGcCheckpoint = new AuthSessionGcCheckpoint(
+        new AuthSessionScanCursor(FakeStore.sessionBucket(session.tokenDigest()), Optional.empty()),
+        checkpoint == null ? 0 : checkpoint.completedCycles(),
+        checkpoint == null ? 0 : checkpoint.completedPages());
+    new AuthSessionGarbageCollector(store, clock).runOnePage(request).toCompletableFuture()
+        .get(3, java.util.concurrent.TimeUnit.SECONDS);
+  }
+
   private static ByteKey key(int length, int value) {
     byte[] bytes = new byte[length];
     Arrays.fill(bytes, (byte) value);
@@ -1403,6 +1822,44 @@ class AuthSessionServiceTest {
     }
   }
 
+  private static final class MutableClock extends Clock {
+    private final AtomicLong currentMillis;
+    private final ZoneId zone;
+
+    private MutableClock(long initialMillis) {
+      this(new AtomicLong(initialMillis), ZoneOffset.UTC);
+    }
+
+    private MutableClock(AtomicLong currentMillis, ZoneId zone) {
+      this.currentMillis = currentMillis;
+      this.zone = zone;
+    }
+
+    private void setMillis(long millis) {
+      currentMillis.set(millis);
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return zone;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return new MutableClock(currentMillis, zone);
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochMilli(currentMillis.get());
+    }
+
+    @Override
+    public long millis() {
+      return currentMillis.get();
+    }
+  }
+
   private static final class FakeStore implements AuthSessionStore {
     private final FakeDeploymentRegistry registry = new FakeDeploymentRegistry(
         AuthDeploymentRegistry.initial("milvus", java.util.List.of(new AuthDeploymentRegistry.Group(
@@ -1410,10 +1867,21 @@ class AuthSessionServiceTest {
     private final AuthorizationBarrierInstaller installer = new AuthorizationBarrierInstaller(
         new FakeControlStore(), Clock.fixed(Instant.ofEpochMilli(10), ZoneOffset.UTC));
     private final Map<ByteKey, AuthSession> sessions = new HashMap<>();
+    private final Map<BorrowKey, AuthSessionBorrow> borrows = new HashMap<>();
+    private final Map<ByteKey, AuthSessionRuntimeLease> runtimeLeases = new HashMap<>();
+    private final Map<ByteKey, AuthSessionRetirementTodo> retirementTodos = new HashMap<>();
     private final Map<Integer, AuthSlot> slots = new HashMap<>();
     private final Map<ByteKey, SubjectAuthority> authorities = new HashMap<>();
+    private AuthSessionGcCheckpoint sessionGcCheckpoint;
     private boolean failSessionCreateWithoutWriting;
+    private boolean failRuntimeLeaseCreateAfterWrite;
+    private boolean failRuntimeLeaseCasAfterWrite;
+    private int failRuntimeLeaseCasWithoutWriteCount;
     private int failAuthorityCasAfterWrite;
+    private Runnable beforeNextSessionCas;
+    private Runnable afterNextBorrowScan;
+
+    private record BorrowKey(ByteKey tokenDigest, ByteKey borrowId) {}
 
     @Override public synchronized CompletionStage<Optional<AuthSession>> readSession(
         ByteKey digest, RequestScope scope) {
@@ -1435,10 +1903,190 @@ class AuthSessionServiceTest {
     }
     @Override public synchronized CompletionStage<Boolean> compareAndSetSession(
         AuthSession observed, AuthSession replacement, RequestScope scope) {
+      if (beforeNextSessionCas != null) {
+        Runnable hook = beforeNextSessionCas;
+        beforeNextSessionCas = null;
+        hook.run();
+      }
       if (!sessions.getOrDefault(observed.tokenDigest(), observed).equals(observed)
           || !sessions.containsKey(observed.tokenDigest())) return CompletableFuture.completedFuture(false);
       sessions.put(observed.tokenDigest(), replacement);
       return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Optional<AuthSessionBorrow>> readBorrow(
+        ByteKey tokenDigest, ByteKey borrowId, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(
+          borrows.get(new BorrowKey(tokenDigest, borrowId))));
+    }
+    @Override public synchronized CompletionStage<Boolean> createBorrowIfAbsent(
+        AuthSessionBorrow borrow, RequestScope scope) {
+      BorrowKey key = new BorrowKey(borrow.tokenDigest(), borrow.borrowId());
+      if (borrows.containsKey(key)) return CompletableFuture.completedFuture(false);
+      borrows.put(key, borrow);
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> compareAndSetBorrow(
+        AuthSessionBorrow observed, AuthSessionBorrow replacement, RequestScope scope) {
+      BorrowKey key = new BorrowKey(observed.tokenDigest(), observed.borrowId());
+      if (observed.state() != AuthSessionBorrow.State.PENDING
+          || !replacement.equals(observed.admitted()) || !observed.equals(borrows.get(key))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      borrows.put(key, replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> deletePendingBorrowIfUnchanged(
+        AuthSessionBorrow observed, RequestScope scope) {
+      if (observed.state() != AuthSessionBorrow.State.PENDING) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "only pending borrows can be deleted without a drain proof"));
+      }
+      return CompletableFuture.completedFuture(borrows.remove(
+          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
+    }
+    @Override public synchronized CompletionStage<Boolean> releaseBorrowIfUnchanged(
+        AuthSessionBorrow observed, RequestScope scope) {
+      if (observed.state() != AuthSessionBorrow.State.ACTIVE) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "only active borrows can be released after drain"));
+      }
+      return CompletableFuture.completedFuture(borrows.remove(
+          new BorrowKey(observed.tokenDigest(), observed.borrowId()), observed));
+    }
+    @Override public synchronized CompletionStage<Optional<AuthSessionRuntimeLease>> readRuntimeLease(
+        ByteKey runtimeInstanceId, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(runtimeLeases.get(runtimeInstanceId)));
+    }
+    @Override public synchronized CompletionStage<Boolean> createRuntimeLeaseIfAbsent(
+        AuthSessionRuntimeLease lease, RequestScope scope) {
+      if (lease.state() != AuthSessionRuntimeLease.State.ACTIVE || lease.generation() != 1) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "initial runtime lease must be active at generation one"));
+      }
+      if (runtimeLeases.containsKey(lease.runtimeInstanceId())) return CompletableFuture.completedFuture(false);
+      runtimeLeases.put(lease.runtimeInstanceId(), lease);
+      if (failRuntimeLeaseCreateAfterWrite) {
+        failRuntimeLeaseCreateAfterWrite = false;
+        return CompletableFuture.failedFuture(new UnresolvedAuthSessionWrite());
+      }
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> compareAndSetRuntimeLease(
+        AuthSessionRuntimeLease observed, AuthSessionRuntimeLease replacement, RequestScope scope) {
+      if (!observed.allowsReplacement(replacement)) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException("invalid runtime lease transition"));
+      }
+      if (!observed.equals(runtimeLeases.get(observed.runtimeInstanceId()))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      if (failRuntimeLeaseCasWithoutWriteCount > 0) {
+        failRuntimeLeaseCasWithoutWriteCount--;
+        return CompletableFuture.completedFuture(false);
+      }
+      runtimeLeases.put(observed.runtimeInstanceId(), replacement);
+      if (failRuntimeLeaseCasAfterWrite) {
+        failRuntimeLeaseCasAfterWrite = false;
+        return CompletableFuture.failedFuture(new UnresolvedAuthSessionWrite());
+      }
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<AuthSessionBorrowPage> scanBorrows(
+        ByteKey tokenDigest, Optional<ByteKey> afterBorrowId, int maximumRows,
+        long maximumBytes, RequestScope scope) {
+      List<AuthSessionBorrow> candidates = borrows.values().stream()
+          .filter(borrow -> borrow.tokenDigest().equals(tokenDigest))
+          .filter(borrow -> afterBorrowId.isEmpty()
+              || borrow.borrowId().compareTo(afterBorrowId.orElseThrow()) > 0)
+          .sorted(java.util.Comparator.comparing(AuthSessionBorrow::borrowId))
+          .toList();
+      int count = boundedCount(candidates.size(), maximumRows, maximumBytes, 128L);
+      List<AuthSessionBorrow> page = candidates.subList(0, count);
+      boolean exhausted = count == candidates.size();
+      Optional<ByteKey> lastBorrowId = page.isEmpty() ? Optional.empty()
+          : Optional.of(page.get(page.size() - 1).borrowId());
+      AuthSessionBorrowPage result = new AuthSessionBorrowPage(page, lastBorrowId,
+          exhausted, 128L * count, count + (exhausted ? 0 : 1), 1);
+      if (afterNextBorrowScan != null) {
+        Runnable hook = afterNextBorrowScan;
+        afterNextBorrowScan = null;
+        hook.run();
+      }
+      return CompletableFuture.completedFuture(result);
+    }
+    @Override public synchronized CompletionStage<AuthSessionPage> scanSessions(
+        AuthSessionScanCursor cursor, int maximumRows, long maximumBytes, RequestScope scope) {
+      if (cursor.afterTokenDigest().isPresent()
+          && sessionBucket(cursor.afterTokenDigest().orElseThrow()) != cursor.bucket()) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "session cursor digest belongs to another bucket"));
+      }
+      List<AuthSession> candidates = sessions.values().stream()
+          .filter(session -> sessionBucket(session.tokenDigest()) == cursor.bucket())
+          .filter(session -> cursor.afterTokenDigest().isEmpty()
+              || session.tokenDigest().compareTo(cursor.afterTokenDigest().orElseThrow()) > 0)
+          .sorted(java.util.Comparator.comparing(AuthSession::tokenDigest))
+          .toList();
+      int count = boundedCount(candidates.size(), maximumRows, maximumBytes, 512L);
+      List<AuthSession> page = candidates.subList(0, count);
+      boolean hasMore = count < candidates.size();
+      AuthSessionScanCursor nextCursor;
+      boolean cycleCompleted = false;
+      if (hasMore) {
+        nextCursor = new AuthSessionScanCursor(cursor.bucket(),
+            Optional.of(page.get(page.size() - 1).tokenDigest()));
+      } else if (cursor.bucket() == 65_535) {
+        nextCursor = AuthSessionScanCursor.firstBucket();
+        cycleCompleted = true;
+      } else {
+        nextCursor = new AuthSessionScanCursor(cursor.bucket() + 1, Optional.empty());
+      }
+      return CompletableFuture.completedFuture(new AuthSessionPage(page, nextCursor,
+          cycleCompleted, 512L * count, count + (hasMore ? 1 : 0), 1));
+    }
+    @Override public synchronized CompletionStage<Optional<AuthSessionGcCheckpoint>>
+        readSessionGcCheckpoint(RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(sessionGcCheckpoint));
+    }
+    @Override public synchronized CompletionStage<Boolean> createSessionGcCheckpointIfAbsent(
+        AuthSessionGcCheckpoint checkpoint, RequestScope scope) {
+      if (sessionGcCheckpoint != null) return CompletableFuture.completedFuture(false);
+      sessionGcCheckpoint = checkpoint;
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> compareAndSetSessionGcCheckpoint(
+        AuthSessionGcCheckpoint observed, AuthSessionGcCheckpoint replacement, RequestScope scope) {
+      if (!observed.equals(sessionGcCheckpoint) || !observed.allowsReplacement(replacement)) {
+        return CompletableFuture.completedFuture(false);
+      }
+      sessionGcCheckpoint = replacement;
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Optional<AuthSessionRetirementTodo>>
+        readSessionRetirementTodo(ByteKey tokenDigest, RequestScope scope) {
+      return CompletableFuture.completedFuture(Optional.ofNullable(retirementTodos.get(tokenDigest)));
+    }
+    @Override public synchronized CompletionStage<Boolean> createSessionRetirementTodoIfAbsent(
+        AuthSessionRetirementTodo todo, RequestScope scope) {
+      if (retirementTodos.containsKey(todo.tokenDigest())) return CompletableFuture.completedFuture(false);
+      retirementTodos.put(todo.tokenDigest(), todo);
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> compareAndSetSessionRetirementTodo(
+        AuthSessionRetirementTodo observed, AuthSessionRetirementTodo replacement,
+        RequestScope scope) {
+      if (!observed.equals(retirementTodos.get(observed.tokenDigest()))
+          || !observed.allowsReplacement(replacement)) return CompletableFuture.completedFuture(false);
+      retirementTodos.put(observed.tokenDigest(), replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+    @Override public synchronized CompletionStage<Boolean> deleteSessionRetirementTodoIfUnchanged(
+        AuthSessionRetirementTodo observed, RequestScope scope) {
+      if (observed.phase() != AuthSessionRetirementTodo.Phase.TOMBSTONED) {
+        return CompletableFuture.failedFuture(new IllegalArgumentException(
+            "retirement todo must be tombstoned before deletion"));
+      }
+      return CompletableFuture.completedFuture(
+          retirementTodos.remove(observed.tokenDigest(), observed));
     }
     @Override public synchronized CompletionStage<Optional<AuthSlot>> readSlot(
         int index, RequestScope scope) {
@@ -1481,6 +2129,22 @@ class AuthSessionServiceTest {
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
       }
       return CompletableFuture.completedFuture(true);
+    }
+
+    private static int sessionBucket(ByteKey digest) {
+      byte[] bytes = digest.bytes();
+      return (Byte.toUnsignedInt(bytes[0]) << 8) | Byte.toUnsignedInt(bytes[1]);
+    }
+
+    private static int boundedCount(int rowCount, int maximumRows, long maximumBytes,
+        long estimatedRowBytes) {
+      if (maximumRows < 1 || maximumBytes < 1 || estimatedRowBytes < 1) {
+        throw new IllegalArgumentException("scan bounds must be positive");
+      }
+      if (rowCount == 0) return 0;
+      long maximumByBytes = maximumBytes / estimatedRowBytes;
+      if (maximumByBytes < 1) throw new IllegalArgumentException("scan row exceeds byte bound");
+      return (int) Math.min(rowCount, Math.min(maximumRows, maximumByBytes));
     }
   }
 

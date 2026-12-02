@@ -43,6 +43,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -400,7 +402,7 @@ class AuthRegistryAdminCommandTest {
     private final AsyncTable<?> table = mock(AsyncTable.class);
     private final AuthControlBinding binding = new AuthControlBinding(TableName.valueOf("etcd_candidate", "auth_control"),
         "trust", new HashSaltStrategy(new SaltProfile("crc32-bucket-v1", 1, 16, 2)));
-    private byte[] value;
+    private final Map<ByteKey, byte[]> valuesByRow = new HashMap<>();
     private boolean unknownNextWrite;
     private HBaseAuthSessionStore store;
 
@@ -415,20 +417,30 @@ class AuthRegistryAdminCommandTest {
       doAnswer(invocation -> {
         Get get = invocation.getArgument(0);
         synchronized (this) {
+          byte[] row = get.getRow();
+          byte[] value = valuesByRow.get(ByteKey.copyOf(row));
           var result = value == null ? org.apache.hadoop.hbase.client.Result.EMPTY_RESULT
               : org.apache.hadoop.hbase.client.Result.create(new org.apache.hadoop.hbase.Cell[] {
-                  new KeyValue(get.getRow(), binding.family(), new byte[] {'r'}, value)});
+                  new KeyValue(row, binding.family(), new byte[] {'r'}, value.clone())});
           return CompletableFuture.completedFuture(result);
         }
       }).when(table).get(any(Get.class));
       doAnswer(invocation -> {
+        AdvancedScanResultConsumer consumer = invocation.getArgument(1);
+        consumer.onComplete();
+        return null;
+      }).when((AsyncTable) table).scan(any(Scan.class), any(AdvancedScanResultConsumer.class));
+      doAnswer(invocation -> {
         CheckAndMutate mutation = invocation.getArgument(0);
         synchronized (this) {
+          ByteKey row = ByteKey.copyOf(mutation.getRow());
+          byte[] value = valuesByRow.get(row);
           if (!Arrays.equals(value, mutation.getValue())) {
             return CompletableFuture.completedFuture(new CheckAndMutateResult(false, null));
           }
           Put put = (Put) mutation.getAction();
-          value = CellUtil.cloneValue(put.getFamilyCellMap().firstEntry().getValue().getFirst());
+          valuesByRow.put(row,
+              CellUtil.cloneValue(put.getFamilyCellMap().firstEntry().getValue().getFirst()));
           if (unknownNextWrite) {
             unknownNextWrite = false;
             return CompletableFuture.failedFuture(new java.io.IOException("simulated lost response"));
