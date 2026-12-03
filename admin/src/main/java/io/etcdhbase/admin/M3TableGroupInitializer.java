@@ -16,7 +16,6 @@ import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.admin.config.InitializationConfiguration.HBaseProfile;
 import io.etcdhbase.core.commit.CommitState;
-import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.TableGroupIdentityService;

@@ -134,20 +134,29 @@ final class BootstrapBusinessMetadata {
       return latest.state();
     }
 
-    Boolean created = null;
-    Exception initializeFailure = null;
+    ControlInitializationAttempt attempt = tryInitializeControl(control, initial, scope);
+    Optional<ControlSnapshot> readback = readControlAfterAttempt(control, scope, attempt.failure());
+    return resolveControlInitialization(plan, control, initial, attempt, readback);
+  }
+
+  private static ControlInitializationAttempt tryInitializeControl(
+      HBaseCommitControlStore control, CommitState initial, RequestScope scope) throws Exception {
     try {
-      created = await(control.initializeIfAbsent(initial, scope), BOOTSTRAP_TIMEOUT);
+      return new ControlInitializationAttempt(
+          await(control.initializeIfAbsent(initial, scope), BOOTSTRAP_TIMEOUT), null);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw interrupted;
     } catch (Exception failure) {
-      initializeFailure = failure;
+      return new ControlInitializationAttempt(null, failure);
     }
+  }
 
-    Optional<ControlSnapshot> readback;
+  private static Optional<ControlSnapshot> readControlAfterAttempt(
+      HBaseCommitControlStore control, RequestScope scope, Exception initializeFailure)
+      throws Exception {
     try {
-      readback = await(control.read(scope), BOOTSTRAP_TIMEOUT);
+      return await(control.read(scope), BOOTSTRAP_TIMEOUT);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       if (initializeFailure != null) interrupted.addSuppressed(initializeFailure);
@@ -158,7 +167,12 @@ final class BootstrapBusinessMetadata {
       }
       throw readFailure;
     }
+  }
 
+  private static CommitState resolveControlInitialization(
+      M3TableGroupPlan plan, HBaseCommitControlStore control, CommitState initial,
+      ControlInitializationAttempt attempt, Optional<ControlSnapshot> readback) throws Exception {
+    Exception initializeFailure = attempt.failure();
     if (readback.isEmpty()) {
       if (initializeFailure != null) throw initializeFailure;
       throw new IllegalStateException("control row is missing after bootstrap initialization");
@@ -170,10 +184,10 @@ final class BootstrapBusinessMetadata {
       if (exactInitialValue) return observed.state();
       throw initializeFailure;
     }
-    if (created == null) {
+    if (attempt.created() == null) {
       throw new IllegalStateException("control initializer returned no result");
     }
-    if (created) {
+    if (attempt.created()) {
       if (!exactInitialValue) {
         throw new IllegalStateException("new control row differs from the exact initial state");
       }
@@ -183,6 +197,8 @@ final class BootstrapBusinessMetadata {
     requireExistingControlStateMatchesPlan(plan, control, observed.state());
     return observed.state();
   }
+
+  private record ControlInitializationAttempt(Boolean created, Exception failure) {}
 
   private static void requireExistingControlStateMatchesPlan(
       M3TableGroupPlan plan, HBaseCommitControlStore control, CommitState state) {
