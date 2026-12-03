@@ -1,0 +1,10 @@
+{
+  "groups": [
+    {
+      "configuration_file": "/absolute/path/to/checkout/config/examples/j59/secure-server.json",
+      "table_group_id": "local",
+      "cluster_id": "replace-with-actual-hbase-cluster-id",
+      "enabled": true
+    }
+  ]
+}

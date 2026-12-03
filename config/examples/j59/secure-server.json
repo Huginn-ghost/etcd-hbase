@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "hbase_profiles": [
+    {
+      "id": "secure-hbase",
+      "quorum": "hbase-1.example.invalid",
+      "client_port": 2181,
+      "namespace": "etcd_candidate",
+      "authentication_mode": "CREDENTIAL_REFERENCE",
+      "credential_reference": "secret://bootstrap/service-identity"
+    }
+  ],
+  "salt_profiles": [
+    {
+      "id": "crc32-sixteen-buckets",
+      "strategy_id": "crc32-bucket-v1",
+      "encoding_version": 1,
+      "bucket_count": 16,
+      "salt_width_bytes": 2,
+      "split_keys_hex": [
+        "0001",
+        "0002",
+        "0003",
+        "0004",
+        "0005",
+        "0006",
+        "0007",
+        "0008",
+        "0009",
+        "000a",
+        "000b",
+        "000c",
+        "000d",
+        "000e",
+        "000f"
+      ]
+    }
+  ],
+  "table_groups": [
+    {
+      "id": "local",
+      "schema_version": 1,
+      "hbase_profile_id": "secure-hbase",
+      "salt_profile_id": "crc32-sixteen-buckets",
+      "identity_provider_id": "secure-hbase-provider",
+      "history_layout": "NATIVE_CELL_VERSIONS",
+      "system_table": {
+        "table_name": "system",
+        "schema_version": 1,
+        "profile_version": 1,
+        "column_families": [
+          {
+            "name": "s",
+            "min_versions": 0,
+            "max_versions": 1,
+            "ttl_seconds": -1,
+            "keep_deleted_cells": "FALSE"
+          }
+        ],
+        "split_keys_hex": [
+          "0001",
+          "0002",
+          "0003",
+          "0004",
+          "0005",
+          "0006",
+          "0007",
+          "0008",
+          "0009",
+          "000a",
+          "000b",
+          "000c",
+          "000d",
+          "000e",
+          "000f"
+        ],
+        "record_categories": [
+          "DECISION",
+          "EVENT",
+          "LEASE",
+          "AUTH",
+          "CONTROL",
+          "INVOCATION",
+          "CANDIDATE",
+          "MANIFEST",
+          "SNAPSHOT_PIN",
+          "RESULT"
+        ],
+        "identity_permissions": [
+          {
+            "identity_ref": "runtime",
+            "permissions": [
+              "READ",
+              "WRITE"
+            ]
+          },
+          {
+            "identity_ref": "initializer",
+            "permissions": [
+              "READ",
+              "WRITE",
+              "CREATE",
+              "ADMIN"
+            ]
+          }
+        ]
+      },
+      "history_candidates": [
+        {
+          "history_layout": "SEPARATE_HISTORY_TABLE",
+          "tables": [
+            {
+              "table_name": "latest",
+              "schema_version": 1,
+              "profile_version": 1,
+              "column_families": [
+                {
+                  "name": "d",
+                  "min_versions": 0,
+                  "max_versions": 1,
+                  "ttl_seconds": -1,
+                  "keep_deleted_cells": "FALSE"
+                }
+              ],
+              "split_keys_hex": [
+                "0001",
+                "0002",
+                "0003",
+                "0004",
+                "0005",
+                "0006",
+                "0007",
+                "0008",
+                "0009",
+                "000a",
+                "000b",
+                "000c",
+                "000d",
+                "000e",
+                "000f"
+              ],
+              "record_categories": [
+                "CURRENT"
+              ],
+              "identity_permissions": [
+                {
+                  "identity_ref": "runtime",
+                  "permissions": [
+                    "READ",
+                    "WRITE"
+                  ]
+                },
+                {
+                  "identity_ref": "initializer",
+                  "permissions": [
+                    "READ",
+                    "WRITE",
+                    "CREATE",
+                    "ADMIN"
+                  ]
+                }
+              ]
+            },
+            {
+              "table_name": "history",
+              "schema_version": 1,
+              "profile_version": 1,
+              "column_families": [
+                {
+                  "name": "h",
+                  "min_versions": 0,
+                  "max_versions": 1,
+                  "ttl_seconds": -1,
+                  "keep_deleted_cells": "TRUE"
+                }
+              ],
+              "split_keys_hex": [
+                "0001",
+                "0002",
+                "0003",
+                "0004",
+                "0005",
+                "0006",
+                "0007",
+                "0008",
+                "0009",
+                "000a",
+                "000b",
+                "000c",
+                "000d",
+                "000e",
+                "000f"
+              ],
+              "record_categories": [
+                "HISTORY"
+              ],
+              "identity_permissions": [
+                {
+                  "identity_ref": "runtime",
+                  "permissions": [
+                    "READ",
+                    "WRITE"
+                  ]
+                },
+                {
+                  "identity_ref": "initializer",
+                  "permissions": [
+                    "READ",
+                    "WRITE",
+                    "CREATE",
+                    "ADMIN"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "history_layout": "NATIVE_CELL_VERSIONS",
+          "tables": [
+            {
+              "table_name": "kv",
+              "schema_version": 1,
+              "profile_version": 1,
+              "column_families": [
+                {
+                  "name": "d",
+                  "min_versions": 0,
+                  "max_versions": 64,
+                  "ttl_seconds": -1,
+                  "keep_deleted_cells": "TRUE"
+                }
+              ],
+              "split_keys_hex": [
+                "0001",
+                "0002",
+                "0003",
+                "0004",
+                "0005",
+                "0006",
+                "0007",
+                "0008",
+                "0009",
+                "000a",
+                "000b",
+                "000c",
+                "000d",
+                "000e",
+                "000f"
+              ],
+              "record_categories": [
+                "CURRENT",
+                "HISTORY"
+              ],
+              "identity_permissions": [
+                {
+                  "identity_ref": "runtime",
+                  "permissions": [
+                    "READ",
+                    "WRITE"
+                  ]
+                },
+                {
+                  "identity_ref": "initializer",
+                  "permissions": [
+                    "READ",
+                    "WRITE",
+                    "CREATE",
+                    "ADMIN"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "listeners": [
+    {
+      "id": "secure-local",
+      "bind_host": "127.0.0.1",
+      "port": 23790,
+      "table_group_id": "local",
+      "tls": {
+        "certificate_file": "/run/secrets/etcd-hbase/tls/server.crt",
+        "private_key_file": "/run/secrets/etcd-hbase/tls/server.key"
+      }
+    }
+  ],
+  "resources": {
+    "max_config_bytes": 65536,
+    "max_concurrent_requests": 2,
+    "request_deadline_ms": 30000,
+    "max_rpc_bytes": 2097152,
+    "max_request_bytes": 4194304,
+    "max_scanners_per_table": 4,
+    "max_queued_requests": 0
+  },
+  "authentication": {
+    "trust_domain": "quickstart",
+    "session_ttl_millis": 3600000,
+    "session_slots": 16,
+    "maximum_identity_containers": 8,
+    "secret_directory": "/run/secrets/etcd-hbase",
+    "auth_control": {
+      "hbase_profile_id": "secure-hbase",
+      "salt_profile_id": "crc32-sixteen-buckets",
+      "table_name": "auth-control",
+      "provider_id": "secure-control-provider",
+      "client_profile_id": "control-client",
+      "identity": {
+        "source": "KERBEROS_KEYTAB",
+        "principal": "service-authcontrol@EXAMPLE.INVALID",
+        "credential_reference": "secret://keytabs/authcontrol.keytab"
+      }
+    },
+    "client_profiles": [
+      {
+        "id": "endpoint-client",
+        "hbase_profile_id": "secure-hbase",
+        "authenticator_id": "kerberos-password",
+        "cluster_id": "replace-with-actual-hbase-cluster-id",
+        "hbase_site_file": "/etc/hbase/conf/hbase-site.xml",
+        "credential_versions": [
+          {
+            "principal": "user@EXAMPLE.INVALID",
+            "generation": 1,
+            "credential_reference": "secret://users/quickstart-user"
+          }
+        ],
+        "backend_identity_domain": "quickstart-realm"
+      },
+      {
+        "id": "control-client",
+        "hbase_profile_id": "secure-hbase",
+        "authenticator_id": "kerberos-password",
+        "cluster_id": "replace-with-actual-hbase-cluster-id",
+        "hbase_site_file": "/etc/hbase/conf/hbase-site.xml"
+      },
+      {
+        "id": "background-client",
+        "hbase_profile_id": "secure-hbase",
+        "authenticator_id": "kerberos-password",
+        "cluster_id": "replace-with-actual-hbase-cluster-id",
+        "hbase_site_file": "/etc/hbase/conf/hbase-site.xml"
+      }
+    ],
+    "endpoint_bindings": [
+      {
+        "table_group_id": "local",
+        "provider_id": "secure-hbase-provider",
+        "client_profile_id": "endpoint-client"
+      }
+    ],
+    "background_identities": [
+      {
+        "table_group_id": "local",
+        "provider_id": "secure-hbase-provider",
+        "client_profile_id": "background-client",
+        "identity": {
+          "source": "KERBEROS_KEYTAB",
+          "principal": "service-background@EXAMPLE.INVALID",
+          "credential_reference": "secret://keytabs/background.keytab"
+        },
+        "allowed_table_group_ids": [
+          "local"
+        ]
+      }
+    ],
+    "credential_key_ring": {
+      "active_key_id": "key-v1",
+      "keys": [
+        {
+          "key_id": "key-v1",
+          "secret_reference": "secret://credential.key"
+        }
+      ]
+    }
+  }
+}
