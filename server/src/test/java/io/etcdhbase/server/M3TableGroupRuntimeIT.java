@@ -26,6 +26,8 @@ import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.scan.ScanScheduler;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
@@ -45,8 +47,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -150,6 +154,90 @@ class M3TableGroupRuntimeIT {
         }
       }
     }
+  }
+
+  @Test
+  void legacyRuntimeRejectsIncompatibleWritersBeforePinRecoveryForBothLayouts() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      for (String file : List.of("history-table.json", "native-cell-versions.json")) {
+        assertLegacyWriterAdmission(cluster, file);
+      }
+    }
+  }
+
+  private static void assertLegacyWriterAdmission(
+      TemporaryHBaseClusterProcess cluster, String file) throws Exception {
+    var configuration = cluster.clientConfiguration();
+    M3TableGroupPlan plan = plan(
+        file, configuration.getInt("hbase.zookeeper.property.clientPort", -1));
+    var authentication = new AuthenticationScope(
+        plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(
+            plan.source().identityProviderId(), authentication, configuration,
+            HBaseAuthenticators.simpleDevelopment(),
+            (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+            1, 1, Duration.ofSeconds(30));
+         var credentials = new BackendCredentials("legacy-runtime-fixture", new char[0]);
+         var scope = RequestScope.withTimeout(Duration.ofSeconds(120))) {
+      var identity = provider.authenticate(credentials, authentication)
+          .toCompletableFuture().get(30, TimeUnit.SECONDS);
+      var initialized = M3TableGroupInitializer.initializeFresh(
+          plan, "sha256:" + plan.source().fingerprint(), identity, provider, PINS);
+      var records = HBaseSystemRecordStore.open(provider, identity, plan.system(), scope)
+          .get(30, TimeUnit.SECONDS);
+
+      assertEquals(initialized.clusterId(), TableGroupStores.openConfigured(
+          provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS).clusterId());
+      setLegacyWriterCapability(configuration, plan, OptionalInt.of(1));
+      assertEquals(initialized.clusterId(), TableGroupStores.openConfigured(
+          provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS).clusterId());
+
+      deleteSnapshotPinMarkers(configuration, plan);
+      assertLegacyWriterRejected(configuration, plan, provider, identity, scope, records,
+          OptionalInt.empty());
+      assertLegacyWriterRejected(configuration, plan, provider, identity, scope, records,
+          OptionalInt.of(2));
+    }
+  }
+
+  private static void setLegacyWriterCapability(
+      org.apache.hadoop.conf.Configuration configuration, M3TableGroupPlan plan,
+      OptionalInt resultWriterVersion) throws IOException {
+    try (Connection connection = ConnectionFactory.createConnection(configuration);
+         Admin admin = connection.getAdmin()) {
+      var descriptor = admin.getDescriptor(plan.system().table());
+      String categories = descriptor.getValue("etcdhbase.m0.record-categories");
+      assertTrue(Arrays.asList(categories.split(",", -1)).contains("RESULT"));
+      List<SchemaCapability> capabilities = Arrays.stream(categories.split(",", -1))
+          .map(category -> new SchemaCapability("system.record." + category, 1,
+              category.equals("RESULT") ? resultWriterVersion : OptionalInt.of(1)))
+          .toList();
+      admin.modifyTable(TableDescriptorBuilder.newBuilder(descriptor)
+          .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE,
+              SchemaCapabilityManifest.of(capabilities).encode())
+          .build());
+    }
+  }
+
+  private static void assertLegacyWriterRejected(
+      org.apache.hadoop.conf.Configuration configuration, M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      RequestScope scope, HBaseSystemRecordStore records, OptionalInt writerVersion)
+      throws Exception {
+    setLegacyWriterCapability(configuration, plan, writerVersion);
+    CompletionException rejected = assertThrows(CompletionException.class,
+        () -> TableGroupStores.openConfigured(provider, identity, plan, PINS, scope).join());
+    Throwable rootCause = rejected;
+    while (rootCause.getCause() != null) {
+      rootCause = rootCause.getCause();
+    }
+    assertTrue(rootCause.getMessage().contains("legacy M3 format admission failed"));
+    assertTrue(rootCause.getMessage().contains("CAPABILITY_MISMATCH"));
+    assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+        SNAPSHOT_PIN_CONFIGURATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
+    assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+        SNAPSHOT_PIN_INITIALIZATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
   }
 
   private static void assertBootstrapRuntimeAdmission(
