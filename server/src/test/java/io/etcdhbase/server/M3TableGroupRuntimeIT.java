@@ -178,20 +178,7 @@ class M3TableGroupRuntimeIT {
         .markMetadataReady("sha256:" + "ab".repeat(32))
         .markActive();
 
-    try (Connection connection = ConnectionFactory.createConnection(configuration);
-         Admin admin = connection.getAdmin()) {
-      for (var table : plan.source().tables()) {
-        TableName name = TableName.valueOf(plan.source().namespace(), table.tableName());
-        var descriptor = admin.getDescriptor(name);
-        admin.modifyTable(TableDescriptorBuilder.newBuilder(descriptor)
-            .setValue("etcdhbase.bootstrap.format-version", "1")
-            .setValue("etcdhbase.bootstrap.target-profile-id", target.targetProfileId())
-            .setValue("etcdhbase.bootstrap.generation", Long.toString(target.generation()))
-            .setValue("etcdhbase.bootstrap.plan-digest", bootstrapPlan.digest())
-            .setValue("etcdhbase.bootstrap.operation-id", active.operationId())
-            .build());
-      }
-    }
+    markBootstrapDescriptors(configuration, plan, target, bootstrapPlan, active);
 
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
       HBaseSystemRecordStore records = HBaseSystemRecordStore.open(
@@ -204,20 +191,7 @@ class M3TableGroupRuntimeIT {
           .get(30, TimeUnit.SECONDS).orElseThrow();
       deleteSnapshotPinMarkers(configuration, plan);
 
-      CompletionException missingMarker = assertThrows(CompletionException.class,
-          () -> TableGroupStores.openConfigured(provider, identity, plan, PINS, scope).join());
-      Throwable rootCause = missingMarker;
-      while (rootCause.getCause() != null) {
-        rootCause = rootCause.getCause();
-      }
-      assertTrue(rootCause.getMessage().contains("bootstrap ACTIVE marker is missing"));
-
-      assertTrue(BootstrapActivationStore.read(records, target, scope)
-          .get(30, TimeUnit.SECONDS).isEmpty());
-      assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
-          SNAPSHOT_PIN_CONFIGURATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
-      assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
-          SNAPSHOT_PIN_INITIALIZATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
+      assertMissingActiveDoesNotRestorePins(provider, identity, plan, scope, records, target);
 
       assertEquals(HBaseSystemRecordStore.CreateResult.CREATED,
           records.createIfAbsent(SystemRecordType.SNAPSHOT_PIN,
@@ -234,6 +208,46 @@ class M3TableGroupRuntimeIT {
           provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS);
       assertEquals(expectedClusterId, admitted.clusterId());
     }
+  }
+
+  private static void markBootstrapDescriptors(
+      org.apache.hadoop.conf.Configuration configuration, M3TableGroupPlan plan,
+      BootstrapTargetBinding target, BootstrapPlan bootstrapPlan, BootstrapRegistryRecord active)
+      throws IOException {
+    try (Connection connection = ConnectionFactory.createConnection(configuration);
+         Admin admin = connection.getAdmin()) {
+      for (var table : plan.source().tables()) {
+        TableName name = TableName.valueOf(plan.source().namespace(), table.tableName());
+        var descriptor = admin.getDescriptor(name);
+        admin.modifyTable(TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue("etcdhbase.bootstrap.format-version", "1")
+            .setValue("etcdhbase.bootstrap.target-profile-id", target.targetProfileId())
+            .setValue("etcdhbase.bootstrap.generation", Long.toString(target.generation()))
+            .setValue("etcdhbase.bootstrap.plan-digest", bootstrapPlan.digest())
+            .setValue("etcdhbase.bootstrap.operation-id", active.operationId())
+            .build());
+      }
+    }
+  }
+
+  private static void assertMissingActiveDoesNotRestorePins(
+      HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      M3TableGroupPlan plan, RequestScope scope, HBaseSystemRecordStore records,
+      BootstrapTargetBinding target) throws Exception {
+    CompletionException missingMarker = assertThrows(CompletionException.class,
+        () -> TableGroupStores.openConfigured(provider, identity, plan, PINS, scope).join());
+    Throwable rootCause = missingMarker;
+    while (rootCause.getCause() != null) {
+      rootCause = rootCause.getCause();
+    }
+    assertTrue(rootCause.getMessage().contains("bootstrap ACTIVE marker is missing"));
+    assertTrue(BootstrapActivationStore.read(records, target, scope)
+        .get(30, TimeUnit.SECONDS).isEmpty());
+    assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+        SNAPSHOT_PIN_CONFIGURATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
+    assertTrue(records.read(SystemRecordType.SNAPSHOT_PIN,
+        SNAPSHOT_PIN_INITIALIZATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
   }
 
   private static void deleteSnapshotPinMarkers(
