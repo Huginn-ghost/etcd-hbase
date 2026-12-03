@@ -307,40 +307,50 @@ class MaintenanceServiceTest {
   @Test
   void cancellationAndOutboundDeliveryAreOrderedByScope() throws Exception {
     for (boolean status : List.of(false, true)) {
-      try (var fixture = new Fixture()) {
-        var executor = Executors.newFixedThreadPool(2);
-        var entered = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
-        var cancelling = new CountDownLatch(1);
-        var afterClose = new AtomicBoolean();
-        var completed = new AtomicBoolean();
-        try {
-          if (status) {
-            fixture.service.status(Rpc.StatusRequest.getDefaultInstance(),
-                blockingObserver(fixture.scope, entered, release, afterClose, completed));
-          } else {
-            fixture.service.alarm(alarmRequest(0, Rpc.AlarmType.NONE),
-                blockingObserver(fixture.scope, entered, release, afterClose, completed));
-          }
-          var delivery = CompletableFuture.runAsync(() -> completeRead(fixture, status), executor);
-          assertTrue(entered.await(5, TimeUnit.SECONDS));
-          var cancellation = CompletableFuture.runAsync(() -> {
-            cancelling.countDown();
-            fixture.scope.cancel();
-          }, executor);
-          assertTrue(cancelling.await(5, TimeUnit.SECONDS));
-          assertFalse(cancellation.isDone());
-          release.countDown();
-          delivery.get(5, TimeUnit.SECONDS);
-          cancellation.get(5, TimeUnit.SECONDS);
-          assertTrue(completed.get());
-          assertFalse(afterClose.get());
-          assertEquals(1, fixture.released.get());
-        } finally {
-          release.countDown();
-          executor.shutdownNow();
-        }
+      assertCancellationAndDeliveryOrder(status);
+    }
+  }
+
+  private static void assertCancellationAndDeliveryOrder(boolean status) throws Exception {
+    try (var fixture = new Fixture()) {
+      var executor = Executors.newFixedThreadPool(2);
+      var entered = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var cancelling = new CountDownLatch(1);
+      var afterClose = new AtomicBoolean();
+      var completed = new AtomicBoolean();
+      try {
+        startBlockingRequest(fixture, status, entered, release, afterClose, completed);
+        var delivery = CompletableFuture.runAsync(() -> completeRead(fixture, status), executor);
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        var cancellation = CompletableFuture.runAsync(() -> {
+          cancelling.countDown();
+          fixture.scope.cancel();
+        }, executor);
+        assertTrue(cancelling.await(5, TimeUnit.SECONDS));
+        assertFalse(cancellation.isDone());
+        release.countDown();
+        delivery.get(5, TimeUnit.SECONDS);
+        cancellation.get(5, TimeUnit.SECONDS);
+        assertTrue(completed.get());
+        assertFalse(afterClose.get());
+        assertEquals(1, fixture.released.get());
+      } finally {
+        release.countDown();
+        executor.shutdownNow();
       }
+    }
+  }
+
+  private static void startBlockingRequest(Fixture fixture, boolean status,
+      CountDownLatch entered, CountDownLatch release, AtomicBoolean afterClose,
+      AtomicBoolean completed) {
+    if (status) {
+      fixture.service.status(Rpc.StatusRequest.getDefaultInstance(),
+          blockingObserver(fixture.scope, entered, release, afterClose, completed));
+    } else {
+      fixture.service.alarm(alarmRequest(0, Rpc.AlarmType.NONE),
+          blockingObserver(fixture.scope, entered, release, afterClose, completed));
     }
   }
 

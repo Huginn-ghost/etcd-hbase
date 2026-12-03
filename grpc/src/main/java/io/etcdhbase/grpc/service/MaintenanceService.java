@@ -226,17 +226,24 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
     }
     response.whenComplete((value, failure) -> {
       try {
-        scope.startIfOpen(() -> {
-          if (failure != null) observer.onError(ErrorProjection.project(failure));
-          else {
-            observer.onNext(value);
-            observer.onCompleted();
-          }
-        });
+        deliverIfOpen(scope, observer, value, failure);
       } finally {
         drained.complete(null);
       }
     });
+  }
+
+  private static <T> void deliverIfOpen(
+      RequestScope scope, StreamObserver<T> observer, T value, Throwable failure) {
+    scope.startIfOpen(() -> deliver(observer, value, failure));
+  }
+
+  private static <T> void deliver(StreamObserver<T> observer, T value, Throwable failure) {
+    if (failure != null) observer.onError(ErrorProjection.project(failure));
+    else {
+      observer.onNext(value);
+      observer.onCompleted();
+    }
   }
 
   @Override
