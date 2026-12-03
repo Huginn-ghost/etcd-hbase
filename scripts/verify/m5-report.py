@@ -1226,7 +1226,7 @@ J55_SCENARIOS = {
     "event-index-upgrade-resolves-unknown-and-conflicting-cas",
     "legacy-format-is-readable-but-not-writable",
     "partial-ddl-and-unknown-result-resume",
-    "partial-metadata-j50-auth-control-and-full-process-restart",
+    "partial-metadata-j50-auth-control-and-provider-reopen",
     "preprovisioned-registry-auth-and-concurrent-claims",
 }
 J55_REQUIRED_TESTS = {
@@ -1559,6 +1559,12 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         run["unverified"] = [
             "real authenticated maintenance requests against secured HBase and target-environment acceptance",
             "J56 automatic advertisement and online member-directory page reclamation",
+        ]
+    if task_id == "J55":
+        run["unverified"] = [
+            "bootstrap recovery after all application JVMs stop and restart",
+            "bootstrap recovery after all Pods are recreated",
+            "target-environment acceptance",
         ]
     _write_json(artifact_root / "run.json", run)
 

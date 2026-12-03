@@ -36,7 +36,7 @@
     "event-index-upgrade-resolves-unknown-and-conflicting-cas",
     "legacy-format-is-readable-but-not-writable",
     "partial-ddl-and-unknown-result-resume",
-    "partial-metadata-j50-auth-control-and-full-process-restart",
+    "partial-metadata-j50-auth-control-and-provider-reopen",
     "preprovisioned-registry-auth-and-concurrent-claims"
   ],
   "tests": [

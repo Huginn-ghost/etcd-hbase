@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 
@@ -284,6 +285,35 @@ class M5ReportTest(unittest.TestCase):
         )
         for module, required_include in cases:
             self._assert_j55_module_profile_rejects_invalid_setup(module, required_include)
+
+    def test_j55_rejects_full_process_restart_claim(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J55.json"
+        task = json.loads(path.read_text(encoding="utf-8"))
+        task["scenarios"].remove("partial-metadata-j50-auth-control-and-provider-reopen")
+        task["scenarios"].append("partial-metadata-j50-auth-control-and-full-process-restart")
+
+        with self.assertRaisesRegex(m5_report.ReportError, "scenarios are incomplete"):
+            m5_report._validate_task(task, path, repo)
+
+    def test_j55_run_records_unverified_restart_and_acceptance(self) -> None:
+        source = Path(__file__).parents[2] / "testkit/cases/m5/J55.json"
+        task = json.loads(source.read_text(encoding="utf-8"))
+        (self.registry / "J55.json").write_text(json.dumps(task), encoding="utf-8")
+        artifact = self.repo / "j55-run"
+        artifact.mkdir()
+        with patch.object(m5_report, "_load_task", return_value=task), \
+                patch.object(m5_report, "_source_snapshot", return_value={}), \
+                patch.object(m5_report, "_java_version", return_value="test-java"):
+            m5_report.init_run(self.repo, "J55", "public", artifact)
+
+        run = json.loads((artifact / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual("J55", run["task"])
+        self.assertEqual([
+            "bootstrap recovery after all application JVMs stop and restart",
+            "bootstrap recovery after all Pods are recreated",
+            "target-environment acceptance",
+        ], run["unverified"])
 
     def test_parameterized_maven_case_exposes_its_source_method_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
