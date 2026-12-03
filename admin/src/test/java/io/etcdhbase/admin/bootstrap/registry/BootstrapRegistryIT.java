@@ -576,6 +576,21 @@ class BootstrapRegistryIT {
     assertEquals(advanced, store.markTablesCreated(advanced));
 
     String authControlFingerprint = "sha256:" + "12".repeat(32);
+    BootstrapRegistryRecord metadataReady = assertMetadataReadyAfterUnknownAcknowledgement(
+        table, context, requested, store, advanced, authControlFingerprint);
+    assertActiveAfterUnknownAcknowledgement(
+        table, context, requested, store, metadataReady, authControlFingerprint);
+    assertEquals(beforeDescriptor, descriptor(table));
+    assertEquals(beforeTables, tableNames());
+    System.out.println(
+        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY-to-ACTIVE "
+            + "exact-CAS=true unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
+  }
+
+  private BootstrapRegistryRecord assertMetadataReadyAfterUnknownAcknowledgement(
+      TableName table, PlanContext context, BootstrapRegistryRecord requested,
+      HBaseBootstrapRegistryStore store, BootstrapRegistryRecord advanced,
+      String authControlFingerprint) throws Exception {
     AtomicBoolean injectedMetadataReadyUnknown = new AtomicBoolean();
     AtomicReference<byte[]> metadataReadyReadRow = new AtomicReference<>();
     AtomicReference<org.apache.hadoop.hbase.client.Consistency> metadataReadyReadConsistency =
@@ -609,6 +624,13 @@ class BootstrapRegistryIT {
         IllegalStateException.class,
         () -> store.markMetadataReady(metadataReady, "sha256:" + "34".repeat(32)));
 
+    return metadataReady;
+  }
+
+  private void assertActiveAfterUnknownAcknowledgement(
+      TableName table, PlanContext context, BootstrapRegistryRecord requested,
+      HBaseBootstrapRegistryStore store, BootstrapRegistryRecord metadataReady,
+      String authControlFingerprint) throws Exception {
     AtomicBoolean injectedActiveUnknown = new AtomicBoolean();
     AtomicReference<byte[]> activeReadRow = new AtomicReference<>();
     AtomicReference<org.apache.hadoop.hbase.client.Consistency> activeReadConsistency =
@@ -637,11 +659,6 @@ class BootstrapRegistryIT {
         activeReadConsistency.get());
     assertEquals(Optional.of(active), store.read(requested.key()));
     assertEquals(active, activeStore.markActive(active));
-    assertEquals(beforeDescriptor, descriptor(table));
-    assertEquals(beforeTables, tableNames());
-    System.out.println(
-        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY-to-ACTIVE "
-            + "exact-CAS=true unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
   }
 
   @Test
