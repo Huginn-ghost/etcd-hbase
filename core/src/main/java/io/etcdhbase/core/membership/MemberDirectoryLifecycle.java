@@ -300,19 +300,22 @@ public final class MemberDirectoryLifecycle {
       throw new IllegalArgumentException("instance digest must contain a 32-byte SHA-256 digest");
     }
     String checkedTableGroup = requireIdentifier(tableGroupId, "tableGroupId");
-    return readLiveRoot(checkedTableGroup, scope).thenCompose(root ->
-        readValidatedBindings(root, scope).thenApply(bindings -> {
-          long foundMemberId = 0;
-          for (DeploymentBinding binding : bindings) {
-            if (!binding.instanceDigest().equals(checkedDigest)) continue;
-            if (foundMemberId != 0) {
-              throw corrupt("member directory contains a duplicate instance digest");
-            }
-            foundMemberId = binding.memberId();
-          }
-          return foundMemberId == 0
-              ? OptionalLong.empty() : OptionalLong.of(foundMemberId);
-        }));
+    return readLiveRoot(checkedTableGroup, scope)
+        .thenCompose(root -> readValidatedBindings(root, scope))
+        .thenApply(bindings -> findMemberIdForInstanceDigest(bindings, checkedDigest));
+  }
+
+  private static OptionalLong findMemberIdForInstanceDigest(
+      List<DeploymentBinding> bindings, ByteKey instanceDigest) {
+    long foundMemberId = 0;
+    for (DeploymentBinding binding : bindings) {
+      if (!binding.instanceDigest().equals(instanceDigest)) continue;
+      if (foundMemberId != 0) {
+        throw corrupt("member directory contains a duplicate instance digest");
+      }
+      foundMemberId = binding.memberId();
+    }
+    return foundMemberId == 0 ? OptionalLong.empty() : OptionalLong.of(foundMemberId);
   }
 
   /**

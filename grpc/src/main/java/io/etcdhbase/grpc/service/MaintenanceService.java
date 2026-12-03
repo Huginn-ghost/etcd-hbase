@@ -110,28 +110,54 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
 
   private CompletableFuture<Rpc.AlarmResponse> readAlarmResponse(
       Rpc.AlarmRequest request, Optional<String> authToken, RequestScope scope) {
-    return invoke(() -> accessResolver.authorize(authToken, scope),
-        "alarm authorization future").thenCompose(access -> {
-          if (access == null) {
-            return CompletableFuture.failedFuture(
-                new IllegalStateException("alarm authorization returned no access lease"));
-          }
-          access.releaseAfterPhysicalDrain(scope);
-          return invoke(() -> alarmHeaderReader.read(scope), "alarm header future")
-              .thenCompose(header -> {
-                if (header == null || header.getClusterId() == 0 || header.getMemberId() == 0) {
-                  return CompletableFuture.failedFuture(
-                      new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-                }
-                CompletableFuture<List<MaintenanceAlarm>> alarms =
-                    request.getMemberID() != 0 && request.getMemberID() != header.getMemberId()
-                        ? CompletableFuture.completedFuture(List.of())
-                        : readAlarms(request.getAlarm(), scope);
-                return alarms.thenCompose(values ->
-                    invoke(() -> access.revalidate(scope), "alarm access revalidation future")
-                        .thenApply(ignored -> toResponse(header, values)));
-              });
-        });
+    return authorizeAlarmRead(authToken, scope)
+        .thenCompose(access -> readAuthorizedAlarmResponse(request, access, scope));
+  }
+
+  private CompletableFuture<MaintenanceRequestAccess> authorizeAlarmRead(
+      Optional<String> authToken, RequestScope scope) {
+    return invoke(() -> accessResolver.authorize(authToken, scope), "alarm authorization future");
+  }
+
+  private CompletableFuture<Rpc.AlarmResponse> readAuthorizedAlarmResponse(
+      Rpc.AlarmRequest request, MaintenanceRequestAccess access, RequestScope scope) {
+    if (access == null) {
+      return CompletableFuture.failedFuture(
+          new IllegalStateException("alarm authorization returned no access lease"));
+    }
+    access.releaseAfterPhysicalDrain(scope);
+    return readValidatedAlarmHeader(scope)
+        .thenCompose(header -> readRequestedAlarms(request, header, scope)
+            .thenApply(alarms -> new AlarmReadContext(access, header, alarms)))
+        .thenCompose(read -> revalidateAndBuildAlarmResponse(read, scope));
+  }
+
+  private CompletableFuture<Rpc.ResponseHeader> readValidatedAlarmHeader(RequestScope scope) {
+    return invoke(() -> alarmHeaderReader.read(scope), "alarm header future")
+        .thenCompose(MaintenanceService::validateAlarmHeader);
+  }
+
+  private static CompletableFuture<Rpc.ResponseHeader> validateAlarmHeader(
+      Rpc.ResponseHeader header) {
+    if (header == null || header.getClusterId() == 0 || header.getMemberId() == 0) {
+      return CompletableFuture.failedFuture(
+          new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    return CompletableFuture.completedFuture(header);
+  }
+
+  private CompletableFuture<List<MaintenanceAlarm>> readRequestedAlarms(
+      Rpc.AlarmRequest request, Rpc.ResponseHeader header, RequestScope scope) {
+    if (request.getMemberID() != 0 && request.getMemberID() != header.getMemberId()) {
+      return CompletableFuture.completedFuture(List.of());
+    }
+    return readAlarms(request.getAlarm(), scope);
+  }
+
+  private CompletableFuture<Rpc.AlarmResponse> revalidateAndBuildAlarmResponse(
+      AlarmReadContext read, RequestScope scope) {
+    return invoke(() -> read.access().revalidate(scope), "alarm access revalidation future")
+        .thenApply(ignored -> toResponse(read.header(), read.alarms()));
   }
 
   private CompletableFuture<List<MaintenanceAlarm>> readAlarms(
@@ -288,5 +314,14 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
   @FunctionalInterface
   public interface AlarmHeaderReader {
     CompletableFuture<Rpc.ResponseHeader> read(RequestScope scope);
+  }
+
+  private record AlarmReadContext(
+      MaintenanceRequestAccess access, Rpc.ResponseHeader header, List<MaintenanceAlarm> alarms) {
+    private AlarmReadContext {
+      Objects.requireNonNull(access, "access");
+      Objects.requireNonNull(header, "header");
+      Objects.requireNonNull(alarms, "alarms");
+    }
   }
 }

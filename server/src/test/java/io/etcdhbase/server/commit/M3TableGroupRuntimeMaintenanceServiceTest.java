@@ -60,67 +60,14 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
 
   @Test
   void readsExistingAlarmRecordsWithJ50AuthorizationAndAuthoritativeHeader() throws Exception {
-    var records = mock(HBaseSystemRecordStore.class);
-    when(records.supportsMaintenanceAlarms()).thenReturn(true);
-    var control = mock(HBaseCommitControlStore.class);
-    var stores = mock(TableGroupStores.class);
-    when(stores.records()).thenReturn(records);
-    when(stores.control()).thenReturn(control);
-    when(stores.clusterId()).thenReturn(CLUSTER_ID);
-    var state = CommitState.initial(ByteKey.copyOf(new byte[32]), PUBLISHED_REVISION);
-    when(control.read(any(RequestScope.class))).thenReturn(CompletableFuture.completedFuture(
-        Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+    try (var fixture = new AlarmReadFixture()) {
+      Rpc.AlarmResponse response = fixture.readAlarms();
 
-    var noSpaceAlarm = alarm(MaintenanceAlarm.Type.NOSPACE, 1);
-    var corruptAlarm = alarm(MaintenanceAlarm.Type.CORRUPT, 2);
-    when(records.read(eq(SystemRecordType.MAINTENANCE_ALARM),
-        eq(alarmIdentity(MaintenanceAlarm.Type.NOSPACE)), any(RequestScope.class)))
-        .thenReturn(record(noSpaceAlarm));
-    when(records.read(eq(SystemRecordType.MAINTENANCE_ALARM),
-        eq(alarmIdentity(MaintenanceAlarm.Type.CORRUPT)), any(RequestScope.class)))
-        .thenReturn(record(corruptAlarm));
-
-    var sessions = mock(AuthSessionService.class);
-    var session = authSession();
-    var tokenIdentity = identity("customer", "token-context");
-    var authorized = resolvedIdentity(session, tokenIdentity);
-    var revalidated = resolvedIdentity(session, tokenIdentity);
-    when(sessions.resolve(eq(AUTH_TOKEN), any(RequestScope.class)))
-        .thenReturn(CompletableFuture.completedFuture(authorized));
-    when(sessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
-        .thenReturn(CompletableFuture.completedFuture(revalidated));
-
-    var service = M3TableGroupRuntime.createMaintenanceService(stores, TABLE_GROUP,
-        identity("service", "service-context"), SERVICE_AUTHORIZATION, sessions,
-        ignored -> {}, MEMBER_ID);
-    clearInvocations(records, control, sessions);
-
-    Rpc.AlarmResponse response;
-    try (var rpc = new RpcFixture(service)) {
-      response = rpc.getAlarms(AUTH_TOKEN);
+      fixture.assertAuthoritativeResponse(response);
+      fixture.assertJ50AuthorizationAndReadOrder();
+      fixture.assertAlarmRecordsWereNotWritten();
+      fixture.assertAuthorizedIdentitiesReleased();
     }
-
-    assertEquals(CLUSTER_ID, response.getHeader().getClusterId());
-    assertEquals(MEMBER_ID, response.getHeader().getMemberId());
-    assertEquals(PUBLISHED_REVISION, response.getHeader().getRevision());
-    assertEquals(2, response.getAlarmsCount());
-    assertEquals(MEMBER_ID, response.getAlarms(0).getMemberID());
-    assertEquals(Rpc.AlarmType.NOSPACE, response.getAlarms(0).getAlarm());
-    assertEquals(MEMBER_ID, response.getAlarms(1).getMemberID());
-    assertEquals(Rpc.AlarmType.CORRUPT, response.getAlarms(1).getAlarm());
-
-    InOrder order = inOrder(sessions, control, records);
-    order.verify(sessions).resolve(eq(AUTH_TOKEN), any(RequestScope.class));
-    order.verify(control).read(any(RequestScope.class));
-    order.verify(records).read(eq(SystemRecordType.MAINTENANCE_ALARM),
-        eq(alarmIdentity(MaintenanceAlarm.Type.NOSPACE)), any(RequestScope.class));
-    order.verify(records).read(eq(SystemRecordType.MAINTENANCE_ALARM),
-        eq(alarmIdentity(MaintenanceAlarm.Type.CORRUPT)), any(RequestScope.class));
-    order.verify(sessions).resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class));
-    verify(records, never()).createIfAbsent(any(), any(), any(), any());
-    verify(records, never()).compareAndSet(any(), any(), any(), any(), any());
-    verify(authorized).release();
-    verify(revalidated).release();
   }
 
   @Test
@@ -181,6 +128,95 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
   private static AuthorizedBackendIdentity identity(String subject, String context) {
     return new AuthorizedBackendIdentity("hbase-provider", subject, context,
         AUTH_SCOPE, Set.of(TABLE_GROUP), 1);
+  }
+
+  private static final class AlarmReadFixture implements AutoCloseable {
+    private final HBaseSystemRecordStore records;
+    private final HBaseCommitControlStore control;
+    private final AuthSessionService sessions;
+    private final AuthSession session;
+    private final AuthSessionService.ResolvedIdentity authorized;
+    private final AuthSessionService.ResolvedIdentity revalidated;
+    private final RpcFixture rpc;
+
+    private AlarmReadFixture() throws Exception {
+      records = mock(HBaseSystemRecordStore.class);
+      when(records.supportsMaintenanceAlarms()).thenReturn(true);
+      control = mock(HBaseCommitControlStore.class);
+      var stores = mock(TableGroupStores.class);
+      when(stores.records()).thenReturn(records);
+      when(stores.control()).thenReturn(control);
+      when(stores.clusterId()).thenReturn(CLUSTER_ID);
+      var state = CommitState.initial(ByteKey.copyOf(new byte[32]), PUBLISHED_REVISION);
+      when(control.read(any(RequestScope.class))).thenReturn(CompletableFuture.completedFuture(
+          Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+
+      stubAlarmRecord(MaintenanceAlarm.Type.NOSPACE, 1);
+      stubAlarmRecord(MaintenanceAlarm.Type.CORRUPT, 2);
+
+      sessions = mock(AuthSessionService.class);
+      session = authSession();
+      var tokenIdentity = identity("customer", "token-context");
+      authorized = resolvedIdentity(session, tokenIdentity);
+      revalidated = resolvedIdentity(session, tokenIdentity);
+      when(sessions.resolve(eq(AUTH_TOKEN), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.completedFuture(authorized));
+      when(sessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.completedFuture(revalidated));
+
+      var service = M3TableGroupRuntime.createMaintenanceService(stores, TABLE_GROUP,
+          identity("service", "service-context"), SERVICE_AUTHORIZATION, sessions,
+          ignored -> {}, MEMBER_ID);
+      clearInvocations(records, control, sessions);
+      rpc = new RpcFixture(service);
+    }
+
+    private void stubAlarmRecord(MaintenanceAlarm.Type type, int fingerprintByte) {
+      when(records.read(eq(SystemRecordType.MAINTENANCE_ALARM),
+          eq(alarmIdentity(type)), any(RequestScope.class)))
+          .thenReturn(record(alarm(type, fingerprintByte)));
+    }
+
+    private Rpc.AlarmResponse readAlarms() {
+      return rpc.getAlarms(AUTH_TOKEN);
+    }
+
+    private void assertAuthoritativeResponse(Rpc.AlarmResponse response) {
+      assertEquals(CLUSTER_ID, response.getHeader().getClusterId());
+      assertEquals(MEMBER_ID, response.getHeader().getMemberId());
+      assertEquals(PUBLISHED_REVISION, response.getHeader().getRevision());
+      assertEquals(2, response.getAlarmsCount());
+      assertEquals(MEMBER_ID, response.getAlarms(0).getMemberID());
+      assertEquals(Rpc.AlarmType.NOSPACE, response.getAlarms(0).getAlarm());
+      assertEquals(MEMBER_ID, response.getAlarms(1).getMemberID());
+      assertEquals(Rpc.AlarmType.CORRUPT, response.getAlarms(1).getAlarm());
+    }
+
+    private void assertJ50AuthorizationAndReadOrder() {
+      InOrder order = inOrder(sessions, control, records);
+      order.verify(sessions).resolve(eq(AUTH_TOKEN), any(RequestScope.class));
+      order.verify(control).read(any(RequestScope.class));
+      order.verify(records).read(eq(SystemRecordType.MAINTENANCE_ALARM),
+          eq(alarmIdentity(MaintenanceAlarm.Type.NOSPACE)), any(RequestScope.class));
+      order.verify(records).read(eq(SystemRecordType.MAINTENANCE_ALARM),
+          eq(alarmIdentity(MaintenanceAlarm.Type.CORRUPT)), any(RequestScope.class));
+      order.verify(sessions).resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class));
+    }
+
+    private void assertAlarmRecordsWereNotWritten() {
+      verify(records, never()).createIfAbsent(any(), any(), any(), any());
+      verify(records, never()).compareAndSet(any(), any(), any(), any(), any());
+    }
+
+    private void assertAuthorizedIdentitiesReleased() {
+      verify(authorized).release();
+      verify(revalidated).release();
+    }
+
+    @Override
+    public void close() throws Exception {
+      rpc.close();
+    }
   }
 
   private static final class RpcFixture implements AutoCloseable {
