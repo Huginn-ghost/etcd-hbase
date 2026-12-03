@@ -209,6 +209,84 @@ class M5ReportTest(unittest.TestCase):
                     with self.assertRaises(m5_report.ReportError):
                         m5_report._validate_maven_profile(repo, "hbase", "m5-j53-public")
 
+    def test_j55_cannot_omit_a_bootstrap_format_or_backfill_failure_scenario(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J55.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        m5_report._validate_task(original, path, repo)
+        backfill_suite = (
+            "server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT")
+        self.assertIn("rejectsMissingEventPageWithoutAdvancingBackfillOnBothLayouts",
+                      m5_report.J55_REQUIRED_TESTS[backfill_suite])
+
+        for field in ("backend_adapters", "layouts", "scenarios"):
+            task = json.loads(json.dumps(original))
+            task[field].pop()
+            with self.subTest(field=field):
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_task(task, path, repo)
+
+        for (_module, _kind, class_name), methods in m5_report.J55_REQUIRED_TESTS.items():
+            for method in methods:
+                task = json.loads(json.dumps(original))
+                suite = next(test for test in task["tests"] if test["class"] == class_name)
+                if len(suite["methods"]) == 1:
+                    task["tests"].remove(suite)
+                else:
+                    suite["methods"].remove(method)
+                with self.subTest(class_name=class_name, missing=method):
+                    with self.assertRaisesRegex(m5_report.ReportError,
+                                                "required test methods are missing"):
+                        m5_report._validate_task(task, path, repo)
+
+    def test_j55_profiles_cannot_skip_or_omit_a_bootstrap_or_runtime_suite(self) -> None:
+        cases = (
+            ("admin", "**/BootstrapRegistryIT.java"),
+            ("hbase", "**/J44EventIndexControlStoreIT.java"),
+            ("server", "**/M3TableGroupRuntimeIT.java"),
+        )
+        source_root = Path(__file__).parents[2]
+        for module, required_include in cases:
+            with tempfile.TemporaryDirectory() as directory:
+                repo = Path(directory)
+                pom = repo / module / "pom.xml"
+                pom.parent.mkdir(parents=True)
+                original = (source_root / module / "pom.xml").read_text(encoding="utf-8")
+                pom.write_text(original, encoding="utf-8")
+                m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+                invalid = original.replace(required_include, "**/MissingIT.java")
+                pom.write_text(invalid, encoding="utf-8")
+                with self.subTest(module=module):
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+                if module == "admin":
+                    isolated = original.replace("<reuseForks>false</reuseForks>",
+                                                "<reuseForks>true</reuseForks>")
+                    pom.write_text(isolated, encoding="utf-8")
+                    with self.assertRaisesRegex(m5_report.ReportError, "isolate secure MiniCluster"):
+                        m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+    def test_parameterized_maven_case_exposes_its_source_method_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "TEST-Parameterized.xml"
+            suite = ET.Element("testsuite", {
+                "name": "Parameterized",
+                "tests": "1",
+                "failures": "0",
+                "errors": "0",
+                "skipped": "0",
+            })
+            ET.SubElement(suite, "testcase", {
+                "classname": "io.etcdhbase.admin.BootstrapTableGroupCompatibilityIT",
+                "name": "evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission(String)[1]",
+            })
+            ET.ElementTree(suite).write(report, encoding="utf-8", xml_declaration=True)
+
+            names = m5_report._test_report(report)[4]
+            self.assertIn("evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission", names)
+
 
     def test_registry_uses_repository_root_for_maven_profiles(self) -> None:
         registered = m5_report._validate_registry(self.registry)

@@ -1,7 +1,9 @@
 package io.etcdhbase.server.commit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -47,8 +49,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.hbase.client.Delete;
 import org.junit.jupiter.api.Test;
 
 /** Exercises actual checkpoint selection and materialization on temporary HBase. */
@@ -118,6 +122,110 @@ class EventBackfillPublicationIT {
           var decision = reopened.decisions().read(1, scope).join().orElseThrow();
           var root = reopened.manifests().readRoot(decision.manifestRoot(), scope).join().orElseThrow();
           assertEquals(EventRevisionIndex.fromSelected(decision, root), index);
+        } finally {
+          handoff.close();
+          handoff.drained().join();
+          ownerLane.close();
+          ownerLane.drained().join();
+          assertTrue(ownerLane.awaitTermination(Duration.ofSeconds(10)));
+        }
+      }
+    }
+  }
+
+  @Test
+  void rejectsMissingEventPageWithoutAdvancingBackfillOnBothLayouts() throws Exception {
+    for (var layout : List.of(StorageTableBinding.Layout.HISTORY, StorageTableBinding.Layout.NATIVE)) {
+      try (var fixture = M3TestEnvironment.start(layout);
+           var scope = RequestScope.withTimeout(TIMEOUT)) {
+        var original = TableGroupStores.open(fixture.factory(), fixture.identity(), fixture.system(),
+            fixture.primary(), fixture.current(), PINS, scope).join();
+        long now = System.currentTimeMillis();
+        var owner = new CommitOwnerService(original.control())
+            .claim("backfill-closure-test-owner", now, now + TIMEOUT.toMillis(), scope).join().orElseThrow();
+        owner = new AuthorizationBarrierUpgrade(original.control()).enable(owner, now, scope).join();
+        writeLegacyPut(fixture, original, owner);
+        enableCapabilities(fixture, scope);
+        var stores = TableGroupStores.open(fixture.factory(), fixture.identity(), fixture.system(),
+            fixture.primary(), fixture.current(), PINS, scope).join();
+        owner = new AuxiliaryFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
+        owner = new LeaseBindingFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
+        owner = new LeaseExpiryFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
+        owner = new EventIndexFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
+        var selected = new EventHistoryRegistryUpgrade(stores.records(), stores.control(), PINS, Clock.systemUTC())
+            .upgrade(owner, scope).join();
+        owner = selected.owner();
+        owner = new AuthorizationBarrierUpgrade(stores.control()).enable(owner, now, scope).join();
+
+        var limits = new BudgetManager.Limits(4, 4, 4, 4, 4, 1_000_000, 1024L << 20);
+        var tableGroup = fixture.system().tableGroupId();
+        var reserved = LeaseBudgetProfile.perGroupCapacity(1_572_864);
+        var budgets = new BudgetManager(limits, Map.of(tableGroup, limits), limits, reserved,
+            Map.of(tableGroup, reserved));
+        var handoff = new BoundedPublicationHandoff(1, 1, TIMEOUT);
+        var ownerLane = new SerialMutationQueue(0, 1024, 1,
+            LeaseBudgetProfile.RESERVED_OWNER_QUEUE_BYTES, TIMEOUT);
+        try {
+          var cycle = backfillCycle(fixture, stores, selected.registry(), budgets, handoff, ownerLane);
+          var backfillOwner = owner;
+          var initial = cycle.run(backfillOwner, scope).join();
+          assertTrue(initial.progressed());
+          assertFalse(initial.complete());
+
+          var beforeControl = stores.control().read(scope).join().orElseThrow();
+          var beforeState = beforeControl.state();
+          var checkpointRecord = stores.records().latestAtOrBefore(
+              SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+              EventIndexBackfillCheckpoint.routePrefix(), beforeState.finalizedSequence(), scope)
+              .join().orElseThrow();
+          var beforeCheckpoint = EventIndexBackfillCheckpoint.decode(checkpointRecord.value());
+          assertFalse(beforeCheckpoint.complete());
+          var eventIndex = new HBaseEventRevisionIndexRepository(stores.records());
+          assertTrue(eventIndex.read(2, scope).join().isEmpty());
+
+          var decision = stores.decisions().read(1, scope).join().orElseThrow();
+          var root = stores.manifests().readRoot(decision.manifestRoot(), scope).join().orElseThrow();
+          var eventPage = root.eventDirectory().orElseThrow();
+          assertEquals(0, eventPage.level());
+          assertTrue(stores.records().read(SystemRecordType.MANIFEST, eventPage.identity(), scope)
+              .join().isPresent());
+          var request = new HBaseRequestContext(scope);
+          var connection = request.borrowConnection(fixture.factory(), fixture.identity()).join();
+          var descriptorBefore = request.execute(
+              () -> connection.getAdmin().getDescriptor(fixture.system().table())).join();
+          request.execute(() -> connection.getTable(fixture.system().table()).delete(
+              new Delete(fixture.system().row(SystemRecordType.MANIFEST, eventPage.identity())))).join();
+          assertTrue(stores.records().read(SystemRecordType.MANIFEST, eventPage.identity(), scope)
+              .join().isEmpty());
+
+          var failure = assertThrows(CompletionException.class,
+              () -> cycle.run(backfillOwner, scope).join());
+          Throwable cause = failure;
+          while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+          assertEquals("sealed event page is missing", cause.getMessage());
+
+          var afterControl = stores.control().read(scope).join().orElseThrow();
+          var afterState = afterControl.state();
+          assertArrayEquals(beforeControl.comparisonToken(), afterControl.comparisonToken());
+          assertEquals(beforeState.formatVersion(), afterState.formatVersion());
+          assertEquals(beforeState.supportsEventRevisionIndex(), afterState.supportsEventRevisionIndex());
+          assertEquals(beforeState.eventRegistryNamespace(), afterState.eventRegistryNamespace());
+          assertEquals(beforeState.ownerEpoch(), afterState.ownerEpoch());
+          assertEquals(beforeState.finalizedSequence(), afterState.finalizedSequence());
+          assertEquals(beforeState.finalizedRevision(), afterState.finalizedRevision());
+          assertEquals(beforeState.publishedSequence(), afterState.publishedSequence());
+          assertEquals(beforeState.publishedRevision(), afterState.publishedRevision());
+          var afterCheckpointRecord = stores.records().latestAtOrBefore(
+              SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+              EventIndexBackfillCheckpoint.routePrefix(), afterState.finalizedSequence(), scope)
+              .join().orElseThrow();
+          assertEquals(checkpointRecord.value(), afterCheckpointRecord.value());
+          assertEquals(beforeCheckpoint,
+              EventIndexBackfillCheckpoint.decode(afterCheckpointRecord.value()));
+          assertTrue(eventIndex.read(2, scope).join().isEmpty());
+          var descriptorAfter = request.execute(
+              () -> connection.getAdmin().getDescriptor(fixture.system().table())).join();
+          assertEquals(descriptorBefore, descriptorAfter);
         } finally {
           handoff.close();
           handoff.drained().join();

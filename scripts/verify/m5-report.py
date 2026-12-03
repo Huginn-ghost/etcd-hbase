@@ -1263,7 +1263,8 @@ J55_REQUIRED_TESTS = {
          "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"},
     ("server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT"):
         {"publishesAndReopensLegacyBackfillOnBothLayouts",
-         "resumesBackfillCycleAfterReopeningBothLayouts"},
+         "resumesBackfillCycleAfterReopeningBothLayouts",
+         "rejectsMissingEventPageWithoutAdvancingBackfillOnBothLayouts"},
 }
 
 
@@ -1424,6 +1425,9 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
     if (module == "server" and profile_id in {"m5-j50-public", "m5-j51-public", "m5-j52-public"}
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
         raise ReportError(f"{profile_id[3:6].upper()} server profile must isolate Kerberos MiniKDC tests by JVM")
+    if (module == "admin" and profile_id == "m5-j55-public"
+            and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
+        raise ReportError("J55 admin profile must isolate secure MiniCluster tests by JVM")
 
 
 def _validate_all(registered: dict[str, dict[str, object]]) -> None:
@@ -1579,6 +1583,11 @@ def record_command(run_file: Path, name: str, exit_code: int,
     _write_json(run_file, run)
 
 
+def _testcase_method_name(name: str) -> str:
+    match = re.fullmatch(r"([A-Za-z_$][A-Za-z0-9_$]*)(?:\([^)]*\))?(?:\[\d+\])?", name)
+    return match.group(1) if match else name
+
+
 def _test_report(path: Path) -> tuple[int, int, int, int, set[str]]:
     if path.is_symlink() or not path.is_file():
         raise ReportError(f"registered Maven test report is missing: {path.name}")
@@ -1611,7 +1620,7 @@ def _test_report(path: Path) -> tuple[int, int, int, int, set[str]]:
         failures += counters["failures"]
         errors += counters["errors"]
         skipped += counters["skipped"]
-        testcase_names.update(case.attrib["name"] for case in cases)
+        testcase_names.update(_testcase_method_name(case.attrib["name"]) for case in cases)
     if tests <= 0:
         raise ReportError(f"registered Maven report contains zero tests: {path.name}")
     if failures or errors or skipped:

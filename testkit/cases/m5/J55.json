@@ -113,7 +113,8 @@
       "class": "io.etcdhbase.server.commit.EventBackfillPublicationIT",
       "methods": [
         "publishesAndReopensLegacyBackfillOnBothLayouts",
-        "resumesBackfillCycleAfterReopeningBothLayouts"
+        "resumesBackfillCycleAfterReopeningBothLayouts",
+        "rejectsMissingEventPageWithoutAdvancingBackfillOnBothLayouts"
       ]
     }
   ]
