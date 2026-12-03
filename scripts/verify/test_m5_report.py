@@ -105,6 +105,50 @@ class M5ReportTest(unittest.TestCase):
         (artifact / "run.json").write_text(
             json.dumps(run, ensure_ascii=False), encoding="utf-8")
 
+    def _assert_required_test_method_rejected(
+            self, original: dict, path: Path, repo: Path, class_name: str, method: str) -> None:
+        task = json.loads(json.dumps(original))
+        suite = next(test for test in task["tests"] if test["class"] == class_name)
+        if len(suite["methods"]) == 1:
+            task["tests"].remove(suite)
+        else:
+            suite["methods"].remove(method)
+        with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+            m5_report._validate_task(task, path, repo)
+
+    def _assert_maven_profile_rejects(
+            self, repo: Path, module: str, pom: Path, changed_pom: str,
+            check: str, error_pattern: str | None = None) -> None:
+        pom.write_text(changed_pom, encoding="utf-8")
+        with self.subTest(module=module, check=check):
+            if error_pattern is None:
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+            else:
+                with self.assertRaisesRegex(m5_report.ReportError, error_pattern):
+                    m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+    def _assert_j55_module_profile_rejects_invalid_setup(
+            self, module: str, required_include: str) -> None:
+        source_root = Path(__file__).parents[2]
+        original = (source_root / module / "pom.xml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            pom = repo / module / "pom.xml"
+            pom.parent.mkdir(parents=True)
+            pom.write_text(original, encoding="utf-8")
+            m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+            missing_suite = original.replace(required_include, "**/MissingIT.java")
+            self._assert_maven_profile_rejects(
+                repo, module, pom, missing_suite, "required suite omission")
+            if module == "admin":
+                shared_fork = original.replace("<reuseForks>false</reuseForks>",
+                                               "<reuseForks>true</reuseForks>")
+                self._assert_maven_profile_rejects(
+                    repo, module, pom, shared_fork, "shared secure MiniCluster fork",
+                    "isolate secure MiniCluster")
+
     def test_j52_cannot_omit_a_real_backend_adapter_or_completion_scenario(self) -> None:
         repo = Path(__file__).parents[2]
         path = repo / "testkit/cases/m5/J52.json"
@@ -228,16 +272,9 @@ class M5ReportTest(unittest.TestCase):
 
         for (_module, _kind, class_name), methods in m5_report.J55_REQUIRED_TESTS.items():
             for method in methods:
-                task = json.loads(json.dumps(original))
-                suite = next(test for test in task["tests"] if test["class"] == class_name)
-                if len(suite["methods"]) == 1:
-                    task["tests"].remove(suite)
-                else:
-                    suite["methods"].remove(method)
                 with self.subTest(class_name=class_name, missing=method):
-                    with self.assertRaisesRegex(m5_report.ReportError,
-                                                "required test methods are missing"):
-                        m5_report._validate_task(task, path, repo)
+                    self._assert_required_test_method_rejected(
+                        original, path, repo, class_name, method)
 
     def test_j55_profiles_cannot_skip_or_omit_a_bootstrap_or_runtime_suite(self) -> None:
         cases = (
@@ -245,28 +282,8 @@ class M5ReportTest(unittest.TestCase):
             ("hbase", "**/J44EventIndexControlStoreIT.java"),
             ("server", "**/M3TableGroupRuntimeIT.java"),
         )
-        source_root = Path(__file__).parents[2]
         for module, required_include in cases:
-            with tempfile.TemporaryDirectory() as directory:
-                repo = Path(directory)
-                pom = repo / module / "pom.xml"
-                pom.parent.mkdir(parents=True)
-                original = (source_root / module / "pom.xml").read_text(encoding="utf-8")
-                pom.write_text(original, encoding="utf-8")
-                m5_report._validate_maven_profile(repo, module, "m5-j55-public")
-
-                invalid = original.replace(required_include, "**/MissingIT.java")
-                pom.write_text(invalid, encoding="utf-8")
-                with self.subTest(module=module):
-                    with self.assertRaises(m5_report.ReportError):
-                        m5_report._validate_maven_profile(repo, module, "m5-j55-public")
-
-                if module == "admin":
-                    isolated = original.replace("<reuseForks>false</reuseForks>",
-                                                "<reuseForks>true</reuseForks>")
-                    pom.write_text(isolated, encoding="utf-8")
-                    with self.assertRaisesRegex(m5_report.ReportError, "isolate secure MiniCluster"):
-                        m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+            self._assert_j55_module_profile_rejects_invalid_setup(module, required_include)
 
     def test_parameterized_maven_case_exposes_its_source_method_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

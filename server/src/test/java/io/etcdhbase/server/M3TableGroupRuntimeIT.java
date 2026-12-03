@@ -178,103 +178,117 @@ class M3TableGroupRuntimeIT {
   void activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts() throws Exception {
     try (var cluster = TemporaryHBaseClusterProcess.start()) {
       for (String file : List.of("history-table.json", "native-cell-versions.json")) {
-        M3TableGroupPlan plan = plan(
-            file,
-            cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1));
-        AuthenticationScope authentication = new AuthenticationScope(
-            plan.source().tableGroupId(), plan.source().hbaseProfile().id());
-        try (var provider = new HBaseBackendIdentityProvider(
-                plan.source().identityProviderId(),
-                authentication,
-                cluster.clientConfiguration(),
-                HBaseAuthenticators.simpleDevelopment(),
-                (connection, ignored) ->
-                    connection.getAdmin().listNamespaces().thenApply(names -> null),
-                1,
-                1,
-                Duration.ofSeconds(30));
-             var credentials = new BackendCredentials("m5-event-index-upgrade", new char[0])) {
-          var identity = provider.authenticate(credentials, authentication)
-              .toCompletableFuture().get(30, TimeUnit.SECONDS);
-          var initialized = M3TableGroupInitializer.initializeFresh(
-              plan,
-              "sha256:" + plan.source().fingerprint(),
-              identity,
-              provider,
-              PINS);
+        assertActiveV4RuntimeUpgradeForLayout(cluster, file);
+      }
+    }
+  }
 
-          try (Connection connection = ConnectionFactory.createConnection(cluster.clientConfiguration());
-               Admin admin = connection.getAdmin()) {
-            var descriptor = admin.getDescriptor(plan.system().table());
-            descriptor = plan.system().withAuxiliaryCapability(descriptor);
-            descriptor = plan.system().withLeaseBindingCapability(descriptor);
-            descriptor = plan.system().withLeaseExpiryCheckpointCapability(descriptor);
-            admin.modifyTable(descriptor);
-            assertFalse(plan.system().supportsEventRevisionIndex(descriptor));
-          }
+  private static void assertActiveV4RuntimeUpgradeForLayout(
+      TemporaryHBaseClusterProcess cluster, String file) throws Exception {
+    M3TableGroupPlan plan = plan(
+        file, cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1));
+    AuthenticationScope authentication = new AuthenticationScope(
+        plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(
+            plan.source().identityProviderId(),
+            authentication,
+            cluster.clientConfiguration(),
+            HBaseAuthenticators.simpleDevelopment(),
+            (connection, ignored) ->
+                connection.getAdmin().listNamespaces().thenApply(names -> null),
+            1,
+            1,
+            Duration.ofSeconds(30));
+         var credentials = new BackendCredentials("m5-event-index-upgrade", new char[0])) {
+      var identity = provider.authenticate(credentials, authentication)
+          .toCompletableFuture().get(30, TimeUnit.SECONDS);
+      var initialized = M3TableGroupInitializer.initializeFresh(
+          plan, "sha256:" + plan.source().fingerprint(), identity, provider, PINS);
+      long v4OwnerEpoch = prepareExpiredV4RuntimeState(plan, provider, identity,
+          cluster.clientConfiguration());
 
-          long v4OwnerEpoch;
-          try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
-            var control = HBaseCommitControlStore.open(provider, identity, plan.system(), scope)
-                .get(30, TimeUnit.SECONDS);
-            var owner = new CommitOwnerService(control)
-                .claim("expired-v4-runtime-owner", 1, 2, scope)
-                .get(30, TimeUnit.SECONDS)
-                .orElseThrow();
-            owner = new AuxiliaryFormatUpgrade(control).upgrade(owner, 1, scope)
-                .get(30, TimeUnit.SECONDS);
-            owner = new LeaseBindingFormatUpgrade(control).upgrade(owner, 1, scope)
-                .get(30, TimeUnit.SECONDS);
-            new LeaseExpiryFormatUpgrade(control).upgrade(owner, 1, scope)
-                .get(30, TimeUnit.SECONDS);
+      // Runtime admission must receive the fingerprint published by this ACTIVE fixture.
+      String authControlBindingFingerprint = assertBootstrapRuntimeAdmission(
+          plan, cluster.clientConfiguration(), provider, identity, initialized.clusterId());
+      assertRuntimeUpgradesEventIndexAndRegistry(plan, cluster, provider, identity,
+          v4OwnerEpoch, authControlBindingFingerprint);
+    }
+  }
 
-            var v4 = control.read(scope).get(30, TimeUnit.SECONDS).orElseThrow().state();
-            assertEquals(CommitState.LEASE_EXPIRY_FORMAT_VERSION, v4.formatVersion());
-            assertTrue(v4.ownerLeaseExpired(System.currentTimeMillis()));
-            assertFalse(control.supportsEventRevisionIndex());
-            v4OwnerEpoch = v4.ownerEpoch();
-          }
+  private static long prepareExpiredV4RuntimeState(
+      M3TableGroupPlan plan, HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      org.apache.hadoop.conf.Configuration configuration) throws Exception {
+    try (Connection connection = ConnectionFactory.createConnection(configuration);
+         Admin admin = connection.getAdmin()) {
+      var descriptor = admin.getDescriptor(plan.system().table());
+      descriptor = plan.system().withAuxiliaryCapability(descriptor);
+      descriptor = plan.system().withLeaseBindingCapability(descriptor);
+      descriptor = plan.system().withLeaseExpiryCheckpointCapability(descriptor);
+      admin.modifyTable(descriptor);
+      assertFalse(plan.system().supportsEventRevisionIndex(descriptor));
+    }
 
-          // Runtime admission must receive the fingerprint published by this ACTIVE fixture.
-          String authControlBindingFingerprint = assertBootstrapRuntimeAdmission(
-              plan, cluster.clientConfiguration(), provider, identity, initialized.clusterId());
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var control = HBaseCommitControlStore.open(provider, identity, plan.system(), scope)
+          .get(30, TimeUnit.SECONDS);
+      var owner = new CommitOwnerService(control)
+          .claim("expired-v4-runtime-owner", 1, 2, scope)
+          .get(30, TimeUnit.SECONDS)
+          .orElseThrow();
+      owner = new AuxiliaryFormatUpgrade(control).upgrade(owner, 1, scope)
+          .get(30, TimeUnit.SECONDS);
+      owner = new LeaseBindingFormatUpgrade(control).upgrade(owner, 1, scope)
+          .get(30, TimeUnit.SECONDS);
+      new LeaseExpiryFormatUpgrade(control).upgrade(owner, 1, scope)
+          .get(30, TimeUnit.SECONDS);
 
-          var activation = m4Activation("1");
-          var runtimeConfiguration = new RuntimeConfiguration(1, List.of(
-              new RuntimeConfiguration.Listener(
-                  "m5-it", "127.0.0.1", 0, plan.source().tableGroupId())),
-              List.of(), List.of(), List.of(), RESOURCES);
-          var budgets = M3RuntimeBudgets.create(runtimeConfiguration, activation);
-          try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
-               var startup = RequestScope.withTimeout(Duration.ofSeconds(90))) {
-            M3TableGroupRuntime runtime = M3TableGroupRuntime.openAuthenticated(
-                plan, activation, RESOURCES, provider, identity, budgets, scans, startup,
-                null, null,
-                (ignoredClusterId, ignoredControl) -> Mockito.mock(AuthSessionService.class),
-                Optional.of(authControlBindingFingerprint));
-            try {
-              try (var verify = RequestScope.withTimeout(Duration.ofSeconds(30))) {
-                var control = HBaseCommitControlStore.open(provider, identity, plan.system(), verify)
-                    .get(30, TimeUnit.SECONDS);
-                var upgraded = control.read(verify).get(30, TimeUnit.SECONDS)
-                    .orElseThrow().state();
-                assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION, upgraded.formatVersion());
-                assertTrue(upgraded.supportsEventRevisionIndex());
-                assertTrue(upgraded.eventRegistryNamespace().isPresent());
-                assertTrue(upgraded.ownerEpoch() > v4OwnerEpoch);
-                assertTrue(control.supportsEventRevisionIndex());
-              }
-              try (Connection connection = ConnectionFactory.createConnection(cluster.clientConfiguration());
-                   Admin admin = connection.getAdmin()) {
-                assertTrue(plan.system().supportsEventRevisionIndex(
-                    admin.getDescriptor(plan.system().table())));
-              }
-            } finally {
-              runtime.close();
-              runtime.drained().get(30, TimeUnit.SECONDS);
-            }
-          }
+      var v4 = control.read(scope).get(30, TimeUnit.SECONDS).orElseThrow().state();
+      assertEquals(CommitState.LEASE_EXPIRY_FORMAT_VERSION, v4.formatVersion());
+      assertTrue(v4.ownerLeaseExpired(System.currentTimeMillis()));
+      assertFalse(control.supportsEventRevisionIndex());
+      return v4.ownerEpoch();
+    }
+  }
+
+  private static void assertRuntimeUpgradesEventIndexAndRegistry(
+      M3TableGroupPlan plan, TemporaryHBaseClusterProcess cluster,
+      HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      long v4OwnerEpoch, String authControlBindingFingerprint) throws Exception {
+    var activation = m4Activation("1");
+    var runtimeConfiguration = new RuntimeConfiguration(1, List.of(
+        new RuntimeConfiguration.Listener(
+            "m5-it", "127.0.0.1", 0, plan.source().tableGroupId())),
+        List.of(), List.of(), List.of(), RESOURCES);
+    var budgets = M3RuntimeBudgets.create(runtimeConfiguration, activation);
+    try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
+         var startup = RequestScope.withTimeout(Duration.ofSeconds(90))) {
+      M3TableGroupRuntime runtime = M3TableGroupRuntime.openAuthenticated(
+          plan, activation, RESOURCES, provider, identity, budgets, scans, startup,
+          null, null,
+          (ignoredClusterId, ignoredControl) -> Mockito.mock(AuthSessionService.class),
+          Optional.of(authControlBindingFingerprint));
+      try {
+        try (var verify = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+          var control = HBaseCommitControlStore.open(provider, identity, plan.system(), verify)
+              .get(30, TimeUnit.SECONDS);
+          var upgraded = control.read(verify).get(30, TimeUnit.SECONDS)
+              .orElseThrow().state();
+          assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION, upgraded.formatVersion());
+          assertTrue(upgraded.supportsEventRevisionIndex());
+          assertTrue(upgraded.eventRegistryNamespace().isPresent());
+          assertTrue(upgraded.ownerEpoch() > v4OwnerEpoch);
+          assertTrue(control.supportsEventRevisionIndex());
         }
+        try (Connection connection = ConnectionFactory.createConnection(cluster.clientConfiguration());
+             Admin admin = connection.getAdmin()) {
+          assertTrue(plan.system().supportsEventRevisionIndex(
+              admin.getDescriptor(plan.system().table())));
+        }
+      } finally {
+        runtime.close();
+        runtime.drained().get(30, TimeUnit.SECONDS);
       }
     }
   }
