@@ -15,16 +15,13 @@ import io.etcdhbase.admin.bootstrap.registry.HBaseBootstrapRegistryStore;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.admin.config.InitializationConfiguration.HBaseProfile;
-import io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
-import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.TableGroupIdentityService;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
-import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
 import io.etcdhbase.hbase.storage.HBaseAuthSessionStore;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
@@ -33,20 +30,13 @@ import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendIdentityException;
-import java.time.Clock;
 import java.time.Duration;
-import java.util.EnumSet;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
-import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.TableName;
-import org.apache.hadoop.hbase.client.AsyncAdmin;
 import org.apache.hadoop.hbase.client.AsyncConnection;
-import org.apache.hadoop.hbase.client.TableDescriptor;
 
 /** Explicit offline initialization and resumable bootstrap for an M3 table group. */
 public final class M3TableGroupInitializer {
@@ -281,7 +271,7 @@ public final class M3TableGroupInitializer {
     long clusterId;
     try (var scope = RequestScope.withTimeout(BOOTSTRAP_TIMEOUT)) {
       try {
-        verifyBusinessTableBinding(plan, authControlContext.managementIdentity(),
+        BootstrapBusinessMetadata.verifyBinding(plan, authControlContext.managementIdentity(),
             authControlContext.managementConnections(), scope);
         requireBootstrapMetadataRegistration(
             registry, expectedRegistration, registered.operationId(), authControlFingerprint);
@@ -315,7 +305,7 @@ public final class M3TableGroupInitializer {
         // A strong read validates the existing auth metadata without creating or resetting it.
         await(authStore.readRegistry(scope).toCompletableFuture(), BOOTSTRAP_TIMEOUT);
 
-        verifyBusinessTableBinding(plan, authControlContext.managementIdentity(),
+        BootstrapBusinessMetadata.verifyBinding(plan, authControlContext.managementIdentity(),
             authControlContext.managementConnections(), scope);
         long verifiedClusterId = BootstrapBusinessMetadata.initialize(
             plan,
@@ -488,11 +478,11 @@ public final class M3TableGroupInitializer {
     }
 
     try (var scope = RequestScope.withTimeout(BOOTSTRAP_TIMEOUT)) {
-      BootstrapActivationReadiness readiness = verifyBootstrapActivationReadiness(
+      BootstrapActivationVerifier.Readiness readiness = BootstrapActivationVerifier.verify(
           plan,
           pinConfiguration,
           input,
-          invocation,
+          invocation.target(),
           operation,
           authControlContext,
           scope);
@@ -543,104 +533,6 @@ public final class M3TableGroupInitializer {
               .toList(),
           readiness.clusterId());
     }
-  }
-
-  private static BootstrapActivationReadiness verifyBootstrapActivationReadiness(
-      M3TableGroupPlan plan,
-      SnapshotPinConfiguration pinConfiguration,
-      BootstrapPlanInput input,
-      BootstrapInvocation invocation,
-      BootstrapRegistryRecord operation,
-      BootstrapAuthControlContext authControlContext,
-      RequestScope scope)
-      throws Exception {
-    String expectedAuthControlFingerprint = authControlContext.authControlBindingFingerprint();
-    if (!expectedAuthControlFingerprint.equals(operation.authControlBindingFingerprint())) {
-      throw new IllegalStateException(
-          "bootstrap auth-control binding differs from the METADATA_READY operation");
-    }
-
-    verifyBusinessTableBinding(
-        plan,
-        authControlContext.managementIdentity(),
-        authControlContext.managementConnections(),
-        scope);
-    HBaseRequestContext request = new HBaseRequestContext(scope);
-    AsyncConnection connection = await(
-        request.borrowConnection(
-            authControlContext.managementConnections(), authControlContext.managementIdentity()),
-        BOOTSTRAP_TIMEOUT);
-    AsyncAdmin admin = connection.getAdmin();
-    Map<TableName, TableDescriptor> descriptors = new LinkedHashMap<>();
-    for (var table : plan.source().tables()) {
-      TableName name = TableName.valueOf(plan.source().namespace(), table.tableName());
-      TableDescriptor descriptor = await(
-          request.execute(() -> admin.getDescriptor(name)), BOOTSTRAP_TIMEOUT);
-      descriptors.put(name, descriptor);
-    }
-    ClusterMetrics metrics = await(
-        request.execute(() -> admin.getClusterMetrics(
-            EnumSet.of(ClusterMetrics.Option.CLUSTER_ID))),
-        BOOTSTRAP_TIMEOUT);
-    String backendClusterId = metrics.getClusterId();
-
-    HBaseSystemRecordStore records = await(
-        HBaseSystemRecordStore.open(
-            authControlContext.managementConnections(),
-            authControlContext.managementIdentity(),
-            plan.system(),
-            scope),
-        BOOTSTRAP_TIMEOUT);
-    HBaseCommitControlStore control = await(
-        HBaseCommitControlStore.open(
-            authControlContext.managementConnections(),
-            authControlContext.managementIdentity(),
-            plan.system(),
-            scope),
-        BOOTSTRAP_TIMEOUT);
-    ControlSnapshot controlState = await(control.read(scope), BOOTSTRAP_TIMEOUT)
-        .orElseThrow(() -> new IllegalStateException(
-            "bootstrap control state is missing before activation"));
-    BootstrapRuntimeAdmission.requireActivationReady(
-        plan,
-        pinConfiguration,
-        input,
-        invocation.target(),
-        operation,
-        Optional.ofNullable(backendClusterId).filter(value -> !value.isBlank()),
-        Map.copyOf(descriptors),
-        controlState);
-
-    long clusterId = await(
-        new TableGroupIdentityService(records).readExisting(scope), BOOTSTRAP_TIMEOUT);
-    await(
-        SnapshotPinManager.openSealed(records, pinConfiguration, Clock.systemUTC(), scope)
-            .thenCompose(manager -> manager.readBoundary(scope)),
-        BOOTSTRAP_TIMEOUT);
-    boolean eventPinsRequired = control.supportsEventRevisionIndex()
-        || plan.source().tables().stream()
-            .anyMatch(table -> table.recordCategories().contains(RecordCategory.EVENT));
-    if (eventPinsRequired) {
-      EventHistoryPinManager eventPins = controlState.state().eventRegistryNamespace().isPresent()
-          ? await(EventHistoryPinManager.openSelected(
-              records, control, pinConfiguration, Clock.systemUTC(), scope), BOOTSTRAP_TIMEOUT)
-          : await(EventHistoryPinManager.openSealed(
-              records, pinConfiguration, Clock.systemUTC(), scope), BOOTSTRAP_TIMEOUT);
-      await(eventPins.readBoundary(scope), BOOTSTRAP_TIMEOUT);
-    }
-
-    await(HBaseAuthControlInitializer.verifyExistingBinding(
-        authControlContext.authControlAdministratorConnections(),
-        authControlContext.authControlAdministratorIdentity(),
-        authControlContext.binding(),
-        scope), BOOTSTRAP_TIMEOUT);
-    HBaseAuthSessionStore authStore = await(HBaseAuthSessionStore.open(
-        authControlContext.authControlConnections(),
-        authControlContext.authControlIdentity(),
-        authControlContext.binding(),
-        scope), BOOTSTRAP_TIMEOUT);
-    await(authStore.readRegistry(scope).toCompletableFuture(), BOOTSTRAP_TIMEOUT);
-    return new BootstrapActivationReadiness(records, clusterId);
   }
 
   private static BootstrapRegistryRecord advanceRegistryAfterActiveMarker(
@@ -783,15 +675,6 @@ public final class M3TableGroupInitializer {
     return observed;
   }
 
-  private record BootstrapActivationReadiness(HBaseSystemRecordStore records, long clusterId) {
-    private BootstrapActivationReadiness {
-      Objects.requireNonNull(records, "records");
-      if (clusterId == 0) {
-        throw new IllegalArgumentException("table-group cluster ID must not be zero");
-      }
-    }
-  }
-
   private static BootstrapInvocation bootstrapInvocation(
       M3TableGroupPlan plan,
       SnapshotPinConfiguration pinConfiguration,
@@ -849,17 +732,6 @@ public final class M3TableGroupInitializer {
       case ACTIVE -> Optional.of(operation);
       case NEW, TABLES_CREATED -> Optional.empty();
     };
-  }
-
-  private static void verifyBusinessTableBinding(
-      M3TableGroupPlan plan,
-      AuthorizedBackendIdentity identity,
-      HBaseConnectionFactory connections,
-      RequestScope scope)
-      throws Exception {
-    await(HBaseMaterializationStore.openForTableGroup(
-        connections, identity, plan.system(), plan.primary(), plan.current(), scope),
-        BOOTSTRAP_TIMEOUT);
   }
 
   private static BootstrapRegistryRecord requireBootstrapMetadataRegistration(

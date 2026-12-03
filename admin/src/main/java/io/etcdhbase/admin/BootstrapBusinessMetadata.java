@@ -13,6 +13,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.codec.CommitControlMessages;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Clock;
@@ -25,6 +26,17 @@ final class BootstrapBusinessMetadata {
   private static final Duration BOOTSTRAP_TIMEOUT = Duration.ofMinutes(2);
 
   private BootstrapBusinessMetadata() {}
+
+  static void verifyBinding(
+      M3TableGroupPlan plan,
+      AuthorizedBackendIdentity identity,
+      HBaseConnectionFactory connections,
+      RequestScope scope)
+      throws Exception {
+    await(HBaseMaterializationStore.openForTableGroup(
+        connections, identity, plan.system(), plan.primary(), plan.current(), scope),
+        BOOTSTRAP_TIMEOUT);
+  }
 
   static long initialize(
       M3TableGroupPlan plan,
