@@ -201,46 +201,49 @@ public final class TableGroupStores {
       RequestScope scope,
       BootstrapDescriptorEvidence evidence) {
     return HBaseSystemRecordStore.open(factory, identity, plan.system(), scope)
-        .thenCompose(records -> HBaseCommitControlStore.open(factory, identity, plan.system(), scope)
-            .thenCompose(control -> {
-              Optional<BootstrapTargetBinding> target =
-                  BootstrapRuntimeAdmission.targetForActiveMarker(plan, evidence.descriptors());
-              CompletableFuture<Optional<BootstrapRegistryRecord>> activeMarker = target
-                  .map(value -> BootstrapActivationStore.read(records, value, scope))
-                  .orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()));
-              return activeMarker.thenCombine(
-                  control.read(scope), RuntimeAdmissionEvidence::new)
-                  .thenCompose(reads -> readClusterIdentity(records, scope)
-                      .thenCompose(persistedClusterId -> {
-                        var controlState = reads.controlState();
-                        var state = controlState.orElseThrow(() ->
-                            new IllegalStateException(
-                                "table-group control state is not initialized"))
-                            .state();
-                        if (!state.profileFingerprint().equals(plan.system().profileFingerprint())) {
-                          throw new IllegalStateException("table-group control profile differs");
-                        }
-                        BootstrapRuntimeAdmission.requireRuntimeAdmission(
-                            plan,
-                            pinConfiguration,
-                            evidence.backendClusterId(),
-                            evidence.descriptors(),
-                            reads.activeMarker(),
-                            controlState,
-                            persistedClusterId);
-                        return openReadyStores(
-                            factory,
-                            identity,
-                            plan.system(),
-                            plan.primary(),
-                            plan.current(),
-                            pinConfiguration,
-                            scope,
-                            records,
-                            control,
-                            persistedClusterId);
-                      }));
-            }));
+        .thenCompose(records -> openAdmissionControl(
+            factory, identity, plan, pinConfiguration, scope, evidence, records));
+  }
+
+  private static CompletableFuture<TableGroupStores> openAdmissionControl(
+      HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records) {
+    return HBaseCommitControlStore.open(factory, identity, plan.system(), scope)
+        .thenCompose(control -> readAdmissionEvidence(records, control, plan, scope, evidence)
+            .thenCompose(reads -> verifyAdmissionAndOpenStores(factory, identity, plan,
+                pinConfiguration, scope, evidence, records, control, reads)));
+  }
+
+  private static CompletableFuture<RuntimeAdmissionEvidence> readAdmissionEvidence(
+      HBaseSystemRecordStore records, HBaseCommitControlStore control, M3TableGroupPlan plan,
+      RequestScope scope, BootstrapDescriptorEvidence evidence) {
+    Optional<BootstrapTargetBinding> target =
+        BootstrapRuntimeAdmission.targetForActiveMarker(plan, evidence.descriptors());
+    CompletableFuture<Optional<BootstrapRegistryRecord>> activeMarker = target
+        .map(value -> BootstrapActivationStore.read(records, value, scope))
+        .orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()));
+    return activeMarker.thenCombine(control.read(scope), RuntimeAdmissionEvidence::new);
+  }
+
+  private static CompletableFuture<TableGroupStores> verifyAdmissionAndOpenStores(
+      HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records,
+      HBaseCommitControlStore control, RuntimeAdmissionEvidence reads) {
+    return readClusterIdentity(records, scope).thenCompose(persistedClusterId -> {
+      var controlState = reads.controlState();
+      var state = controlState.orElseThrow(() ->
+          new IllegalStateException("table-group control state is not initialized")).state();
+      if (!state.profileFingerprint().equals(plan.system().profileFingerprint())) {
+        throw new IllegalStateException("table-group control profile differs");
+      }
+      BootstrapRuntimeAdmission.requireRuntimeAdmission(
+          plan, pinConfiguration, evidence.backendClusterId(), evidence.descriptors(),
+          reads.activeMarker(), controlState, persistedClusterId);
+      return openReadyStores(factory, identity, plan.system(), plan.primary(), plan.current(),
+          pinConfiguration, scope, records, control, persistedClusterId);
+    });
   }
 
   /**
