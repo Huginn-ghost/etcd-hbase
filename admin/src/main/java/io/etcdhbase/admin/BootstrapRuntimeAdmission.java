@@ -6,6 +6,7 @@ import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -160,16 +161,11 @@ public final class BootstrapRuntimeAdmission {
             BootstrapTableGroupCompatibilityEvaluator.Evidence.notRead(),
             BootstrapTableGroupCompatibilityEvaluator.Evidence.present(control));
     if (metadata.readCompatibility()
-        != BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE) {
-      requireWritable(metadata, "legacy M3 format admission failed");
-    }
-    BootstrapFormatDescriptorEvaluator.Evaluation physical =
-        BootstrapFormatDescriptorEvaluator.comparePhysical(
-            legacyPlan, backendClusterId, descriptors, plan.system());
-    if (physical.writeCompatibility()
-        != BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE) {
+            != BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE
+        || !metadata.reasons().equals(
+            List.of(BootstrapFormatDescriptorEvaluator.Reason.LEGACY_FORMAT_READ_ONLY))) {
       throw new IllegalStateException(
-          "legacy M3 physical format is not writable: " + physical.reasons());
+          "legacy M3 format admission failed: " + metadata.reasons());
     }
   }
 
