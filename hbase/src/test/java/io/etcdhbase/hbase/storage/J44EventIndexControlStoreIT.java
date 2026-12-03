@@ -246,7 +246,6 @@ class J44EventIndexControlStoreIT {
 
   private static HBaseCommitControlStore initializeEventIndexControlStore(
       M1TestEnvironment environment, EventIndexFixture fixture, RequestScope scope) throws Exception {
-    var binding = fixture.binding();
     var legacy = initializeLegacyControlStore(environment, fixture, scope);
     var oldStore = legacy.store();
     var beforeEventIndexUpgrade = upgradeThroughLeaseExpiryFormat(legacy, scope);
