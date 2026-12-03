@@ -28,7 +28,13 @@
     "two-endpoint-go-sync-and-etcdctl-member-list",
     "durable-revocation-fence",
     "expired-member-removal",
-    "fresh-manifest-directory-and-m4-upgrade-compatibility"
+    "fresh-manifest-directory-and-m4-upgrade-compatibility",
+    "unsupported-rpc-rejection",
+    "deployment-binding-registration-renewal-and-revocation",
+    "alarm-persistence-and-confirmed-sources",
+    "alarm-get-filtering-authorization-and-etcdctl",
+    "status-owner-alarm-size-and-etcdctl",
+    "status-table-group-isolation"
   ],
   "tests": [
     {
@@ -122,6 +128,243 @@
         "supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts",
         "missingCapabilityFormatMarkerConflictsWithDeclaredCapability",
         "manifestDeclarationsMustMatchDescriptorCategories"
+      ]
+    },
+    {
+      "module": "grpc",
+      "kind": "surefire",
+      "class": "io.etcdhbase.grpc.service.J54UnsupportedRpcMatrixTest",
+      "methods": [
+        "unsupportedClusterMemberMutationsReturnUnimplementedWithoutResponses",
+        "unsupportedMaintenanceRpcsReturnUnimplementedWithoutResponses",
+        "lockAndElectionMethodsAreUnregisteredAndReturnUnimplemented"
+      ]
+    },
+    {
+      "module": "grpc",
+      "kind": "surefire",
+      "class": "io.etcdhbase.grpc.service.MaintenanceServiceTest",
+      "methods": [
+        "getAllAlarmsRetainsHeaderAndRevalidatesAfterRead",
+        "memberIdFiltersCallsToAlarmReader",
+        "noSpaceAndCorruptRequestsSelectTheirTypedReaders",
+        "unknownEnumValuesAreInvalidArgument",
+        "alarmWritesRemainUnimplemented",
+        "authorizationDenialIsProjectedBeforeReading",
+        "revalidationDenialDoesNotReturnAlarmData",
+        "statusUsesJ50AccessAndRevalidatesAfterReading",
+        "statusAuthorizationDenialOccursBeforeReading",
+        "statusRevalidationDenialDoesNotReturnStatusData",
+        "protocolOnlyConstructorRemainsUnimplemented"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.membership.DeploymentBindingTest",
+      "methods": [
+        "requires32ByteDigestsForAllIdentityFields",
+        "validatesConfiguredIdentifiersAndNonBlankPermissions",
+        "copiesCollectionsAndExposesOnlyUnmodifiableViews",
+        "acceptsOnlyAbsoluteHttpEndpointsWithoutCredentialsQueryOrFragment",
+        "doesNotImposeUnspecifiedPermissionUrlCountOrUrlLengthCaps",
+        "treatsTheExpiryInstantAsExpiredAndNotAcceptingNewOperations",
+        "renewalExtendsExpiryAndPreservesIdentityAndPermissions",
+        "permitsOnlyMonotoneRevocationTransitionsAndNeverRevives",
+        "rejectsVersionOverflowInsteadOfWrapping",
+        "redactsIdentityPermissionsUrlsAndDigestsFromToString"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.membership.MaintenanceAlarmReaderTest",
+      "methods": [
+        "rejectsUnboundedOrUnclassifiedEvidence",
+        "readsOnlyPresentAlarmTypesInStableOrder"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.membership.MaintenanceAlarmServiceTest",
+      "methods": [
+        "keepsOneImmutableAlarmAcrossDuplicateAndDistinctEvidence",
+        "resolvesAnUnknownCreateAcknowledgementByReadingThePersistedWinner",
+        "leavesUnknownWhenExactReadbackFindsNoDurableAlarm",
+        "preservesPermissionDenialWithoutAttemptingReadback"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.codec.DeploymentBindingKeyCodecTest",
+      "methods": [
+        "scopesStableMemberRowsByTrustDomainGroupAndMemberId",
+        "routesTheBindingIdentityThroughTheDedicatedSystemRecordType"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.codec.DeploymentBindingMessagesTest",
+      "methods": [
+        "roundTripsEveryLifecyclePhaseWithCanonicalBoundedEncoding",
+        "rejectsChecksumTamperingUnknownFieldsTruncationAndOversizedRecords",
+        "enforcesTheEncodedByteBudgetWithoutAddingCollectionCapsToTheValueModel"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.codec.MaintenanceAlarmMessagesTest",
+      "methods": [
+        "alarmTypeCodesAreStable",
+        "roundTripsBoundedAlarmEvidence",
+        "acceptsTheMaximumBoundedSourceAndRejectsOversizedOrUnknownRecords",
+        "copiesEvidenceFingerprintAtBothBoundaries"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreTest",
+      "methods": [
+        "mapsAlarmTypesToOneCasBackedSystemRecordAndReadsTheWinner",
+        "preservesPermissionDenialFromTheUnderlyingSystemRecordStore"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT",
+      "methods": [
+        "storesBoundedAlarmsAndRecoversAnUnknownCreateAcknowledgement"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.MaterializationAlarmSignalsTest",
+      "methods": [
+        "recordsNospaceOnlyForExactRemoteSpaceLimitAndPreservesWriteFailure",
+        "doesNotRecordOrdinaryIoTransientBudgetOrDifferentRemoteFailures",
+        "recordsCorruptWhenThePersistedRowIntegrityCheckRejectsData",
+        "retiredFenceRejectionDoesNotCreateCorruptionAlarm",
+        "unrelatedIllegalArgumentDoesNotCreateCorruptionAlarm",
+        "alarmWriteFailureDoesNotReplaceTheOriginalQuotaFailure"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.membership.DeploymentBindingLifecycleTest",
+      "methods": [
+        "registersIdempotentlyRenewsAndCompletesOnlyTheFencedRevocation",
+        "refusesExpiredRenewalAndSameIncarnationReactivationButAllowsANewerIncarnation",
+        "rejectsOldIncarnationWithoutChangingTheCurrentBinding",
+        "competingRevocationFencesAnInFlightRenewal",
+        "readsBackTheExactReplacementAfterAnUnknownCasResponse",
+        "preservesSynchronousStoreValidationFailureWithoutAnUnknownOutcomeReadback",
+        "doesNotRetryOrReadBackADefinitiveBackendPermissionFailure",
+        "retriesAnUnknownCasOnlyAfterStrongReadConfirmsTheExpectedValueRemains",
+        "authorizationFailureDoesNotReadOrWriteStorage",
+        "malformedClientUrlCannotBeLoadedIntoTrustedMemberConfiguration"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT",
+      "methods": [
+        "gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M5MaintenanceAlarmSourceIT",
+      "methods": [
+        "persistsOnlyConfirmedMaterializationCorruption",
+        "persistsCorruptForHistoryFenceRevisionMismatch",
+        "persistsRealNoWritesQuotaAlarmAcrossRuntimeRestart"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M5MaintenanceAlarmGetIT",
+      "methods": [
+        "rawGrpcAndEtcdctlReadPersistedAlarmsWithoutChangingCatalogOrRevision",
+        "statusAndAlarmReadsStayIsolatedBetweenTableGroups",
+        "rawGrpcAuthorizationDenialDoesNotReadAlarmRecords"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.M3TableGroupRuntimeMaintenanceServiceTest",
+      "methods": [
+        "readsExistingAlarmRecordsWithJ50AuthorizationAndAuthoritativeHeader",
+        "keepsAlarmUnimplementedWhenSystemRecordCapabilityIsAbsent"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.M3MaintenanceStatusReaderTest",
+      "methods": [
+        "projectsTheAuthoritativeHeaderLocalOwnerAlarmsAndScopedSizes",
+        "olderSizeReadCompletingLaterDoesNotReplaceTheNewerStatusSample",
+        "resolvesARemoteOwnerByItsDurableInstanceDigest",
+        "preservesUnsignedClusterAndMemberIdsWithTheHighBitSet",
+        "unavailableOwnerAlarmAndSizeDataAreProjectedWithoutInventingHealthyValues",
+        "expiredOwnerIsReportedUnavailableWithoutLookingUpAStaleMember",
+        "requestTimeoutIsNotConvertedIntoAnUnavailableMetricSample"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.HBaseTableGroupSizeReaderTest",
+      "methods": [
+        "readsOnlyConfiguredPrimaryRegionsFromTheirHostingServers",
+        "treatsRealEmptyTablesDifferentlyFromMissingRegionMetrics",
+        "returnsUnavailableForUnassignedRegionsDuplicateMetricsAndOverflow"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.commit.M3MaintenanceNoOwnerStatusIT",
+      "methods": [
+        "rawGrpcAndEtcdctlProjectNoOwnerWithoutInventingRaftLeadership"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.OwnerIncarnationTest",
+      "methods": [
+        "recoversTheStableOwnerDigestFromAValidIncarnation",
+        "rejectsLegacyMalformedAndNonCanonicalOwnerInstances"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.ApplicationBuildVersionTest",
+      "methods": [
+        "loadsTheFilteredMavenVersionForStatusResponses"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.observability.RequestMetricsTest",
+      "methods": [
+        "recordsTheLatestBoundedTableGroupSizeSampleWithItsScopeAndTime",
+        "olderSampleCompletingLaterCannotReplaceNewerStatusSample"
       ]
     }
   ]

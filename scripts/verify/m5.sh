@@ -123,7 +123,7 @@ if [[ "$task" == J51 ]]; then
     scripts/dev/mvn21.sh -B -ntp -pl server -am clean test \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false
 elif [[ "$task" == J54 ]]; then
-  [[ -n "$failsafe_selector" ]] || { echo 'J54.4 integration selector is missing' >&2; exit 2; }
+  [[ -n "$failsafe_selector" ]] || { echo 'J54 integration selector is missing' >&2; exit 2; }
   mkdir -p "$artifact_root/bin"
   run_logged etcdctl-install etcdctl-install.log etcdctl-install.stderr \
     scripts/dev/go-j03.sh -C testkit/etcdctl build -o "$artifact_root/bin/etcdctl" go.etcd.io/etcd/etcdctl/v3
@@ -133,7 +133,7 @@ elif [[ "$task" == J54 ]]; then
     scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j54-public \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false \
-      -Dj54.etcdctl.required=true "-Dj54.etcdctl.bin=$artifact_root/bin/etcdctl"
+      -Dj03.skipWire=false -Dj54.etcdctl.required=true "-Dj54.etcdctl.bin=$artifact_root/bin/etcdctl"
 elif [[ "$task" == J52 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo 'J52 integration selector is missing' >&2; exit 2; }
   run_logged maven-verify maven.log maven.stderr \

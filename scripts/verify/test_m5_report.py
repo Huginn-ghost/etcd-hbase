@@ -79,8 +79,15 @@ class M5ReportTest(unittest.TestCase):
                 "errors": str(errors),
                 "skipped": str(skipped),
             })
-            for method in test["methods"]:
-                ET.SubElement(root, "testcase", {"classname": class_name, "name": method})
+            methods = test["methods"][:tests]
+            methods += [f"extra{i}" for i in range(max(0, tests - len(methods)))]
+            cases = [ET.SubElement(root, "testcase", {"classname": class_name, "name": method})
+                     for method in methods]
+            offset = 0
+            for tag, count in (("failure", failures), ("error", errors), ("skipped", skipped)):
+                for case in cases[offset:offset + count]:
+                    ET.SubElement(case, tag)
+                offset += count
             path = self.repo / module / "target" / f"{kind}-reports" / f"TEST-{class_name}.xml"
             path.parent.mkdir(parents=True, exist_ok=True)
             ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
@@ -165,15 +172,24 @@ class M5ReportTest(unittest.TestCase):
     def test_j54_profiles_reject_skipped_or_omitted_integration_suites(self) -> None:
         original_repo = Path(__file__).parents[2]
         for module, include in (("hbase", "J54MemberDirectoryStoreIT"),
+                                ("hbase", "HBaseMaintenanceAlarmStoreIT"),
                                 ("server", "J54MemberListAuthorizationIT"),
                                 ("server", "J54MemberDirectorySyncIT"),
-                                ("server", "J54MemberDirectoryRevocationIT")):
+                                ("server", "J54MemberDirectoryRevocationIT"),
+                                ("server", "DeploymentBindingLifecycleIT"),
+                                ("server", "M5MaintenanceAlarmSourceIT"),
+                                ("server", "M5MaintenanceAlarmGetIT"),
+                                ("server", "M3MaintenanceNoOwnerStatusIT")):
             with self.subTest(module=module, include=include), tempfile.TemporaryDirectory() as directory:
                 repo = Path(directory)
                 pom = repo / module / "pom.xml"
                 pom.parent.mkdir(parents=True)
                 original = (original_repo / module / "pom.xml").read_text(encoding="utf-8")
                 pom.write_text(original.replace(f"**/{include}.java", "**/MissingIT.java"), encoding="utf-8")
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_maven_profile(repo, module, "m5-j54-public")
+                pom.write_text(original.replace("<skipITs>false</skipITs>",
+                                                "<skipITs>true</skipITs>"), encoding="utf-8")
                 with self.assertRaises(m5_report.ReportError):
                     m5_report._validate_maven_profile(repo, module, "m5-j54-public")
 
@@ -388,6 +404,31 @@ class M5ReportTest(unittest.TestCase):
                 self._write_run(artifact)
                 with self.assertRaises(m5_report.ReportError):
                     m5_report.verify_reports(self.repo, "J50", artifact)
+
+    def test_report_rejects_mismatched_case_results_and_counters(self) -> None:
+        report = self.repo / "report.xml"
+        for tag in ("failure", "error", "skipped"):
+            with self.subTest(hidden_result=tag):
+                root = ET.Element("testsuite", tests="1", failures="0", errors="0", skipped="0")
+                case = ET.SubElement(root, "testcase", name="required")
+                ET.SubElement(case, tag)
+                ET.ElementTree(root).write(report)
+                with self.assertRaisesRegex(m5_report.ReportError, "counters do not match"):
+                    m5_report._test_report(report)
+        for tests, case_count in ((1, 2), (2, 1), (-1, 1)):
+            with self.subTest(tests=tests, cases=case_count):
+                root = ET.Element("testsuite", tests=str(tests), failures="0", errors="0", skipped="0")
+                for index in range(case_count):
+                    ET.SubElement(root, "testcase", name=f"case{index}")
+                ET.ElementTree(root).write(report)
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._test_report(report)
+        root = ET.Element("testsuite", tests="2", failures="0", errors="0", skipped="0")
+        ET.SubElement(root, "testcase", name="required")
+        ET.SubElement(root, "testcase", name="additionalPassingCase")
+        ET.ElementTree(root).write(report)
+        self.assertEqual((2, 0, 0, 0, {"required", "additionalPassingCase"}),
+                         m5_report._test_report(report))
 
     def test_report_verification_requires_successful_maven_and_all_registered_methods(self) -> None:
         self._write_reports()

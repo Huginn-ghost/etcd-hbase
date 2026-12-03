@@ -996,6 +996,12 @@ J54_SCENARIOS = {
     'durable-revocation-fence',
     'expired-member-removal',
     'fresh-manifest-directory-and-m4-upgrade-compatibility',
+    'unsupported-rpc-rejection',
+    'deployment-binding-registration-renewal-and-revocation',
+    'alarm-persistence-and-confirmed-sources',
+    'alarm-get-filtering-authorization-and-etcdctl',
+    'status-owner-alarm-size-and-etcdctl',
+    'status-table-group-isolation',
 }
 J54_REQUIRED_TESTS = {
     ('core', 'surefire', 'io.etcdhbase.core.membership.MemberDirectoryLifecycleTest'): {
@@ -1025,18 +1031,6 @@ J54_REQUIRED_TESTS = {
         'revisionBarrierFailureIsUnavailableAndDoesNotReturnMembers',
         'unsupportedDirectoryCapabilityReturnsUnavailableWithoutReadingRevision',
     },
-    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.SystemTableBindingTest'): {
-        'memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat',
-    },
-    ('admin', 'surefire', 'io.etcdhbase.admin.BootstrapTableGroupCompatibilityEvaluatorTest'): {
-        'legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible',
-        'unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts',
-        'unknownCapabilityFormatsRemainUnknownWithKnownExtendedCategoriesForBothLayouts',
-        'knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities',
-        'supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts',
-        'missingCapabilityFormatMarkerConflictsWithDeclaredCapability',
-        'manifestDeclarationsMustMatchDescriptorCategories',
-    },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.J54MemberDirectoryStoreIT'): {
         'rejectsStoredRootAndPageIdentityMismatchesAsCorrupt',
         'persistsImmutablePagesAndPublishesRootsWithExactCas',
@@ -1051,24 +1045,165 @@ J54_REQUIRED_TESTS = {
         'durableRevocationBetweenFenceReadAndRootCasMakesStalePublicationUnreadable',
         'activeMemberRenewalRemovesAnExpiredMemberFromThePersistedDirectory',
     },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.SystemTableBindingTest'): {
+        'memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat',
+    },
+    ('admin', 'surefire', 'io.etcdhbase.admin.BootstrapTableGroupCompatibilityEvaluatorTest'): {
+        'legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible',
+        'unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts',
+        'unknownCapabilityFormatsRemainUnknownWithKnownExtendedCategoriesForBothLayouts',
+        'knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities',
+        'supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts',
+        'missingCapabilityFormatMarkerConflictsWithDeclaredCapability',
+        'manifestDeclarationsMustMatchDescriptorCategories',
+    },
+    ('grpc', 'surefire', 'io.etcdhbase.grpc.service.J54UnsupportedRpcMatrixTest'): {
+        'unsupportedClusterMemberMutationsReturnUnimplementedWithoutResponses',
+        'unsupportedMaintenanceRpcsReturnUnimplementedWithoutResponses',
+        'lockAndElectionMethodsAreUnregisteredAndReturnUnimplemented',
+    },
+    ('grpc', 'surefire', 'io.etcdhbase.grpc.service.MaintenanceServiceTest'): {
+        'getAllAlarmsRetainsHeaderAndRevalidatesAfterRead',
+        'memberIdFiltersCallsToAlarmReader',
+        'noSpaceAndCorruptRequestsSelectTheirTypedReaders',
+        'unknownEnumValuesAreInvalidArgument',
+        'alarmWritesRemainUnimplemented',
+        'authorizationDenialIsProjectedBeforeReading',
+        'revalidationDenialDoesNotReturnAlarmData',
+        'statusUsesJ50AccessAndRevalidatesAfterReading',
+        'statusAuthorizationDenialOccursBeforeReading',
+        'statusRevalidationDenialDoesNotReturnStatusData',
+        'protocolOnlyConstructorRemainsUnimplemented',
+    },
+    ('core', 'surefire', 'io.etcdhbase.core.membership.DeploymentBindingTest'): {
+        'requires32ByteDigestsForAllIdentityFields',
+        'validatesConfiguredIdentifiersAndNonBlankPermissions',
+        'copiesCollectionsAndExposesOnlyUnmodifiableViews',
+        'acceptsOnlyAbsoluteHttpEndpointsWithoutCredentialsQueryOrFragment',
+        'doesNotImposeUnspecifiedPermissionUrlCountOrUrlLengthCaps',
+        'treatsTheExpiryInstantAsExpiredAndNotAcceptingNewOperations',
+        'renewalExtendsExpiryAndPreservesIdentityAndPermissions',
+        'permitsOnlyMonotoneRevocationTransitionsAndNeverRevives',
+        'rejectsVersionOverflowInsteadOfWrapping',
+        'redactsIdentityPermissionsUrlsAndDigestsFromToString',
+    },
+    ('core', 'surefire', 'io.etcdhbase.core.membership.MaintenanceAlarmReaderTest'): {
+        'rejectsUnboundedOrUnclassifiedEvidence',
+        'readsOnlyPresentAlarmTypesInStableOrder',
+    },
+    ('core', 'surefire', 'io.etcdhbase.core.membership.MaintenanceAlarmServiceTest'): {
+        'keepsOneImmutableAlarmAcrossDuplicateAndDistinctEvidence',
+        'resolvesAnUnknownCreateAcknowledgementByReadingThePersistedWinner',
+        'leavesUnknownWhenExactReadbackFindsNoDurableAlarm',
+        'preservesPermissionDenialWithoutAttemptingReadback',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.codec.DeploymentBindingKeyCodecTest'): {
+        'scopesStableMemberRowsByTrustDomainGroupAndMemberId',
+        'routesTheBindingIdentityThroughTheDedicatedSystemRecordType',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.codec.DeploymentBindingMessagesTest'): {
+        'roundTripsEveryLifecyclePhaseWithCanonicalBoundedEncoding',
+        'rejectsChecksumTamperingUnknownFieldsTruncationAndOversizedRecords',
+        'enforcesTheEncodedByteBudgetWithoutAddingCollectionCapsToTheValueModel',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.codec.MaintenanceAlarmMessagesTest'): {
+        'alarmTypeCodesAreStable',
+        'roundTripsBoundedAlarmEvidence',
+        'acceptsTheMaximumBoundedSourceAndRejectsOversizedOrUnknownRecords',
+        'copiesEvidenceFingerprintAtBothBoundaries',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreTest'): {
+        'mapsAlarmTypesToOneCasBackedSystemRecordAndReadsTheWinner',
+        'preservesPermissionDenialFromTheUnderlyingSystemRecordStore',
+    },
+    ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT'): {
+        'storesBoundedAlarmsAndRecoversAnUnknownCreateAcknowledgement',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.MaterializationAlarmSignalsTest'): {
+        'recordsNospaceOnlyForExactRemoteSpaceLimitAndPreservesWriteFailure',
+        'doesNotRecordOrdinaryIoTransientBudgetOrDifferentRemoteFailures',
+        'recordsCorruptWhenThePersistedRowIntegrityCheckRejectsData',
+        'retiredFenceRejectionDoesNotCreateCorruptionAlarm',
+        'unrelatedIllegalArgumentDoesNotCreateCorruptionAlarm',
+        'alarmWriteFailureDoesNotReplaceTheOriginalQuotaFailure',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.membership.DeploymentBindingLifecycleTest'): {
+        'registersIdempotentlyRenewsAndCompletesOnlyTheFencedRevocation',
+        'refusesExpiredRenewalAndSameIncarnationReactivationButAllowsANewerIncarnation',
+        'rejectsOldIncarnationWithoutChangingTheCurrentBinding',
+        'competingRevocationFencesAnInFlightRenewal',
+        'readsBackTheExactReplacementAfterAnUnknownCasResponse',
+        'preservesSynchronousStoreValidationFailureWithoutAnUnknownOutcomeReadback',
+        'doesNotRetryOrReadBackADefinitiveBackendPermissionFailure',
+        'retriesAnUnknownCasOnlyAfterStrongReadConfirmsTheExpectedValueRemains',
+        'authorizationFailureDoesNotReadOrWriteStorage',
+        'malformedClientUrlCannotBeLoadedIntoTrustedMemberConfiguration',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.membership.DeploymentBindingLifecycleIT'): {
+        'gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.M5MaintenanceAlarmSourceIT'): {
+        'persistsOnlyConfirmedMaterializationCorruption',
+        'persistsCorruptForHistoryFenceRevisionMismatch',
+        'persistsRealNoWritesQuotaAlarmAcrossRuntimeRestart',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.M5MaintenanceAlarmGetIT'): {
+        'rawGrpcAndEtcdctlReadPersistedAlarmsWithoutChangingCatalogOrRevision',
+        'statusAndAlarmReadsStayIsolatedBetweenTableGroups',
+        'rawGrpcAuthorizationDenialDoesNotReadAlarmRecords',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.M3TableGroupRuntimeMaintenanceServiceTest'): {
+        'readsExistingAlarmRecordsWithJ50AuthorizationAndAuthoritativeHeader',
+        'keepsAlarmUnimplementedWhenSystemRecordCapabilityIsAbsent',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.M3MaintenanceStatusReaderTest'): {
+        'projectsTheAuthoritativeHeaderLocalOwnerAlarmsAndScopedSizes',
+        'olderSizeReadCompletingLaterDoesNotReplaceTheNewerStatusSample',
+        'resolvesARemoteOwnerByItsDurableInstanceDigest',
+        'preservesUnsignedClusterAndMemberIdsWithTheHighBitSet',
+        'unavailableOwnerAlarmAndSizeDataAreProjectedWithoutInventingHealthyValues',
+        'expiredOwnerIsReportedUnavailableWithoutLookingUpAStaleMember',
+        'requestTimeoutIsNotConvertedIntoAnUnavailableMetricSample',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.HBaseTableGroupSizeReaderTest'): {
+        'readsOnlyConfiguredPrimaryRegionsFromTheirHostingServers',
+        'treatsRealEmptyTablesDifferentlyFromMissingRegionMetrics',
+        'returnsUnavailableForUnassignedRegionsDuplicateMetricsAndOverflow',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.commit.M3MaintenanceNoOwnerStatusIT'): {
+        'rawGrpcAndEtcdctlProjectNoOwnerWithoutInventingRaftLeadership',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.OwnerIncarnationTest'): {
+        'recoversTheStableOwnerDigestFromAValidIncarnation',
+        'rejectsLegacyMalformedAndNonCanonicalOwnerInstances',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.ApplicationBuildVersionTest'): {
+        'loadsTheFilteredMavenVersionForStatusResponses',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.observability.RequestMetricsTest'): {
+        'recordsTheLatestBoundedTableGroupSizeSampleWithItsScopeAndTime',
+        'olderSampleCompletingLaterCannotReplaceNewerStatusSample',
+    },
 }
 
 
 def _validate_j54(task: dict[str, object], repo: Path) -> None:
     if (task.get("backend_adapters") != ["minicluster-simple", "minicluster-authorized"]
             or task.get("layouts") != ["system-record-hbase"]):
-        raise ReportError("J54.4 backend or layout coverage is incomplete")
+        raise ReportError("J54 backend or layout coverage is incomplete")
     scenarios = task.get("scenarios")
     if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
             or len(scenarios) != len(J54_SCENARIOS) or set(scenarios) != J54_SCENARIOS):
-        raise ReportError("J54.4 discovery scenarios are incomplete")
+        raise ReportError("J54 scenarios are incomplete")
     profiles = [{"module": "hbase", "id": "m5-j54-public"},
                 {"module": "server", "id": "m5-j54-public"}]
     if task.get("maven_profiles") != profiles:
-        raise ReportError("J54.4 must execute HBase and server integration profiles")
+        raise ReportError("J54 must execute HBase and server integration profiles")
     for entry in profiles:
         _validate_maven_profile(repo, entry["module"], entry["id"])
-    _validate_suites(task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "admin", "server"})
+    _validate_suites(
+        task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "grpc", "admin", "server"})
+
 
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
@@ -1174,10 +1309,15 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         },
         ("m5-j53-public", "hbase"): {"**/HBaseLeaseExpiryCandidateGcIT.java"},
         ("m5-j53-public", "admin"): {"**/J53GenerationRebuildIT.java"},
-        ("m5-j54-public", "hbase"): {"**/J54MemberDirectoryStoreIT.java"},
+        ("m5-j54-public", "hbase"): {"**/J54MemberDirectoryStoreIT.java",
+                                      "**/HBaseMaintenanceAlarmStoreIT.java"},
         ("m5-j54-public", "server"): {"**/J54MemberListAuthorizationIT.java",
                                       "**/J54MemberDirectorySyncIT.java",
-                                      "**/J54MemberDirectoryRevocationIT.java"},
+                                      "**/J54MemberDirectoryRevocationIT.java",
+                                      "**/DeploymentBindingLifecycleIT.java",
+                                      "**/M5MaintenanceAlarmSourceIT.java",
+                                      "**/M5MaintenanceAlarmGetIT.java",
+                                      "**/M3MaintenanceNoOwnerStatusIT.java"},
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
@@ -1308,8 +1448,10 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "long-running layout churn, target-environment acceptance, and full J53 GC completion",
         ]
     if task_id == "J54":
-        run["unverified"] = ["J54.5 completion, J56 automatic advertisement and target-environment acceptance",
-                             "online member-directory page reclamation"]
+        run["unverified"] = [
+            "real authenticated maintenance requests against secured HBase and target-environment acceptance",
+            "J56 automatic advertisement and online member-directory page reclamation",
+        ]
     _write_json(artifact_root / "run.json", run)
 
 
@@ -1340,20 +1482,32 @@ def _test_report(path: Path) -> tuple[int, int, int, int, set[str]]:
         root = ET.parse(path).getroot()
     except ET.ParseError as error:
         raise ReportError(f"registered Maven test report is invalid: {path.name}") from error
-    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    suites = [root] if root.tag == "testsuite" else (
+        root.findall("testsuite") if root.tag == "testsuites" else [])
     if not suites or any(suite.tag != "testsuite" for suite in suites):
         raise ReportError(f"Maven report has no test suites: {path.name}")
     testcase_names: set[str] = set()
     tests = failures = errors = skipped = 0
     for suite in suites:
         try:
-            tests += int(suite.attrib.get("tests", "0"))
-            failures += int(suite.attrib.get("failures", "0"))
-            errors += int(suite.attrib.get("errors", "0"))
-            skipped += int(suite.attrib.get("skipped", "0"))
-        except ValueError as error:
+            counters = {name: int(suite.attrib[name])
+                        for name in ("tests", "failures", "errors", "skipped")}
+        except (KeyError, ValueError) as error:
             raise ReportError(f"Maven test counters are invalid: {path.name}") from error
-        testcase_names.update(case.attrib.get("name", "") for case in suite.findall("testcase"))
+        cases = suite.findall("testcase")
+        actual = {name: sum(case.find(tag) is not None for case in cases)
+                  for name, tag in (("failures", "failure"), ("errors", "error"),
+                                    ("skipped", "skipped"))}
+        if (any(value < 0 for value in counters.values()) or counters["tests"] != len(cases)
+                or any(counters[name] != count for name, count in actual.items())
+                or any(not case.get("name") or sum(case.find(tag) is not None
+                           for tag in ("failure", "error", "skipped")) > 1 for case in cases)):
+            raise ReportError(f"Maven test counters do not match testcase results: {path.name}")
+        tests += counters["tests"]
+        failures += counters["failures"]
+        errors += counters["errors"]
+        skipped += counters["skipped"]
+        testcase_names.update(case.attrib["name"] for case in cases)
     if tests <= 0:
         raise ReportError(f"registered Maven report contains zero tests: {path.name}")
     if failures or errors or skipped:
