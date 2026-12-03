@@ -149,6 +149,27 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         Optional.empty(), SYSTEM_LEASE_TIME_SOURCE, null, null, null);
   }
 
+  /**
+   * Publishes assembled RPC handlers before initial recovery finishes. The caller keeps data RPCs
+   * behind its table-group readiness gate until this runtime reports ready.
+   */
+  public static M3TableGroupRuntime openDuringRuntimeStartup(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      BudgetManager budgets, ScanScheduler scans, RequestScope startup,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady) throws Exception {
+    BiFunction<Long, Integer, LeaseTimeSource> timeSourceFactory = leaseTimeSourceFactory
+        .<BiFunction<Long, Integer, LeaseTimeSource>>map(factory ->
+            (uncertaintyMillis, ignoredDriftPpm) -> factory.apply(uncertaintyMillis))
+        .orElse(SYSTEM_LEASE_TIME_SOURCE);
+    return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
+        Optional.empty(), timeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
+        metrics, servicesReady);
+  }
+
   /** Opens the data path with durable session resolution for requests and owner forwarding. */
   public static M3TableGroupRuntime openAuthenticated(M3TableGroupPlan plan,
       M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
@@ -231,6 +252,20 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       OwnerForwardingRuntime ownerForwarding,
       ScheduledExecutorService leaseTimers,
       AuthSessionFactory authSessionFactory) throws Exception {
+    return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
+        cacheLimits, leaseTimeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
+        new RequestMetrics(), ignored -> {});
+  }
+
+  private static M3TableGroupRuntime openInternal(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity, BudgetManager budgets,
+      ScanScheduler scans, RequestScope startup, Optional<CacheLimits> cacheLimits,
+      BiFunction<Long, Integer, LeaseTimeSource> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding,
+      ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady) throws Exception {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(activation, "activation");
     Objects.requireNonNull(limits, "limits");
@@ -241,6 +276,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     Objects.requireNonNull(startup, "startup");
     Objects.requireNonNull(cacheLimits, "cacheLimits");
     Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory");
+    Objects.requireNonNull(metrics, "metrics");
+    Objects.requireNonNull(servicesReady, "servicesReady");
     if (activation.m4LeaseApiEnabled()
         && activation.activationProfile() == M3RuntimeConfiguration.ActivationProfile.PRODUCTION
         && (authSessionFactory == null || plan.source().hbaseProfile().authenticationMode()
@@ -306,7 +343,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
               "authenticated session service");
       ByteKey authorization = authorizationDigest(identity);
       var business = assembleBusiness(plan, activation, connections, budgets, scans, pending, stores,
-          invocations, owner, cacheLimits, leaseTimeSourceFactory);
+          invocations, owner, cacheLimits, leaseTimeSourceFactory, metrics);
       Optional<LeaseTimeSource> leaseTime = business.lease().map(LeaseComponents::time);
       if (business.lease().isPresent()) {
         verifyExistingLeaseLimits(plan, activation, budgets, stores, authorization,
@@ -316,6 +353,11 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           budgets, pending, stores, owner, business.metrics(), startup);
       ServiceComponents services = assembleService(plan, activation, limits, identity, authorization, budgets,
           pending, stores, invocations, owner, business, ownerForwarding, authSessions, connections, physicalHistory);
+      var runtime = new M3TableGroupRuntime(pending, services.kvService(), services.leaseService(),
+          services.watchService(), services.authService(), services.clusterService(),
+          services.maintenanceService(), leaseTime, stores.clusterId(), activation.memberIdBits(),
+          business.metrics());
+      servicesReady.accept(runtime);
       await(pending.initialReadiness(), startup);
       startup.closeAsync(CLEANUP);
       await(CompletableFuture.allOf(startup.cleanupCompletion().toCompletableFuture(),
@@ -324,10 +366,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         throw new java.util.concurrent.CompletionException(
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
-      return new M3TableGroupRuntime(pending, services.kvService(), services.leaseService(),
-          services.watchService(), services.authService(), services.clusterService(),
-          services.maintenanceService(),
-          leaseTime, stores.clusterId(), activation.memberIdBits(), business.metrics());
+      return runtime;
     } catch (Exception failure) {
       throw new StartupException(failure, abort(startup, pending, failure));
     } catch (Error fatal) {
@@ -665,7 +704,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       HBaseConnectionFactory connections, BudgetManager budgets, ScanScheduler scans, Pending pending,
       TableGroupStores stores, InvocationService invocations, M3OwnerLease owner,
       Optional<CacheLimits> cacheLimits,
-      BiFunction<Long, Integer, LeaseTimeSource> leaseTimeSourceFactory)
+      BiFunction<Long, Integer, LeaseTimeSource> leaseTimeSourceFactory, RequestMetrics metrics)
       throws BackendFailure {
     var preparation = new PutCommitPreparation(new ResultPreparation(stores.resultRepository()),
         stores.results(), new ManifestPreparation(stores.manifestRepository(),
@@ -675,7 +714,6 @@ public final class M3TableGroupRuntime implements AutoCloseable {
             stores.auxiliaryMaterialization(), new AuxiliaryLeasePlanVerifier(
                 LeaseStateMessages::decode, LeaseBindingMessages::decode)),
         stores.invocations(), pending.handoff, stores.finalizer());
-    var metrics = new RequestMetrics();
     Optional<LeaseComponents> lease = activation.m4LeaseApiEnabled()
         ? Optional.of(assembleLease(
             plan, activation, budgets, connections, pending, stores, invocations, owner, publisher,

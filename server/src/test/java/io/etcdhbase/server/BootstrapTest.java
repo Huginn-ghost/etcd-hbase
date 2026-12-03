@@ -15,6 +15,8 @@ import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.server.observability.RequestMetrics;
 import etcdserverpb.AuthGrpc;
 import etcdserverpb.ClusterGrpc;
+import etcdserverpb.KVGrpc;
+import etcdserverpb.MaintenanceGrpc;
 import etcdserverpb.Rpc;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
@@ -36,6 +38,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +47,107 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BootstrapTest {
+  @Test
+  void makesAuthenticationReachableBeforeOpeningTableGroupDataRpcs() throws Exception {
+    var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
+        "startup", "127.0.0.1", 0, "group");
+    var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+    var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
+    var cluster = new ClusterService((request, observer) -> {
+      observer.onNext(Rpc.MemberListResponse.getDefaultInstance());
+      observer.onCompleted();
+    });
+    try (Bootstrap bootstrap = Bootstrap.startConfigured(listener, resources,
+        new KvService(), new LeaseService(), new WatchService(), new AuthService(),
+        cluster, new MaintenanceService(), new RequestMetrics(), lifecycle)) {
+      ManagedChannel channel = ManagedChannelBuilder
+          .forAddress("127.0.0.1", bootstrap.boundListener().port())
+          .usePlaintext().build();
+      try {
+        var auth = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+        var memberList = ClusterGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+        var kv = KVGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+        var authenticate = Rpc.AuthenticateRequest.newBuilder()
+            .setName("milvus-service").setPassword("request-secret").build();
+        var range = Rpc.RangeRequest.newBuilder().setKey(com.google.protobuf.ByteString.copyFromUtf8("k"))
+            .build();
+        var memberListRequest = Rpc.MemberListRequest.getDefaultInstance();
+        assertEquals(Status.Code.UNAVAILABLE,
+            assertThrows(StatusRuntimeException.class, () -> auth.authenticate(authenticate))
+                .getStatus().getCode());
+        assertEquals(Status.Code.UNAVAILABLE,
+            assertThrows(StatusRuntimeException.class, () -> memberList.memberList(memberListRequest))
+                .getStatus().getCode());
+        assertEquals(Status.Code.UNAVAILABLE,
+            assertThrows(StatusRuntimeException.class, () -> kv.range(range))
+                .getStatus().getCode());
+
+        lifecycle.authenticationReady("group");
+        lifecycle.beginRecovery();
+        var maintenance = new MaintenanceService(null,
+            (token, scope) -> CompletableFuture.completedFuture(
+                new MaintenanceService.MaintenanceRequestAccess() {
+                  @Override
+                  public CompletableFuture<Void> revalidate(
+                      io.etcdhbase.core.request.RequestScope requestScope) {
+                    return CompletableFuture.completedFuture(null);
+                  }
+
+                  @Override
+                  public void releaseAfterPhysicalDrain(
+                      io.etcdhbase.core.request.RequestScope requestScope) {}
+                }), null, scope -> CompletableFuture.completedFuture(
+                    Rpc.StatusResponse.getDefaultInstance()));
+        bootstrap.replaceRuntimeServices(new KvService(
+                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+                (request, observer) -> {
+                  observer.onNext(Rpc.RangeResponse.getDefaultInstance());
+                  observer.onCompleted();
+            }), new LeaseService(), new WatchService(),
+            new AuthService((request, observer) -> {
+              observer.onNext(Rpc.AuthenticateResponse.newBuilder().setToken("opaque-token").build());
+              observer.onCompleted();
+            }), new ClusterService((request, observer) -> {
+              observer.onNext(Rpc.MemberListResponse.getDefaultInstance());
+              observer.onCompleted();
+            }), maintenance);
+
+        assertEquals("opaque-token", auth.authenticate(authenticate).getToken());
+        assertEquals(Status.Code.UNAVAILABLE,
+            assertThrows(StatusRuntimeException.class, () -> memberList.memberList(memberListRequest))
+                .getStatus().getCode());
+        assertEquals(Status.Code.UNAVAILABLE,
+            assertThrows(StatusRuntimeException.class, () -> kv.range(range))
+                .getStatus().getCode());
+
+        lifecycle.reportGroupReady("group");
+        assertNotNull(memberList.memberList(memberListRequest));
+        assertNotNull(kv.range(range));
+        assertNotNull(MaintenanceGrpc.newBlockingStub(channel)
+            .withDeadlineAfter(2, TimeUnit.SECONDS)
+            .status(Rpc.StatusRequest.getDefaultInstance()));
+      } finally {
+        channel.shutdownNow();
+        assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));
+      }
+    }
+  }
+
+  @Test
+  void rejectsDuplicateServiceNamesWithinOneAtomicReplacement() {
+    var registry = new ReloadableHandlerRegistry();
+    registry.install(new KvService());
+
+    assertThrows(IllegalStateException.class,
+        () -> registry.install(List.of(new KvService(), new KvService())));
+    assertEquals(1, registry.getServices().size());
+    assertEquals("etcdserverpb.KV",
+        registry.getServices().getFirst().getServiceDescriptor().getName());
+  }
+
   @Test
   void bindsTheAuthenticateHandlerSuppliedByTheTableGroupRuntime() throws Exception {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(

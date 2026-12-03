@@ -89,6 +89,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongFunction;
 import java.util.function.Function;
+import java.util.function.Consumer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.HBaseConfiguration;
@@ -106,6 +107,19 @@ final class M3RuntimeGroups implements AutoCloseable {
   private final AtomicBoolean closing = new AtomicBoolean();
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
 
+  interface StartupListener {
+    StartupListener NONE = new StartupListener() {
+      @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) {}
+      @Override public void groupReady(String group, M3TableGroupRuntime runtime) {}
+    };
+
+    void servicesReady(String group, M3TableGroupRuntime runtime,
+        RuntimeLifecycle.RuntimeHealthSource healthSource);
+    void groupReady(String group, M3TableGroupRuntime runtime);
+    default void startupFailed() {}
+  }
+
   private M3RuntimeGroups(Map<String, ManagedGroup> groups, ScanScheduler scans,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers) {
     this.groups = Map.copyOf(groups);
@@ -116,19 +130,30 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   static M3RuntimeGroups open(RuntimeConfiguration configuration, M3RuntimeConfiguration activation)
       throws IOException {
-    return openInternal(configuration, activation, Optional.empty());
+    return openInternal(configuration, activation, Optional.empty(), Map.of(), StartupListener.NONE);
   }
 
   static M3RuntimeGroups openWithLeaseTimeSource(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, LongFunction<LeaseTimeSource> leaseTimeSourceFactory)
       throws IOException {
     return openInternal(configuration, activation,
-        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")));
+        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")),
+        Map.of(), StartupListener.NONE);
+  }
+
+  static M3RuntimeGroups openForRuntimeServer(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener) throws IOException {
+    Objects.requireNonNull(metricsByGroup, "metricsByGroup");
+    return openInternal(configuration, activation, leaseTimeSourceFactory, metricsByGroup,
+        Objects.requireNonNull(startupListener, "startupListener"));
   }
 
   private static M3RuntimeGroups openInternal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
-      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory) throws IOException {
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener) throws IOException {
     requireProductionLeaseCapabilities(configuration, activation);
     OwnerForwardingRuntime.RequestLimits ownerRequestLimits = activation.ownerForwarding() == null ? null
         : OwnerForwardingRuntime.requestLimits(activation.memoryBytes(), activation.maxEtcdRequestBytes(),
@@ -150,8 +175,11 @@ final class M3RuntimeGroups implements AutoCloseable {
           .map(RuntimeConfiguration.Listener::tableGroupId).distinct().toList()) {
         var source = TableGroupPlanFactory.create(configuration.initialization(), group, null);
         var plan = M3TableGroupPlan.from(source);
+        RequestMetrics metrics = metricsByGroup.get(group);
+        if (metrics == null) metrics = new RequestMetrics();
         ManagedGroup managed = openGroup(plan, configuration, activation, budgets, scans,
-            leaseTimeSourceFactory, ownerForwarding, leaseTimers);
+            leaseTimeSourceFactory, ownerForwarding, leaseTimers,
+            metrics, startupListener);
         try {
           opened.put(group, managed);
         } catch (RuntimeException | Error failure) {
@@ -162,6 +190,7 @@ final class M3RuntimeGroups implements AutoCloseable {
               activation.shutdownTimeoutMs(), failure);
           throw failure;
         }
+        if (ownerForwarding == null) startupListener.groupReady(group, managed.runtime());
       }
       var authRecovery = CompletableFuture.allOf(opened.values().stream()
           .map(value -> value.resources().initialRecoveryReadiness())
@@ -171,8 +200,15 @@ final class M3RuntimeGroups implements AutoCloseable {
         throw new IllegalStateException("authentication recovery lost readiness during startup");
       }
       if (ownerForwarding != null) ownerForwarding.start();
+      if (ownerForwarding != null) {
+        opened.forEach((group, managed) -> startupListener.groupReady(group, managed.runtime()));
+      }
       return new M3RuntimeGroups(opened, scans, ownerForwarding, leaseTimers);
     } catch (Exception | Error failure) {
+      try { startupListener.startupFailed(); }
+      catch (RuntimeException | Error cleanup) {
+        if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
       var rollback = new M3RuntimeGroups(opened, scans, ownerForwarding, leaseTimers);
       try { rollback.close(); }
       catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
@@ -212,7 +248,8 @@ final class M3RuntimeGroups implements AutoCloseable {
   private static ManagedGroup openGroup(M3TableGroupPlan plan, RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, BudgetManager budgets, ScanScheduler scans,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
-      OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers) throws Exception {
+      OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
+      RequestMetrics metrics, StartupListener startupListener) throws Exception {
     var resources = new GroupResources();
     boolean providerCloseDeferred = false;
     try {
@@ -222,27 +259,63 @@ final class M3RuntimeGroups implements AutoCloseable {
             resources);
         runtime = startRuntime(plan, configuration, activation, budgets, scans,
             identity.connections(), identity.identity(), startup, leaseTimeSourceFactory,
-            ownerForwarding, leaseTimers, identity.sessionFactory());
+            ownerForwarding, leaseTimers, identity.sessionFactory(), metrics, ready -> {
+              resources.startRecovery(activation.startupTimeoutMs());
+              awaitAuthRecovery(resources, activation.startupTimeoutMs());
+              startupListener.servicesReady(plan.source().tableGroupId(), ready, () -> {
+                boolean authenticationReady = resources.recoveryReady();
+                return new RuntimeLifecycle.RuntimeHealth(authenticationReady,
+                    authenticationReady && ready.isReady());
+              });
+            });
       } catch (M3TableGroupRuntime.StartupException failure) {
         providerCloseDeferred = true;
+        resources.stopRecovery();
         awaitCleanup(closeAfter(failure.cleanup(), resources), activation.shutdownTimeoutMs(), failure);
         throw failure;
       } catch (Error fatal) {
+        resources.stopRecovery();
         providerCloseDeferred = awaitFatalStartupCleanup(fatal, resources, activation.shutdownTimeoutMs());
         throw fatal;
       }
       try {
-        resources.startRecovery(activation.startupTimeoutMs());
+        if (!resources.recoveryReady()) {
+          throw new IllegalStateException("authentication recovery lost readiness during startup");
+        }
         return new ManagedGroup(runtime, resources);
       } catch (RuntimeException | Error failure) {
         providerCloseDeferred = true;
+        resources.stopRecovery();
         closeRuntimeAfterDrain(runtime, resources, activation.shutdownTimeoutMs(), failure);
         throw failure;
       }
     } catch (Exception | Error failure) {
-      if (!providerCloseDeferred) closeResources(resources, failure);
+      if (!providerCloseDeferred) {
+        resources.stopRecovery();
+        try {
+          resources.recoveryDrained().get(activation.shutdownTimeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (Exception cleanup) {
+          if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        closeResources(resources, failure);
+      }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
       throw failure;
+    }
+  }
+
+  private static void awaitAuthRecovery(GroupResources resources, int timeoutMs) {
+    try {
+      resources.initialRecoveryReadiness().get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new java.util.concurrent.CompletionException(interrupted);
+    } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+      throw new java.util.concurrent.CompletionException(failure);
+    }
+    if (!resources.recoveryReady()) {
+      throw new IllegalStateException("authentication recovery lost readiness during startup");
     }
   }
 
@@ -411,22 +484,16 @@ final class M3RuntimeGroups implements AutoCloseable {
       AuthorizedBackendIdentity identity, RequestScope startup,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
-      M3TableGroupRuntime.AuthSessionFactory authSessionFactory) throws Exception {
+      M3TableGroupRuntime.AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady) throws Exception {
     if (authSessionFactory != null) {
       if (leaseTimeSourceFactory.isPresent()) {
         throw new IllegalArgumentException("authenticated M4 test clock activation is not configured");
       }
-      return M3TableGroupRuntime.openAuthenticated(plan, activation, configuration.resources(),
-          connections, identity, budgets, scans, startup, ownerForwarding, leaseTimers,
-          authSessionFactory);
     }
-    if (leaseTimeSourceFactory.isPresent()) {
-      return M3TableGroupRuntime.openWithLeaseTimeSource(plan, activation, configuration.resources(),
-          connections, identity, budgets, scans, startup, leaseTimeSourceFactory.orElseThrow(),
-          ownerForwarding, leaseTimers);
-    }
-    return M3TableGroupRuntime.open(plan, activation, configuration.resources(),
-        connections, identity, budgets, scans, startup, ownerForwarding, leaseTimers);
+    return M3TableGroupRuntime.openDuringRuntimeStartup(plan, activation, configuration.resources(),
+        connections, identity, budgets, scans, startup, leaseTimeSourceFactory,
+        ownerForwarding, leaseTimers, authSessionFactory, metrics, servicesReady);
   }
 
   private static HBaseBackendIdentityProvider createSecureProvider(

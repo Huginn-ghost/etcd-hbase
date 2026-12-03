@@ -88,14 +88,18 @@ class RuntimeLifecycleTest {
     assertFalse(initial.authReachable());
     assertEquals(STARTING, initial.readiness("a", READ));
 
-    advance(lifecycle, AUTH_READY);
+    lifecycle.authenticationReady("a");
+    lifecycle.authenticationReady("b");
     assertTrue(lifecycle.snapshot().authReachable());
-    advance(lifecycle, RuntimeLifecycle.Phase.RECOVERING);
+    lifecycle.beginRecovery();
     report(lifecycle, "a", READ, READY);
     report(lifecycle, "a", WRITE, READY);
     report(lifecycle, "a", WRITE, OWNER_UNAVAILABLE);
     report(lifecycle, "b", HISTORY_WATCH, READY);
-    assertEquals(RECOVERING, lifecycle.snapshot().readiness("a", READ));
+    assertEquals(READY, lifecycle.snapshot().readiness("a", READ));
+    assertEquals(OWNER_UNAVAILABLE, lifecycle.snapshot().readiness("a", WRITE));
+    assertEquals(RECOVERING, lifecycle.snapshot().readiness("a", HISTORY_WATCH));
+    assertEquals(READY, lifecycle.snapshot().readiness("b", HISTORY_WATCH));
 
     advance(lifecycle, SERVING);
     var serving = lifecycle.snapshot();
@@ -173,6 +177,41 @@ class RuntimeLifecycleTest {
   }
 
   @Test
+  void livenessRemainsUpWhileDataReadinessClosesForDrain() {
+    var lifecycle = serving();
+    lifecycle.reportGroupReady("a");
+    assertTrue(lifecycle.snapshot().live());
+    assertTrue(lifecycle.snapshot().allDataReady());
+
+    lifecycle.beginDraining();
+    assertTrue(lifecycle.snapshot().live());
+    assertFalse(lifecycle.snapshot().allDataReady());
+
+    lifecycle.stopped();
+    assertFalse(lifecycle.snapshot().live());
+    assertFalse(lifecycle.snapshot().allDataReady());
+  }
+
+  @Test
+  void publishesDrainBeforeStoppingHealthPolling() {
+    var lifecycle = new RuntimeLifecycle(Set.of("a"), refresh -> () -> {
+      throw new IllegalStateException("health polling stop failed");
+    });
+    lifecycle.authenticationReady("a");
+    lifecycle.beginRecovery();
+    lifecycle.monitorGroupHealth("a",
+        () -> new RuntimeLifecycle.RuntimeHealth(true, true));
+    lifecycle.refreshGroupHealth("a");
+    assertTrue(lifecycle.snapshot().allDataReady());
+
+    assertThrows(IllegalStateException.class, lifecycle::beginDraining);
+
+    assertEquals(DRAINING, lifecycle.snapshot().phase());
+    assertEquals(RuntimeLifecycle.Readiness.DRAINING,
+        lifecycle.groupSnapshot("a").readiness(READ));
+  }
+
+  @Test
   void rejectsUnknownGroupsAndInvalidFactsWithoutMutatingState() {
     var lifecycle = serving();
     long revision = lifecycle.snapshot().revision();
@@ -182,6 +221,24 @@ class RuntimeLifecycleTest {
     assertThrows(IllegalArgumentException.class,
         () -> lifecycle.report(revision, "a", READ, RuntimeLifecycle.Readiness.DRAINING));
     assertEquals(revision, lifecycle.snapshot().revision());
+  }
+
+  @Test
+  void reportGroupUnavailableRejectsReadyAndLifecyclePhasesWithoutMutation() {
+    var lifecycle = serving();
+    var before = lifecycle.snapshot();
+
+    assertThrows(IllegalArgumentException.class,
+        () -> lifecycle.reportGroupUnavailable("a", READY));
+    assertThrows(IllegalArgumentException.class,
+        () -> lifecycle.reportGroupUnavailable("a", RuntimeLifecycle.Readiness.STARTING));
+
+    var after = lifecycle.snapshot();
+    assertEquals(before.revision(), after.revision());
+    assertEquals(before.readinessReasons("a", READ), after.readinessReasons("a", READ));
+    assertEquals(before.readinessReasons("a", WRITE), after.readinessReasons("a", WRITE));
+    assertEquals(before.readinessReasons("a", HISTORY_WATCH),
+        after.readinessReasons("a", HISTORY_WATCH));
   }
 
   @Test
@@ -210,6 +267,8 @@ class RuntimeLifecycleTest {
     advance(lifecycle, RuntimeLifecycle.Phase.STARTING);
     assertFalse(lifecycle.snapshot().authReachable());
     advance(lifecycle, AUTH_READY);
+    assertFalse(lifecycle.snapshot().authReachable());
+    lifecycle.authenticationReady("a");
     assertTrue(lifecycle.snapshot().authReachable());
   }
 
@@ -236,6 +295,57 @@ class RuntimeLifecycleTest {
   }
 
   @Test
+  void startupOpensAuthenticationBeforeIndependentGroupDataReadiness() {
+    var lifecycle = new RuntimeLifecycle(Set.of("a", "b"));
+    assertFalse(lifecycle.snapshot().authReachable());
+    lifecycle.authenticationReady("a");
+    assertTrue(lifecycle.snapshot().authReachable());
+    assertTrue(lifecycle.snapshot().authReachable("a"));
+    assertFalse(lifecycle.snapshot().authReachable("b"));
+    assertEquals(RuntimeLifecycle.Phase.AUTH_READY, lifecycle.snapshot().phase());
+    lifecycle.beginRecovery();
+    lifecycle.reportGroupReady("a");
+
+    var recovering = lifecycle.snapshot();
+    assertEquals(RuntimeLifecycle.Phase.RECOVERING, recovering.phase());
+    assertTrue(recovering.authReachable());
+    assertTrue(recovering.authReachable("a"));
+    assertFalse(recovering.authReachable("b"));
+    assertEquals(READY, recovering.readiness("a", READ));
+    assertEquals(READY, recovering.readiness("a", WRITE));
+    assertEquals(READY, recovering.readiness("a", HISTORY_WATCH));
+    assertEquals(RuntimeLifecycle.Readiness.AUTH_UNAVAILABLE, recovering.readiness("b", READ));
+    assertFalse(recovering.allDataReady());
+
+    lifecycle.authenticationReady("b");
+    assertTrue(lifecycle.snapshot().authReachable("b"));
+    lifecycle.reportGroupReady("b");
+    assertEquals(SERVING, lifecycle.snapshot().phase());
+    assertTrue(lifecycle.snapshot().allDataReady());
+  }
+
+  @Test
+  void dataReadinessWaitsForAuthenticationOnEveryTableGroup() {
+    var lifecycle = new RuntimeLifecycle(Set.of("a", "b"));
+    lifecycle.authenticationReady("a");
+    lifecycle.beginRecovery();
+    lifecycle.reportGroupReady("a");
+    lifecycle.reportGroupReady("b");
+
+    var recovering = lifecycle.snapshot();
+    assertEquals(RuntimeLifecycle.Phase.RECOVERING, recovering.phase());
+    assertEquals(RuntimeLifecycle.Readiness.AUTH_UNAVAILABLE,
+        recovering.readiness("b", READ));
+    assertFalse(recovering.authReachable("b"));
+    assertFalse(recovering.allDataReady());
+
+    lifecycle.authenticationReady("b");
+    var serving = lifecycle.snapshot();
+    assertEquals(RuntimeLifecycle.Phase.SERVING, serving.phase());
+    assertTrue(serving.allDataReady());
+  }
+
+  @Test
   void concurrentTransitionsFromOneRevisionHaveOnlyOneWinner() throws Exception {
     var lifecycle = new RuntimeLifecycle(Set.of("a"));
     long revision = lifecycle.snapshot().revision();
@@ -253,8 +363,8 @@ class RuntimeLifecycleTest {
 
   private static RuntimeLifecycle serving() {
     var lifecycle = new RuntimeLifecycle(Set.of("a"));
-    advance(lifecycle, AUTH_READY);
-    advance(lifecycle, RuntimeLifecycle.Phase.RECOVERING);
+    lifecycle.authenticationReady("a");
+    lifecycle.beginRecovery();
     advance(lifecycle, SERVING);
     return lifecycle;
   }

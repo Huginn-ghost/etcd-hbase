@@ -135,6 +135,65 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void runtimeAdmissionRejectsBeforeRequestResourcesOrService() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription("runtime not ready")));
+    try {
+      var call = newCall(MethodDescriptor.MethodType.UNARY);
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      var entered = new AtomicInteger();
+      interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        entered.incrementAndGet();
+        return new ServerCall.Listener<>() {};
+      });
+
+      assertTrue(terminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, closed.get().getCode());
+      assertEquals("runtime not ready", closed.get().getDescription());
+      assertEquals(0, entered.get());
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void runtimeAdmissionObservationFailureFailsClosed() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP,
+        method -> { throw new IllegalStateException("health source failed"); });
+    try {
+      var call = newCall(MethodDescriptor.MethodType.UNARY);
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      var entered = new AtomicInteger();
+      interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        entered.incrementAndGet();
+        return new ServerCall.Listener<>() {};
+      });
+
+      assertTrue(terminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, closed.get().getCode());
+      assertEquals("runtime admission is unavailable", closed.get().getDescription());
+      assertEquals(1, interceptor.observationFailureCount());
+      assertEquals(0, entered.get());
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void carriesEtcdTokenMetadataOnlyInsideTheRequestContext() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var interceptor = new RequestScopeInterceptor(scheduler, 1,
