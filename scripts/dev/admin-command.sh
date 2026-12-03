@@ -3,7 +3,11 @@ set -euo pipefail
 
 ADMIN_COMMAND="${1:-}"
 case "$ADMIN_COMMAND" in
-  io.etcdhbase.admin.InitializeTablesCommand|io.etcdhbase.admin.M3InitializeTablesCommand) shift ;;
+  io.etcdhbase.admin.InitializeTablesCommand|\
+  io.etcdhbase.admin.M3InitializeTablesCommand|\
+  io.etcdhbase.admin.backup.BackupPlanCommand|\
+  io.etcdhbase.admin.backup.BackupStatusCommand)
+    shift ;;
   *) printf '%s\n' 'Unknown admin command.' >&2; exit 2 ;;
 esac
 
