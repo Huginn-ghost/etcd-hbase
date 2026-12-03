@@ -281,6 +281,8 @@ class BootstrapTableGroupCompatibilityIT {
         BootstrapTableGroupCompatibilityEvaluator.Evidence.present(operation);
     var controlEvidence = readControlEvidence(context);
     assertRegisteredAdmissionIsCompatible(context, fixture, registryEvidence, controlEvidence);
+    assertGcFenceDescriptorIsCompatible(
+        context, fixture, bootstrapDescriptors, registryEvidence, controlEvidence);
     assertDifferentGenerationAndPlanAreRejected(context, registryEvidence, controlEvidence);
     assertCapabilityDescriptorChangesAreRejected(
         context, fixture, bootstrapDescriptors, registryEvidence, controlEvidence);
@@ -401,6 +403,24 @@ class BootstrapTableGroupCompatibilityIT {
     assertTrue(
         mismatchedPlan.reasons().contains(
             BootstrapFormatDescriptorEvaluator.Reason.REGISTRY_OPERATION_MISMATCH));
+  }
+
+  private void assertGcFenceDescriptorIsCompatible(
+      PlanContext context,
+      String fixture,
+      Map<TableName, TableDescriptor> bootstrapDescriptors,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<BootstrapRegistryRecord> registry,
+      BootstrapTableGroupCompatibilityEvaluator.Evidence<ControlSnapshot> control)
+      throws IOException {
+    var binding = context.tableGroupPlan().system();
+    try {
+      updateDescriptor(
+          binding.table(),
+          descriptor -> binding.withGcFencingCapability(binding.withCompactionCapability(descriptor)));
+      assertRegisteredAdmissionIsCompatible(context, fixture, registry, control);
+    } finally {
+      restoreDescriptors(bootstrapDescriptors);
+    }
   }
 
   private void assertCapabilityDescriptorChangesAreRejected(

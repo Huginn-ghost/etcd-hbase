@@ -32,6 +32,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String AUXILIARY_FORMAT = "etcdhbase.m4.auxiliary-format";
   private static final String EVENT_INDEX_FORMAT = "etcdhbase.m4.event-index-format";
   private static final String COMPACTION_FORMAT = "etcdhbase.m5.compaction-format";
+  private static final String GC_FENCE_FORMAT = "etcdhbase.m5.gc-fence-format";
   private static final String MAINTENANCE_ALARM_FORMAT = "etcdhbase.m5.maintenance-alarm-format";
   private static final String DEPLOYMENT_BINDING_FORMAT = "etcdhbase.m5.deployment-binding-format";
   private static final Set<String> CAPABILITY_FORMAT_MARKERS =
@@ -39,6 +40,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
           AUXILIARY_FORMAT,
           EVENT_INDEX_FORMAT,
           COMPACTION_FORMAT,
+          GC_FENCE_FORMAT,
           MAINTENANCE_ALARM_FORMAT,
           DEPLOYMENT_BINDING_FORMAT);
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES =
@@ -83,7 +85,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
 
     var physical =
         BootstrapFormatDescriptorEvaluator.comparePhysical(
-            bootstrapPlan, backendClusterId, descriptors);
+            bootstrapPlan, backendClusterId, descriptors, tableGroupPlan.system());
     var assessment = new Assessment(physical);
     if (!matchesPlanTarget(tableGroupPlan, bootstrapPlan, target)) {
       assessment.reject(BootstrapFormatDescriptorEvaluator.Reason.BOOTSTRAP_TARGET_MISMATCH);

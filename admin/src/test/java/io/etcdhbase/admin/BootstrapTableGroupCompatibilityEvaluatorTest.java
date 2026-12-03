@@ -26,8 +26,11 @@ import java.util.OptionalInt;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.KeepDeletedCells;
+import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
 class BootstrapTableGroupCompatibilityEvaluatorTest {
@@ -442,6 +445,83 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
         assertTrue(evaluation.reasons().isEmpty(), fixtureName + " " + capability.name());
       }
     }
+  }
+
+  @Test
+  void supportedGcFenceFamilyIsCompatibleWithCompleteBootstrapEvidence() throws Exception {
+    for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixtureName, 17, true);
+      SystemTableBinding binding = value.tableGroupPlan().system();
+      TableDescriptor descriptor = gcFenceDescriptor(value);
+      assertTrue(binding.supportsGcFencing(descriptor), fixtureName);
+
+      var evaluation = evaluateSystemDescriptor(value, descriptor);
+
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+          evaluation.readCompatibility(), fixtureName);
+      assertEquals(BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE,
+          evaluation.writeCompatibility(), fixtureName);
+      assertTrue(evaluation.reasons().isEmpty(), fixtureName);
+    }
+  }
+
+  @Test
+  void invalidGcFenceFamiliesAndMarkersAreNotAdmitted() throws Exception {
+    for (String fixtureName : List.of("history-table.json", "native-cell-versions.json")) {
+      Fixture value = fixture(fixtureName, 17, true);
+      TableDescriptor descriptor = gcFenceDescriptor(value);
+      byte[] gcFamily = Bytes.toBytes("gc");
+      List<TableDescriptor> invalid = List.of(
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .setValue("etcdhbase.m5.gc-fence-format", "2").build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .removeValue("etcdhbase.m5.gc-fence-format").build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .setColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(Bytes.toBytes("extra")).build())
+              .build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(gcFamily)
+                  .setTimeToLive(60).build()).build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(gcFamily)
+                  .setMaxVersions(2).build()).build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(gcFamily)
+                  .setMinVersions(1).build()).build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(gcFamily)
+                  .setKeepDeletedCells(KeepDeletedCells.TRUE).build()).build(),
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(
+                  descriptor.getColumnFamily(value.tableGroupPlan().system().family()))
+                  .setTimeToLive(60).build()).build());
+      for (TableDescriptor invalidDescriptor : invalid) {
+        assertBothIncompatible(evaluateSystemDescriptor(value, invalidDescriptor));
+      }
+
+      TableName dataTable = value.tableGroupPlan().primary().table();
+      var misplacedMarker = evaluate(
+          value, value.bootstrapPlan(), value.target(),
+          withTableValue(value, dataTable, "etcdhbase.m5.gc-fence-format", "1"),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.operation()),
+          BootstrapTableGroupCompatibilityEvaluator.Evidence.present(value.controlState()));
+      assertBothIncompatible(misplacedMarker);
+    }
+  }
+
+  private static TableDescriptor gcFenceDescriptor(Fixture fixture) {
+    SystemTableBinding binding = fixture.tableGroupPlan().system();
+    return binding.withGcFencingCapability(
+        binding.withCompactionCapability(fixture.descriptors().get(binding.table())));
+  }
+
+  private static BootstrapTableGroupCompatibilityEvaluator.Evaluation evaluateSystemDescriptor(
+      Fixture fixture, TableDescriptor descriptor) {
+    return evaluate(
+        fixture, fixture.bootstrapPlan(), fixture.target(),
+        withTableDescriptor(fixture, fixture.tableGroupPlan().system().table(), descriptor),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(fixture.operation()),
+        BootstrapTableGroupCompatibilityEvaluator.Evidence.present(fixture.controlState()));
   }
 
   @Test

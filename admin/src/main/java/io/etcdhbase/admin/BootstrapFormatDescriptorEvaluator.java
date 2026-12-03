@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapPlanReference;
 import io.etcdhbase.hbase.codec.RowKeyCodec;
+import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -15,6 +16,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.KeepDeletedCells;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.Durability;
@@ -54,7 +56,7 @@ final class BootstrapFormatDescriptorEvaluator {
       BootstrapPlan bootstrapPlan,
       Optional<String> expectedBackendClusterId,
       Map<TableName, TableDescriptor> descriptors) {
-    return compare(bootstrapPlan, expectedBackendClusterId, descriptors, true);
+    return compare(bootstrapPlan, expectedBackendClusterId, descriptors, Optional.empty(), true);
   }
 
   /**
@@ -64,14 +66,18 @@ final class BootstrapFormatDescriptorEvaluator {
   static Evaluation comparePhysical(
       BootstrapPlan bootstrapPlan,
       Optional<String> expectedBackendClusterId,
-      Map<TableName, TableDescriptor> descriptors) {
-    return compare(bootstrapPlan, expectedBackendClusterId, descriptors, false);
+      Map<TableName, TableDescriptor> descriptors,
+      SystemTableBinding systemBinding) {
+    return compare(
+        bootstrapPlan, expectedBackendClusterId, descriptors,
+        Optional.of(systemBinding), false);
   }
 
   private static Evaluation compare(
       BootstrapPlan bootstrapPlan,
       Optional<String> expectedBackendClusterId,
       Map<TableName, TableDescriptor> descriptors,
+      Optional<SystemTableBinding> systemBinding,
       boolean requireBootstrapEvidence) {
     Objects.requireNonNull(bootstrapPlan, "bootstrapPlan");
     Objects.requireNonNull(expectedBackendClusterId, "expectedBackendClusterId");
@@ -82,7 +88,7 @@ final class BootstrapFormatDescriptorEvaluator {
     if (expected == null) {
       assessment.unknown(Reason.BOOTSTRAP_PLAN_UNVERIFIABLE);
     } else {
-      compareDescriptors(expected, expectedBackendClusterId, descriptors, assessment);
+      compareDescriptors(expected, expectedBackendClusterId, descriptors, systemBinding, assessment);
     }
 
     if (requireBootstrapEvidence) {
@@ -96,6 +102,7 @@ final class BootstrapFormatDescriptorEvaluator {
       PlanSnapshot expected,
       Optional<String> expectedBackendClusterId,
       Map<TableName, TableDescriptor> descriptors,
+      Optional<SystemTableBinding> systemBinding,
       Assessment assessment) {
     Map<TableName, ExpectedTable> expectedTables = new LinkedHashMap<>();
     for (ExpectedTable table : expected.tables()) {
@@ -125,7 +132,7 @@ final class BootstrapFormatDescriptorEvaluator {
       if (table.storageLayout() != null) {
         compareStorage(expected, table, actual, assessment);
       }
-      compareFamilies(table, actual, assessment);
+      compareFamilies(table, actual, systemBinding, assessment);
       compareDurability(expected.durability(), actual, assessment);
 
       String actualCluster = actual.getValue(BACKEND_CLUSTER_ID);
@@ -243,8 +250,12 @@ final class BootstrapFormatDescriptorEvaluator {
   }
 
   private static void compareFamilies(
-      ExpectedTable expected, TableDescriptor actual, Assessment assessment) {
-    if (actual.getColumnFamilyCount() != expected.families().size()) {
+      ExpectedTable expected, TableDescriptor actual,
+      Optional<SystemTableBinding> systemBinding, Assessment assessment) {
+    boolean gcFenceFamily = actual.getColumnFamilyCount() == expected.families().size() + 1
+        && systemBinding.filter(binding -> supportsGcFenceFamily(binding, expected, actual))
+            .isPresent();
+    if (actual.getColumnFamilyCount() != expected.families().size() && !gcFenceFamily) {
       assessment.reject(Reason.COLUMN_FAMILY_MISMATCH);
       return;
     }
@@ -258,6 +269,29 @@ final class BootstrapFormatDescriptorEvaluator {
           || !observed.getKeepDeletedCells().name().equals(family.keepDeletedCells())) {
         assessment.reject(Reason.RETENTION_MISMATCH);
       }
+    }
+    if (gcFenceFamily) {
+      byte[] payloadFamily = Bytes.toBytes(expected.families().getFirst().name());
+      for (ColumnFamilyDescriptor family : actual.getColumnFamilies()) {
+        if (!Bytes.equals(family.getName(), payloadFamily)
+            && (family.getMinVersions() != 0
+                || family.getKeepDeletedCells() != KeepDeletedCells.FALSE)) {
+          assessment.reject(Reason.RETENTION_MISMATCH);
+        }
+      }
+    }
+  }
+
+  private static boolean supportsGcFenceFamily(
+      SystemTableBinding binding, ExpectedTable expected, TableDescriptor actual) {
+    if (!binding.table().equals(expected.name()) || expected.families().size() != 1
+        || !Bytes.equals(binding.family(), Bytes.toBytes(expected.families().getFirst().name()))) {
+      return false;
+    }
+    try {
+      return binding.supportsGcFencing(actual);
+    } catch (IllegalArgumentException | IllegalStateException invalidBinding) {
+      return false;
     }
   }
 

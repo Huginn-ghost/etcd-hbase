@@ -12,6 +12,7 @@ import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.schema.SchemaCapability;
 import io.etcdhbase.core.schema.SchemaCapabilityManifest;
+import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -119,6 +120,42 @@ class M3FreshTableCreatorTest {
   }
 
   @Test
+  void bootstrapRejectsGcFenceExtensionDuringExistingTableRecovery() throws Exception {
+    for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
+      var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(fixture, true));
+      var operation = registration(plan, 2);
+      var admin = new MemoryAdmin();
+      M3FreshTableCreator.createBootstrap(plan, operation, admin);
+      var binding = plan.system();
+      admin.descriptors.compute(binding.table(), (table, descriptor) ->
+          binding.withGcFencingCapability(binding.withCompactionCapability(descriptor)));
+      var before = Map.copyOf(admin.descriptors);
+      int creates = admin.creates;
+
+      assertThrows(M3FreshTableCreator.BootstrapConflictException.class,
+          () -> M3FreshTableCreator.createBootstrap(plan, operation, admin), fixture);
+      assertEquals(before, admin.descriptors, fixture);
+      assertEquals(creates, admin.creates, fixture);
+    }
+  }
+
+  @Test
+  void bootstrapRejectsGcFenceExtensionOnUnknownCreateReadback() throws Exception {
+    for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
+      var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(fixture, true));
+      var operation = registration(plan, 2);
+      var admin = new MemoryAdmin();
+      admin.extendSystemOnUnknownCreate = plan.system();
+
+      var failure = assertThrows(M3FreshTableCreator.BootstrapConflictException.class,
+          () -> M3FreshTableCreator.createBootstrap(plan, operation, admin), fixture);
+      assertEquals(1, failure.getSuppressed().length, fixture);
+      assertEquals(admin.creates, admin.descriptors.size(), fixture);
+      assertTrue(plan.system().supportsGcFencing(admin.descriptors.get(plan.system().table())), fixture);
+    }
+  }
+
+  @Test
   void bootstrapDoesNotContinueAfterInterruptedNamespaceCreationEvenIfItExists() throws Exception {
     var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
     var operation = registration(plan, 2);
@@ -213,6 +250,7 @@ class M3FreshTableCreatorTest {
     private boolean failAfterFirstBootstrapCreate;
     private boolean failNextDescriptorRead;
     private boolean interruptAfterCreatingNamespace;
+    private SystemTableBinding extendSystemOnUnknownCreate;
 
     @Override public String clusterId() { return "fixture-cluster"; }
     @Override public List<String> listNamespaces() { return List.copyOf(namespaces); }
@@ -251,6 +289,11 @@ class M3FreshTableCreatorTest {
         created.add(RegionInfoBuilder.newBuilder(table).setStartKey(starts.get(index)).setEndKey(end).build());
       }
       regions.put(table, List.copyOf(created));
+      if (extendSystemOnUnknownCreate != null && extendSystemOnUnknownCreate.table().equals(table)) {
+        var binding = extendSystemOnUnknownCreate;
+        descriptors.put(table, binding.withGcFencingCapability(binding.withCompactionCapability(descriptor)));
+        throw new IOException("fixture lost bootstrap create acknowledgement after descriptor changed");
+      }
       if (failAfterFirstCreate) throw new IOException("fixture lost create acknowledgement");
       if (failAfterFirstBootstrapCreate) {
         failAfterFirstBootstrapCreate = false;
