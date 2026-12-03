@@ -21,6 +21,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class MaintenanceServiceTest {
@@ -243,6 +248,153 @@ class MaintenanceServiceTest {
     assertError(statusObserver, Status.Code.UNIMPLEMENTED, null);
   }
 
+  @Test
+  void cancellationBeforeAuthorizationDrainsAndReleasesLateAccess() {
+    for (boolean status : List.of(false, true)) {
+      try (var fixture = new Fixture()) {
+        fixture.authorizationResult = new CompletableFuture<>();
+        Observer<?> observer = startRequest(fixture, status);
+        fixture.scope.cancel();
+        assertFalse(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        assertFalse(fixture.scope.physicalProducersCompletion().toCompletableFuture().isDone());
+
+        fixture.authorizationResult.complete(fixture.access);
+
+        assertEquals(List.of("authorize", "release"), fixture.events);
+        assertEquals(1, fixture.released.get());
+        assertTrue(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        assertNoOutbound(observer);
+      }
+    }
+  }
+
+  @Test
+  void cancellationDuringReadPreventsRevalidationAndWaitsForDrain() {
+    for (boolean status : List.of(false, true)) {
+      try (var fixture = new Fixture()) {
+        Observer<?> observer = startRequest(fixture, status);
+        fixture.scope.cancel();
+        assertFalse(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        completeRead(fixture, status);
+
+        assertFalse(fixture.events.contains("revalidate"));
+        assertEquals(1, fixture.released.get());
+        assertTrue(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        assertNoOutbound(observer);
+      }
+    }
+  }
+
+  @Test
+  void cancellationDuringRevalidationSuppressesLateResponse() {
+    for (boolean status : List.of(false, true)) {
+      try (var fixture = new Fixture()) {
+        fixture.revalidationResult = new CompletableFuture<>();
+        Observer<?> observer = startRequest(fixture, status);
+        completeRead(fixture, status);
+        assertTrue(fixture.events.contains("revalidate"));
+        fixture.scope.cancel();
+        assertFalse(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        fixture.revalidationResult.complete(null);
+
+        assertEquals(1, fixture.released.get());
+        assertTrue(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+        assertNoOutbound(observer);
+      }
+    }
+  }
+
+  @Test
+  void cancellationAndOutboundDeliveryAreOrderedByScope() throws Exception {
+    for (boolean status : List.of(false, true)) {
+      try (var fixture = new Fixture()) {
+        var executor = Executors.newFixedThreadPool(2);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var cancelling = new CountDownLatch(1);
+        var afterClose = new AtomicBoolean();
+        var completed = new AtomicBoolean();
+        try {
+          if (status) {
+            fixture.service.status(Rpc.StatusRequest.getDefaultInstance(),
+                blockingObserver(fixture.scope, entered, release, afterClose, completed));
+          } else {
+            fixture.service.alarm(alarmRequest(0, Rpc.AlarmType.NONE),
+                blockingObserver(fixture.scope, entered, release, afterClose, completed));
+          }
+          var delivery = CompletableFuture.runAsync(() -> completeRead(fixture, status), executor);
+          assertTrue(entered.await(5, TimeUnit.SECONDS));
+          var cancellation = CompletableFuture.runAsync(() -> {
+            cancelling.countDown();
+            fixture.scope.cancel();
+          }, executor);
+          assertTrue(cancelling.await(5, TimeUnit.SECONDS));
+          assertFalse(cancellation.isDone());
+          release.countDown();
+          delivery.get(5, TimeUnit.SECONDS);
+          cancellation.get(5, TimeUnit.SECONDS);
+          assertTrue(completed.get());
+          assertFalse(afterClose.get());
+          assertEquals(1, fixture.released.get());
+        } finally {
+          release.countDown();
+          executor.shutdownNow();
+        }
+      }
+    }
+  }
+
+  private static <T> StreamObserver<T> blockingObserver(RequestScope scope,
+      CountDownLatch entered, CountDownLatch release, AtomicBoolean afterClose,
+      AtomicBoolean completed) {
+    return new StreamObserver<>() {
+      @Override
+      public void onNext(T value) {
+        afterClose.set(scope.isClosed());
+        entered.countDown();
+        try {
+          if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("delivery timed out");
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(interrupted);
+        }
+      }
+
+      @Override
+      public void onError(Throwable failure) {
+        throw new AssertionError(failure);
+      }
+
+      @Override
+      public void onCompleted() {
+        afterClose.set(afterClose.get() || scope.isClosed());
+        completed.set(true);
+      }
+    };
+  }
+
+  private static Observer<?> startRequest(Fixture fixture, boolean status) {
+    if (status) {
+      var observer = new Observer<Rpc.StatusResponse>();
+      fixture.service.status(Rpc.StatusRequest.getDefaultInstance(), observer);
+      return observer;
+    }
+    var observer = new Observer<Rpc.AlarmResponse>();
+    fixture.service.alarm(alarmRequest(0, Rpc.AlarmType.NONE), observer);
+    return observer;
+  }
+
+  private static void completeRead(Fixture fixture, boolean status) {
+    if (status) fixture.statusResponse.complete(Rpc.StatusResponse.getDefaultInstance());
+    else fixture.allAlarms.complete(List.of());
+  }
+
+  private static void assertNoOutbound(Observer<?> observer) {
+    assertTrue(observer.values.isEmpty());
+    assertNull(observer.failure);
+    assertFalse(observer.completed);
+  }
+
   private static void assertSpecificAlarm(
       Rpc.AlarmType requestedType, MaintenanceAlarm.Type expectedType, int fingerprintByte) {
     try (var fixture = new Fixture()) {
@@ -299,6 +451,8 @@ class MaintenanceServiceTest {
     private final Map<MaintenanceAlarm.Type, MaintenanceAlarm> specificAlarms =
         new EnumMap<>(MaintenanceAlarm.Type.class);
     private final CompletableFuture<List<MaintenanceAlarm>> allAlarms = new CompletableFuture<>();
+    private final AtomicInteger released = new AtomicInteger();
+    private final MaintenanceService.MaintenanceRequestAccess access;
     private CompletableFuture<MaintenanceService.MaintenanceRequestAccess> authorizationResult;
     private CompletableFuture<Void> revalidationResult = CompletableFuture.completedFuture(null);
     private Optional<String> tokenSeen;
@@ -312,7 +466,7 @@ class MaintenanceServiceTest {
     private final MaintenanceService service;
 
     private Fixture() {
-      var access = new MaintenanceService.MaintenanceRequestAccess() {
+      access = new MaintenanceService.MaintenanceRequestAccess() {
         @Override
         public CompletableFuture<Void> revalidate(RequestScope requestScope) {
           events.add("revalidate");
@@ -324,6 +478,12 @@ class MaintenanceServiceTest {
         public void releaseAfterPhysicalDrain(RequestScope requestScope) {
           events.add("release");
           releaseScope = requestScope;
+          var done = new CompletableFuture<Void>();
+          requestScope.registerScopedCleanup(() -> requestScope.physicalProducersCompletion()
+              .whenComplete((ignored, failure) -> {
+                released.incrementAndGet();
+                done.complete(null);
+              }), done);
         }
       };
       authorizationResult = CompletableFuture.completedFuture(access);

@@ -1074,6 +1074,10 @@ J54_REQUIRED_TESTS = {
         'statusAuthorizationDenialOccursBeforeReading',
         'statusRevalidationDenialDoesNotReturnStatusData',
         'protocolOnlyConstructorRemainsUnimplemented',
+        'cancellationBeforeAuthorizationDrainsAndReleasesLateAccess',
+        'cancellationDuringReadPreventsRevalidationAndWaitsForDrain',
+        'cancellationDuringRevalidationSuppressesLateResponse',
+        'cancellationAndOutboundDeliveryAreOrderedByScope',
     },
     ('core', 'surefire', 'io.etcdhbase.core.membership.DeploymentBindingTest'): {
         'requires32ByteDigestsForAllIdentityFields',
@@ -1169,6 +1173,8 @@ J54_REQUIRED_TESTS = {
         'readsOnlyConfiguredPrimaryRegionsFromTheirHostingServers',
         'treatsRealEmptyTablesDifferentlyFromMissingRegionMetrics',
         'returnsUnavailableForUnassignedRegionsDuplicateMetricsAndOverflow',
+        'cancellationWaitsForLocationProducerAndDoesNotStartMetrics',
+        'cancellationWaitsForMetricsProducerWithoutCancellingSharedConnection',
     },
     ('server', 'failsafe', 'io.etcdhbase.server.commit.M3MaintenanceNoOwnerStatusIT'): {
         'rawGrpcAndEtcdctlProjectNoOwnerWithoutInventingRaftLeadership',

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** M0 Maintenance surface with an optional read-only alarm handler. */
@@ -98,14 +99,7 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
       return;
     }
 
-    readAlarmResponse(request, authToken, scope).whenComplete((response, failure) -> {
-      if (failure != null) {
-        responseObserver.onError(ErrorProjection.project(failure));
-      } else {
-        responseObserver.onNext(response);
-        responseObserver.onCompleted();
-      }
-    });
+    runRequest(scope, () -> readAlarmResponse(request, authToken, scope), responseObserver);
   }
 
   private CompletableFuture<Rpc.AlarmResponse> readAlarmResponse(
@@ -116,7 +110,8 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
 
   private CompletableFuture<MaintenanceRequestAccess> authorizeAlarmRead(
       Optional<String> authToken, RequestScope scope) {
-    return invoke(() -> accessResolver.authorize(authToken, scope), "alarm authorization future");
+    return invoke(scope, () -> accessResolver.authorize(authToken, scope),
+        "alarm authorization future");
   }
 
   private CompletableFuture<Rpc.AlarmResponse> readAuthorizedAlarmResponse(
@@ -133,7 +128,7 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
   }
 
   private CompletableFuture<Rpc.ResponseHeader> readValidatedAlarmHeader(RequestScope scope) {
-    return invoke(() -> alarmHeaderReader.read(scope), "alarm header future")
+    return invoke(scope, () -> alarmHeaderReader.read(scope), "alarm header future")
         .thenCompose(MaintenanceService::validateAlarmHeader);
   }
 
@@ -156,14 +151,14 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
 
   private CompletableFuture<Rpc.AlarmResponse> revalidateAndBuildAlarmResponse(
       AlarmReadContext read, RequestScope scope) {
-    return invoke(() -> read.access().revalidate(scope), "alarm access revalidation future")
+    return invoke(scope, () -> read.access().revalidate(scope), "alarm access revalidation future")
         .thenApply(ignored -> toResponse(read.header(), read.alarms()));
   }
 
   private CompletableFuture<List<MaintenanceAlarm>> readAlarms(
       Rpc.AlarmType requestedType, RequestScope scope) {
     if (requestedType == Rpc.AlarmType.NONE) {
-      return invoke(() -> alarmReader.readAll(scope), "maintenance alarm read-all future")
+      return invoke(scope, () -> alarmReader.readAll(scope), "maintenance alarm read-all future")
           .thenApply(values -> Objects.requireNonNull(values, "maintenance alarm records"));
     }
     MaintenanceAlarm.Type type = switch (requestedType) {
@@ -171,7 +166,7 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
       case CORRUPT -> MaintenanceAlarm.Type.CORRUPT;
       case NONE, UNRECOGNIZED -> throw new IllegalArgumentException("invalid alarm type");
     };
-    return invoke(() -> alarmReader.read(type, scope), "maintenance alarm read future")
+    return invoke(scope, () -> alarmReader.read(type, scope), "maintenance alarm read future")
         .thenApply(found -> Objects.requireNonNull(found, "maintenance alarm read result")
             .map(List::of).orElseGet(List::of));
   }
@@ -199,13 +194,49 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
     responseObserver.onError(Status.INVALID_ARGUMENT.withDescription(description).asRuntimeException());
   }
 
-  private static <T> CompletableFuture<T> invoke(
+  private static <T> CompletableFuture<T> invoke(RequestScope scope,
       Supplier<CompletableFuture<T>> operation, String futureName) {
+    var result = new AtomicReference<CompletableFuture<T>>();
+    boolean started = scope.startIfOpen(() -> {
+      try {
+        result.set(Objects.requireNonNull(operation.get(), futureName));
+      } catch (RuntimeException failure) {
+        result.set(CompletableFuture.failedFuture(failure));
+      }
+    });
+    return started ? result.get() : CompletableFuture.failedFuture(new BackendFailure(
+        scope.isDeadlineExceeded() ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
+  }
+
+  private static <T> void runRequest(RequestScope scope,
+      Supplier<CompletableFuture<T>> operation, StreamObserver<T> observer) {
+    var drained = new CompletableFuture<Void>();
+    if (!scope.startIfOpen(() -> {
+      scope.trackPhysicalProducer(drained);
+      scope.registerScopedCleanup(() -> { }, drained);
+    })) return;
+    CompletableFuture<T> response;
     try {
-      return Objects.requireNonNull(operation.get(), futureName);
+      response = Objects.requireNonNull(operation.get(), "maintenance response future");
     } catch (RuntimeException failure) {
-      return CompletableFuture.failedFuture(failure);
+      response = CompletableFuture.failedFuture(failure);
+    } catch (Error fatal) {
+      drained.completeExceptionally(fatal);
+      throw fatal;
     }
+    response.whenComplete((value, failure) -> {
+      try {
+        scope.startIfOpen(() -> {
+          if (failure != null) observer.onError(ErrorProjection.project(failure));
+          else {
+            observer.onNext(value);
+            observer.onCompleted();
+          }
+        });
+      } finally {
+        drained.complete(null);
+      }
+    });
   }
 
   @Override
@@ -228,32 +259,25 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
       return;
     }
 
-    readStatusResponse(authToken, scope).whenComplete((response, failure) -> {
-      if (failure != null) {
-        responseObserver.onError(ErrorProjection.project(failure));
-      } else {
-        responseObserver.onNext(response);
-        responseObserver.onCompleted();
-      }
-    });
+    runRequest(scope, () -> readStatusResponse(authToken, scope), responseObserver);
   }
 
   private CompletableFuture<Rpc.StatusResponse> readStatusResponse(
       Optional<String> authToken, RequestScope scope) {
-    return invoke(() -> accessResolver.authorize(authToken, scope),
+    return invoke(scope, () -> accessResolver.authorize(authToken, scope),
         "maintenance status authorization future").thenCompose(access -> {
           if (access == null) {
             return CompletableFuture.failedFuture(
                 new IllegalStateException("maintenance status authorization returned no access lease"));
           }
           access.releaseAfterPhysicalDrain(scope);
-          return invoke(() -> statusReader.read(scope), "maintenance status future")
+          return invoke(scope, () -> statusReader.read(scope), "maintenance status future")
               .thenCompose(response -> {
                 if (response == null) {
                   return CompletableFuture.failedFuture(
                       new IllegalStateException("maintenance status reader returned no response"));
                 }
-                return invoke(() -> access.revalidate(scope),
+                return invoke(scope, () -> access.revalidate(scope),
                     "maintenance status access revalidation future")
                     .thenApply(ignored -> response);
               });

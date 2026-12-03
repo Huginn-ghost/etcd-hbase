@@ -1,6 +1,7 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.connection.HBaseRequestContext;
@@ -17,6 +18,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.apache.hadoop.hbase.HRegionLocation;
 import org.apache.hadoop.hbase.RegionMetrics;
 import org.apache.hadoop.hbase.ServerName;
@@ -47,14 +50,14 @@ final class HBaseTableGroupSizeReader {
     Objects.requireNonNull(scope, "scope");
     HBaseRequestContext request = new HBaseRequestContext(scope);
     return request.borrowConnection(connections, identity)
-        .thenCompose(connection -> readFromTables(request, connection));
+        .thenCompose(connection -> readFromTables(scope, connection));
   }
 
   private CompletableFuture<Sizes> readFromTables(
-      HBaseRequestContext request, AsyncConnection connection) {
+      RequestScope scope, AsyncConnection connection) {
     var admin = connection.getAdmin();
     List<CompletableFuture<List<HRegionLocation>>> regionLocations = tables.stream()
-        .map(table -> request.execute(
+        .map(table -> startPhysicalRead(scope,
             () -> connection.getRegionLocator(table).getAllRegionLocations()))
         .toList();
     CompletableFuture<?>[] locationReads = regionLocations.toArray(CompletableFuture[]::new);
@@ -64,12 +67,58 @@ final class HBaseTableGroupSizeReader {
 
       List<CompletableFuture<List<RegionMetrics>>> metricReads = new ArrayList<>(targets.get().size());
       for (RegionMetricsTarget target : targets.get()) {
-        metricReads.add(request.execute(
+        metricReads.add(startPhysicalRead(scope,
             () -> admin.getRegionMetrics(target.server(), target.table())));
       }
       CompletableFuture<?>[] reads = metricReads.toArray(CompletableFuture[]::new);
       return CompletableFuture.allOf(reads).thenApply(done -> aggregate(targets.get(), metricReads));
     });
+  }
+
+  private static <T> CompletableFuture<T> startPhysicalRead(
+      RequestScope scope, Supplier<CompletableFuture<T>> start) {
+    var result = new CompletableFuture<T>();
+    var drained = new CompletableFuture<Void>();
+    var registration = new AtomicReference<RequestScope.ScopedCleanup>();
+    boolean accepted = scope.startIfOpen(() -> {
+      scope.trackPhysicalProducer(drained);
+      registration.set(scope.registerScopedCleanup(
+          () -> result.completeExceptionally(stopped(scope)), drained));
+      try {
+        CompletableFuture<T> producer = Objects.requireNonNull(start.get(), "HBase producer");
+        producer.whenComplete((value, failure) -> {
+          try {
+            if (failure != null) result.completeExceptionally(failure);
+            else if (scope.isClosed() || scope.isDeadlineExceeded()) {
+              result.completeExceptionally(stopped(scope));
+            } else result.complete(value);
+          } finally {
+            drained.complete(null);
+            closeRegistration(registration.get(), result);
+          }
+        });
+      } catch (RuntimeException | Error failure) {
+        result.completeExceptionally(failure);
+        drained.complete(null);
+        closeRegistration(registration.get(), result);
+        if (failure instanceof Error fatal) throw fatal;
+      }
+    });
+    return accepted ? result : CompletableFuture.failedFuture(stopped(scope));
+  }
+
+  private static BackendFailure stopped(RequestScope scope) {
+    return new BackendFailure(scope.isDeadlineExceeded()
+        ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED);
+  }
+
+  private static void closeRegistration(RequestScope.ScopedCleanup registration,
+      CompletableFuture<?> result) {
+    try {
+      registration.close();
+    } catch (Exception failure) {
+      result.completeExceptionally(failure);
+    }
   }
 
   private static Optional<List<RegionMetricsTarget>> regionMetricsTargets(

@@ -155,7 +155,11 @@
         "statusUsesJ50AccessAndRevalidatesAfterReading",
         "statusAuthorizationDenialOccursBeforeReading",
         "statusRevalidationDenialDoesNotReturnStatusData",
-        "protocolOnlyConstructorRemainsUnimplemented"
+        "protocolOnlyConstructorRemainsUnimplemented",
+        "cancellationBeforeAuthorizationDrainsAndReleasesLateAccess",
+        "cancellationDuringReadPreventsRevalidationAndWaitsForDrain",
+        "cancellationDuringRevalidationSuppressesLateResponse",
+        "cancellationAndOutboundDeliveryAreOrderedByScope"
       ]
     },
     {
@@ -330,7 +334,9 @@
       "methods": [
         "readsOnlyConfiguredPrimaryRegionsFromTheirHostingServers",
         "treatsRealEmptyTablesDifferentlyFromMissingRegionMetrics",
-        "returnsUnavailableForUnassignedRegionsDuplicateMetricsAndOverflow"
+        "returnsUnavailableForUnassignedRegionsDuplicateMetricsAndOverflow",
+        "cancellationWaitsForLocationProducerAndDoesNotStartMetrics",
+        "cancellationWaitsForMetricsProducerWithoutCancellingSharedConnection"
       ]
     },
     {

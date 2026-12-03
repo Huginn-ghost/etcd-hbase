@@ -90,6 +90,8 @@ CreatedNotify 是 Go client 对创建响应的交付选项，不是 WatchCreateR
 | X02 Maintenance 原生管理 | Defragment/Hash/HashKV/Snapshot/MoveLeader/Downgrade 明确 UNIMPLEMENTED | 原生 Snapshot 不等于本服务的 admin 备份 | J54/J57；C33 |
 | X03 Lock / Election 服务 | Lock/Unlock、Campaign/Proclaim/Leader/Observe/Resign 明确 UNIMPLEMENTED | 原生专用服务不等于 Milvus 用 Txn/Lease/Watch 自行实现的主备协调 | J54；C33 |
 
+Status 的 `dbSize` 和 `dbSizeInUse` 是 HBase StoreFile 近似投影：分别为压缩和未压缩字节之和，后者可以大于前者。范围是当前表组配置的 system、primary 和可选 current 表的主 region；包含 StoreFile 中保留的历史版本等数据，不包含尚在 MemStore 中的数据，也不等同于有效 KV 大小、原生 etcd 的 bbolt in-use 空间或磁盘总占用。每次 Status 读取时采样，region 指标并非同一时刻的原子快照；进程内采样记录包含表组、表数量和完成时间。任一预期 region 的指标不可得时，两个字段为 0，`errors` 包含 `table-group size metrics unavailable`，不能当作空表。
+
 A02 管理方法完整清单：AuthEnable、AuthDisable、AuthStatus、UserAdd、UserGet、UserList、UserDelete、UserChangePassword、UserGrantRole、UserRevokeRole、RoleAdd、RoleGet、RoleList、RoleDelete、RoleGrantPermission、RoleRevokePermission。其 protobuf 请求/响应字段随固定 descriptor 校验；映射范围和实际后端权限在 J51 附逐方法报告。本轮保留这一完整验收责任，不虚构目标环境能力。
 
 ## 6 错误与重试验收

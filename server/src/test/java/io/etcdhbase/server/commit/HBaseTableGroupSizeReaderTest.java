@@ -1,6 +1,8 @@
 package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -103,6 +105,54 @@ class HBaseTableGroupSizeReaderTest {
         regionMetrics(first, 5_000_000_000_000_000_000L, 1),
         regionMetrics(second, 5_000_000_000_000_000_000L, 1));
     assertEquals(HBaseTableGroupSizeReader.Sizes.unavailable(), overflow.read(table));
+  }
+
+  @Test
+  void cancellationWaitsForLocationProducerAndDoesNotStartMetrics() throws Exception {
+    TableName table = TableName.valueOf("status:pending-location");
+    ServerName server = ServerName.valueOf("location-host", 16_024, 5);
+    RegionInfo primary = region(table, 8, RegionInfo.DEFAULT_REPLICA_ID);
+    Fixture fixture = new Fixture();
+    var locations = new CompletableFuture<List<HRegionLocation>>();
+    AsyncTableRegionLocator locator = mock(AsyncTableRegionLocator.class);
+    when(fixture.connection.getRegionLocator(table)).thenReturn(locator);
+    when(locator.getAllRegionLocations()).thenReturn(locations);
+    try (RequestScope scope = RequestScope.withoutDeadline()) {
+      var result = new HBaseTableGroupSizeReader(fixture.connections, fixture.identity, List.of(table))
+          .read(scope);
+      scope.cancel();
+      assertTrue(result.isCompletedExceptionally());
+      assertFalse(locations.isCancelled());
+      assertFalse(scope.cleanupCompletion().toCompletableFuture().isDone());
+      assertFalse(scope.physicalProducersCompletion().toCompletableFuture().isDone());
+      locations.complete(List.of(new HRegionLocation(primary, server)));
+      assertTrue(scope.cleanupCompletion().toCompletableFuture().isDone());
+      verify(fixture.admin, never()).getRegionMetrics(any(), any());
+      verify(fixture.connection, never()).close();
+    }
+  }
+
+  @Test
+  void cancellationWaitsForMetricsProducerWithoutCancellingSharedConnection() throws Exception {
+    TableName table = TableName.valueOf("status:pending-metrics");
+    ServerName server = ServerName.valueOf("metrics-host", 16_025, 6);
+    RegionInfo primary = region(table, 9, RegionInfo.DEFAULT_REPLICA_ID);
+    Fixture fixture = new Fixture();
+    fixture.locations(table, new HRegionLocation(primary, server));
+    var metrics = new CompletableFuture<List<RegionMetrics>>();
+    when(fixture.admin.getRegionMetrics(server, table)).thenReturn(metrics);
+    try (RequestScope scope = RequestScope.withoutDeadline()) {
+      var result = new HBaseTableGroupSizeReader(fixture.connections, fixture.identity, List.of(table))
+          .read(scope);
+      scope.cancel();
+      assertTrue(result.isCompletedExceptionally());
+      assertFalse(metrics.isCancelled());
+      assertFalse(scope.cleanupCompletion().toCompletableFuture().isDone());
+      assertFalse(scope.physicalProducersCompletion().toCompletableFuture().isDone());
+      metrics.complete(List.of(regionMetrics(primary, 5, 8)));
+      assertTrue(scope.cleanupCompletion().toCompletableFuture().isDone());
+      verify(fixture.connection, never()).close();
+    }
   }
 
   private static RegionInfo region(TableName table, long regionId, int replicaId) {
