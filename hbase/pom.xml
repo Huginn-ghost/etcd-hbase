@@ -565,6 +565,7 @@
               <failIfNoTests>true</failIfNoTests>
               <includes combine.self="override">
                 <include>**/J54MemberDirectoryStoreIT.java</include>
+                <include>**/HBaseMaintenanceAlarmStoreIT.java</include>
               </includes>
               <forkCount>1</forkCount>
               <reuseForks>false</reuseForks>

@@ -474,6 +474,7 @@ class J54MemberDirectorySyncIT {
         "--endpoints=" + String.join(",", endpoints),
         "--dial-timeout=10s", "--command-timeout=30s", "--write-out=json", "member", "list")
         .directory(root.toFile());
+    process.environment().remove("ETCDCTL_BIN");
     process.environment().put("ETCDCTL_API", "3");
     WireProcesses.run(process, log, Duration.ofSeconds(45));
 

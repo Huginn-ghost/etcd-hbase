@@ -8,9 +8,43 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.core.request.RequestScope;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class RequestMetricsTest {
+  @Test
+  void recordsTheLatestBoundedTableGroupSizeSampleWithItsScopeAndTime() {
+    var metrics = new RequestMetrics();
+    var sample = new RequestMetrics.TableGroupSizeSnapshot(
+        "group-a", 3, 1234, true, 56, 78);
+    long sequence = metrics.beginTableGroupSizeSample();
+
+    metrics.recordTableGroupSizeSample(sequence, "group-a", 3, 1234, true, 56, 78);
+
+    assertEquals(Optional.of(sample), metrics.tableGroupSizeSample());
+    assertThrows(IllegalArgumentException.class,
+        () -> metrics.recordTableGroupSizeSample(0, "group-a", 3, 1234, true, 56, 78));
+    assertThrows(IllegalArgumentException.class,
+        () -> metrics.recordTableGroupSizeSample(sequence, "group-a", 0, 1234, true, 0, 0));
+    assertThrows(IllegalArgumentException.class,
+        () -> metrics.recordTableGroupSizeSample(sequence, "group-a", 3, 0, true, 0, 0));
+    assertThrows(IllegalArgumentException.class,
+        () -> metrics.recordTableGroupSizeSample(sequence, "group-a", 3, 1234, false, 1, 0));
+  }
+
+  @Test
+  void olderSampleCompletingLaterCannotReplaceNewerStatusSample() {
+    var metrics = new RequestMetrics();
+    long olderRequest = metrics.beginTableGroupSizeSample();
+    long newerRequest = metrics.beginTableGroupSizeSample();
+
+    metrics.recordTableGroupSizeSample(newerRequest, "group-a", 3, 2000, true, 20, 30);
+    metrics.recordTableGroupSizeSample(olderRequest, "group-a", 3, 1000, false, 0, 0);
+
+    assertEquals(Optional.of(new RequestMetrics.TableGroupSizeSnapshot(
+        "group-a", 3, 2000, true, 20, 30)), metrics.tableGroupSizeSample());
+  }
+
   @Test
   void snapshotsBoundedKeepAliveStagesAndLogicalPayloadBytes() {
     var metrics = new RequestMetrics();
