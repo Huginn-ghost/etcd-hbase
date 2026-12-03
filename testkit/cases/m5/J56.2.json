@@ -1,0 +1,44 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J56.2",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j56.2-public",
+  "maven_reactor": "server",
+  "maven_profiles": [
+    {
+      "module": "server",
+      "id": "m5-j56.2-public"
+    }
+  ],
+  "backend_adapters": [
+    "kerberos-password"
+  ],
+  "layouts": [
+    "auth-control",
+    "secure-hbase-data"
+  ],
+  "scenarios": [
+    "independent-table-group-capability-readiness",
+    "tls-authenticate-during-recovery-data-rpc-unavailable-until-ready",
+    "same-candidate-j56-runtime-package"
+  ],
+  "tests": [
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.RuntimeLifecycleTest",
+      "methods": [
+        "projectsIndependentGroupCapabilitiesOnlyAfterRecovery"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+      "methods": [
+        "authenticatesDuringRecoveryAndGatesDataUntilReady"
+      ]
+    }
+  ]
+}

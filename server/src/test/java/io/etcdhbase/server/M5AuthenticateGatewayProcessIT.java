@@ -1226,6 +1226,12 @@ class M5AuthenticateGatewayProcessIT {
 
   private String packagedRuntimeClasspath(Path packagedRuntime) throws Exception {
     Path runtime = packagedRuntime.toRealPath();
+    Path library = runtime.resolve("lib");
+    if (Files.isSymbolicLink(packagedRuntime) || Files.isSymbolicLink(runtime.resolve("lib"))
+        || !Files.isDirectory(library)) {
+      throw new IllegalStateException("J56 runtime library directory is missing or unsafe");
+    }
+    library = library.toRealPath();
     ObjectMapper mapper = new ObjectMapper();
     ObjectNode manifest = (ObjectNode) mapper.readTree(
         Files.readAllBytes(runtime.resolve("runtime-dependencies.json")));
@@ -1244,33 +1250,28 @@ class M5AuthenticateGatewayProcessIT {
     Path processClasses = Path.of(M5AuthenticateGatewayRuntimeProcess.class
         .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
     List<String> entries = new java.util.ArrayList<>();
-    entries.add(processClasses.toString());
-    Set<String> replacedModules = new java.util.HashSet<>();
+    Set<String> packagedJars = new java.util.HashSet<>();
     for (var entry : classpathOrder) {
       String file = entry.path("file").asText();
-      if (file.isBlank() || !file.endsWith(".jar") || file.contains("/") || file.contains("\\")) {
+      if (file.isBlank() || !file.endsWith(".jar") || file.contains("/") || file.contains("\\")
+          || !packagedJars.add(file)) {
         throw new IllegalStateException("J56.1 runtime contains an invalid classpath entry");
       }
-      Path selected = runtime.resolve("lib").resolve(file).toRealPath();
-      String selectedModule = null;
-      for (String module : expectedModules) {
-        Path candidate = WireProcesses.repositoryRoot().resolve(module).resolve("target").resolve(file);
-        if (Files.isRegularFile(candidate)) {
-          if (selectedModule != null) {
-            throw new IllegalStateException("candidate runtime JAR filename is ambiguous");
-          }
-          selected = candidate.toRealPath();
-          selectedModule = module;
-        }
+      Path packagedJar = library.resolve(file);
+      if (Files.isSymbolicLink(packagedJar) || !Files.isRegularFile(packagedJar)) {
+        throw new IllegalStateException("J56.1 runtime classpath JAR is missing or unsafe");
       }
-      if (selectedModule != null && !replacedModules.add(selectedModule)) {
-        throw new IllegalStateException("candidate runtime contains a duplicate project module JAR");
+      Path resolvedJar = packagedJar.toRealPath();
+      if (!resolvedJar.startsWith(library)) {
+        throw new IllegalStateException("J56.1 runtime classpath JAR escapes its package");
       }
-      entries.add(selected.toString());
+      entries.add(resolvedJar.toString());
     }
-    if (!replacedModules.equals(expectedModules)) {
-      throw new IllegalStateException("candidate runtime JARs do not replace every J56.2 project module");
+    if (packagedJars.isEmpty() || !processClasses.endsWith(Path.of("target", "test-classes"))) {
+      throw new IllegalStateException("J56.1 package or J56.2 test harness classpath is incomplete");
     }
+    // Keep test harness classes after the package so they cannot shadow its production JARs.
+    entries.add(processClasses.toString());
     return String.join(System.getProperty("path.separator"), entries);
   }
 
