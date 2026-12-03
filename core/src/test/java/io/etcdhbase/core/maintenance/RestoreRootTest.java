@@ -4,11 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SystemRecordType;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -38,7 +41,7 @@ class RestoreRootTest {
     RestoreRoot reordered = create(plan, SOURCE_CUT, List.of(proofs.getFirst()),
         reorderedSystemProof, reorderedPages);
 
-    assertEquals(4, root.formatVersion());
+    assertEquals(5, root.formatVersion());
     assertEquals(4, root.transformationVersion());
     assertEquals(plan.target().generationId(), root.targetGenerationId());
     assertEquals(plan.target().clusterId(), root.targetClusterId());
@@ -46,6 +49,8 @@ class RestoreRootTest {
     assertEquals(plan.target().descriptorDigest(), root.targetDescriptorDigest());
     assertEquals(root.digest(), reordered.digest());
     assertArrayEquals(root.encode(), reordered.encode());
+    assertEquals(33, root.systemTableProof().recordTypeProofs().get(23).type().id());
+    assertEquals(34, root.systemTableProof().recordTypeProofs().get(24).type().id());
     assertNotEquals(root.sourcePhysicalClosureDigest(), root.targetPhysicalContentDigest());
     assertEquals(root.logicalClosureDigest(), reordered.logicalClosureDigest());
     assertEquals(root.targetDerivedContentDigest(), reordered.targetDerivedContentDigest());
@@ -58,6 +63,31 @@ class RestoreRootTest {
     assertEquals(root.sourceCut(), decoded.sourceCut());
     assertEquals(root.digest(), decoded.digest());
     decoded.verify(plan, SOURCE_CUT);
+  }
+
+  @Test
+  void decodesFixedV4SampleWithTheOriginalSystemRecordMeanings() throws IOException {
+    byte[] encoded;
+    try (var fixture = RestoreRootTest.class.getResourceAsStream(
+        "/restore-root-v4-base14b8.base64")) {
+      assertNotNull(fixture);
+      encoded = Base64.getMimeDecoder().decode(fixture.readAllBytes());
+    }
+
+    var plan = plan();
+    RestoreRoot decoded = RestoreRoot.decode(encoded, plan);
+
+    assertEquals(4, decoded.formatVersion());
+    assertEquals("71a624191bcd38b65ab87f4385b18c54fee98056f533da12dc9f286c4d79fc06",
+        java.util.HexFormat.of().formatHex(plan.digest().bytes()));
+    assertEquals(25, decoded.systemTableProof().recordTypeProofs().size());
+    assertEquals(SystemRecordType.MAINTENANCE_ALARM,
+        decoded.systemTableProof().recordTypeProofs().get(23).type());
+    assertEquals(SystemRecordType.DEPLOYMENT_BINDING,
+        decoded.systemTableProof().recordTypeProofs().get(24).type());
+    assertEquals("49efd190951c867ba4c5f5a29e398ece1149b7e3bdc88f52c1584ec99a927a44",
+        java.util.HexFormat.of().formatHex(decoded.logicalClosureDigest().bytes()));
+    assertArrayEquals(encoded, decoded.encode());
   }
 
   @Test
@@ -136,6 +166,10 @@ class RestoreRootTest {
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).sourceDigest(),
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).targetDigest());
     assertEquals(0, typeProofs.get(SystemRecordType.MAINTENANCE_ALARM.ordinal()).targetRowCount());
+    assertEquals(SystemRecordType.MEMBER_DIRECTORY_ROOT,
+        typeProofs.get(SystemRecordType.MEMBER_DIRECTORY_ROOT.ordinal()).type());
+    assertEquals(SystemRecordType.MEMBER_DIRECTORY_PAGE,
+        typeProofs.get(SystemRecordType.MEMBER_DIRECTORY_PAGE.ordinal()).type());
   }
 
   @Test
@@ -212,7 +246,7 @@ class RestoreRootTest {
         () -> create(plan, SOURCE_CUT, List.of(missingDerived), systemProof, checkpoints));
 
     var missingType = new ArrayList<>(systemProof.recordTypeProofs());
-    missingType.removeLast();
+    missingType.removeIf(proof -> proof.type() == SystemRecordType.MEMBER_DIRECTORY_ROOT);
     assertThrows(IllegalArgumentException.class, () -> new RestoreRoot.SystemTableProof(
         systemProof.tableId(), systemProof.sourcePhysicalTable(), systemProof.targetPhysicalTable(),
         systemProof.sourceBindingFingerprint(), systemProof.targetBindingFingerprint(),

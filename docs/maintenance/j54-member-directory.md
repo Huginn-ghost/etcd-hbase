@@ -33,6 +33,17 @@ per generation. It is not bounded by the 64-page generation limit. This is a kno
 the J54.4 delivery and must be included in storage-growth reporting; an expired or unreachable
 generation must not be reported as physically reclaimed.
 
+## Restore-Root Format Compatibility
+
+The restore-root writer uses format v5 and records the fixed set of system-record types by stable
+ID, including `MEMBER_DIRECTORY_ROOT=33` and `MEMBER_DIRECTORY_PAGE=34`. New readers also accept the
+fixed v4 25-type ordinal mapping. A v4-only reader rejects a v5 root by its format header; an
+operation that has persisted a v5 root must be resumed with a v5-capable admin importer. The
+importer writes to a caller-owned fresh target after all import streams complete, reads the root
+back for verification, and does not switch the active binding. Do not downgrade the importer while
+resuming such an operation. Adding a record type requires a new numbered format with a fixed
+coverage set and explicit support for the required older readers.
+
 Physical reclamation belongs to the fenced physical-table-generation rebuild defined by the M5
 maintenance design. J53/J57 work that performs such a rebuild must explicitly account for
 `MEMBER_DIRECTORY_ROOT` and `MEMBER_DIRECTORY_PAGE`: either preserve the verified current root and

@@ -28,22 +28,81 @@ import java.util.regex.Pattern;
  * import. This root does not authenticate the source cut or prove that source writers were fenced.
  */
 public final class RestoreRoot {
-  public static final int FORMAT_VERSION = 4;
+  /** Current wire format: system-record proofs use stable {@code SystemRecordType.id()} values. */
+  public static final int FORMAT_VERSION = 5;
+  private static final int LEGACY_FORMAT_VERSION = 4;
   public static final int TRANSFORMATION_VERSION = 4;
   public static final int LOGICAL_NORMALIZATION_VERSION = 1;
   private static final byte[] MAGIC = {'E', 'H', 'R', 'R'};
   private static final int DIGEST_BYTES = 32;
   private static final int MAX_TABLES = 64;
   private static final int MAX_DERIVED_PROOFS = 8;
-  private static final int MAX_SYSTEM_RECORD_TYPE_PROOFS = SystemRecordType.values().length;
+  /** Exact enum order written by v4. Keep this list fixed for old proofs and plan digests. */
+  private static final List<SystemRecordType> LEGACY_V4_SYSTEM_RECORD_TYPES = List.of(
+      SystemRecordType.CONTROL,
+      SystemRecordType.INVOCATION,
+      SystemRecordType.MANIFEST,
+      SystemRecordType.CANDIDATE,
+      SystemRecordType.EVENT,
+      SystemRecordType.DECISION,
+      SystemRecordType.MATERIALIZATION,
+      SystemRecordType.ROW_FENCE,
+      SystemRecordType.SNAPSHOT_PIN,
+      SystemRecordType.RECOVERY_CHECKPOINT,
+      SystemRecordType.RESULT,
+      SystemRecordType.TABLE_GROUP_IDENTITY,
+      SystemRecordType.WORKSET,
+      SystemRecordType.LEASE_STATE,
+      SystemRecordType.LEASE_ENUMERATION,
+      SystemRecordType.EXPIRY_CANDIDATE,
+      SystemRecordType.AUXILIARY,
+      SystemRecordType.LEASE_RESULT,
+      SystemRecordType.LEASE_BINDING,
+      SystemRecordType.LEASE_EXPIRY_CHECKPOINT,
+      SystemRecordType.EVENT_REVISION_INDEX,
+      SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+      SystemRecordType.COMPACTION,
+      SystemRecordType.MAINTENANCE_ALARM,
+      SystemRecordType.DEPLOYMENT_BINDING);
+  /** Exact v5 proof coverage. Adding a record type requires a new wire version and fixed set. */
+  private static final List<SystemRecordType> V5_SYSTEM_RECORD_TYPES = List.of(
+      SystemRecordType.CONTROL,
+      SystemRecordType.INVOCATION,
+      SystemRecordType.MANIFEST,
+      SystemRecordType.CANDIDATE,
+      SystemRecordType.EVENT,
+      SystemRecordType.DECISION,
+      SystemRecordType.MATERIALIZATION,
+      SystemRecordType.ROW_FENCE,
+      SystemRecordType.SNAPSHOT_PIN,
+      SystemRecordType.RECOVERY_CHECKPOINT,
+      SystemRecordType.RESULT,
+      SystemRecordType.TABLE_GROUP_IDENTITY,
+      SystemRecordType.WORKSET,
+      SystemRecordType.LEASE_STATE,
+      SystemRecordType.LEASE_ENUMERATION,
+      SystemRecordType.EXPIRY_CANDIDATE,
+      SystemRecordType.AUXILIARY,
+      SystemRecordType.LEASE_RESULT,
+      SystemRecordType.LEASE_BINDING,
+      SystemRecordType.LEASE_EXPIRY_CHECKPOINT,
+      SystemRecordType.EVENT_REVISION_INDEX,
+      SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+      SystemRecordType.COMPACTION,
+      SystemRecordType.MEMBER_DIRECTORY_ROOT,
+      SystemRecordType.MEMBER_DIRECTORY_PAGE,
+      SystemRecordType.MAINTENANCE_ALARM,
+      SystemRecordType.DEPLOYMENT_BINDING);
+  private static final int MAX_SYSTEM_RECORD_TYPE_PROOFS = V5_SYSTEM_RECORD_TYPES.size();
   private static final int MAX_IDENTITY_BYTES = 256;
   private static final int MAX_TABLE_ID_BYTES = 128;
   private static final int MAX_PAGE_STREAM_ID_BYTES = 160;
   private static final int MAX_ENCODED_BYTES = 1 << 20;
   private static final Pattern TABLE_ID = Pattern.compile("[A-Za-z][A-Za-z0-9_.-]{0,127}");
 
-  private record RootHeader(ByteKey planDigest, long targetGenerationId, long targetClusterId,
-      ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut) {}
+  private record RootHeader(int formatVersion, int transformationVersion, ByteKey planDigest,
+      long targetGenerationId, long targetClusterId, ByteKey targetProfileFingerprint,
+      ByteKey targetDescriptorDigest, SourceCut sourceCut) {}
 
   private record DecodedRoot(RootHeader header, List<TableProof> tableProofs,
       SystemTableProof systemTableProof,
@@ -190,6 +249,8 @@ public final class RestoreRoot {
   }
 
   private final ByteKey planDigest;
+  private final int formatVersion;
+  private final int transformationVersion;
   private final long targetGenerationId;
   private final long targetClusterId;
   private final ByteKey targetProfileFingerprint;
@@ -200,10 +261,14 @@ public final class RestoreRoot {
   private final List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints;
   private final ByteKey digest;
 
-  private RestoreRoot(ByteKey planDigest, long targetGenerationId, long targetClusterId,
+  private RestoreRoot(int formatVersion, int transformationVersion, ByteKey planDigest,
+      long targetGenerationId, long targetClusterId,
       ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
       List<TableProof> tableProofs, SystemTableProof systemTableProof,
       List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints, ByteKey digest) {
+    if (!isSupportedFormat(formatVersion, transformationVersion)) {
+      throw new IllegalArgumentException("unsupported restore-root format or transformation");
+    }
     requireDigest(planDigest, "planDigest");
     requireDigest(targetProfileFingerprint, "targetProfileFingerprint");
     requireDigest(targetDescriptorDigest, "targetDescriptorDigest");
@@ -212,6 +277,8 @@ public final class RestoreRoot {
     }
     Objects.requireNonNull(sourceCut, "sourceCut");
     requireDigest(digest, "digest");
+    this.formatVersion = formatVersion;
+    this.transformationVersion = transformationVersion;
     this.planDigest = planDigest;
     this.targetGenerationId = targetGenerationId;
     this.targetClusterId = targetClusterId;
@@ -225,7 +292,8 @@ public final class RestoreRoot {
         .sorted(java.util.Comparator.comparing(GenerationRebuildProgress.PageCheckpoint::streamId))
         .toList();
     this.digest = digest;
-    if (!digest.equals(sha256(encodePayload(planDigest, targetGenerationId, targetClusterId,
+    if (!digest.equals(sha256(encodePayload(formatVersion, transformationVersion, planDigest,
+        targetGenerationId, targetClusterId,
         targetProfileFingerprint, targetDescriptorDigest, sourceCut, this.tableProofs,
         this.systemTableProof, this.pageCheckpoints)))) {
       throw new IllegalArgumentException("restore-root digest does not match its content");
@@ -243,7 +311,7 @@ public final class RestoreRoot {
     List<TableProof> canonical = canonicalProofs(tableProofs);
     validateTableCoverage(plan, canonical);
     Objects.requireNonNull(systemTableProof, "systemTableProof");
-    validateSystemTableCoverage(plan, systemTableProof);
+    validateSystemTableCoverage(plan, systemTableProof, FORMAT_VERSION);
     List<GenerationRebuildProgress.PageCheckpoint> canonicalPages = canonicalPageCheckpoints(
         plan, canonical, systemTableProof, pageCheckpoints);
     ByteKey planDigest = plan.digest();
@@ -251,10 +319,12 @@ public final class RestoreRoot {
     long targetClusterId = plan.target().clusterId();
     ByteKey targetProfileFingerprint = plan.target().profileFingerprint();
     ByteKey targetDescriptorDigest = plan.target().descriptorDigest();
-    byte[] payload = encodePayload(planDigest, targetGenerationId, targetClusterId,
+    byte[] payload = encodePayload(FORMAT_VERSION, TRANSFORMATION_VERSION, planDigest,
+        targetGenerationId, targetClusterId,
         targetProfileFingerprint, targetDescriptorDigest, sourceCut, canonical,
         systemTableProof, canonicalPages);
-    return new RestoreRoot(planDigest, targetGenerationId, targetClusterId,
+    return new RestoreRoot(FORMAT_VERSION, TRANSFORMATION_VERSION, planDigest,
+        targetGenerationId, targetClusterId,
         targetProfileFingerprint, targetDescriptorDigest, sourceCut, canonical,
         systemTableProof, canonicalPages, sha256(payload));
   }
@@ -269,7 +339,8 @@ public final class RestoreRoot {
     try (var input = new DataInputStream(new ByteArrayInputStream(payload))) {
       DecodedRoot decoded = readRoot(input);
       RootHeader header = decoded.header();
-      RestoreRoot root = new RestoreRoot(header.planDigest(), header.targetGenerationId(),
+      RestoreRoot root = new RestoreRoot(header.formatVersion(), header.transformationVersion(),
+          header.planDigest(), header.targetGenerationId(),
           header.targetClusterId(), header.targetProfileFingerprint(),
           header.targetDescriptorDigest(), header.sourceCut(), decoded.tableProofs(),
           decoded.systemTableProof(), decoded.pageCheckpoints(), suppliedDigest);
@@ -297,7 +368,7 @@ public final class RestoreRoot {
   private static DecodedRoot readRoot(DataInputStream input) throws IOException {
     RootHeader header = readRootHeader(input);
     List<TableProof> tableProofs = readTableProofs(input);
-    SystemTableProof systemTableProof = readSystemTableProof(input);
+    SystemTableProof systemTableProof = readSystemTableProof(input, header.formatVersion());
     List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints = readPageCheckpoints(input);
     if (input.available() != 0) throw new IllegalArgumentException("trailing restore-root data");
     return new DecodedRoot(header, tableProofs, systemTableProof, pageCheckpoints);
@@ -308,12 +379,17 @@ public final class RestoreRoot {
     input.readFully(magic);
     int version = input.readInt();
     int transformationVersion = input.readInt();
-    if (!Arrays.equals(magic, MAGIC) || version != FORMAT_VERSION
-        || transformationVersion != TRANSFORMATION_VERSION) {
+    if (!Arrays.equals(magic, MAGIC) || !isSupportedFormat(version, transformationVersion)) {
       throw new IllegalArgumentException("unsupported restore-root format or transformation");
     }
-    return new RootHeader(readBytes(input, DIGEST_BYTES), input.readLong(), input.readLong(),
-        readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES), readSourceCut(input));
+    return new RootHeader(version, transformationVersion, readBytes(input, DIGEST_BYTES),
+        input.readLong(), input.readLong(), readBytes(input, DIGEST_BYTES),
+        readBytes(input, DIGEST_BYTES), readSourceCut(input));
+  }
+
+  private static boolean isSupportedFormat(int formatVersion, int transformationVersion) {
+    return (formatVersion == LEGACY_FORMAT_VERSION || formatVersion == FORMAT_VERSION)
+        && transformationVersion == TRANSFORMATION_VERSION;
   }
 
   private static List<TableProof> readTableProofs(DataInputStream input) throws IOException {
@@ -379,8 +455,8 @@ public final class RestoreRoot {
     }
   }
 
-  public int formatVersion() { return FORMAT_VERSION; }
-  public int transformationVersion() { return TRANSFORMATION_VERSION; }
+  public int formatVersion() { return formatVersion; }
+  public int transformationVersion() { return transformationVersion; }
   public ByteKey planDigest() { return planDigest; }
   public long targetGenerationId() { return targetGenerationId; }
   public long targetClusterId() { return targetClusterId; }
@@ -425,7 +501,7 @@ public final class RestoreRoot {
       output.writeInt(proof.targetKeyCodecFormat());
       output.writeInt(proof.recordTypeProofs().size());
       for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
-        output.writeInt(typeProof.type().ordinal());
+        writeSystemRecordTypeIdentity(output, typeProof.type(), formatVersion);
         output.writeLong(typeProof.sourceRowCount());
         output.writeLong(typeProof.targetRowCount());
         output.writeLong(typeProof.sourceRetiredRowCount());
@@ -433,7 +509,9 @@ public final class RestoreRoot {
         writeBytes(output, typeProof.sourceDigest());
         writeBytes(output, typeProof.targetDigest());
       }
-    }, new byte[] {'E', 'H', 'R', 'L', 2});
+    }, formatVersion == LEGACY_FORMAT_VERSION
+        ? new byte[] {'E', 'H', 'R', 'L', 2}
+        : new byte[] {'E', 'H', 'R', 'L', 3});
   }
 
   /** Aggregate of target-profile guards and indexes rebuilt and then strongly read back. */
@@ -463,7 +541,7 @@ public final class RestoreRoot {
       throw new IllegalArgumentException("restore root belongs to another generation plan");
     }
     validateTableCoverage(plan, tableProofs);
-    validateSystemTableCoverage(plan, systemTableProof);
+    validateSystemTableCoverage(plan, systemTableProof, formatVersion);
     canonicalPageCheckpoints(plan, tableProofs, systemTableProof, pageCheckpoints);
   }
 
@@ -475,7 +553,8 @@ public final class RestoreRoot {
   }
 
   public byte[] encode() {
-    byte[] payload = encodePayload(planDigest, targetGenerationId, targetClusterId,
+    byte[] payload = encodePayload(formatVersion, transformationVersion, planDigest,
+        targetGenerationId, targetClusterId,
         targetProfileFingerprint, targetDescriptorDigest, sourceCut, tableProofs,
         systemTableProof, pageCheckpoints);
     byte[] encoded = Arrays.copyOf(payload, payload.length + DIGEST_BYTES);
@@ -523,18 +602,39 @@ public final class RestoreRoot {
   private static List<SystemRecordTypeProof> canonicalSystemRecordTypeProofs(
       List<SystemRecordTypeProof> proofs) {
     Objects.requireNonNull(proofs, "recordTypeProofs");
-    if (proofs.size() != MAX_SYSTEM_RECORD_TYPE_PROOFS) {
+    if (proofs.isEmpty() || proofs.size() > MAX_SYSTEM_RECORD_TYPE_PROOFS) {
       throw new IllegalArgumentException("restore root must cover every system-record type");
     }
     List<SystemRecordTypeProof> canonical = proofs.stream()
         .map(proof -> Objects.requireNonNull(proof, "systemRecordTypeProof"))
-        .sorted(java.util.Comparator.comparing(SystemRecordTypeProof::type)).toList();
-    for (int index = 0; index < canonical.size(); index++) {
-      if (canonical.get(index).type() != SystemRecordType.values()[index]) {
-        throw new IllegalArgumentException("restore-root system-record types are missing or duplicated");
-      }
+        .sorted(java.util.Comparator.comparingInt(proof -> proof.type().id())).toList();
+    List<SystemRecordType> types = canonical.stream().map(SystemRecordTypeProof::type).toList();
+    if (!types.equals(LEGACY_V4_SYSTEM_RECORD_TYPES) && !types.equals(V5_SYSTEM_RECORD_TYPES)) {
+      throw new IllegalArgumentException("restore-root system-record types are missing or duplicated");
     }
     return canonical;
+  }
+
+  private static List<SystemRecordType> systemRecordTypesForVersion(int formatVersion) {
+    return switch (formatVersion) {
+      case LEGACY_FORMAT_VERSION -> LEGACY_V4_SYSTEM_RECORD_TYPES;
+      case FORMAT_VERSION -> V5_SYSTEM_RECORD_TYPES;
+      default -> throw new IllegalArgumentException("unsupported restore-root format version");
+    };
+  }
+
+  /** Returns the persisted v4 position without depending on the current Java enum order. */
+  static int legacyV4Ordinal(SystemRecordType type) {
+    int ordinal = LEGACY_V4_SYSTEM_RECORD_TYPES.indexOf(Objects.requireNonNull(type, "type"));
+    if (ordinal < 0) {
+      throw new IllegalArgumentException("system-record type is absent from the v4 plan format");
+    }
+    return ordinal;
+  }
+
+  private static void writeSystemRecordTypeIdentity(DataOutputStream output,
+      SystemRecordType type, int formatVersion) throws IOException {
+    output.writeInt(formatVersion == LEGACY_FORMAT_VERSION ? legacyV4Ordinal(type) : type.id());
   }
 
   private static long sumCounts(List<SystemRecordTypeProof> proofs,
@@ -583,7 +683,7 @@ public final class RestoreRoot {
   }
 
   private static void validateSystemTableCoverage(GenerationRebuildPlan plan,
-      SystemTableProof proof) {
+      SystemTableProof proof, int formatVersion) {
     GenerationRebuildPlan.SystemTableMapping mapping = plan.systemTableMapping();
     if (!mapping.tableId().equals(proof.tableId())
         || !mapping.sourcePhysicalTable().equals(proof.sourcePhysicalTable())
@@ -594,7 +694,9 @@ public final class RestoreRoot {
         || mapping.targetKeyCodecFormat() != proof.targetKeyCodecFormat()) {
       throw new IllegalArgumentException("restore-root system table proof differs from its binding plan");
     }
-    if (proof.recordTypeProofs().size() != SystemRecordType.values().length) {
+    List<SystemRecordType> expectedTypes = systemRecordTypesForVersion(formatVersion);
+    if (!proof.recordTypeProofs().stream().map(SystemRecordTypeProof::type).toList()
+        .equals(expectedTypes)) {
       throw new IllegalArgumentException("restore-root system closure does not cover every record type");
     }
     for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
@@ -666,8 +768,8 @@ public final class RestoreRoot {
     }
   }
 
-  private static byte[] encodePayload(ByteKey planDigest, long targetGenerationId,
-      long targetClusterId,
+  private static byte[] encodePayload(int formatVersion, int transformationVersion,
+      ByteKey planDigest, long targetGenerationId, long targetClusterId,
       ByteKey targetProfileFingerprint, ByteKey targetDescriptorDigest, SourceCut sourceCut,
       List<TableProof> proofs, SystemTableProof systemProof,
       List<GenerationRebuildProgress.PageCheckpoint> pageCheckpoints) {
@@ -675,8 +777,8 @@ public final class RestoreRoot {
       var bytes = new ByteArrayOutputStream();
       try (var output = new DataOutputStream(bytes)) {
         output.write(MAGIC);
-        output.writeInt(FORMAT_VERSION);
-        output.writeInt(TRANSFORMATION_VERSION);
+        output.writeInt(formatVersion);
+        output.writeInt(transformationVersion);
         writeBytes(output, planDigest);
         output.writeLong(targetGenerationId);
         output.writeLong(targetClusterId);
@@ -708,7 +810,7 @@ public final class RestoreRoot {
             writeBytes(output, derived.observedDigest());
           }
         }
-        writeSystemTableProof(output, systemProof);
+        writeSystemTableProof(output, systemProof, formatVersion);
         output.writeInt(pageCheckpoints.size());
         for (GenerationRebuildProgress.PageCheckpoint checkpoint : pageCheckpoints) {
           writePageCheckpoint(output, checkpoint);
@@ -743,8 +845,8 @@ public final class RestoreRoot {
     writePhysicalProof(output, source ? proof.sourcePhysical() : proof.targetPhysical());
   }
 
-  private static void writeSystemTableProof(DataOutputStream output, SystemTableProof proof)
-      throws IOException {
+  private static void writeSystemTableProof(DataOutputStream output, SystemTableProof proof,
+      int formatVersion) throws IOException {
     writeString(output, proof.tableId());
     writeBytes(output, proof.sourcePhysicalTable());
     writeBytes(output, proof.targetPhysicalTable());
@@ -756,7 +858,7 @@ public final class RestoreRoot {
     writePhysicalProof(output, proof.targetPhysical());
     output.writeInt(proof.recordTypeProofs().size());
     for (SystemRecordTypeProof typeProof : proof.recordTypeProofs()) {
-      output.writeInt(typeProof.type().ordinal());
+      writeSystemRecordTypeIdentity(output, typeProof.type(), formatVersion);
       output.writeLong(typeProof.sourceRowCount());
       output.writeLong(typeProof.targetRowCount());
       output.writeLong(typeProof.sourceRetiredRowCount());
@@ -766,7 +868,8 @@ public final class RestoreRoot {
     }
   }
 
-  private static SystemTableProof readSystemTableProof(DataInputStream input) throws IOException {
+  private static SystemTableProof readSystemTableProof(DataInputStream input, int formatVersion)
+      throws IOException {
     String tableId = readTableId(input);
     ByteKey sourceTable = readBytes(input, MAX_IDENTITY_BYTES);
     ByteKey targetTable = readBytes(input, MAX_IDENTITY_BYTES);
@@ -777,16 +880,24 @@ public final class RestoreRoot {
     PhysicalProof sourcePhysical = readPhysicalProof(input);
     PhysicalProof targetPhysical = readPhysicalProof(input);
     int typeCount = input.readInt();
-    if (typeCount != MAX_SYSTEM_RECORD_TYPE_PROOFS) {
+    List<SystemRecordType> expectedTypes = systemRecordTypesForVersion(formatVersion);
+    if (typeCount != expectedTypes.size()) {
       throw new IllegalArgumentException("invalid restore-root system record type count");
     }
     List<SystemRecordTypeProof> typeProofs = new ArrayList<>(typeCount);
     for (int index = 0; index < typeCount; index++) {
-      int typeOrdinal = input.readInt();
-      if (typeOrdinal < 0 || typeOrdinal >= SystemRecordType.values().length) {
-        throw new IllegalArgumentException("unknown restore-root system record type");
-      }
-      typeProofs.add(new SystemRecordTypeProof(SystemRecordType.values()[typeOrdinal],
+      int typeIdentity = input.readInt();
+      SystemRecordType type = switch (formatVersion) {
+        case LEGACY_FORMAT_VERSION -> {
+          if (typeIdentity < 0 || typeIdentity >= expectedTypes.size()) {
+            throw new IllegalArgumentException("unknown restore-root system record type");
+          }
+          yield expectedTypes.get(typeIdentity);
+        }
+        case FORMAT_VERSION -> SystemRecordType.fromId(typeIdentity);
+        default -> throw new IllegalArgumentException("unsupported restore-root format version");
+      };
+      typeProofs.add(new SystemRecordTypeProof(type,
           input.readLong(), input.readLong(), input.readLong(), input.readLong(),
           readBytes(input, DIGEST_BYTES), readBytes(input, DIGEST_BYTES)));
     }

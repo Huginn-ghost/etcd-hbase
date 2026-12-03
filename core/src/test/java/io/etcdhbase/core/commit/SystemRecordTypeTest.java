@@ -1,6 +1,7 @@
 package io.etcdhbase.core.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.Arrays;
 import java.util.HashSet;
@@ -21,5 +22,11 @@ class SystemRecordTypeTest {
     assertEquals(SystemRecordType.DEPLOYMENT_BINDING, SystemRecordType.fromId(36));
     var ids = Arrays.stream(SystemRecordType.values()).map(SystemRecordType::id).toList();
     assertEquals(ids.size(), new HashSet<>(ids).size());
+  }
+
+  @Test
+  void rejectsUnknownStableNumbers() {
+    assertThrows(IllegalArgumentException.class, () -> SystemRecordType.fromId(32));
+    assertThrows(IllegalArgumentException.class, () -> SystemRecordType.fromId(37));
   }
 }
