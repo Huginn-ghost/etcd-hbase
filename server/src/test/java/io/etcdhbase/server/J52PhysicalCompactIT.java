@@ -77,7 +77,6 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hbase.client.AsyncConnection;
-import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Scan;
 import org.junit.jupiter.api.Test;
@@ -141,8 +140,8 @@ class J52PhysicalCompactIT {
     try (var cluster = TemporaryHBaseClusterProcess.startSecure()) {
       for (String layout : List.of("history-table.json", "native-cell-versions.json")) {
         var backend = cluster.clientConfiguration();
-        var plan = M3TableGroupRuntimeIT.plan(layout,
-            backend.getInt("hbase.zookeeper.property.clientPort", -1), 2);
+        var plan = Fixture.plan(layout,
+            backend.getInt("hbase.zookeeper.property.clientPort", -1));
         try (var fixture = Fixture.open(backend, plan, true, "1", null, false)) {
           long target = fixture.put(KEY, "value");
           assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
@@ -271,8 +270,8 @@ class J52PhysicalCompactIT {
       String layout, boolean physical) throws Exception {
     var businessScans = new java.util.concurrent.atomic.AtomicInteger();
     var backend = cluster.clientConfiguration();
-    var plan = M3TableGroupRuntimeIT.plan(layout,
-        backend.getInt("hbase.zookeeper.property.clientPort", -1), 2);
+    var plan = Fixture.plan(layout,
+        backend.getInt("hbase.zookeeper.property.clientPort", -1));
     try (var fixture = Fixture.open(backend, plan, true, "1", businessScans)) {
       fixture.put(KEY, "old");
       fixture.put(KEY, "new");
@@ -352,8 +351,8 @@ class J52PhysicalCompactIT {
           portB, certificateB.certificate().toString(), certificateB.privateKey().toString(), trusted.toString(), peers));
       for (String layout : List.of("history-table.json", "native-cell-versions.json")) {
         var configuration = cluster.clientConfiguration();
-        var plan = M3TableGroupRuntimeIT.plan(layout,
-            configuration.getInt("hbase.zookeeper.property.clientPort", -1), 2);
+        var plan = Fixture.plan(layout,
+            configuration.getInt("hbase.zookeeper.property.clientPort", -1));
         try (var owner = Fixture.open(configuration, plan, true, "1", null, true, replicaA);
             var standby = Fixture.open(configuration, plan, false, "2", null, true, replicaB)) {
           verifyForwardingAndTakeover(owner, standby);
@@ -656,14 +655,22 @@ class J52PhysicalCompactIT {
 
     static Fixture open(TemporaryHBaseClusterProcess cluster, String layout) throws Exception {
       var configuration = cluster.clientConfiguration();
-      var plan = M3TableGroupRuntimeIT.plan(layout,
-          configuration.getInt("hbase.zookeeper.property.clientPort", -1), 2);
+      var plan = plan(layout, configuration.getInt("hbase.zookeeper.property.clientPort", -1));
       return open(configuration, plan, true, "1");
+    }
+
+    private static M3TableGroupPlan plan(String layout, int port) throws Exception {
+      return plan(layout, port, "m3_runtime_" + java.util.UUID.randomUUID().toString().replace("-", ""));
+    }
+
+    private static M3TableGroupPlan plan(String layout, int port, String namespace) throws Exception {
+      // The physical compaction scenarios retain more than 64 native versions before collection.
+      return M3TableGroupRuntimeIT.planWithNativeVersions(layout, port, namespace, 2, 128);
     }
 
     static Fixture openExisting(Configuration configuration, String layout, int port,
         String namespace, String member) throws Exception {
-      return open(configuration, M3TableGroupRuntimeIT.plan(layout, port, namespace, 2), false, member);
+      return open(configuration, plan(layout, port, namespace), false, member);
     }
 
     private static Fixture open(Configuration configuration, M3TableGroupPlan plan,
@@ -751,13 +758,6 @@ class J52PhysicalCompactIT {
       var system = admin.getDescriptor(plan.system().table()).get(30, TimeUnit.SECONDS);
       admin.modifyTable(plan.system().withGcFencingCapability(
           plan.system().withCompactionCapability(system))).get(30, TimeUnit.SECONDS);
-      if (plan.primary().layout() == StorageTableBinding.Layout.NATIVE) {
-        var descriptor = admin.getDescriptor(plan.primary().table()).get(30, TimeUnit.SECONDS);
-        var family = ColumnFamilyDescriptorBuilder.newBuilder(descriptor.getColumnFamily(plan.primary().family()))
-            .setMaxVersions(128).build();
-        admin.modifyColumnFamily(plan.primary().table(), family)
-            .get(30, TimeUnit.SECONDS);
-      }
       bind();
     }
 

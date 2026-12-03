@@ -514,6 +514,11 @@ class M3TableGroupRuntimeIT {
   }
 
   static M3TableGroupPlan plan(String file, int port, String namespace, int buckets) throws Exception {
+    return planWithNativeVersions(file, port, namespace, buckets, 0);
+  }
+
+  static M3TableGroupPlan planWithNativeVersions(
+      String file, int port, String namespace, int buckets, int nativeVersions) throws Exception {
     var mapper = new ObjectMapper();
     ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
         Path.of("..", "config", "examples", "j05", file)));
@@ -530,6 +535,11 @@ class M3TableGroupRuntimeIT {
     for (var candidate : group.withArray("history_candidates")) {
       for (var table : candidate.withArray("tables")) {
         ((ObjectNode) table).set("split_keys_hex", splits.deepCopy());
+        if (nativeVersions > 0
+            && "NATIVE_CELL_VERSIONS".equals(candidate.path("history_layout").asText())) {
+          ((ObjectNode) table.withArray("column_families").get(0))
+              .put("max_versions", nativeVersions);
+        }
       }
     }
     ((ObjectNode) group.get("system_table")).withArray("record_categories").add("RESULT");
