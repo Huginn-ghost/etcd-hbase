@@ -26,9 +26,11 @@ LOCK_PATH = ROOT / "build" / "dependency-lock.json"
 PUBLIC_SETTINGS = ROOT / "build" / "maven-settings-public.xml"
 MAVEN_ENTRYPOINT = ROOT / "scripts" / "dev" / "mvn21.sh"
 MAVEN_LOCK_VERIFIER = ROOT / "scripts" / "verify" / "maven-lock.py"
-M5_PACKAGE_GATE = ROOT / "scripts" / "verify" / "m5.sh"
+MAVEN_REPRODUCIBLE_BUILD = ROOT / "scripts" / "verify" / "maven-reproducible-build.py"
+PACKAGE_RUNTIME_SCRIPT = ROOT / "scripts" / "verify" / "package-runtime.py"
+PACKAGED_RUNTIME_SCRIPT = ROOT / "scripts" / "verify" / "packaged-runtime.py"
+RUNTIME_IMAGE_SCRIPT = ROOT / "scripts" / "verify" / "runtime-image.py"
 MAVEN_MODULE = "server"
-PACKAGE_TASK = "J56"
 PUBLIC_CENTRAL_URL = "https://repo.maven.apache.org/maven2"
 PUBLIC_JDK_HOST = "github.com"
 PUBLIC_JDK_PATH_PREFIX = "/adoptium/temurin21-binaries/releases/download/"
@@ -433,7 +435,7 @@ def build_public_delivery(
     command_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
-    """Prepare a fresh public Maven repository, then run J56's package gate."""
+    """Prepare locked public dependencies, then run the J09 package and image pipeline."""
     resolved_artifact_root = _resolve_m5_artifact_root(artifact_root)
     _require_locked_jdk_home()
     isolated_repository, isolated_home = prepare_maven_dependencies(
@@ -442,24 +444,70 @@ def build_public_delivery(
         sleep=sleep,
     )
     environment = _isolated_maven_environment(isolated_repository, isolated_home)
-    command = [
-        str(M5_PACKAGE_GATE),
-        "--scope",
-        "public",
-        "--task",
-        PACKAGE_TASK,
-        "--artifact-root",
-        str(resolved_artifact_root),
-    ]
-    try:
-        completed = command_runner(command, cwd=ROOT, env=environment, check=False)
-    except OSError as exc:
-        raise PublicBuildError(f"could not start the J56 runtime package gate: {exc}") from exc
-    if completed.returncode != 0:
-        raise PublicBuildError(
-            "locked public runtime package, startup probe, or image gate failed "
-            f"(exit code {completed.returncode}); no existing JAR fallback is permitted"
-        )
+    reproducible_output = resolved_artifact_root / "reproducible"
+    runtime_output = resolved_artifact_root / "runtime"
+    packaged_runtime_output = resolved_artifact_root / "packaged-runtime"
+    runtime_image_output = resolved_artifact_root / "runtime-image"
+    commands = (
+        (
+            "reproducible Maven build",
+            [
+                sys.executable,
+                "-B",
+                str(MAVEN_REPRODUCIBLE_BUILD),
+                "--phase",
+                "install",
+                "--output",
+                str(reproducible_output),
+            ],
+        ),
+        (
+            "runtime package staging",
+            [
+                sys.executable,
+                "-B",
+                str(PACKAGE_RUNTIME_SCRIPT),
+                "--verification",
+                str(reproducible_output / "summary.json"),
+                "--output",
+                str(runtime_output),
+            ],
+        ),
+        (
+            "packaged runtime startup probe",
+            [
+                sys.executable,
+                "-B",
+                str(PACKAGED_RUNTIME_SCRIPT),
+                "--runtime",
+                str(runtime_output),
+                "--output",
+                str(packaged_runtime_output),
+            ],
+        ),
+        (
+            "runtime image verification",
+            [
+                sys.executable,
+                "-B",
+                str(RUNTIME_IMAGE_SCRIPT),
+                "--runtime",
+                str(runtime_output),
+                "--output",
+                str(runtime_image_output),
+            ],
+        ),
+    )
+    for step, command in commands:
+        try:
+            completed = command_runner(command, cwd=ROOT, env=environment, check=False)
+        except OSError as exc:
+            raise PublicBuildError(f"could not start the locked J09 {step}: {exc}") from exc
+        if completed.returncode != 0:
+            raise PublicBuildError(
+                f"locked J09 {step} failed (exit code {completed.returncode}); "
+                "no existing JAR fallback is permitted"
+            )
     print(f"J59.1 public runtime package and image verification passed: {resolved_artifact_root}")
     return resolved_artifact_root
 
@@ -483,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
 
     build = subparsers.add_parser(
         "build-public-delivery",
-        help="prepare fresh public dependencies and build the verified J56 runtime package/image",
+        help="prepare fresh public dependencies and build the verified J09 runtime package/image",
     )
     build.add_argument("--repository", type=Path, required=True)
     build.add_argument("--artifact-root", type=Path, required=True)

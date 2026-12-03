@@ -397,7 +397,7 @@ class J591PublicBuildTest(unittest.TestCase):
             self.assertIn("artifacts", verify_command)
             self.assertIn(str(resolved_repository), verify_command)
 
-    def test_public_delivery_reuses_locked_j56_package_gate(self) -> None:
+    def test_public_delivery_reuses_locked_j09_package_and_image_pipeline(self) -> None:
         with tempfile.TemporaryDirectory(prefix="j59-1-public-delivery-") as temporary:
             root = Path(temporary)
             (root / ".artifacts" / "m5").mkdir(parents=True)
@@ -412,10 +412,16 @@ class J591PublicBuildTest(unittest.TestCase):
                 calls.append((command, kwargs))
                 return subprocess.CompletedProcess(command, 0)
 
-            package_gate = root / "scripts" / "verify" / "m5.sh"
+            reproducible_build = root / "scripts" / "verify" / "maven-reproducible-build.py"
+            package_runtime = root / "scripts" / "verify" / "package-runtime.py"
+            packaged_runtime = root / "scripts" / "verify" / "packaged-runtime.py"
+            runtime_image = root / "scripts" / "verify" / "runtime-image.py"
             with (
                 mock.patch.object(j59_1_public_build, "ROOT", root),
-                mock.patch.object(j59_1_public_build, "M5_PACKAGE_GATE", package_gate),
+                mock.patch.object(j59_1_public_build, "MAVEN_REPRODUCIBLE_BUILD", reproducible_build),
+                mock.patch.object(j59_1_public_build, "PACKAGE_RUNTIME_SCRIPT", package_runtime),
+                mock.patch.object(j59_1_public_build, "PACKAGED_RUNTIME_SCRIPT", packaged_runtime),
+                mock.patch.object(j59_1_public_build, "RUNTIME_IMAGE_SCRIPT", runtime_image),
                 mock.patch.dict(
                     os.environ,
                     {
@@ -433,15 +439,47 @@ class J591PublicBuildTest(unittest.TestCase):
                 )
 
             self.assertEqual(artifact_root, result)
-            self.assertEqual(3, len(calls))
-            package_command, package_options = calls[-1]
-            self.assertEqual(str(package_gate), package_command[0])
-            self.assertEqual("J56", package_command[package_command.index("--task") + 1])
+            self.assertEqual(6, len(calls))
+            j09_commands = [command for command, _ in calls[2:]]
             self.assertEqual(
-                str(artifact_root),
-                package_command[package_command.index("--artifact-root") + 1],
+                [
+                    str(reproducible_build),
+                    str(package_runtime),
+                    str(packaged_runtime),
+                    str(runtime_image),
+                ],
+                [command[2] for command in j09_commands],
             )
-            environment = package_options["env"]
+            self.assertEqual("install", j09_commands[0][j09_commands[0].index("--phase") + 1])
+            self.assertEqual(
+                str(artifact_root / "reproducible"),
+                j09_commands[0][j09_commands[0].index("--output") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "reproducible" / "summary.json"),
+                j09_commands[1][j09_commands[1].index("--verification") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "runtime"),
+                j09_commands[1][j09_commands[1].index("--output") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "runtime"),
+                j09_commands[2][j09_commands[2].index("--runtime") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "runtime"),
+                j09_commands[3][j09_commands[3].index("--runtime") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "packaged-runtime"),
+                j09_commands[2][j09_commands[2].index("--output") + 1],
+            )
+            self.assertEqual(
+                str(artifact_root / "runtime-image"),
+                j09_commands[3][j09_commands[3].index("--output") + 1],
+            )
+            environment = calls[2][1]["env"]
             self.assertIsInstance(environment, dict)
             assert isinstance(environment, dict)
             self.assertEqual(str(repository.resolve()), environment["ETCD_HBASE_MAVEN_REPOSITORY"])
@@ -449,45 +487,72 @@ class J591PublicBuildTest(unittest.TestCase):
             self.assertEqual(str(repository.resolve().parent / "maven-repository-home"), environment["HOME"])
             self.assertNotIn("MAVEN_ARGS", environment)
             self.assertNotIn("MAVEN_CONFIG", environment)
+            self.assertTrue(
+                all(
+                    options["env"] == environment and options["cwd"] == root
+                    for _, options in calls[2:]
+                )
+            )
 
-    def test_public_delivery_fails_closed_when_package_gate_fails(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="j59-1-public-delivery-failure-") as temporary:
-            root = Path(temporary)
-            (root / ".artifacts" / "m5").mkdir(parents=True)
-            repository = root / "maven-repository"
-            artifact_root = root / ".artifacts" / "m5" / "j59-fail"
-            jdk_home = root / "temurin21"
-            (jdk_home / "bin").mkdir(parents=True)
-            (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
-            package_gate = root / "scripts" / "verify" / "m5.sh"
-            calls: list[list[str]] = []
+    def test_public_delivery_fails_closed_for_build_and_image_failures(self) -> None:
+        for failing_stage in ("reproducible", "image"):
+            with self.subTest(failing_stage=failing_stage):
+                with tempfile.TemporaryDirectory(prefix="j59-1-public-delivery-failure-") as temporary:
+                    root = Path(temporary)
+                    (root / ".artifacts" / "m5").mkdir(parents=True)
+                    repository = root / "maven-repository"
+                    artifact_root = root / ".artifacts" / "m5" / "j59-fail"
+                    jdk_home = root / "temurin21"
+                    (jdk_home / "bin").mkdir(parents=True)
+                    (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
+                    reproducible_build = root / "scripts" / "verify" / "maven-reproducible-build.py"
+                    package_runtime = root / "scripts" / "verify" / "package-runtime.py"
+                    packaged_runtime = root / "scripts" / "verify" / "packaged-runtime.py"
+                    runtime_image = root / "scripts" / "verify" / "runtime-image.py"
+                    failing_script = reproducible_build if failing_stage == "reproducible" else runtime_image
+                    calls: list[list[str]] = []
 
-            def failed_package_runner(command: list[str], **_: object) -> subprocess.CompletedProcess:
-                calls.append(command)
-                exit_code = 19 if command[0] == str(package_gate) else 0
-                return subprocess.CompletedProcess(command, exit_code)
+                    def failed_stage_runner(
+                        command: list[str], **_: object
+                    ) -> subprocess.CompletedProcess:
+                        calls.append(command)
+                        exit_code = 19 if command[2] == str(failing_script) else 0
+                        return subprocess.CompletedProcess(command, exit_code)
 
-            with (
-                mock.patch.object(j59_1_public_build, "ROOT", root),
-                mock.patch.object(j59_1_public_build, "M5_PACKAGE_GATE", package_gate),
-                mock.patch.dict(
-                    os.environ,
-                    {"ETCD_HBASE_JDK21_HOME": str(jdk_home)},
-                ),
-            ):
-                with self.assertRaisesRegex(
-                    j59_1_public_build.PublicBuildError,
-                    "no existing JAR fallback is permitted",
-                ):
-                    j59_1_public_build.build_public_delivery(
-                        repository,
-                        artifact_root,
-                        command_runner=failed_package_runner,
-                        sleep=lambda _: None,
-                    )
+                    with (
+                        mock.patch.object(j59_1_public_build, "ROOT", root),
+                        mock.patch.object(
+                            j59_1_public_build, "MAVEN_REPRODUCIBLE_BUILD", reproducible_build
+                        ),
+                        mock.patch.object(
+                            j59_1_public_build, "PACKAGE_RUNTIME_SCRIPT", package_runtime
+                        ),
+                        mock.patch.object(
+                            j59_1_public_build, "PACKAGED_RUNTIME_SCRIPT", packaged_runtime
+                        ),
+                        mock.patch.object(
+                            j59_1_public_build, "RUNTIME_IMAGE_SCRIPT", runtime_image
+                        ),
+                        mock.patch.dict(
+                            os.environ,
+                            {"ETCD_HBASE_JDK21_HOME": str(jdk_home)},
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            j59_1_public_build.PublicBuildError,
+                            "no existing JAR fallback is permitted",
+                        ):
+                            j59_1_public_build.build_public_delivery(
+                                repository,
+                                artifact_root,
+                                command_runner=failed_stage_runner,
+                                sleep=lambda _: None,
+                            )
 
-            self.assertEqual(3, len(calls))
-            self.assertFalse(artifact_root.exists())
+                    expected_calls = 3 if failing_stage == "reproducible" else 6
+                    self.assertEqual(expected_calls, len(calls))
+                    self.assertEqual(str(failing_script), calls[-1][2])
+                    self.assertFalse(artifact_root.exists())
 
     def test_existing_artifact_root_is_rejected_before_maven_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="j59-1-existing-output-") as temporary:
