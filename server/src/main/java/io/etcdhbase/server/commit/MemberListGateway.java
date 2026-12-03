@@ -27,7 +27,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import org.apache.hadoop.hbase.TableName;
@@ -37,7 +36,6 @@ import org.apache.hadoop.hbase.security.access.Permission.Action;
 public final class MemberListGateway
     implements BiConsumer<Rpc.MemberListRequest, StreamObserver<Rpc.MemberListResponse>> {
   private final String tableGroup;
-  private final AuthorizedBackendIdentity serviceIdentity;
   private final long clusterId;
   private final long memberId;
   private final CommitControlStore control;
@@ -52,7 +50,7 @@ public final class MemberListGateway
       HBaseConnectionFactory connections,
       List<TableName> readTables, AuthSessionService authSessions) {
     this.tableGroup = Objects.requireNonNull(tableGroup, "tableGroup");
-    this.serviceIdentity = Objects.requireNonNull(serviceIdentity, "serviceIdentity");
+    Objects.requireNonNull(serviceIdentity, "serviceIdentity");
     Objects.requireNonNull(serviceAuthorizationDigest, "serviceAuthorizationDigest");
     this.control = Objects.requireNonNull(control, "control");
     this.directory = Objects.requireNonNull(directory, "directory");
@@ -104,11 +102,9 @@ public final class MemberListGateway
       throw fatal;
     }
 
-    var terminal = new AtomicBoolean();
     response.whenComplete((value, failure) -> {
       try {
         scope.startIfOpen(() -> {
-          if (!terminal.compareAndSet(false, true)) return;
           if (failure != null) observer.onError(project(failure));
           else {
             observer.onNext(value);

@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -159,13 +160,27 @@ public final class MemberDirectoryLifecycle {
 
   private CompletableFuture<Map<DeploymentBinding.Key, Optional<DeploymentBinding>>>
       readBindingRecords(List<DeploymentBindingFence> fences, RequestScope scope) {
-    return readBindingRecordBatch(fences, 0, new java.util.HashMap<>(), scope);
+    return readBindingBatches(fences, 0,
+        new java.util.HashMap<DeploymentBinding.Key, Optional<DeploymentBinding>>(), scope,
+        (found, batch) -> {
+          for (int offset = 0; offset < batch.values().size(); offset++) {
+            found.put(fences.get(batch.firstIndex() + offset).key(), batch.values().get(offset));
+          }
+          return found;
+        }).thenApply(Map::copyOf);
   }
 
-  private CompletableFuture<Map<DeploymentBinding.Key, Optional<DeploymentBinding>>>
-      readBindingRecordBatch(List<DeploymentBindingFence> fences, int first,
-          Map<DeploymentBinding.Key, Optional<DeploymentBinding>> found, RequestScope scope) {
-    if (first == fences.size()) return CompletableFuture.completedFuture(Map.copyOf(found));
+  private <T> CompletableFuture<T> readBindingBatches(List<DeploymentBindingFence> fences,
+      int first, T found, RequestScope scope,
+      BiFunction<T, BindingReadBatch, T> consumeBatch) {
+    if (first == fences.size()) return CompletableFuture.completedFuture(found);
+    return readBindingBatch(fences, first, scope).thenCompose(batch ->
+        readBindingBatches(fences, batch.nextIndex(), consumeBatch.apply(found, batch), scope,
+            consumeBatch));
+  }
+
+  private CompletableFuture<BindingReadBatch> readBindingBatch(
+      List<DeploymentBindingFence> fences, int first, RequestScope scope) {
     BackendFailure scopeFailure = scopeFailure(scope);
     if (scopeFailure != null) return CompletableFuture.failedFuture(scopeFailure);
 
@@ -180,12 +195,12 @@ public final class MemberDirectoryLifecycle {
         reads.add(CompletableFuture.failedFuture(failure));
       }
     }
-    return CompletableFuture.allOf(reads.toArray(CompletableFuture[]::new)).thenCompose(ignored -> {
-      for (int offset = 0; offset < reads.size(); offset++) {
-        found.put(fences.get(first + offset).key(), Objects.requireNonNull(
-            reads.get(offset).join(), "binding read result"));
+    return CompletableFuture.allOf(reads.toArray(CompletableFuture[]::new)).thenApply(ignored -> {
+      List<Optional<DeploymentBinding>> values = new ArrayList<>(reads.size());
+      for (CompletableFuture<Optional<DeploymentBinding>> read : reads) {
+        values.add(Objects.requireNonNull(read.join(), "binding read result"));
       }
-      return readBindingRecordBatch(fences, end, found, scope);
+      return new BindingReadBatch(first, values);
     });
   }
 
@@ -420,45 +435,22 @@ public final class MemberDirectoryLifecycle {
 
   private CompletableFuture<List<DeploymentBinding>> readActiveBindings(
       List<DeploymentBindingFence> fences, RequestScope scope) {
-    return readBindingBatch(fences, 0, new ArrayList<>(fences.size()), scope);
-  }
-
-  private CompletableFuture<List<DeploymentBinding>> readBindingBatch(
-      List<DeploymentBindingFence> fences, int first, List<DeploymentBinding> found,
-      RequestScope scope) {
-    if (first == fences.size()) return CompletableFuture.completedFuture(List.copyOf(found));
-    BackendFailure scopeFailure = scopeFailure(scope);
-    if (scopeFailure != null) return CompletableFuture.failedFuture(scopeFailure);
-
-    int end = Math.min(first + MAX_BINDING_READS_IN_FLIGHT, fences.size());
-    List<CompletableFuture<Optional<DeploymentBinding>>> reads = new ArrayList<>(end - first);
-    for (int index = first; index < end; index++) {
-      try {
-        CompletionStage<Optional<DeploymentBinding>> read = Objects.requireNonNull(
-            bindings.read(fences.get(index).key(), scope), "binding read future");
-        reads.add(Objects.requireNonNull(read.toCompletableFuture(), "binding read future"));
-      } catch (RuntimeException failure) {
-        reads.add(CompletableFuture.failedFuture(failure));
-      }
-    }
-    CompletableFuture<?>[] pending = reads.toArray(CompletableFuture[]::new);
-    return CompletableFuture.allOf(pending).thenCompose(ignored -> {
-      long observedAt = clock.millis();
-      for (int offset = 0; offset < reads.size(); offset++) {
-        Optional<DeploymentBinding> value = Objects.requireNonNull(
-            reads.get(offset).join(), "binding read result");
-        DeploymentBinding binding = value.orElseThrow(() ->
-            unavailable("member binding fence is no longer current"));
-        DeploymentBindingFence fence = fences.get(first + offset);
-        if (!fence.matches(binding) || binding.phase() != Phase.ACTIVE
-            || !binding.acceptsNewOperationsAt(observedAt)) {
-          return CompletableFuture.failedFuture(
-              unavailable("member binding fence is expired or no longer current"));
-        }
-        found.add(binding);
-      }
-      return readBindingBatch(fences, end, found, scope);
-    });
+    return readBindingBatches(fences, 0, new ArrayList<DeploymentBinding>(fences.size()), scope,
+        (found, batch) -> {
+          long observedAt = clock.millis();
+          for (int offset = 0; offset < batch.values().size(); offset++) {
+            Optional<DeploymentBinding> value = batch.values().get(offset);
+            DeploymentBinding binding = value.orElseThrow(() ->
+                unavailable("member binding fence is no longer current"));
+            DeploymentBindingFence fence = fences.get(batch.firstIndex() + offset);
+            if (!fence.matches(binding) || binding.phase() != Phase.ACTIVE
+                || !binding.acceptsNewOperationsAt(observedAt)) {
+              throw unavailable("member binding fence is expired or no longer current");
+            }
+            found.add(binding);
+          }
+          return found;
+    }).thenApply(List::copyOf);
   }
 
   private CompletableFuture<Void> createPages(List<Page> pages, int first, RequestScope scope) {
@@ -668,32 +660,24 @@ public final class MemberDirectoryLifecycle {
     }
   }
 
+  private record BindingReadBatch(int firstIndex, List<Optional<DeploymentBinding>> values) {
+    private BindingReadBatch {
+      values = List.copyOf(Objects.requireNonNull(values, "values"));
+    }
+
+    private int nextIndex() {
+      return firstIndex + values.size();
+    }
+  }
+
   public record Member(long memberId, long incarnation, List<URI> clientUrls, Instant expiresAt) {
     public Member {
       if (memberId == 0 || incarnation <= 0) {
         throw new IllegalArgumentException("member directory member is invalid");
       }
-      clientUrls = validateClientUrls(clientUrls);
+      clientUrls = DeploymentBinding.immutableClientUrls(clientUrls);
       Objects.requireNonNull(expiresAt, "expiresAt");
     }
-  }
-
-  private static List<URI> validateClientUrls(List<URI> values) {
-    List<URI> urls = List.copyOf(Objects.requireNonNull(values, "clientUrls"));
-    if (urls.isEmpty()) throw new IllegalArgumentException("member must advertise a client URL");
-    Set<URI> distinct = new HashSet<>();
-    for (URI url : urls) {
-      Objects.requireNonNull(url, "clientUrl");
-      String scheme = url.getScheme();
-      if (!url.isAbsolute() || scheme == null
-          || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
-          || url.getHost() == null || url.getHost().isBlank()
-          || url.getRawUserInfo() != null || url.getRawQuery() != null
-          || url.getRawFragment() != null || !distinct.add(url)) {
-        throw new IllegalArgumentException("member directory ClientURL is invalid");
-      }
-    }
-    return urls;
   }
 
   public static final class DirectoryFailure extends RuntimeException {

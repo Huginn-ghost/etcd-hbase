@@ -116,124 +116,164 @@ class J54MemberDirectorySyncIT {
             identity, identities, baseActivation.pinConfiguration());
         enableMemberDirectoryCapabilities(plan, identities, identity);
 
-        int ownerAPort = availablePort();
-        int ownerBPort = availablePort();
-        var peers = List.of(
-            new M3RuntimeConfiguration.OwnerPeer("owner-a", "127.0.0.1", ownerAPort, "owner-a"),
-            new M3RuntimeConfiguration.OwnerPeer("owner-b", "127.0.0.1", ownerBPort, "owner-b"));
-        Path trustedPeers = directory.resolve("trusted-owner-peers.pem");
-        Files.writeString(trustedPeers,
-            Files.readString(ownerACertificate.certificate()) + System.lineSeparator()
-                + Files.readString(ownerBCertificate.certificate()));
-        var ownerAForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
-            "127.0.0.1", ownerAPort, ownerACertificate.certificate().toString(),
-            ownerACertificate.privateKey().toString(), trustedPeers.toString(), peers);
-        var ownerBForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
-            "127.0.0.1", ownerBPort, ownerBCertificate.certificate().toString(),
-            ownerBCertificate.privateKey().toString(), trustedPeers.toString(), peers);
-        RuntimeConfiguration runtimeConfiguration = runtimeConfiguration(initialization,
-            source.tableGroupId());
-
-        RuntimeServer memberA = RuntimeServer.startM3(runtimeConfiguration,
-            ownerActivation("101", "owner-a", ownerAForwarding));
-        RuntimeServer memberB = null;
-        try {
-          memberB = RuntimeServer.startM3(runtimeConfiguration,
-              ownerActivation("102", "owner-b", ownerBForwarding));
-          assertTrue(memberA.dataReady(), "first M3 member did not become ready");
-          assertTrue(memberB.dataReady(), "second M3 member did not become ready");
-
-          String endpointA = endpoint(memberA);
-          String endpointB = endpoint(memberB);
-          String key = "j54-member-directory-" + UUID.randomUUID();
-          String value = "go-client-sync-get";
-          put(memberA, key, value);
-
-          try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
-            HBaseSystemRecordStore records = await(
-                HBaseSystemRecordStore.open(identities, identity, plan.system(), scope));
-            var bindings = new HBaseDeploymentBindingStore(records);
-            var directoryLifecycle = new MemberDirectoryLifecycle(
-                new HBaseMemberDirectoryStore(records), bindings, Clock.systemUTC());
-            J50DeploymentBindingAuthorizer authorizer =
-                new J50DeploymentBindingAuthorizer(identities);
-            MemberDirectoryService memberServiceA = memberService(identity, source.tableGroupId(),
-                101, 1, endpointA, "member-a", authorizer, bindings, directoryLifecycle);
-            MemberDirectoryService memberServiceB = memberService(identity, source.tableGroupId(),
-                102, 1, endpointB, "member-b", authorizer, bindings, directoryLifecycle);
-
-            await(memberServiceA.registerAndPublish(identity, scope));
-            await(memberServiceB.registerAndPublish(identity, scope));
-
-            var readAccess = new ArrayList<HBaseAccessVerifiers.TableAccess>();
-            readAccess.add(new HBaseAccessVerifiers.TableAccess(
-                plan.system().table(), Set.of(Action.READ)));
-            readAccess.add(new HBaseAccessVerifiers.TableAccess(
-                plan.primary().table(), Set.of(Action.READ)));
-            plan.current().ifPresent(current -> readAccess.add(
-                new HBaseAccessVerifiers.TableAccess(current.table(), Set.of(Action.READ))));
-            var backendConnection = await(identities.connectionFor(identity));
-            await(HBaseAccessVerifiers.tablePermissions(readAccess)
-                .verify(backendConnection, identity.scope()));
-
-            HBaseCommitControlStore control = await(HBaseCommitControlStore.open(
-                identities, identity, plan.system(), scope));
-            var publishedControl = await(control.read(scope));
-            assertTrue(publishedControl.isPresent(),
-                "MemberList must have a published revision barrier");
-            var directorySnapshot = await(directoryLifecycle.readWithRevision(
-                source.tableGroupId(), scope,
-                () -> control.read(scope).thenApply(found -> found.map(snapshot ->
-                    snapshot.state().publishedRevision()).orElseThrow(
-                        () -> new IllegalStateException("published revision is absent")))));
-            assertEquals(Set.of(101L, 102L), directorySnapshot.directory().members().stream()
-                .map(MemberDirectoryLifecycle.Member::memberId).collect(Collectors.toSet()),
-                "the strong directory read must retain both registered members");
-
-            Set<String> expectedMembers = Set.of(endpointA, endpointB);
-            assertEquals(expectedMembers, clientUrls(memberList(memberA)),
-                "member A must serve the complete strong directory");
-            assertEquals(expectedMembers, clientUrls(memberList(memberB)),
-                "member B must serve the same strong directory");
-
-            runGoSync(root, "sync-from-member-a", List.of(endpointA),
-                List.of(endpointA, endpointB), key, value);
-            runGoSync(root, "sync-from-member-b", List.of(endpointB),
-                List.of(endpointA, endpointB), key, value);
-
-            expireBindingInFixture(bindings,
-                new DeploymentBinding.Key("j54-test", source.tableGroupId(), 102), scope);
-            await(memberServiceA.renewAndPublish(identity, scope));
-            assertEquals(Set.of(endpointA), clientUrls(memberList(memberA)),
-                "member A must stop advertising the expired member");
-            assertEquals(Set.of(endpointA), clientUrls(memberList(memberB)),
-                "member B must serve the same directory after its binding expires");
-            runGoSync(root, "sync-after-expiry", List.of(endpointA, endpointB),
-                List.of(endpointA), key, value);
-
-            MemberDirectoryService replacementMemberServiceB = memberService(identity,
-                source.tableGroupId(), 102, 2, endpointB, "member-b", authorizer,
-                bindings, directoryLifecycle);
-            await(replacementMemberServiceB.registerAndPublish(identity, scope));
-            assertEquals(Set.of(endpointA, endpointB), clientUrls(memberList(memberA)),
-                "a newer member incarnation must be advertised again");
-
-            await(replacementMemberServiceB.revokeAndWithdraw(identity, scope));
-            assertEquals(Set.of(endpointA), clientUrls(memberList(memberA)),
-                "member A must stop advertising the revoked member");
-            assertEquals(Set.of(endpointA), clientUrls(memberList(memberB)),
-                "member B must serve the same directory after revocation");
-            runGoSync(root, "sync-after-revocation", List.of(endpointA, endpointB),
-                List.of(endpointA), key, value);
-          }
-
-        } finally {
-          if (memberB != null) memberB.close();
-          memberA.close();
-        }
+        runMemberDirectoryScenario(root, initialization, source.tableGroupId(), plan,
+            identities, identity, ownerACertificate, ownerBCertificate);
       }
     }
   }
+
+  private void runMemberDirectoryScenario(Path root, InitializationConfiguration initialization,
+      String tableGroupId, M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider identities, AuthorizedBackendIdentity identity,
+      TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
+      throws Exception {
+    int ownerAPort = availablePort();
+    int ownerBPort = availablePort();
+    var peers = List.of(
+        new M3RuntimeConfiguration.OwnerPeer("owner-a", "127.0.0.1", ownerAPort, "owner-a"),
+        new M3RuntimeConfiguration.OwnerPeer("owner-b", "127.0.0.1", ownerBPort, "owner-b"));
+    Path trustedPeers = directory.resolve("trusted-owner-peers.pem");
+    Files.writeString(trustedPeers,
+        Files.readString(ownerACertificate.certificate()) + System.lineSeparator()
+            + Files.readString(ownerBCertificate.certificate()));
+    var ownerAForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
+        "127.0.0.1", ownerAPort, ownerACertificate.certificate().toString(),
+        ownerACertificate.privateKey().toString(), trustedPeers.toString(), peers);
+    var ownerBForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
+        "127.0.0.1", ownerBPort, ownerBCertificate.certificate().toString(),
+        ownerBCertificate.privateKey().toString(), trustedPeers.toString(), peers);
+    RuntimeConfiguration runtime = runtimeConfiguration(initialization, tableGroupId);
+
+    RuntimeServer memberA = RuntimeServer.startM3(runtime,
+        ownerActivation("101", "owner-a", ownerAForwarding));
+    RuntimeServer memberB = null;
+    try {
+      memberB = RuntimeServer.startM3(runtime,
+          ownerActivation("102", "owner-b", ownerBForwarding));
+      assertTrue(memberA.dataReady(), "first M3 member did not become ready");
+      assertTrue(memberB.dataReady(), "second M3 member did not become ready");
+
+      try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
+        DirectorySyncFixture fixture = prepareDirectorySyncFixture(
+            memberA, memberB, tableGroupId, plan, identities, identity, scope);
+        verifyPublishedDirectory(fixture, plan, identities, scope);
+        verifyInitialGoSync(fixture, root);
+        expireMemberAndVerifyDirectory(fixture, root, scope);
+        revokeMemberAndVerifyDirectory(fixture, root, scope);
+      }
+    } finally {
+      if (memberB != null) memberB.close();
+      memberA.close();
+    }
+  }
+
+  private DirectorySyncFixture prepareDirectorySyncFixture(RuntimeServer memberA,
+      RuntimeServer memberB, String tableGroupId, M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider identities, AuthorizedBackendIdentity identity,
+      RequestScope scope) throws Exception {
+    String endpointA = endpoint(memberA);
+    String endpointB = endpoint(memberB);
+    String key = "j54-member-directory-" + UUID.randomUUID();
+    String value = "go-client-sync-get";
+    put(memberA, key, value);
+
+    HBaseSystemRecordStore records = await(
+        HBaseSystemRecordStore.open(identities, identity, plan.system(), scope));
+    var bindings = new HBaseDeploymentBindingStore(records);
+    var directoryLifecycle = new MemberDirectoryLifecycle(
+        new HBaseMemberDirectoryStore(records), bindings, Clock.systemUTC());
+    J50DeploymentBindingAuthorizer authorizer =
+        new J50DeploymentBindingAuthorizer(identities);
+    MemberDirectoryService memberServiceA = memberService(identity, tableGroupId,
+        101, 1, endpointA, "member-a", authorizer, bindings, directoryLifecycle);
+    MemberDirectoryService memberServiceB = memberService(identity, tableGroupId,
+        102, 1, endpointB, "member-b", authorizer, bindings, directoryLifecycle);
+
+    await(memberServiceA.registerAndPublish(identity, scope));
+    await(memberServiceB.registerAndPublish(identity, scope));
+    return new DirectorySyncFixture(tableGroupId, endpointA, endpointB, key, value,
+        identity, memberA, memberB, bindings, directoryLifecycle, memberServiceA, authorizer);
+  }
+
+  private static void verifyPublishedDirectory(DirectorySyncFixture fixture,
+      M3TableGroupPlan plan, HBaseBackendIdentityProvider identities, RequestScope scope)
+      throws Exception {
+    var readAccess = new ArrayList<HBaseAccessVerifiers.TableAccess>();
+    readAccess.add(new HBaseAccessVerifiers.TableAccess(
+        plan.system().table(), Set.of(Action.READ)));
+    readAccess.add(new HBaseAccessVerifiers.TableAccess(
+        plan.primary().table(), Set.of(Action.READ)));
+    plan.current().ifPresent(current -> readAccess.add(
+        new HBaseAccessVerifiers.TableAccess(current.table(), Set.of(Action.READ))));
+    var backendConnection = await(identities.connectionFor(fixture.identity()));
+    await(HBaseAccessVerifiers.tablePermissions(readAccess)
+        .verify(backendConnection, fixture.identity().scope()));
+
+    HBaseCommitControlStore control = await(HBaseCommitControlStore.open(
+        identities, fixture.identity(), plan.system(), scope));
+    var publishedControl = await(control.read(scope));
+    assertTrue(publishedControl.isPresent(),
+        "MemberList must have a published revision barrier");
+    var directorySnapshot = await(fixture.directoryLifecycle().readWithRevision(
+        fixture.tableGroupId(), scope,
+        () -> control.read(scope).thenApply(found -> found.map(snapshot ->
+            snapshot.state().publishedRevision()).orElseThrow(
+                () -> new IllegalStateException("published revision is absent")))));
+    assertEquals(Set.of(101L, 102L), directorySnapshot.directory().members().stream()
+        .map(MemberDirectoryLifecycle.Member::memberId).collect(Collectors.toSet()),
+        "the strong directory read must retain both registered members");
+
+    Set<String> expectedMembers = Set.of(fixture.endpointA(), fixture.endpointB());
+    assertEquals(expectedMembers, clientUrls(memberList(fixture.memberA())),
+        "member A must serve the complete strong directory");
+    assertEquals(expectedMembers, clientUrls(memberList(fixture.memberB())),
+        "member B must serve the same strong directory");
+  }
+
+  private void verifyInitialGoSync(DirectorySyncFixture fixture, Path root) throws Exception {
+    runGoSync(root, "sync-from-member-a", List.of(fixture.endpointA()),
+        List.of(fixture.endpointA(), fixture.endpointB()), fixture.key(), fixture.value());
+    runGoSync(root, "sync-from-member-b", List.of(fixture.endpointB()),
+        List.of(fixture.endpointA(), fixture.endpointB()), fixture.key(), fixture.value());
+  }
+
+  private void expireMemberAndVerifyDirectory(DirectorySyncFixture fixture, Path root,
+      RequestScope scope) throws Exception {
+    expireBindingInFixture(fixture.bindings(),
+        new DeploymentBinding.Key("j54-test", fixture.tableGroupId(), 102), scope);
+    await(fixture.memberServiceA().renewAndPublish(fixture.identity(), scope));
+    assertEquals(Set.of(fixture.endpointA()), clientUrls(memberList(fixture.memberA())),
+        "member A must stop advertising the expired member");
+    assertEquals(Set.of(fixture.endpointA()), clientUrls(memberList(fixture.memberB())),
+        "member B must serve the same directory after its binding expires");
+    runGoSync(root, "sync-after-expiry", List.of(fixture.endpointA(), fixture.endpointB()),
+        List.of(fixture.endpointA()), fixture.key(), fixture.value());
+  }
+
+  private void revokeMemberAndVerifyDirectory(DirectorySyncFixture fixture, Path root,
+      RequestScope scope) throws Exception {
+    MemberDirectoryService replacementMemberServiceB = memberService(fixture.identity(),
+        fixture.tableGroupId(), 102, 2, fixture.endpointB(), "member-b", fixture.authorizer(),
+        fixture.bindings(), fixture.directoryLifecycle());
+    await(replacementMemberServiceB.registerAndPublish(fixture.identity(), scope));
+    assertEquals(Set.of(fixture.endpointA(), fixture.endpointB()),
+        clientUrls(memberList(fixture.memberA())),
+        "a newer member incarnation must be advertised again");
+
+    await(replacementMemberServiceB.revokeAndWithdraw(fixture.identity(), scope));
+    assertEquals(Set.of(fixture.endpointA()), clientUrls(memberList(fixture.memberA())),
+        "member A must stop advertising the revoked member");
+    assertEquals(Set.of(fixture.endpointA()), clientUrls(memberList(fixture.memberB())),
+        "member B must serve the same directory after revocation");
+    runGoSync(root, "sync-after-revocation", List.of(fixture.endpointA(), fixture.endpointB()),
+        List.of(fixture.endpointA()), fixture.key(), fixture.value());
+  }
+
+  private record DirectorySyncFixture(String tableGroupId, String endpointA, String endpointB,
+      String key, String value, AuthorizedBackendIdentity identity,
+      RuntimeServer memberA, RuntimeServer memberB, HBaseDeploymentBindingStore bindings,
+      MemberDirectoryLifecycle directoryLifecycle, MemberDirectoryService memberServiceA,
+      J50DeploymentBindingAuthorizer authorizer) { }
 
   private static MemberDirectoryService memberService(AuthorizedBackendIdentity identity,
       String tableGroup, long memberId, long incarnation, String endpoint, String instance,
@@ -365,7 +405,8 @@ class J54MemberDirectorySyncIT {
       List<String> expectedEndpoints, String key, String value) throws Exception {
     Path log = directory.resolve(caseName + ".log");
     var process = new ProcessBuilder(root.resolve("scripts/dev/go-j03.sh").toString(),
-        "-C", root.resolve("testkit/go").toString(), "test", "./internal/scenario",
+        "-C", root.resolve("testkit/go").toString(), "test", "-tags", "j54memberdirectory",
+        "./internal/scenario",
         "-run", "^TestJ54MemberDirectorySyncGet$", "-count=1", "-timeout=5m", "-v")
         .directory(root.toFile());
     process.environment().put("J54_SYNC_INITIAL_ENDPOINTS", String.join(",", initialEndpoints));
@@ -373,6 +414,11 @@ class J54MemberDirectorySyncIT {
     process.environment().put("J54_SYNC_KEY", key);
     process.environment().put("J54_SYNC_VALUE", value);
     WireProcesses.run(process, log, Duration.ofMinutes(3));
+    String output = Files.readString(log);
+    assertTrue(output.contains("--- PASS: TestJ54MemberDirectorySyncGet"),
+        () -> "Go client scenario did not execute for " + caseName + "; output:\n" + output);
+    assertTrue(!output.contains("--- SKIP: TestJ54MemberDirectorySyncGet"),
+        () -> "Go client scenario skipped for " + caseName + "; output:\n" + output);
     runEtcdctlMemberList(root, caseName, initialEndpoints, expectedEndpoints);
   }
 

@@ -25,16 +25,16 @@ while (($#)); do
       artifact_request="$2"; seen_artifact=true; shift 2 ;;
     --help)
       cat <<'USAGE'
-用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53 --artifact-root .artifacts/m5/<fresh-run-id>
+用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54 --artifact-root .artifacts/m5/<fresh-run-id>
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 ) || "$seen_scope" != true || \
+if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 ) || "$seen_scope" != true || \
       "$seen_task" != true || "$seen_artifact" != true ]]; then
-  echo 'M5 public verification requires --scope public, --task J50, J51, J52 or J53, and --artifact-root' >&2
+  echo 'M5 public verification requires --scope public, --task J50, J51, J52, J53 or J54, and --artifact-root' >&2
   exit 2
 fi
 
@@ -122,6 +122,18 @@ if [[ "$task" == J51 ]]; then
   run_logged maven-verify maven.log maven.stderr \
     scripts/dev/mvn21.sh -B -ntp -pl server -am clean test \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false
+elif [[ "$task" == J54 ]]; then
+  [[ -n "$failsafe_selector" ]] || { echo 'J54.4 integration selector is missing' >&2; exit 2; }
+  mkdir -p "$artifact_root/bin"
+  run_logged etcdctl-install etcdctl-install.log etcdctl-install.stderr \
+    scripts/dev/go-j03.sh -C testkit/etcdctl build -o "$artifact_root/bin/etcdctl" go.etcd.io/etcd/etcdctl/v3
+  run_logged etcdctl-version etcdctl-version.log etcdctl-version.stderr \
+    python3 -c 'import subprocess, sys; out = subprocess.check_output([sys.argv[1], "version"], text=True); print(out, end=""); sys.exit(0 if "etcdctl version: 3.5.23" in out.splitlines() else 1)' "$artifact_root/bin/etcdctl"
+  run_logged maven-verify maven.log maven.stderr \
+    scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j54-public \
+      "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
+      "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false \
+      -Dj54.etcdctl.required=true "-Dj54.etcdctl.bin=$artifact_root/bin/etcdctl"
 elif [[ "$task" == J52 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo 'J52 integration selector is missing' >&2; exit 2; }
   run_logged maven-verify maven.log maven.stderr \

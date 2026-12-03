@@ -1,6 +1,6 @@
 # J54 Member Directory Storage Lifecycle
 
-## Current page lifetime
+## Current Page Lifetime
 
 The directory publishes immutable pages by writing a complete generation and then comparing and
 setting the single directory root. A page identity contains the table group, monotonically
@@ -14,7 +14,7 @@ Page rows, including pages from a CAS-losing publisher, remain in the system tab
 record family uses `FOREVER` TTL, and the member-directory store currently has no page-retirement
 operation.
 
-## Why J54.4 does not delete pages online
+## Why J54.4 Does Not Delete Pages Online
 
 The writer creates pages before publishing the root. A publisher can still be creating a candidate
 generation while another publisher advances the root. Deleting a generation based only on a root
@@ -26,7 +26,7 @@ retirement fence: the directory has no durable maximum reader lifetime or cross-
 drain proof. J54.4 does not add TTLs, delete markers, or best-effort deletes that would claim more
 than the current fencing protocol proves.
 
-## Growth and reclamation boundary
+## Growth and Reclamation Boundary
 
 Persistent growth is proportional to the number of directory publications and the number of pages
 per generation. It is not bounded by the 64-page generation limit. This is a known limitation of

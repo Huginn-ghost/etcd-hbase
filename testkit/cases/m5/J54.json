@@ -1,0 +1,105 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J54",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j54-public",
+  "maven_reactor": "server",
+  "maven_profiles": [
+    {
+      "module": "hbase",
+      "id": "m5-j54-public"
+    },
+    {
+      "module": "server",
+      "id": "m5-j54-public"
+    }
+  ],
+  "backend_adapters": [
+    "minicluster-simple",
+    "minicluster-authorized"
+  ],
+  "layouts": [
+    "system-record-hbase"
+  ],
+  "scenarios": [
+    "immutable-pages-and-root-cas",
+    "authorization-read-acl",
+    "two-endpoint-go-sync-and-etcdctl-member-list",
+    "durable-revocation-fence",
+    "expired-member-removal"
+  ],
+  "tests": [
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.membership.MemberDirectoryLifecycleTest",
+      "methods": [
+        "publishesAndReadsUnsignedOrderedMembersAcrossPages",
+        "publishesMemberDeltasAndRefreshesRenewedFences",
+        "withdrawsRevokedMemberAndLeavesEmptyDirectoryUnavailable",
+        "staleWithdrawalCannotRemoveANewerIncarnation",
+        "anotherMemberMutationDoesNotAdvertiseAnUnpublishedIncarnation",
+        "concurrentMemberPublicationsRetryAgainstTheNewRootWithoutLosingUpdates",
+        "rejectsEmptyOrCrossDomainPublicationRequests",
+        "revocationAfterPublisherValidationCannotReturnThePublishedMember",
+        "strongReadsRejectRevokedAndRenewedBindingVersions",
+        "expiredAndMissingDirectoriesFailClosed",
+        "missingPagesAndDigestMismatchesAreReportedAsCorruption",
+        "concurrentPublishersCannotOverwriteTheSameObservedRoot",
+        "unknownRootCasOutcomeIsNotReportedAsSuccess",
+        "revisionReadUsesOneRootGenerationAndRejectsPublicationDuringTheRead",
+        "scopeTimeoutAndCloseKeepTheirBackendFailureCategories"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.MemberListGatewayTest",
+      "methods": [
+        "returnsOneRevisionedSnapshotWithControlledClientUrlsForEitherLinearizableValue",
+        "resolvesJ50IdentityAndChecksItsReadPermissionBeforeAndAfterDirectoryRead",
+        "permissionDenialDoesNotReadDirectoryOrRevision",
+        "invalidTokenDoesNotReadDirectoryOrCheckHBasePermissions",
+        "emptyOrRevokedDirectoryFailsClosedWithoutReturningMemberUrls",
+        "corruptStoredDirectoryDataMapsToDataLossWithoutReturningMembers",
+        "revisionBarrierFailureIsUnavailableAndDoesNotReturnMembers",
+        "unsupportedDirectoryCapabilityReturnsUnavailableWithoutReadingRevision"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.hbase.storage.J54MemberDirectoryStoreIT",
+      "methods": [
+        "rejectsStoredRootAndPageIdentityMismatchesAsCorrupt",
+        "persistsImmutablePagesAndPublishesRootsWithExactCas"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.commit.J54MemberListAuthorizationIT",
+      "methods": [
+        "memberListRejectsAnIdentityWithoutTableReadAcl"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.J54MemberDirectorySyncIT",
+      "methods": [
+        "goClientSyncsDirectoryAndRemovesExpiredAndRevokedEndpoints"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.membership.J54MemberDirectoryRevocationIT",
+      "methods": [
+        "durableRevocationBetweenFenceReadAndRootCasMakesStalePublicationUnreadable",
+        "activeMemberRenewalRemovesAnExpiredMemberFromThePersistedDirectory"
+      ]
+    }
+  ]
+}

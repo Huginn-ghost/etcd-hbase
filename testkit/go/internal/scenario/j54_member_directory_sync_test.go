@@ -1,3 +1,5 @@
+//go:build j54memberdirectory
+
 package scenario
 
 import (
@@ -17,9 +19,6 @@ func TestJ54MemberDirectorySyncGet(t *testing.T) {
 	expectedRaw := os.Getenv("J54_SYNC_EXPECTED_ENDPOINTS")
 	key := os.Getenv("J54_SYNC_KEY")
 	value := os.Getenv("J54_SYNC_VALUE")
-	if initialRaw == "" && expectedRaw == "" && key == "" && value == "" {
-		t.Skip("J54 live member-directory endpoints were not configured")
-	}
 	if initialRaw == "" || expectedRaw == "" || key == "" || value == "" {
 		t.Fatal("J54 live member-directory test configuration is incomplete")
 	}
