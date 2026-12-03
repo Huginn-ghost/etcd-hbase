@@ -1,9 +1,14 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.admin.M3TableGroupPlan;
+import io.etcdhbase.admin.BootstrapRuntimeAdmission;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.core.commit.CommitFinalizationService;
 import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.AuxiliaryMaterializationStore;
+import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.EventIndexBackfillMaterializer;
 import io.etcdhbase.core.commit.InvocationResultResolver;
 import io.etcdhbase.core.commit.ManifestCatalog;
@@ -35,10 +40,16 @@ import io.etcdhbase.hbase.storage.SystemTableBinding;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.util.EnumSet;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import org.apache.hadoop.hbase.ClusterMetrics;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 
 /** Opens the established HBase components of one table group without creating or adopting tables. */
 public final class TableGroupStores {
@@ -123,22 +134,115 @@ public final class TableGroupStores {
         || !identity.allowedTableGroupIds().contains(source.tableGroupId())) {
       return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION));
     }
+    if (!hasCompatibleBindings(plan.system(), plan.primary(), plan.current())) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "table-group identity, salt, or physical bindings differ"));
+    }
     var request = new HBaseRequestContext(scope);
     return request.borrowConnection(factory, identity).thenCompose(connection -> {
       var admin = connection.getAdmin();
-      var descriptor = request.execute(() -> admin.getDescriptor(plan.system().table()));
+      var descriptors = readDescriptors(request, admin, plan);
       var metrics = request.execute(() ->
           admin.getClusterMetrics(EnumSet.of(ClusterMetrics.Option.CLUSTER_ID)));
-      return descriptor.thenCombine(metrics, (table, cluster) -> {
+      return descriptors.thenCombine(metrics, (actualDescriptors, cluster) -> {
+        var table = actualDescriptors.get(plan.system().table());
+        if (table == null) {
+          throw new IllegalArgumentException("table group system descriptor is missing");
+        }
         String actualCluster = cluster.getClusterId();
         if (actualCluster == null || actualCluster.isBlank()
             || !actualCluster.equals(table.getValue("etcdhbase.m0.backend-cluster-id"))
             || !source.fingerprint().equals(table.getValue("etcdhbase.m0.plan-fingerprint"))) {
           throw new IllegalArgumentException("table group provisioning or backend identity differs");
         }
-        return Boolean.TRUE;
-      }).thenCompose(ignored -> open(factory, identity, plan.system(), plan.primary(), plan.current(),
-          pinConfiguration, scope));
+        return new BootstrapDescriptorEvidence(Map.copyOf(actualDescriptors), Optional.of(actualCluster));
+      }).thenCompose(evidence -> verifyAdmissionThenOpen(
+          factory, identity, plan, pinConfiguration, scope, evidence));
+    });
+  }
+
+  private static CompletableFuture<Map<TableName, TableDescriptor>> readDescriptors(
+      HBaseRequestContext request,
+      org.apache.hadoop.hbase.client.AsyncAdmin admin,
+      M3TableGroupPlan plan) {
+    List<CompletableFuture<Map.Entry<TableName, TableDescriptor>>> reads = new ArrayList<>();
+    for (var table : plan.source().tables()) {
+      TableName name = TableName.valueOf(plan.source().namespace(), table.tableName());
+      reads.add(request.execute(() -> admin.getDescriptor(name))
+          .thenApply(descriptor -> Map.entry(name, descriptor)));
+    }
+    CompletableFuture<?>[] futures = reads.toArray(CompletableFuture[]::new);
+    return CompletableFuture.allOf(futures).thenApply(ignored -> {
+      Map<TableName, TableDescriptor> descriptors = new LinkedHashMap<>();
+      for (CompletableFuture<Map.Entry<TableName, TableDescriptor>> read : reads) {
+        Map.Entry<TableName, TableDescriptor> entry = read.join();
+        descriptors.put(entry.getKey(), entry.getValue());
+      }
+      return Map.copyOf(descriptors);
+    });
+  }
+
+  private record BootstrapDescriptorEvidence(
+      Map<TableName, TableDescriptor> descriptors, Optional<String> backendClusterId) {}
+
+  private record RuntimeAdmissionEvidence(
+      Optional<BootstrapRegistryRecord> activeMarker,
+      Optional<ControlSnapshot> controlState) {}
+
+  /**
+   * Reads all runtime-admission evidence before opening stores. SnapshotPinManager.open can resume
+   * an unsealed initialization and write pin metadata, so that work must remain behind admission.
+   */
+  private static CompletableFuture<TableGroupStores> verifyAdmissionThenOpen(
+      HBaseConnectionFactory factory,
+      AuthorizedBackendIdentity identity,
+      M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration,
+      RequestScope scope,
+      BootstrapDescriptorEvidence evidence) {
+    return HBaseSystemRecordStore.open(factory, identity, plan.system(), scope)
+        .thenCompose(records -> openAdmissionControl(
+            factory, identity, plan, pinConfiguration, scope, evidence, records));
+  }
+
+  private static CompletableFuture<TableGroupStores> openAdmissionControl(
+      HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records) {
+    return HBaseCommitControlStore.open(factory, identity, plan.system(), scope)
+        .thenCompose(control -> readAdmissionEvidence(records, control, plan, scope, evidence)
+            .thenCompose(reads -> verifyAdmissionAndOpenStores(factory, identity, plan,
+                pinConfiguration, scope, evidence, records, control, reads)));
+  }
+
+  private static CompletableFuture<RuntimeAdmissionEvidence> readAdmissionEvidence(
+      HBaseSystemRecordStore records, HBaseCommitControlStore control, M3TableGroupPlan plan,
+      RequestScope scope, BootstrapDescriptorEvidence evidence) {
+    Optional<BootstrapTargetBinding> target =
+        BootstrapRuntimeAdmission.targetForActiveMarker(plan, evidence.descriptors());
+    CompletableFuture<Optional<BootstrapRegistryRecord>> activeMarker = target
+        .map(value -> BootstrapActivationStore.read(records, value, scope))
+        .orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()));
+    return activeMarker.thenCombine(control.read(scope), RuntimeAdmissionEvidence::new);
+  }
+
+  private static CompletableFuture<TableGroupStores> verifyAdmissionAndOpenStores(
+      HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records,
+      HBaseCommitControlStore control, RuntimeAdmissionEvidence reads) {
+    return readClusterIdentity(records, scope).thenCompose(persistedClusterId -> {
+      var controlState = reads.controlState();
+      var state = controlState.orElseThrow(() ->
+          new IllegalStateException("table-group control state is not initialized")).state();
+      if (!state.profileFingerprint().equals(plan.system().profileFingerprint())) {
+        throw new IllegalStateException("table-group control profile differs");
+      }
+      BootstrapRuntimeAdmission.requireRuntimeAdmission(
+          plan, pinConfiguration, evidence.backendClusterId(), evidence.descriptors(),
+          reads.activeMarker(), controlState, persistedClusterId);
+      return openReadyStores(factory, identity, plan.system(), plan.primary(), plan.current(),
+          pinConfiguration, scope, records, control, persistedClusterId);
     });
   }
 
@@ -159,17 +263,24 @@ public final class TableGroupStores {
     Objects.requireNonNull(scope, "scope");
     if (!identity.scope().tableGroupId().equals(system.tableGroupId())
         || !identity.allowedTableGroupIds().contains(system.tableGroupId())
-        || !system.saltProfile().equals(primary.codec().saltProfile())
-        || current.filter(value -> !system.saltProfile().equals(value.codec().saltProfile())).isPresent()
-        || system.table().equals(primary.table())
-        || current.filter(value -> value.table().equals(system.table())
-            || value.table().equals(primary.table())).isPresent()) {
+        || !hasCompatibleBindings(system, primary, current)) {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
           "table-group identity, salt, or physical bindings differ"));
     }
     return HBaseSystemRecordStore.open(factory, identity, system, scope).thenCompose(records ->
         openControlAndVerifyReadiness(factory, identity, system, primary, current,
             pinConfiguration, scope, records));
+  }
+
+  private static boolean hasCompatibleBindings(
+      SystemTableBinding system,
+      StorageTableBinding primary,
+      Optional<StorageTableBinding> current) {
+    return system.saltProfile().equals(primary.codec().saltProfile())
+        && current.filter(value -> !system.saltProfile().equals(value.codec().saltProfile())).isEmpty()
+        && !system.table().equals(primary.table())
+        && current.filter(value -> value.table().equals(system.table())
+            || value.table().equals(primary.table())).isEmpty();
   }
 
   private static CompletableFuture<TableGroupStores> openControlAndVerifyReadiness(
@@ -194,12 +305,29 @@ public final class TableGroupStores {
       StorageTableBinding primary, Optional<StorageTableBinding> current,
       SnapshotPinConfiguration pinConfiguration, RequestScope scope,
       HBaseSystemRecordStore records, HBaseCommitControlStore control) {
+    return readClusterIdentity(records, scope).thenCompose(clusterId -> openReadyStores(
+        factory,
+        identity,
+        system,
+        primary,
+        current,
+        pinConfiguration,
+        scope,
+        records,
+        control,
+        clusterId));
+  }
+
+  private static CompletableFuture<TableGroupStores> openReadyStores(
+      HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, SystemTableBinding system,
+      StorageTableBinding primary, Optional<StorageTableBinding> current,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      HBaseSystemRecordStore records, HBaseCommitControlStore control, long clusterId) {
     return SnapshotPinManager.open(records, pinConfiguration, scope).thenCompose(pins ->
         HBaseMaterializationStore.openForTableGroup(
             factory, identity, system, primary, current, maintenanceAlarmWriter(records), scope)
-            .thenCompose(materialization ->
-                readClusterIdentity(records, scope).thenApply(clusterId -> assemble(records, control,
-                    materialization, pins, system, clusterId))));
+            .thenApply(materialization -> assemble(
+                records, control, materialization, pins, system, clusterId)));
   }
 
   static Optional<MaintenanceAlarmWriter> maintenanceAlarmWriter(HBaseSystemRecordStore records) {

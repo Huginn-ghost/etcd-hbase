@@ -222,6 +222,26 @@ class M3FreshTableCreatorTest {
                         && capability.minimumWriterVersion().getAsInt() == 1));
   }
 
+  @Test
+  void metadataReadyBootstrapNeverRecreatesAMissingTable() throws Exception {
+    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var operation = registration(plan, 2);
+    var admin = new MemoryAdmin();
+    List<TableName> created = M3FreshTableCreator.createBootstrap(plan, operation, admin);
+    var metadataReady = operation.markTablesCreated()
+        .markMetadataReady("sha256:" + "ab".repeat(32));
+    int creates = admin.creates;
+
+    assertEquals(created, M3FreshTableCreator.createBootstrap(plan, metadataReady, admin));
+    assertEquals(creates, admin.creates);
+
+    admin.descriptors.remove(created.get(0));
+    assertThrows(
+        M3FreshTableCreator.BootstrapConflictException.class,
+        () -> M3FreshTableCreator.createBootstrap(plan, metadataReady, admin));
+    assertEquals(creates, admin.creates);
+  }
+
   private static BootstrapRegistryRecord registration(M3TableGroupPlan plan, int pinShards) {
     var pins = new SnapshotPinConfiguration(pinShards, 16, Duration.ofMillis(60_000));
     var input = new BootstrapPlanInput(1, "bootstrap-request", 7);

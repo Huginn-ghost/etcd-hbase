@@ -141,19 +141,43 @@ public final class HBaseBootstrapRegistryStore {
       throws IOException {
     Objects.requireNonNull(expected, "expected");
     requireBoundTo(expected.targetBinding());
+    return transition(expected, expected.markTablesCreated());
+  }
+
+  /**
+   * Advances the exact v1 TABLES_CREATED row to v2 METADATA_READY. An ambiguous acknowledgement
+   * is accepted only when a strong read returns the exact v2 record, including its auth binding.
+   */
+  public BootstrapRegistryRecord markMetadataReady(
+      BootstrapRegistryRecord expected, String authControlBindingFingerprint)
+      throws IOException {
+    Objects.requireNonNull(expected, "expected");
+    requireBoundTo(expected.targetBinding());
+    return transition(expected, expected.markMetadataReady(authControlBindingFingerprint));
+  }
+
+  /**
+   * Advances the exact v2 METADATA_READY row to v3 ACTIVE. An ambiguous acknowledgement is
+   * accepted only after a strong read returns the exact active record.
+   */
+  public BootstrapRegistryRecord markActive(BootstrapRegistryRecord expected)
+      throws IOException {
+    Objects.requireNonNull(expected, "expected");
+    requireBoundTo(expected.targetBinding());
+    return transition(expected, expected.markActive());
+  }
+
+  private BootstrapRegistryRecord transition(
+      BootstrapRegistryRecord expected, BootstrapRegistryRecord advanced) throws IOException {
     BootstrapRegistryKey key = expected.key();
     byte[] row = key.rowKeyBytes();
     byte[] expectedBytes = codec.encode(expected);
-    BootstrapRegistryRecord advanced = expected.markTablesCreated();
     byte[] advancedBytes = codec.encode(advanced);
 
     try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED) {
+      if (expected.equals(advanced)) {
         return resolvePhaseTransition(
             table, key, expected, advanced, expectedBytes, advancedBytes, null);
-      }
-      if (expected.phase() != BootstrapRegistryPhase.NEW) {
-        throw new IllegalArgumentException("only a NEW bootstrap operation can create tables");
       }
 
       Put put =
@@ -168,13 +192,7 @@ public final class HBaseBootstrapRegistryStore {
         }
       } catch (IOException unknownMutationResult) {
         return resolvePhaseTransition(
-            table,
-            key,
-            expected,
-            advanced,
-            expectedBytes,
-            advancedBytes,
-            unknownMutationResult);
+            table, key, expected, advanced, expectedBytes, advancedBytes, unknownMutationResult);
       }
       return resolvePhaseTransition(
           table, key, expected, advanced, expectedBytes, advancedBytes, null);
@@ -418,7 +436,9 @@ public final class HBaseBootstrapRegistryStore {
   private boolean isExactAdvancedClaimOutcome(
       BootstrapRegistryRecord stored, BootstrapRegistryRecord requested) {
     return requested.phase() == BootstrapRegistryPhase.NEW
-        && stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
+        && (stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
+            || stored.phase() == BootstrapRegistryPhase.METADATA_READY
+            || stored.phase() == BootstrapRegistryPhase.ACTIVE)
         && stored.operationId().equals(requested.operationId());
   }
 

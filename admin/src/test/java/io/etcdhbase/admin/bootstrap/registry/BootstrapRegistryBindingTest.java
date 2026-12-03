@@ -1,6 +1,7 @@
 package io.etcdhbase.admin.bootstrap.registry;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -16,10 +17,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.admin.BootstrapPlan;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
 import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
+import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.core.commit.SystemRecordStore;
+import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.request.RequestScope;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,8 +33,13 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.Test;
 
 class BootstrapRegistryBindingTest {
@@ -210,11 +221,24 @@ class BootstrapRegistryBindingTest {
     byte[] encoded = codec.encode(record);
     String json = new String(encoded, StandardCharsets.UTF_8);
 
+    assertEquals(BootstrapRegistryRecord.INITIAL_RECORD_VERSION, record.recordVersion());
+    assertFalse(json.contains("auth_control_binding_fingerprint"));
+    var v1Fields = new java.util.HashSet<String>();
+    JSON.readTree(encoded).fieldNames().forEachRemaining(v1Fields::add);
+    assertEquals(
+        Set.of(
+            "format",
+            "record_version",
+            "target_binding",
+            "bootstrap_plan_summary_json",
+            "bootstrap_plan_digest",
+            "operation_id",
+            "phase",
+            "registry_table_contract"),
+        v1Fields);
     assertEquals(record, codec.decode(encoded));
-    BootstrapRegistryRecord tablesCreated = record.markTablesCreated();
-    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tablesCreated.phase());
-    assertEquals(record.operationId(), tablesCreated.operationId());
-    assertEquals(tablesCreated, codec.decode(codec.encode(tablesCreated)));
+    assertArrayEquals(encoded, codec.encode(codec.decode(encoded)));
+    assertRecordPhaseTransitions(record, codec);
     assertEquals(context.plan().operationIdCandidate(), record.operationId());
     String persistedId = changeLastHexCharacter(record.operationId());
     BootstrapRegistryRecord persistedRecord =
@@ -259,6 +283,101 @@ class BootstrapRegistryBindingTest {
         () ->
             BootstrapRegistryRecord.newRegistration(
                 configuration(), mismatchedTarget, context.plan()));
+  }
+
+  private static void assertRecordPhaseTransitions(
+      BootstrapRegistryRecord record, BootstrapRegistryRecordCodec codec) {
+    BootstrapRegistryRecord tablesCreated = record.markTablesCreated();
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tablesCreated.phase());
+    assertEquals(record.operationId(), tablesCreated.operationId());
+    assertEquals(tablesCreated, codec.decode(codec.encode(tablesCreated)));
+
+    String authControlFingerprint = "sha256:" + "ab".repeat(32);
+    BootstrapRegistryRecord metadataReady =
+        tablesCreated.markMetadataReady(authControlFingerprint);
+    byte[] metadataReadyBytes = codec.encode(metadataReady);
+    String metadataReadyJson = new String(metadataReadyBytes, StandardCharsets.UTF_8);
+    assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION, metadataReady.recordVersion());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, metadataReady.phase());
+    assertEquals(authControlFingerprint, metadataReady.authControlBindingFingerprint());
+    assertTrue(metadataReadyJson.contains("\"auth_control_binding_fingerprint\""));
+    assertEquals(metadataReady, codec.decode(metadataReadyBytes));
+    assertArrayEquals(metadataReadyBytes, codec.encode(codec.decode(metadataReadyBytes)));
+    assertEquals(metadataReady, metadataReady.markMetadataReady(authControlFingerprint));
+    assertThrows(
+        IllegalStateException.class,
+        () -> metadataReady.markMetadataReady("sha256:" + "cd".repeat(32)));
+
+    BootstrapRegistryRecord active = metadataReady.markActive();
+    byte[] activeBytes = codec.encode(active);
+    assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION, active.recordVersion());
+    assertEquals(BootstrapRegistryPhase.ACTIVE, active.phase());
+    assertEquals(authControlFingerprint, active.authControlBindingFingerprint());
+    assertEquals(active, codec.decode(activeBytes));
+    assertArrayEquals(activeBytes, codec.encode(codec.decode(activeBytes)));
+    assertEquals(active, active.markActive());
+    assertEquals(active, active.markMetadataReady(authControlFingerprint));
+    assertThrows(IllegalStateException.class, tablesCreated::markActive);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BootstrapRegistryRecord(
+                record.recordVersion(),
+                record.targetBinding(),
+                record.plan(),
+                record.operationId(),
+                BootstrapRegistryPhase.METADATA_READY,
+                record.registryTableContract()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BootstrapRegistryRecord(
+                BootstrapRegistryRecord.ACTIVE_RECORD_VERSION,
+                record.targetBinding(),
+                record.plan(),
+                record.operationId(),
+                BootstrapRegistryPhase.ACTIVE,
+                record.registryTableContract(),
+                "sha256:invalid"));
+  }
+
+  @Test
+  void activeMarkerReadbackResolvesUnknownAcknowledgementAndRejectsAnotherOperation()
+      throws Exception {
+    PlanContext context = context(7, "bootstrap-request", 2);
+    BootstrapRegistryRecord active = BootstrapRegistryRecord
+        .newRegistration(configuration(), context.target(), context.plan())
+        .markTablesCreated()
+        .markMetadataReady("sha256:" + "ab".repeat(32))
+        .markActive();
+    InMemorySystemRecordStore records = new InMemorySystemRecordStore();
+    records.failNextCreateAfterCommit = true;
+
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      assertEquals(active, BootstrapActivationStore.publish(records, active, scope).join());
+      assertEquals(active, BootstrapActivationStore.read(records, context.target(), scope)
+          .join().orElseThrow());
+
+      BootstrapRegistryRecord conflicting = new BootstrapRegistryRecord(
+          BootstrapRegistryRecord.ACTIVE_RECORD_VERSION,
+          active.targetBinding(),
+          active.plan(),
+          active.operationId() + ":other",
+          BootstrapRegistryPhase.ACTIVE,
+          active.registryTableContract(),
+          active.authControlBindingFingerprint());
+      CompletionException conflict = assertThrows(CompletionException.class,
+          () -> BootstrapActivationStore.publish(records, conflicting, scope).join());
+      assertTrue(conflict.getCause().getMessage().contains("conflicts"));
+      assertEquals(active, BootstrapActivationStore.read(records, context.target(), scope)
+          .join().orElseThrow());
+    }
+
+    assertNotEquals(
+        BootstrapActivationStore.identity(context.target()),
+        BootstrapActivationStore.identity(new BootstrapTargetBinding(
+            context.target().targetProfileId(), context.target().namespace(),
+            context.target().tableGroupId(), context.target().generation() + 1)));
   }
 
   @Test
@@ -460,6 +579,11 @@ class BootstrapRegistryBindingTest {
         BootstrapRegistryDecision.REUSE_EXISTING,
         BootstrapRegistryDecision.classify(Optional.of(storedWithPersistedId), samePlan));
     assertEquals(persistedId, storedWithPersistedId.operationId());
+    BootstrapRegistryRecord metadataReady =
+        stored.markTablesCreated().markMetadataReady("sha256:" + "ef".repeat(32));
+    assertEquals(
+        BootstrapRegistryDecision.REUSE_EXISTING,
+        BootstrapRegistryDecision.classify(Optional.of(metadataReady), samePlan));
     assertEquals(
         BootstrapRegistryDecision.CONFLICT,
         BootstrapRegistryDecision.classify(Optional.of(stored), differentPlan));
@@ -575,4 +699,55 @@ class BootstrapRegistryBindingTest {
 
   private record PlanContext(
       BootstrapPlan plan, BootstrapTargetBinding target, String m3Fingerprint) {}
+
+  private record RecordIdentity(SystemRecordType type, ByteKey identity) {}
+
+  private static final class InMemorySystemRecordStore implements SystemRecordStore {
+    private final Map<RecordIdentity, ByteKey> values = new HashMap<>();
+    private boolean failNextCreateAfterCommit;
+
+    @Override
+    public CompletableFuture<Optional<ByteKey>> read(
+        SystemRecordType type, ByteKey identity, RequestScope scope) {
+      return CompletableFuture.completedFuture(
+          Optional.ofNullable(values.get(new RecordIdentity(type, identity))));
+    }
+
+    @Override
+    public int bucket(SystemRecordType type, ByteKey identity) {
+      return 0;
+    }
+
+    @Override
+    public CompletableFuture<CreateResult> createIfAbsent(
+        SystemRecordType type, ByteKey identity, ByteKey value, RequestScope scope) {
+      RecordIdentity key = new RecordIdentity(type, identity);
+      ByteKey existing = values.putIfAbsent(key, value);
+      if (existing == null) {
+        if (failNextCreateAfterCommit) {
+          failNextCreateAfterCommit = false;
+          return CompletableFuture.failedFuture(new IllegalStateException("acknowledgement lost"));
+        }
+        return CompletableFuture.completedFuture(CreateResult.CREATED);
+      }
+      return CompletableFuture.completedFuture(
+          existing.equals(value) ? CreateResult.ALREADY_PRESENT : CreateResult.CONFLICT);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> compareAndSet(
+        SystemRecordType type,
+        ByteKey identity,
+        Optional<ByteKey> expected,
+        ByteKey replacement,
+        RequestScope scope) {
+      RecordIdentity key = new RecordIdentity(type, identity);
+      ByteKey existing = values.get(key);
+      if (!expected.equals(Optional.ofNullable(existing))) {
+        return CompletableFuture.completedFuture(false);
+      }
+      values.put(key, replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+  }
 }
