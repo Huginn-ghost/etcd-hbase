@@ -115,8 +115,8 @@ public final class HBaseCredentialReferenceResolver {
       return bytes;
     }
     Path secret = resolvePrivateSecretFile(reference, secretDirectory);
-    try {
-      byte[] bytes = Files.readAllBytes(secret);
+    try (var stream = Files.newInputStream(secret)) {
+      byte[] bytes = stream.readNBytes(MAX_MATERIAL_BYTES + 1);
       if (bytes.length == 0 || bytes.length > MAX_MATERIAL_BYTES) {
         Arrays.fill(bytes, (byte) 0);
         throw unavailable();

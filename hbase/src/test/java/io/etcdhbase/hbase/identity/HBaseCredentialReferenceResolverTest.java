@@ -35,6 +35,15 @@ class HBaseCredentialReferenceResolverTest {
   }
 
   @Test
+  void rejectsOversizedPrivateCredential() throws Exception {
+    Path file = directory.resolve("large");
+    Files.write(file, new byte[100_000]);
+    Files.setPosixFilePermissions(file, Set.of(PosixFilePermission.OWNER_READ));
+    assertThrows(IllegalStateException.class, () -> HBaseCredentialReferenceResolver.resolveIdentity(
+        "secret://large", directory.toString(), Map.of()));
+  }
+
+  @Test
   void rejectsInvalidMissingAndInsecureReferencesWithoutExposingValues() throws Exception {
     var malformed = assertThrows(IllegalStateException.class,
         () -> HBaseCredentialReferenceResolver.resolveIdentity("inline-secret-value", null, Map.of()));
