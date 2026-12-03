@@ -24,7 +24,9 @@ import java.io.PrintStream;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletionStage;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.security.access.Permission.Action;
 
 /** Operator-only assembly for the existing bootstrap state machine. */
@@ -35,7 +37,6 @@ final class BootstrapProductionCommand {
       SnapshotPinConfiguration pins, BootstrapPlanInput input,
       InitializationConfiguration initialization, BootstrapOperatorConfiguration operator,
       PrintStream output) throws Exception {
-    operator.validateFor(plan, initialization);
     var source = plan.source();
     var target = new BootstrapTargetBinding(source.hbaseProfile().id(), source.namespace(),
         source.tableGroupId(), input.generation());
@@ -48,25 +49,11 @@ final class BootstrapProductionCommand {
       String digest = BootstrapPlan.create(plan, pins, input).digest();
       if (action == BootstrapAction.APPLY) {
         var tables = M3TableGroupInitializer.bootstrapTables(plan, pins, input, digest,
-            operator.registry(), registry, (reference, profile) -> {
-              if (!reference.equals(operator.targetDdl().credentialReference())
-                  || !profile.id().equals(source.hbaseProfile().id())) {
-                throw new IllegalArgumentException("target DDL binding does not match");
-              }
-              return openOwnedAsync(initialization, operator, operator.targetDdl(),
-                  new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id()));
-            });
+            operator.registry(), registry, (reference, profile) -> openTargetDdl(
+                initialization, operator, plan, reference, profile.id()));
         output.printf("bootstrap tables phase=%s operation_id=%s%n", tables.phase(), tables.operationId());
-      } else {
-        var beforeTables = M3TableGroupInitializer.statusBeforeTablesCreated(
-            plan, pins, input, operator.registry(), registry);
-        if (beforeTables.isPresent()) {
-          if (action == BootstrapAction.RESUME) {
-            throw new IllegalStateException("bootstrap tables have not been created; resume cannot run DDL");
-          }
-          printStatus(output, beforeTables.orElseThrow());
-          return;
-        }
+      } else if (reportBeforeTables(action, plan, pins, input, operator, registry, output)) {
+        return;
       }
       try (var identities = new MetadataIdentities(initialization, operator, plan)) {
         if (action == BootstrapAction.STATUS) {
@@ -80,6 +67,32 @@ final class BootstrapProductionCommand {
         }
       }
     }
+  }
+
+  private static CompletionStage<AsyncConnection> openTargetDdl(
+      InitializationConfiguration initialization, BootstrapOperatorConfiguration operator,
+      M3TableGroupPlan plan, String reference, String profileId) throws Exception {
+    var source = plan.source();
+    if (!reference.equals(operator.targetDdl().credentialReference())
+        || !profileId.equals(source.hbaseProfile().id())) {
+      throw new IllegalArgumentException("target DDL binding does not match");
+    }
+    return openOwnedAsync(initialization, operator, operator.targetDdl(),
+        new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id()));
+  }
+
+  private static boolean reportBeforeTables(BootstrapAction action, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pins, BootstrapPlanInput input,
+      BootstrapOperatorConfiguration operator, HBaseBootstrapRegistryStore registry,
+      PrintStream output) throws Exception {
+    var beforeTables = M3TableGroupInitializer.statusBeforeTablesCreated(
+        plan, pins, input, operator.registry(), registry);
+    if (beforeTables.isEmpty()) return false;
+    if (action == BootstrapAction.RESUME) {
+      throw new IllegalStateException("bootstrap tables have not been created; resume cannot run DDL");
+    }
+    printStatus(output, beforeTables.orElseThrow());
+    return true;
   }
 
   private static void printStatus(PrintStream output, M3TableGroupInitializer.BootstrapStatusResult result) {

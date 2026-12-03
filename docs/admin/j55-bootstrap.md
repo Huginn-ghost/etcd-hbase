@@ -2,7 +2,7 @@
 
 此入口使用预置的外部 registry，创建并恢复同一表组代次，直到发布 `ACTIVE`。先准备安全 HBase 客户端配置、初始化配置和以下两份输入。该流程不接管已有的同名业务表，也不创建或修改 registry 表。
 
-## 操作配置
+## 1. 操作配置
 
 初始化配置中的目标、registry 和 auth-control profile 必须是 `CREDENTIAL_REFERENCE`。registry 使用独立 profile；目标表组的 `identity_provider_id` 必须等于下面 management 的 `provider_id`。auth-control 使用单独的 namespace、salt profile 和表。HBase 配置文件必须使用绝对路径，启用 Kerberos/SASL，不能回退 SIMPLE。
 
@@ -43,7 +43,7 @@ bootstrap 输入示例：
 
 registry 必须预先存在，只有 family `b`、单版本、无 TTL 和 `SYNC_WAL`。reader 必须能读取 descriptor 和 ACL；writer 必须对 `b:r` 有读写权限，且不能有该表更宽的权限。目标 DDL 身份负责表创建和校验；management 身份需要目标表的 READ、WRITE、CREATE 权限，以读取 descriptor 和初始化元数据。auth-control 管理身份需要 CREATE、ADMIN，服务身份需要 READ、WRITE、ADMIN。具体 ACL 还须满足 HBase 对 namespace、descriptor 和所选身份机制的要求。
 
-## 执行与恢复
+## 2. 执行与恢复
 
 ```bash
 scripts/dev/m3-admin.sh init plan --config /path/init.json --table-group example \

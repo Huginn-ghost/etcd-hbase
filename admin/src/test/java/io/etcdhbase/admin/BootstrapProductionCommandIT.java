@@ -141,6 +141,17 @@ class BootstrapProductionCommandIT {
     String targetNamespace = "cli_target";
     String authNamespace = "cli_auth";
     TableName registry = TableName.valueOf("cli_registry");
+    provisionBackend(backend, realm, targetNamespace, authNamespace, registry);
+    Path site = writeHBaseSite(backend);
+    Path secrets = writeSecrets(backend, realm);
+    Path configuration = writeInitialization(backend, targetNamespace, authNamespace);
+    Path input = writeBootstrapInput();
+    Path operator = writeOperator(site, secrets, registry, realm);
+    return new Fixture(configuration, input, operator);
+  }
+
+  private static void provisionBackend(Configuration backend, String realm, String targetNamespace,
+      String authNamespace, TableName registry) throws Exception {
     try (var user = KerberosUserContext.fromKeytab("admin@" + realm,
              Path.of(backend.get("etcdhbase.test.security.admin.keytab")));
          var connection = ConnectionFactory.createConnection(backend, user.user());
@@ -161,8 +172,15 @@ class BootstrapProductionCommandIT {
       grant(admin, "revocation-user", Permission.newBuilder(authNamespace)
           .withActions(Action.READ, Action.WRITE, Action.ADMIN).build());
     }
+  }
+
+  private Path writeHBaseSite(Configuration backend) throws Exception {
     Path site = directory.resolve("hbase-site.xml");
     try (var output = Files.newOutputStream(site)) { backend.writeXml(output); }
+    return site;
+  }
+
+  private Path writeSecrets(Configuration backend, String realm) throws Exception {
     Path secrets = directory.resolve("secrets");
     Files.createDirectory(secrets);
     copySecret(backend.get("etcdhbase.test.security.admin.keytab"), secrets.resolve("reader"));
@@ -173,6 +191,11 @@ class BootstrapProductionCommandIT {
       Files.writeString(secret, principal + "@" + realm + "\n" + PasswordDigestSaslServerFixture.FIXTURE_PASSWORD);
       Files.setPosixFilePermissions(secret, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
     }
+    return secrets;
+  }
+
+  private Path writeInitialization(Configuration backend, String targetNamespace,
+      String authNamespace) throws Exception {
     ObjectNode tree = InitializationFixtures.example("native-cell-versions.json", targetNamespace);
     ObjectNode target = (ObjectNode) tree.withArray("hbase_profiles").get(0);
     target.put("id", "target-data");
@@ -196,8 +219,16 @@ class BootstrapProductionCommandIT {
     ((ObjectNode) group.get("system_table")).withArray("record_categories").add("RESULT");
     Path configuration = directory.resolve("init.json");
     Files.write(configuration, JSON.writeValueAsBytes(tree));
+    return configuration;
+  }
+
+  private Path writeBootstrapInput() throws Exception {
     Path input = directory.resolve("bootstrap.json");
     Files.writeString(input, "{\"schema_version\":1,\"request_id\":\"cli-test\",\"generation\":1}");
+    return input;
+  }
+
+  private Path writeOperator(Path site, Path secrets, TableName registry, String realm) throws Exception {
     var clients = List.of(new ClientProfile("registry", "bootstrap-registry", site.toString(), "kerberos-password", null),
         new ClientProfile("target", "target-data", site.toString(), "kerberos-password", null),
         new ClientProfile("auth", "auth-control", site.toString(), "kerberos-password", null));
@@ -213,7 +244,7 @@ class BootstrapProductionCommandIT {
         new AuthControl("auth-control", "crc32-sixteen-buckets", "auth_control", "test-domain"));
     Path operatorConfig = directory.resolve("operator.json");
     Files.write(operatorConfig, JSON.writeValueAsBytes(operator));
-    return new Fixture(configuration, input, operatorConfig);
+    return operatorConfig;
   }
 
   private static void copySecret(String from, Path to) throws Exception {

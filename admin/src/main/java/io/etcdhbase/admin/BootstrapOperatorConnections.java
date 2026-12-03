@@ -74,14 +74,7 @@ final class BootstrapOperatorConnections {
     try {
       Connection connection = ConnectionFactory.createConnection(configuration, user.user());
       try {
-        if (client.clusterId() != null) {
-          try (var admin = connection.getAdmin()) {
-            if (!client.clusterId().equals(admin.getClusterMetrics(
-                EnumSet.of(ClusterMetrics.Option.CLUSTER_ID)).getClusterId())) {
-              throw new IllegalStateException("configured backend cluster does not match");
-            }
-          }
-        }
+        verifySyncCluster(connection, client.clusterId());
         return new OwnedSync(connection, user);
       } catch (Exception failure) {
         try { connection.close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
@@ -90,6 +83,16 @@ final class BootstrapOperatorConnections {
     } catch (Exception failure) {
       try { user.close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
       throw failure;
+    }
+  }
+
+  private static void verifySyncCluster(Connection connection, String clusterId) throws Exception {
+    if (clusterId == null) return;
+    try (var admin = connection.getAdmin()) {
+      if (!clusterId.equals(admin.getClusterMetrics(
+          EnumSet.of(ClusterMetrics.Option.CLUSTER_ID)).getClusterId())) {
+        throw new IllegalStateException("configured backend cluster does not match");
+      }
     }
   }
 
