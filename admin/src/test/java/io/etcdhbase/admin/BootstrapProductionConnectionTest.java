@@ -1,6 +1,7 @@
 package io.etcdhbase.admin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -21,6 +22,42 @@ import org.apache.hadoop.hbase.security.User;
 import org.junit.jupiter.api.Test;
 
 class BootstrapProductionConnectionTest {
+  @Test
+  void failedIdentityAssemblyClosesEveryProviderAndPreservesFailure() {
+    List<String> closed = new ArrayList<>();
+    var failure = new IllegalStateException("activation failed");
+    var serviceFailure = new IllegalStateException("service close failed");
+    var adminFailure = new IllegalStateException("admin close failed");
+    var managementFailure = new IllegalStateException("management close failed");
+    BootstrapProductionCommand.closeAfterFailure(failure,
+        failingClose(closed, "service", serviceFailure),
+        failingClose(closed, "administrator", adminFailure),
+        failingClose(closed, "management", managementFailure));
+    assertEquals(List.of("service", "administrator", "management"), closed);
+    assertEquals(List.of(serviceFailure, adminFailure, managementFailure),
+        List.of(failure.getSuppressed()));
+  }
+
+  @Test
+  void normalCloseAttemptsEveryProviderAndKeepsAllCloseFailures() {
+    List<String> closed = new ArrayList<>();
+    var serviceFailure = new IllegalStateException("service close failed");
+    var adminFailure = new IllegalStateException("admin close failed");
+    var managementFailure = new IllegalStateException("management close failed");
+    var actual = assertThrows(IllegalStateException.class, () ->
+        BootstrapProductionCommand.closeProviders(
+            failingClose(closed, "management", managementFailure),
+            failingClose(closed, "administrator", adminFailure),
+            failingClose(closed, "service", serviceFailure)));
+    assertSame(serviceFailure, actual);
+    assertEquals(List.of("service", "administrator", "management"), closed);
+    assertEquals(List.of(adminFailure, managementFailure), List.of(actual.getSuppressed()));
+  }
+
+  private static AutoCloseable failingClose(List<String> closed, String name, RuntimeException failure) {
+    return () -> { closed.add(name); throw failure; };
+  }
+
   @Test
   void clusterCheckTimeoutClosesConnectionAndCredentials() throws Exception {
     List<String> closed = Collections.synchronizedList(new ArrayList<>());

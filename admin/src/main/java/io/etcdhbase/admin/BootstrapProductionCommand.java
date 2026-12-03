@@ -143,20 +143,32 @@ final class BootstrapProductionCommand {
             operator.authControlService().providerId(), controlScope, binding);
         administrator = createdAdministrator;
         service = createdService;
-      } catch (Exception failure) {
-        if (createdService != null) createdService.close();
-        if (createdAdministrator != null) createdAdministrator.close();
-        management.close();
+      } catch (Exception | Error failure) {
+        closeAfterFailure(failure, createdService, createdAdministrator, management);
         throw failure;
       }
     }
 
     BootstrapAuthControlContext context() { return context; }
-    @Override public void close() {
-      try { service.close(); } finally {
-        try { administrator.close(); } finally { management.close(); }
+    @Override public void close() throws Exception {
+      closeProviders(management, administrator, service);
+    }
+  }
+
+  static void closeAfterFailure(Throwable failure, AutoCloseable... resources) {
+    for (AutoCloseable resource : resources) {
+      if (resource == null) continue;
+      try {
+        resource.close();
+      } catch (Throwable cleanup) {
+        if (failure != cleanup) failure.addSuppressed(cleanup);
       }
     }
+  }
+
+  static void closeProviders(AutoCloseable management, AutoCloseable administrator,
+      AutoCloseable service) throws Exception {
+    try (management; administrator; service) { /* close in reverse acquisition order */ }
   }
 
 }
