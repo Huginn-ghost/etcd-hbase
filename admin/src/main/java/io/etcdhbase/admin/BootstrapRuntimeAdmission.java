@@ -165,7 +165,7 @@ public final class BootstrapRuntimeAdmission {
     }
     BootstrapFormatDescriptorEvaluator.Evaluation physical =
         BootstrapFormatDescriptorEvaluator.comparePhysical(
-            legacyPlan, backendClusterId, descriptors);
+            legacyPlan, backendClusterId, descriptors, plan.system());
     if (physical.writeCompatibility()
         != BootstrapFormatDescriptorEvaluator.Compatibility.COMPATIBLE) {
       throw new IllegalStateException(

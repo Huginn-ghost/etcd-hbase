@@ -102,6 +102,8 @@ public final class M3TableGroupInitializer {
    * Explicit J55 bootstrap entry. It claims the plan in the external registry, opens target DDL
    * access through the dedicated credential reference, creates or verifies the exact empty table
    * group, and advances only to TABLES_CREATED. It never initializes business metadata or ACTIVE.
+   * A retry after that phase reports the registered progress without opening the target or
+   * rechecking freshness; the returned table names are from the registered plan.
    */
   public static BootstrapTablesResult bootstrapTables(
       M3TableGroupPlan plan,
@@ -140,6 +142,13 @@ public final class M3TableGroupInitializer {
     BootstrapPlanReference expectedPlan = BootstrapPlanReference.from(bootstrapPlan);
     if (!claimed.targetBinding().equals(target) || !claimed.plan().equals(expectedPlan)) {
       throw new IllegalStateException("bootstrap registry returned a different operation");
+    }
+
+    if (claimed.phase() != BootstrapRegistryPhase.NEW) {
+      BootstrapRegistryRecord completed = registry.markTablesCreated(claimed);
+      return new BootstrapTablesResult(
+          expectedBootstrapTables(plan), completed.operationId(), completed.plan().digest(),
+          completed.phase());
     }
 
     List<TableName> tables;
@@ -1172,8 +1181,9 @@ public final class M3TableGroupInitializer {
       Objects.requireNonNull(operationId, "operationId");
       Objects.requireNonNull(planDigest, "planDigest");
       if (phase != BootstrapRegistryPhase.TABLES_CREATED
-          && phase != BootstrapRegistryPhase.METADATA_READY) {
-        throw new IllegalArgumentException("bootstrap result must stop at TABLES_CREATED");
+          && phase != BootstrapRegistryPhase.METADATA_READY
+          && phase != BootstrapRegistryPhase.ACTIVE) {
+        throw new IllegalArgumentException("bootstrap tables have not been created");
       }
     }
   }
