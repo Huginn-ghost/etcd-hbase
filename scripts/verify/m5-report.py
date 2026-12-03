@@ -337,6 +337,8 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         _validate_j52(task, repo)
     elif task_id == "J53":
         _validate_j53(task, repo)
+    elif task_id == "J54":
+        _validate_j54(task, repo)
     else:
         raise ReportError(f"registered task lacks an implemented verifier contract: {task_id}")
 
@@ -886,6 +888,8 @@ J53_REQUIRED_TESTS = {
         "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites",
         "rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot",
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
+        "resumesV4RootFromEveryDurableImportStage",
+        "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
     },
     ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {
         "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",
@@ -984,6 +988,87 @@ def _validate_j53(task: dict[str, object], repo: Path) -> None:
     }
     if not required_integration_suites.issubset(found):
         raise ReportError("J53 must execute both the real Lease GC and import MiniCluster suites")
+
+J54_SCENARIOS = {
+    'immutable-pages-and-root-cas',
+    'authorization-read-acl',
+    'two-endpoint-go-sync-and-etcdctl-member-list',
+    'durable-revocation-fence',
+    'expired-member-removal',
+    'fresh-manifest-directory-and-m4-upgrade-compatibility',
+}
+J54_REQUIRED_TESTS = {
+    ('core', 'surefire', 'io.etcdhbase.core.membership.MemberDirectoryLifecycleTest'): {
+        'publishesAndReadsUnsignedOrderedMembersAcrossPages',
+        'publishesMemberDeltasAndRefreshesRenewedFences',
+        'withdrawsRevokedMemberAndLeavesEmptyDirectoryUnavailable',
+        'staleWithdrawalCannotRemoveANewerIncarnation',
+        'anotherMemberMutationDoesNotAdvertiseAnUnpublishedIncarnation',
+        'concurrentMemberPublicationsRetryAgainstTheNewRootWithoutLosingUpdates',
+        'rejectsEmptyOrCrossDomainPublicationRequests',
+        'revocationAfterPublisherValidationCannotReturnThePublishedMember',
+        'strongReadsRejectRevokedAndRenewedBindingVersions',
+        'expiredAndMissingDirectoriesFailClosed',
+        'missingPagesAndDigestMismatchesAreReportedAsCorruption',
+        'concurrentPublishersCannotOverwriteTheSameObservedRoot',
+        'unknownRootCasOutcomeIsNotReportedAsSuccess',
+        'revisionReadUsesOneRootGenerationAndRejectsPublicationDuringTheRead',
+        'scopeTimeoutAndCloseKeepTheirBackendFailureCategories',
+    },
+    ('server', 'surefire', 'io.etcdhbase.server.commit.MemberListGatewayTest'): {
+        'returnsOneRevisionedSnapshotWithControlledClientUrlsForEitherLinearizableValue',
+        'resolvesJ50IdentityAndChecksItsReadPermissionBeforeAndAfterDirectoryRead',
+        'permissionDenialDoesNotReadDirectoryOrRevision',
+        'invalidTokenDoesNotReadDirectoryOrCheckHBasePermissions',
+        'emptyOrRevokedDirectoryFailsClosedWithoutReturningMemberUrls',
+        'corruptStoredDirectoryDataMapsToDataLossWithoutReturningMembers',
+        'revisionBarrierFailureIsUnavailableAndDoesNotReturnMembers',
+        'unsupportedDirectoryCapabilityReturnsUnavailableWithoutReadingRevision',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.SystemTableBindingTest'): {
+        'memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat',
+    },
+    ('admin', 'surefire', 'io.etcdhbase.admin.BootstrapTableGroupCompatibilityEvaluatorTest'): {
+        'legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible',
+        'unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts',
+        'unknownCapabilityFormatsRemainUnknownWithKnownExtendedCategoriesForBothLayouts',
+        'knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities',
+        'supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts',
+        'missingCapabilityFormatMarkerConflictsWithDeclaredCapability',
+        'manifestDeclarationsMustMatchDescriptorCategories',
+    },
+    ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.J54MemberDirectoryStoreIT'): {
+        'rejectsStoredRootAndPageIdentityMismatchesAsCorrupt',
+        'persistsImmutablePagesAndPublishesRootsWithExactCas',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.commit.J54MemberListAuthorizationIT'): {
+        'memberListRejectsAnIdentityWithoutTableReadAcl',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.J54MemberDirectorySyncIT'): {
+        'goClientSyncsDirectoryAndRemovesExpiredAndRevokedEndpoints',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.membership.J54MemberDirectoryRevocationIT'): {
+        'durableRevocationBetweenFenceReadAndRootCasMakesStalePublicationUnreadable',
+        'activeMemberRenewalRemovesAnExpiredMemberFromThePersistedDirectory',
+    },
+}
+
+
+def _validate_j54(task: dict[str, object], repo: Path) -> None:
+    if (task.get("backend_adapters") != ["minicluster-simple", "minicluster-authorized"]
+            or task.get("layouts") != ["system-record-hbase"]):
+        raise ReportError("J54.4 backend or layout coverage is incomplete")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(J54_SCENARIOS) or set(scenarios) != J54_SCENARIOS):
+        raise ReportError("J54.4 discovery scenarios are incomplete")
+    profiles = [{"module": "hbase", "id": "m5-j54-public"},
+                {"module": "server", "id": "m5-j54-public"}]
+    if task.get("maven_profiles") != profiles:
+        raise ReportError("J54.4 must execute HBase and server integration profiles")
+    for entry in profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    _validate_suites(task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "admin", "server"})
 
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
@@ -1089,6 +1174,10 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         },
         ("m5-j53-public", "hbase"): {"**/HBaseLeaseExpiryCandidateGcIT.java"},
         ("m5-j53-public", "admin"): {"**/J53GenerationRebuildIT.java"},
+        ("m5-j54-public", "hbase"): {"**/J54MemberDirectoryStoreIT.java"},
+        ("m5-j54-public", "server"): {"**/J54MemberListAuthorizationIT.java",
+                                      "**/J54MemberDirectorySyncIT.java",
+                                      "**/J54MemberDirectoryRevocationIT.java"},
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
@@ -1172,7 +1261,7 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id in {"J52", "J53"}:
+    if task_id in {"J52", "J53", "J54"}:
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")
@@ -1218,12 +1307,15 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "generation retirement, deletion, and recovery across every task phase",
             "long-running layout churn, target-environment acceptance, and full J53 GC completion",
         ]
+    if task_id == "J54":
+        run["unverified"] = ["J54.5 completion, J56 automatic advertisement and target-environment acceptance",
+                             "online member-directory page reclamation"]
     _write_json(artifact_root / "run.json", run)
 
 
 def record_command(run_file: Path, name: str, exit_code: int,
                    started_at: str, finished_at: str, stdout: str, stderr: str) -> None:
-    if name not in COMMANDS | {"native-oracle"}:
+    if name not in COMMANDS | {"native-oracle", "etcdctl-install", "etcdctl-version"}:
         raise ReportError(f"unknown M5 verification command: {name}")
     run = _read_json(run_file)
     if run.get("schema") != RUN_SCHEMA or run.get("status") != "running":
@@ -1332,6 +1424,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
     present = {entry.get("name") for entry in commands}
     failed = [entry.get("name") for entry in commands if entry.get("exit_code") != 0]
     required_commands = COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set())
+    if run.get("task") == "J54":
+        required_commands |= {"etcdctl-install", "etcdctl-version"}
     missing = sorted(required_commands - present)
     counts = run.get("test_counts")
     report_counts_valid = (

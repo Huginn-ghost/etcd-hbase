@@ -14,6 +14,7 @@ import io.etcdhbase.grpc.service.MaintenanceService;
 import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.server.observability.RequestMetrics;
 import etcdserverpb.AuthGrpc;
+import etcdserverpb.ClusterGrpc;
 import etcdserverpb.Rpc;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
@@ -64,6 +65,36 @@ class BootstrapTest {
             .authenticate(Rpc.AuthenticateRequest.newBuilder()
                 .setName("milvus-service").setPassword("request-secret").build());
         assertEquals("opaque-token", response.getToken());
+      } finally {
+        channel.shutdownNow();
+        assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));
+      }
+    }
+  }
+
+  @Test
+  void bindsTheMemberListHandlerSuppliedByTheTableGroupRuntime() throws Exception {
+    var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
+        "member-list", "127.0.0.1", 0, "group");
+    var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+    var cluster = new ClusterService((request, observer) -> {
+      observer.onNext(Rpc.MemberListResponse.newBuilder()
+          .addMembers(Rpc.Member.newBuilder().setID(17)).build());
+      observer.onCompleted();
+    });
+    try (Bootstrap bootstrap = Bootstrap.startConfigured(listener, resources, new KvService(),
+        new LeaseService(), new WatchService(), new AuthService(), cluster,
+        new MaintenanceService(), new RequestMetrics())) {
+      ManagedChannel channel = ManagedChannelBuilder
+          .forAddress("127.0.0.1", bootstrap.boundListener().port())
+          .usePlaintext().build();
+      try {
+        Rpc.MemberListResponse response = ClusterGrpc.newBlockingStub(channel)
+            .withDeadlineAfter(2, TimeUnit.SECONDS)
+            .memberList(Rpc.MemberListRequest.getDefaultInstance());
+        assertEquals(1, response.getMembersCount());
+        assertEquals(17, response.getMembers(0).getID());
       } finally {
         channel.shutdownNow();
         assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));

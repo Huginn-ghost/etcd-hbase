@@ -47,6 +47,9 @@ public final class SystemTableBinding {
   private static final String DEPLOYMENT_BINDING_FORMAT_VALUE = "1";
   private static final String DEPLOYMENT_BINDING_FORMAT_KEY =
       "etcdhbase.m5.deployment-binding-format";
+  private static final String MEMBER_DIRECTORY_FORMAT_KEY =
+      "etcdhbase.m5.member-directory-format";
+  private static final String MEMBER_DIRECTORY_FORMAT_VALUE = "1";
   private static final Set<String> REQUIRED_RECORD_CATEGORIES =
       Set.of("CONTROL", "INVOCATION", "CANDIDATE", "MANIFEST", "DECISION", "SNAPSHOT_PIN");
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES = Set.of(
@@ -60,6 +63,8 @@ public final class SystemTableBinding {
       Set.of("MAINTENANCE_ALARM");
   private static final Set<String> DEPLOYMENT_BINDING_RECORD_CATEGORIES =
       Set.of("DEPLOYMENT_BINDING");
+  private static final Set<String> MEMBER_DIRECTORY_RECORD_CATEGORIES =
+      Set.of("MEMBER_DIRECTORY_ROOT", "MEMBER_DIRECTORY_PAGE");
   private final TableName table;
   private final byte[] family;
   private final String tableGroupId;
@@ -259,6 +264,33 @@ public final class SystemTableBinding {
     return DEPLOYMENT_BINDING_FORMAT_VALUE.equals(descriptor.getValue(DEPLOYMENT_BINDING_FORMAT_KEY))
         && containsAllCategories(descriptor.getValue("etcdhbase.m0.record-categories"),
             DEPLOYMENT_BINDING_RECORD_CATEGORIES);
+  }
+
+  /** Older system tables remain readable but cannot access member-directory records. */
+  public boolean supportsMemberDirectory(TableDescriptor descriptor) {
+    validate(descriptor);
+    return MEMBER_DIRECTORY_FORMAT_VALUE.equals(descriptor.getValue(MEMBER_DIRECTORY_FORMAT_KEY))
+        && containsAllCategoriesStrict(descriptor.getValue("etcdhbase.m0.record-categories"),
+            MEMBER_DIRECTORY_RECORD_CATEGORIES);
+  }
+
+  /** Declares the root and immutable-page record domains without changing existing rows. */
+  public TableDescriptor withMemberDirectoryCapability(TableDescriptor descriptor) {
+    validateCapabilityUpdate(descriptor);
+    if (supportsMemberDirectory(descriptor)) return descriptor;
+    String format = descriptor.getValue(MEMBER_DIRECTORY_FORMAT_KEY);
+    if (format != null && !MEMBER_DIRECTORY_FORMAT_VALUE.equals(format)) {
+      throw new IllegalStateException("system table declares an unsupported member directory format");
+    }
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, MEMBER_DIRECTORY_RECORD_CATEGORIES))
+            .setValue(MEMBER_DIRECTORY_FORMAT_KEY, MEMBER_DIRECTORY_FORMAT_VALUE)
+            .build();
+    if (!supportsMemberDirectory(upgraded)) {
+      throw new IllegalStateException("member directory descriptor capability could not be constructed");
+    }
+    return upgraded;
   }
 
   /** Declares type 36 without changing existing rows or family policy. */
@@ -498,6 +530,15 @@ public final class SystemTableBinding {
     String[] items = categories.split(",", -1);
     if (Arrays.stream(items).anyMatch(String::isBlank)) return false;
     Set<String> declared = Set.copyOf(Arrays.asList(items));
+    return declared.containsAll(required);
+  }
+
+  private static boolean containsAllCategoriesStrict(String categories, Set<String> required) {
+    if (categories == null || categories.isBlank()) return false;
+    Set<String> declared = new LinkedHashSet<>();
+    for (String category : categories.split(",", -1)) {
+      if (category.isBlank() || !declared.add(category)) return false;
+    }
     return declared.containsAll(required);
   }
 

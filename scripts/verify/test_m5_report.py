@@ -140,6 +140,43 @@ class M5ReportTest(unittest.TestCase):
                         m5_report._validate_task(task, path, repo)
 
 
+    def test_j54_cannot_omit_any_required_test_or_scenario(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J54.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        m5_report._validate_task(original, path, repo)
+        for scenario in original["scenarios"]:
+            task = json.loads(json.dumps(original))
+            task["scenarios"].remove(scenario)
+            with self.subTest(scenario=scenario), self.assertRaises(m5_report.ReportError):
+                m5_report._validate_task(task, path, repo)
+        for (_module, _kind, class_name), methods in m5_report.J54_REQUIRED_TESTS.items():
+            for method in methods:
+                task = json.loads(json.dumps(original))
+                suite = next(test for test in task["tests"] if test["class"] == class_name)
+                if len(suite["methods"]) == 1:
+                    task["tests"].remove(suite)
+                else:
+                    suite["methods"].remove(method)
+                with self.subTest(class_name=class_name, method=method):
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_task(task, path, repo)
+
+    def test_j54_profiles_reject_skipped_or_omitted_integration_suites(self) -> None:
+        original_repo = Path(__file__).parents[2]
+        for module, include in (("hbase", "J54MemberDirectoryStoreIT"),
+                                ("server", "J54MemberListAuthorizationIT"),
+                                ("server", "J54MemberDirectorySyncIT"),
+                                ("server", "J54MemberDirectoryRevocationIT")):
+            with self.subTest(module=module, include=include), tempfile.TemporaryDirectory() as directory:
+                repo = Path(directory)
+                pom = repo / module / "pom.xml"
+                pom.parent.mkdir(parents=True)
+                original = (original_repo / module / "pom.xml").read_text(encoding="utf-8")
+                pom.write_text(original.replace(f"**/{include}.java", "**/MissingIT.java"), encoding="utf-8")
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_maven_profile(repo, module, "m5-j54-public")
+
     def test_j53_profile_cannot_skip_or_omit_the_real_adapter_integration_suite(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
@@ -433,7 +470,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52", "J53"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53", "J54"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)
@@ -875,6 +912,8 @@ class M5J53ReportTest(unittest.TestCase):
         self.assertIn("refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress", failsafe)
         self.assertIn("durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry", failsafe)
         self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)
+        self.assertIn("resumesV4RootFromEveryDurableImportStage", failsafe)
+        self.assertIn("rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress", failsafe)
 
     def test_j53_requires_the_real_admin_maven_profile(self) -> None:
         task = json.loads(json.dumps(self.task))

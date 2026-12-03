@@ -35,6 +35,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
   private static final String GC_FENCE_FORMAT = "etcdhbase.m5.gc-fence-format";
   private static final String MAINTENANCE_ALARM_FORMAT = "etcdhbase.m5.maintenance-alarm-format";
   private static final String DEPLOYMENT_BINDING_FORMAT = "etcdhbase.m5.deployment-binding-format";
+  private static final String MEMBER_DIRECTORY_FORMAT = "etcdhbase.m5.member-directory-format";
   private static final Set<String> CAPABILITY_FORMAT_MARKERS =
       Set.of(
           AUXILIARY_FORMAT,
@@ -42,7 +43,8 @@ final class BootstrapTableGroupCompatibilityEvaluator {
           COMPACTION_FORMAT,
           GC_FENCE_FORMAT,
           MAINTENANCE_ALARM_FORMAT,
-          DEPLOYMENT_BINDING_FORMAT);
+          DEPLOYMENT_BINDING_FORMAT,
+          MEMBER_DIRECTORY_FORMAT);
   private static final Set<String> AUXILIARY_RECORD_CATEGORIES =
       Set.of(
           "AUXILIARY",
@@ -60,6 +62,8 @@ final class BootstrapTableGroupCompatibilityEvaluator {
       Set.of("MAINTENANCE_ALARM");
   private static final Set<String> DEPLOYMENT_BINDING_RECORD_CATEGORIES =
       Set.of("DEPLOYMENT_BINDING");
+  private static final Set<String> MEMBER_DIRECTORY_RECORD_CATEGORIES =
+      Set.of("MEMBER_DIRECTORY_ROOT", "MEMBER_DIRECTORY_PAGE");
 
   private static final Set<String> KNOWN_CAPABILITIES = knownCapabilities();
   private static final List<SchemaCapabilityCompatibility.Support> CAPABILITY_SUPPORT =
@@ -286,6 +290,9 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     if (binding.supportsDeploymentBindings(descriptor)) {
       supported.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
     }
+    if (binding.supportsMemberDirectory(descriptor)) {
+      supported.addAll(MEMBER_DIRECTORY_RECORD_CATEGORIES);
+    }
     return supported;
   }
 
@@ -300,6 +307,7 @@ final class BootstrapTableGroupCompatibilityEvaluator {
     known.addAll(COMPACTION_RECORD_CATEGORIES);
     known.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
     known.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
+    known.addAll(MEMBER_DIRECTORY_RECORD_CATEGORIES);
     return Set.copyOf(known);
   }
 
@@ -387,7 +395,9 @@ final class BootstrapTableGroupCompatibilityEvaluator {
         new CapabilityFormatRule(
             MAINTENANCE_ALARM_FORMAT, Map.of("1", binding::supportsMaintenanceAlarms)),
         new CapabilityFormatRule(
-            DEPLOYMENT_BINDING_FORMAT, Map.of("1", binding::supportsDeploymentBindings)));
+            DEPLOYMENT_BINDING_FORMAT, Map.of("1", binding::supportsDeploymentBindings)),
+        new CapabilityFormatRule(
+            MEMBER_DIRECTORY_FORMAT, Map.of("1", binding::supportsMemberDirectory)));
   }
 
   private static boolean compareCapabilityFormat(

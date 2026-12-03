@@ -512,6 +512,29 @@
         </plugins>
       </build>
     </profile>
+    <profile>
+      <id>m5-j54-public</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <skipITs>false</skipITs>
+              <failIfNoTests>true</failIfNoTests>
+              <includes combine.self="override">
+                <include>**/J54MemberListAuthorizationIT.java</include>
+                <include>**/J54MemberDirectorySyncIT.java</include>
+                <include>**/J54MemberDirectoryRevocationIT.java</include>
+              </includes>
+              <forkCount>1</forkCount>
+              <reuseForks>false</reuseForks>
+              <forkedProcessTimeoutInSeconds>1800</forkedProcessTimeoutInSeconds>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
   </profiles>
   <dependencies>
     <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></dependency>

@@ -86,8 +86,18 @@ public final class HBaseGenerationRebuildImporter {
     GenerationRebuildProgress progress = loadOrStartImport(context);
     RestoreRoot root;
     if (progress.completedStage().orElse(null) == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
-      ImportedStreams imported = importStreams(context, progress);
-      root = persistRestoreRoot(context, imported);
+      Optional<RestoreRoot> existing = progressStore.loadRoot(plan, sourceCut);
+      if (existing.isPresent()) {
+        root = existing.orElseThrow();
+        root.verify(plan, sourceCut);
+        requireImportedProofsMatchRoot(context, root);
+        readAndValidateDescriptors(plan, context.mappings(), context.orderedPairs(),
+            context.sourceSystem(), context.targetSystem());
+        advance(progress, progress.dataImported(root), plan, sourceCut);
+      } else {
+        ImportedStreams imported = importStreams(context, progress);
+        root = persistRestoreRoot(context, imported);
+      }
     } else {
       root = loadRootForResume(context, progress);
     }
@@ -402,7 +412,9 @@ public final class HBaseGenerationRebuildImporter {
     RestoreRoot.SystemTableProof systemProof = HBaseSystemTableImporter.verifyImportedTable(
         connection, context.plan(), context.sourceSystem(), context.targetSystem(),
         context.descriptors().sourceSystemDescriptor(),
-        context.descriptors().targetSystemDescriptor(), limits);
+        context.descriptors().targetSystemDescriptor(), limits,
+        root.systemTableProof().recordTypeProofs().stream()
+            .map(RestoreRoot.SystemRecordTypeProof::type).toList());
     if (!systemProof.equals(root.systemTableProof())) {
       throw new IllegalStateException("system-table readback differs from the restore root");
     }

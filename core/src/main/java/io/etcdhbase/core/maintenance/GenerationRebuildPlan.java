@@ -198,7 +198,8 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
         output.writeInt(systemTableMapping.targetKeyCodecFormat());
         output.writeInt(systemTableMapping.retainedRecordTypes().size());
         for (SystemRecordType type : systemTableMapping.retainedRecordTypes()) {
-          output.writeInt(type.ordinal());
+          // Keep the GRP4 digest byte-for-byte compatible with persisted progress checkpoints.
+          output.writeInt(RestoreRoot.legacyV4Ordinal(type));
         }
       }
       return ByteKey.copyOf(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));

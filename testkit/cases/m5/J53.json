@@ -162,6 +162,8 @@
         "rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot",
         "refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress",
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
+        "resumesV4RootFromEveryDurableImportStage",
+        "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
         "durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry",
         "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites"
       ]

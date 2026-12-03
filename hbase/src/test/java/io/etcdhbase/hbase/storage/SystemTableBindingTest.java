@@ -265,6 +265,61 @@ class SystemTableBindingTest {
   }
 
   @Test
+  void memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat() {
+    String initialCategories = REQUIRED_CATEGORIES + ",RESULT";
+    var legacy = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, initialCategories,
+        Durability.SYNC_WAL, HConstants.FOREVER, 1);
+    assertFalse(BINDING.supportsMemberDirectory(legacy));
+
+    var enabled = BINDING.withMemberDirectoryCapability(legacy);
+    assertTrue(BINDING.supportsMemberDirectory(enabled));
+    assertTrue(enabled.getValue("etcdhbase.m0.record-categories")
+        .contains("MEMBER_DIRECTORY_ROOT"));
+    assertTrue(enabled.getValue("etcdhbase.m0.record-categories")
+        .contains("MEMBER_DIRECTORY_PAGE"));
+    assertEquals("1", enabled.getValue("etcdhbase.m5.member-directory-format"));
+    assertEquals(enabled, BINDING.withMemberDirectoryCapability(enabled));
+    assertNull(enabled.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+
+    var manifestLegacy =
+        withManifest(legacy, recordCapabilities(initialCategories, 1, OptionalInt.of(1)));
+    var manifestEnabled = BINDING.withMemberDirectoryCapability(
+        BINDING.withDeploymentBindingCapability(manifestLegacy));
+    assertManifestMatchesCategories(manifestEnabled);
+    assertTrue(BINDING.supportsMemberDirectory(manifestEnabled));
+    assertEquals(manifestEnabled, BINDING.withMemberDirectoryCapability(manifestEnabled));
+    var auxiliary = BINDING.withAuxiliaryCapability(manifestEnabled);
+    assertTrue(BINDING.supportsAuxiliary(auxiliary));
+    assertTrue(BINDING.supportsMemberDirectory(auxiliary));
+    assertManifestMatchesCategories(auxiliary);
+
+    var contradictoryManifest = TableDescriptorBuilder.newBuilder(manifestEnabled)
+        .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE,
+            manifestLegacy.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE))
+        .build();
+    assertThrows(IllegalArgumentException.class,
+        () -> BINDING.withMemberDirectoryCapability(contradictoryManifest));
+
+    var missingPage = TableDescriptorBuilder.newBuilder(enabled)
+        .setValue("etcdhbase.m0.record-categories", REQUIRED_CATEGORIES + ",MEMBER_DIRECTORY_ROOT")
+        .build();
+    assertFalse(BINDING.supportsMemberDirectory(missingPage));
+
+    var duplicateCategory = TableDescriptorBuilder.newBuilder(enabled)
+        .setValue("etcdhbase.m0.record-categories",
+            enabled.getValue("etcdhbase.m0.record-categories") + ",MEMBER_DIRECTORY_ROOT")
+        .build();
+    assertFalse(BINDING.supportsMemberDirectory(duplicateCategory));
+
+    var unknownFormat = TableDescriptorBuilder.newBuilder(legacy)
+        .setValue("etcdhbase.m5.member-directory-format", "2")
+        .build();
+    assertFalse(BINDING.supportsMemberDirectory(unknownFormat));
+    assertThrows(IllegalStateException.class,
+        () -> BINDING.withMemberDirectoryCapability(unknownFormat));
+  }
+
+  @Test
   void gcFencingRequiresAnExplicitDurableIsolatedFamily() {
     var base = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
         Durability.SYNC_WAL, HConstants.FOREVER, 1);
