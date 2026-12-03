@@ -52,6 +52,18 @@ JAVA_HOME="$ETCD_HBASE_JDK21_HOME" .artifacts/m0/public/<run>/runtime/etcd-hbase
 
 镜像来源、tag、index/platform digest、平台与 JRE vendor/patch 记录于 [dependency-lock.json](../../build/dependency-lock.json)。Dockerfile 固定 `linux/amd64` 平台 manifest。镜像只复制已验证运行目录；基础镜像拉取需要访问公开 registry；`--network none` 限制构建容器的网络，不从镜像内执行 Maven 或下载项目依赖。测试容器使用 UID/GID 65532、只读根文件系统、有限 tmpfs/内存/进程数、无外部网络及 capabilities，测试结束在 30 秒总预算内删除本次 UUID 标记的资源；外层取消宽限为 45 秒，给内层 JVM/容器清理留出时间。镜像验证不执行 push 或部署。
 
+### J56.1a 包专用检查
+
+M5 的 J56 包检查复用上述锁定构建、运行包 staging 和镜像入口：
+
+```bash
+scripts/verify/m5.sh --scope public --task J56 --artifact-root .artifacts/m5/j56-<run-id>
+```
+
+Maven 构建执行两次锁定的 `clean install` 并比较 JAR 摘要；该入口传入 `-DskipTests=true`、`-DskipITs=true` 和 `-Dj03.skipWire=true`。`m0-public` 会把 `j03.skipWire` 设为 `false`，而 server 的 Failsafe 配置通过这个属性控制集成测试，所以 artifact-only 构建需要显式覆盖它。门禁还会检查每轮 Maven 日志没有测试执行汇总、Surefire/Failsafe 报告目录没有文件，满足这些条件后才记录 `test_execution=not-run`。这只表示没有执行 Maven 测试，不代表测试通过。随后从已安装 JAR 生成 classpath，启动打包运行时并验证有界退出，再构建和启动镜像。
+
+J56 镜像检查会挂载只用于验证的合成凭据、证书和密钥占位文件，并从容器配置核对该 bind mount 为只读；这些文件不是有效凭据或证书。它还检查非 root 用户、只读根目录、`/tmp` tmpfs、内存和 PID 上限、禁网、无镜像声明卷及无应用持久挂载。它不执行 TLS 握手，也不验证 Kubernetes Secret/PVC 清单或集群行为；这些结果分别标为未运行，J56.1a 包门禁通过不代表 J56 生命周期或阶段验收通过。
+
 ## 3 许可、发布与验收
 
 [release-decisions.json](../../build/release-decisions.json) 记录 I07/I08 的显式状态。当前项目许可证、完整第三方通知审阅、公开 artifact 坐标、发布位置与授权规则仍待维护者决定；本地 SNAPSHOT 不构成发布决定。`release-readiness.py --require-decisions` 在这些输入缺失时退出 `2`，普通检查只报告状态，不授权或执行发布。

@@ -25,16 +25,16 @@ while (($#)); do
       artifact_request="$2"; seen_artifact=true; shift 2 ;;
     --help)
       cat <<'USAGE'
-用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54 --artifact-root .artifacts/m5/<fresh-run-id>
+用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J56 --artifact-root .artifacts/m5/<fresh-run-id>
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 ) || "$seen_scope" != true || \
+if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J56 ) || "$seen_scope" != true || \
       "$seen_task" != true || "$seen_artifact" != true ]]; then
-  echo 'M5 public verification requires --scope public, --task J50, J51, J52, J53 or J54, and --artifact-root' >&2
+  echo 'M5 public verification requires --scope public, --task J50, J51, J52, J53, J54 or J56, and --artifact-root' >&2
   exit 2
 fi
 
@@ -111,6 +111,37 @@ run_logged registry-check registry-check.log registry-check.stderr \
   python3 scripts/verify/m5-report.py --validate-registry
 run_logged report-tests report-tests.log report-tests.stderr \
   python3 scripts/verify/test_m5_report.py
+if [[ "$task" == J56 ]]; then
+  run_logged package-build package-build.log package-build.stderr \
+    python3 scripts/verify/maven-reproducible-build.py --phase install --artifact-only \
+      --output "$artifact_root/reproducible"
+  run_logged package-stage package-stage.log package-stage.stderr \
+    python3 scripts/verify/package-runtime.py --verification "$artifact_root/reproducible/summary.json" \
+      --output "$artifact_root/runtime"
+  run_logged packaged-runtime packaged-runtime.log packaged-runtime.stderr \
+    python3 scripts/verify/packaged-runtime.py --runtime "$artifact_root/runtime" \
+      --output "$artifact_root/packaged-runtime"
+  image_exit=0
+  if run_logged runtime-image runtime-image.log runtime-image.stderr \
+      python3 scripts/verify/runtime-image.py --runtime "$artifact_root/runtime" \
+        --output "$artifact_root/runtime-image" --j56-package-contract; then
+    image_exit=0
+  else
+    image_exit=$?
+    if (( image_exit != 2 )); then
+      exit "$image_exit"
+    fi
+  fi
+  run_logged report-verify report-validation.log report-validation.stderr \
+    python3 scripts/verify/m5-report.py --verify-reports --task "$task" --artifact-root "$artifact_root"
+  git diff --check HEAD
+  if (( image_exit == 2 )); then
+    echo "M5 $task package-only verification incomplete: Docker image check unavailable" >&2
+    exit 2
+  fi
+  echo "M5 $task package-only verification passed: $artifact_root"
+  exit 0
+fi
 selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task")"
 IFS=$'\t' read -r surefire_selector failsafe_selector <<< "$selectors"
 [[ -n "$surefire_selector" ]] || {

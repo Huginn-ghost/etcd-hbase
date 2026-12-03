@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Negative controls for release inputs, reproducibility, runtime classpaths and probes."""
+import copy
+import errno
 import hashlib
 import importlib.util
-from contextlib import contextmanager, redirect_stdout
-import errno
 import io
 import json
 import os
@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager, redirect_stdout
 from unittest import mock
 import zipfile
 from runtime_probe import await_transport, check_observation
@@ -93,6 +94,75 @@ class DeliveryTest(unittest.TestCase):
         for second in ({}, {"spi.jar": "same"}, dict(first, **{"server.jar": "changed"})):
             with self.assertRaises(ValueError):
                 repro.compare_jars(first, second)
+
+    def test_artifact_only_build_skips_test_collection_and_records_that_status(self):
+        command = repro.maven_command(["m0-public"], "install", artifact_only=True)
+        self.assertEqual(["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+                          "-Dj03.skipWire=true", "clean", "install"], command[1:])
+        normal_command = repro.maven_command(["m0-public"], "install")
+        for argument in repro.ARTIFACT_ONLY_SKIP_ARGUMENTS:
+            self.assertNotIn(argument, normal_command)
+        jars = {"server-0.1.0-SNAPSHOT.jar": "a" * 64}
+        artifact_root = self.root / "artifacts"
+        artifact_root.mkdir()
+
+        def successful_build(_command, log, _root):
+            Path(log).write_text("", encoding="utf-8")
+            return 0
+
+        with mock.patch.object(repro, "run_logged", side_effect=successful_build) as build, \
+                mock.patch.object(repro, "ROOT", self.root), \
+                mock.patch.object(repro, "require_unchanged_source"), \
+                mock.patch.object(repro, "packaged_jars", return_value=jars), \
+                mock.patch.object(repro, "java_reports", side_effect=AssertionError("tests must not be reported")):
+            result = repro.build_once(artifact_root, 1, command, {"checkout": "fixture"}, artifact_only=True)
+        self.assertEqual(1, build.call_count)
+        self.assertEqual(jars, result["jars"])
+        self.assertEqual("not-run", result["test_execution"])
+        self.assertEqual([], result["test_report_files"])
+        self.assertEqual(0, result["test_summary_lines"])
+        self.assertFalse({"tests", "failures", "errors", "skipped", "suites"} & result.keys())
+        self.assertEqual(result, json.loads((self.root / "artifacts/run-1/summary.json").read_text()))
+
+    def test_artifact_only_build_requires_all_test_execution_skip_controls(self):
+        command = repro.maven_command(["m0-public"], "install", artifact_only=True)
+        for missing in repro.ARTIFACT_ONLY_SKIP_ARGUMENTS:
+            with self.subTest(missing=missing):
+                artifact_root = self.root / ("missing-" + missing.removeprefix("-D").replace("=", "-"))
+                invalid_command = [argument for argument in command if argument != missing]
+                with mock.patch.object(repro, "run_logged") as build:
+                    with self.assertRaisesRegex(ValueError, "must skip Surefire and Failsafe"):
+                        repro.build_once(artifact_root, 1, invalid_command, {"checkout": "fixture"}, artifact_only=True)
+                build.assert_not_called()
+                self.assertFalse(artifact_root.exists())
+
+    def test_artifact_only_build_rejects_test_reports_or_maven_run_summaries(self):
+        command = repro.maven_command(["m0-public"], "install", artifact_only=True)
+        evidence_cases = ("report", "summary")
+        for evidence in evidence_cases:
+            with self.subTest(evidence=evidence):
+                root = self.root / ("repo-" + evidence)
+                root.mkdir()
+                artifact_root = root / "artifacts"
+                artifact_root.mkdir()
+
+                def build_with_test_evidence(_command, log, _working_root):
+                    if evidence == "report":
+                        report = root / "server/target/failsafe-reports/TEST-ProbeIT.xml"
+                        report.parent.mkdir(parents=True, exist_ok=True)
+                        report.write_text("<testsuite/>", encoding="utf-8")
+                        Path(log).write_text("", encoding="utf-8")
+                    else:
+                        Path(log).write_text(
+                            "[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n", encoding="utf-8")
+                    return 0
+
+                with mock.patch.object(repro, "ROOT", root), \
+                        mock.patch.object(repro, "run_logged", side_effect=build_with_test_evidence), \
+                        mock.patch.object(repro, "require_unchanged_source"), \
+                        mock.patch.object(repro, "packaged_jars", return_value={"server.jar": "a" * 64}):
+                    with self.assertRaisesRegex(ValueError, "executed tests or produced test reports"):
+                        repro.build_once(artifact_root, 1, command, {"checkout": "fixture"}, artifact_only=True)
 
     def jar(self, directory, name):
         directory.mkdir(parents=True, exist_ok=True)
@@ -551,6 +621,96 @@ class RuntimeImageLifecycleTest(unittest.TestCase):
         self.assertEqual([20, 10, 1], [timeout for _, timeout in self.commands])
         self.assertFalse(self.created)
         self.assertTrue(self.built, "image removal exceeded the remaining cleanup budget")
+
+
+class J56RuntimeImageContractTest(unittest.TestCase):
+    def setUp(self):
+        self.host_config = {
+            "ReadonlyRootfs": True,
+            "Memory": 512 * 1024 * 1024,
+            "PidsLimit": 256,
+            "NetworkMode": "none",
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"],
+            "Tmpfs": {"/tmp": "rw,exec,nosuid,size=67108864"},
+        }
+        self.mounts = [
+            {"Destination": "/verify", "Type": "bind", "RW": False},
+            {"Destination": image.J56_SECRET_DESTINATION, "Type": "bind", "RW": False},
+            {"Destination": "/tmp", "Type": "tmpfs", "RW": True},
+        ]
+
+    def test_container_contract_records_readonly_secret_and_no_persistent_mounts(self):
+        contract = image._validate_j56_container_contract("65532:65532", self.host_config, None, self.mounts)
+        self.assertTrue(contract["read_only_root"])
+        self.assertEqual(512 * 1024 * 1024, contract["memory_bytes"])
+        self.assertEqual(256, contract["pids_limit"])
+        self.assertEqual({"destination": image.J56_SECRET_DESTINATION, "type": "bind",
+                          "read_only": True, "synthetic_fixture_only": True}, contract["secret_mount"])
+        self.assertEqual([], contract["declared_volumes"])
+        self.assertEqual([], contract["application_persistent_mounts"])
+
+    def test_container_contract_accepts_docker_no_new_privileges_spellings(self):
+        for value in ("no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"):
+            with self.subTest(value=value):
+                host_config = copy.deepcopy(self.host_config)
+                host_config["SecurityOpt"] = [value]
+                image._validate_j56_container_contract("65532:65532", host_config, None, self.mounts)
+
+    def test_container_contract_fails_closed_on_identity_storage_or_limit_changes(self):
+        cases = []
+        cases.append(("0:0", copy.deepcopy(self.host_config), None, copy.deepcopy(self.mounts)))
+        host = copy.deepcopy(self.host_config)
+        host["ReadonlyRootfs"] = False
+        cases.append(("65532:65532", host, None, copy.deepcopy(self.mounts)))
+        for field, value in (("Memory", 0), ("PidsLimit", 257), ("NetworkMode", "bridge"),
+                             ("CapDrop", []), ("SecurityOpt", ["no-new-privileges:false"]),
+                             ("Tmpfs", {"/tmp": "rw,exec,nosuid,size=128m"})):
+            host = copy.deepcopy(self.host_config)
+            host[field] = value
+            cases.append(("65532:65532", host, None, copy.deepcopy(self.mounts)))
+        cases.append(("65532:65532", copy.deepcopy(self.host_config), {"/data": {}}, copy.deepcopy(self.mounts)))
+        mounts = copy.deepcopy(self.mounts)
+        mounts[1]["RW"] = True
+        cases.append(("65532:65532", copy.deepcopy(self.host_config), None, mounts))
+        mounts = copy.deepcopy(self.mounts)
+        mounts.append({"Destination": "/app/data", "Type": "volume", "RW": True})
+        cases.append(("65532:65532", copy.deepcopy(self.host_config), None, mounts))
+        for user, host_config, volumes, mounts in cases:
+            with self.subTest(user=user, host_config=host_config, volumes=volumes, mounts=mounts):
+                with self.assertRaises(ValueError):
+                    image._validate_j56_container_contract(user, host_config, volumes, mounts)
+
+    def test_secret_fixture_contains_only_non_sensitive_test_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = image._prepare_j56_secret_fixture(Path(temporary))
+            self.assertEqual(set(image.J56_SECRET_FIXTURES), {path.name for path in directory.iterdir()})
+            for name, content in image.J56_SECRET_FIXTURES.items():
+                path = directory / name
+                self.assertEqual(content, path.read_bytes())
+                self.assertEqual(0o444, path.stat().st_mode & 0o777)
+                self.assertIn(b"synthetic", content)
+
+    def test_container_creation_requests_a_readonly_synthetic_secret_bind(self):
+        docker = mock.Mock()
+        docker.call.return_value = "a" * 64
+        image._create_container(docker, "fixture-image", Path("/probe"), "token", Path("/fixture"))
+        command = docker.call.call_args.args[0]
+        self.assertIn("type=bind,src=/fixture,dst=" + image.J56_SECRET_DESTINATION + ",readonly", command)
+        self.assertIn("--read-only", command)
+        self.assertIn("--memory", command)
+        self.assertIn("--pids-limit", command)
+
+    def test_docker_unavailable_is_not_reported_as_a_j56_image_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "image"
+            runtime = Path(temporary) / "runtime"
+            with mock.patch.object(image.shutil, "which", return_value=None):
+                self.assertEqual(2, image.verify(runtime, output, j56_contract=True))
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual({"status": "unavailable", "reason": "docker-cli-unavailable",
+                              "image_test_passed": False}, summary)
+            self.assertFalse((output / "synthetic-secret-fixture").exists())
 
 
 class PackagedRuntimeLifecycleTest(unittest.TestCase):

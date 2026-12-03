@@ -113,6 +113,17 @@ class MavenCachePolicyTest(unittest.TestCase):
             with self.subTest(damage=index), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(workflow, damaged)
 
+    def test_j56_passes_setup_java_home_to_the_runtime_gate(self):
+        content = (ROOT / ".github/workflows/m5.yml").read_text()
+        start = content.index("  j56:\n")
+        end = content.index("  summary:\n", start)
+        job = content[start:end]
+        setup_java = job.index("uses: actions/setup-java@")
+        runtime_gate = job.index('ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/m5.sh')
+        self.assertLess(setup_java, runtime_gate)
+        self.assertIn('${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}', job)
+        self.assertNotIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", job)
+
     def test_multi_job_summaries_reject_missing_or_ignored_results(self):
         cases = (
             (".github/workflows/m3.yml", "      - j34\n",
@@ -129,6 +140,8 @@ class MavenCachePolicyTest(unittest.TestCase):
              "          J53_RESULT: ${{ needs.j53.result }}\n"),
             (".github/workflows/m5.yml", "      - j54\n",
              "          J54_RESULT: ${{ needs.j54.result }}\n"),
+            (".github/workflows/m5.yml", "      - j56\n",
+             "          J56_RESULT: ${{ needs.j56.result }}\n"),
         )
         for workflow_path, missing_need, missing_result in cases:
             workflow = ROOT / workflow_path
