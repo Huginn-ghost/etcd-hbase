@@ -2,9 +2,14 @@ package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.hbase.codec.AuthControlKeyCodec;
 import io.etcdhbase.spi.salt.SaltStrategy;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
@@ -38,6 +43,28 @@ public final class AuthControlBinding {
   public byte[] family() { return FAMILY.clone(); }
   public java.util.List<byte[]> splitKeys() {
     return salt.splitKeys().stream().map(byte[]::clone).toList();
+  }
+
+  /** Stable digest of the exact storage binding, excluding runtime credentials. */
+  public String fingerprint() {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      update(digest, "etcd-hbase/auth-control-binding/v1");
+      update(digest, table.getNameAsString());
+      update(digest, Durability.SYNC_WAL.name());
+      update(digest, Integer.toString(HConstants.FOREVER));
+      update(digest, "1");
+      for (var entry : new TreeMap<>(attributes()).entrySet()) {
+        update(digest, entry.getKey());
+        update(digest, entry.getValue());
+      }
+      for (byte[] splitKey : splitKeys()) {
+        update(digest, HexFormat.of().formatHex(splitKey));
+      }
+      return "sha256:" + HexFormat.of().formatHex(digest.digest());
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
   }
 
   public TableDescriptor descriptor() {
@@ -76,6 +103,12 @@ public final class AuthControlBinding {
         "etcdhbase.auth.salt-encoding-version", Integer.toString(profile.encodingVersion()),
         "etcdhbase.auth.salt-bucket-count", Integer.toString(profile.bucketCount()),
         "etcdhbase.auth.salt-width-bytes", Integer.toString(profile.saltWidthBytes()));
+  }
+
+  private static void update(MessageDigest digest, String value) {
+    byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+    digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+    digest.update(bytes);
   }
 
   private static String requireIdentifier(String value, String name) {

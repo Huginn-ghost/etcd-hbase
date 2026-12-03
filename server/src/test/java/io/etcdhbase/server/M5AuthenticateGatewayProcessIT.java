@@ -1,5 +1,6 @@
 package io.etcdhbase.server;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -17,8 +18,15 @@ import etcdserverpb.LeaseGrpc;
 import etcdserverpb.Rpc;
 import etcdserverpb.WatchGrpc;
 import io.etcdhbase.admin.M3TableGroupInitializer;
+import io.etcdhbase.admin.BootstrapPlan;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
+import io.etcdhbase.admin.bootstrap.BootstrapAuthControlContext;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
+import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.bytes.ByteKey;
@@ -75,6 +83,8 @@ import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.AsyncAdmin;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
 import org.apache.hadoop.hbase.security.access.Permission.Action;
@@ -98,8 +108,61 @@ class M5AuthenticateGatewayProcessIT {
   private static final int HEARTBEAT_MS = 1_000;
   private static final Set<PosixFilePermission> PRIVATE_FILE = EnumSet.of(
       PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+  private static final ByteKey PIN_CONFIGURATION = ByteKey.copyOf(
+      new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x00});
+  private static final ByteKey PIN_INITIALIZATION = ByteKey.copyOf(
+      new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x01});
 
   @TempDir Path temporary;
+
+  @Test
+  void activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery() throws Exception {
+    Path root = WireProcesses.repositoryRoot();
+    try (var cluster = TemporaryHBaseClusterProcess.startSecure();
+         var apiCertificate = TestTlsCertificate.createWithDnsSans(temporary, API_ID, List.of(API_ID));
+         var ownerCertificate = TestTlsCertificate.create(temporary, OWNER_A)) {
+      Configuration hbase = cluster.clientConfiguration();
+      String principal = "admin@" + required(hbase, "etcdhbase.test.security.realm");
+      Path keytab = Path.of(required(hbase, "etcdhbase.test.security.admin.keytab"));
+      Path krb5 = Path.of(required(hbase, "etcdhbase.test.security.krb5"));
+      Path hbaseSite = writeHBaseSite(hbase);
+      SecretFiles secrets = writeSecrets(keytab, required(hbase, "etcdhbase.test.security.realm"));
+      String namespace = "m5active" + UUID.randomUUID().toString().replace("-", "");
+      var initialization = initialization(root, namespace,
+          hbase.getInt("hbase.zookeeper.property.clientPort", -1));
+      var plan = M3TableGroupPlan.from(TableGroupPlanFactory.create(initialization, TABLE_GROUP, null));
+      var activation = activation("51");
+      var clusters = initializeTableGroup(hbase, plan, principal, keytab, activation);
+      initializeAuthControl(hbase, plan, principal, keytab);
+      initializeAuthControl(hbase, plan, principal, keytab, "auth_sessions_b", TRUST_DOMAIN);
+      initializeAuthControl(hbase, plan, principal, keytab, "auth_sessions_c", "other-domain");
+      publishActiveFixture(hbase, plan, principal, keytab, activation);
+
+      int port = freePort();
+      Path runtime = writeRuntimeConfiguration(initialization, clusters.hbaseClusterId(),
+          principal, secrets.directory(), hbaseSite, apiCertificate, port);
+      initializeRegistry(runtime, root, clusters.tableGroupClusterId());
+      int ownerPort = freePort();
+      Path peers = writeTrustedPeerCertificates(ownerCertificate);
+      Path activationFile = writeActivation(root, OWNER_A, "51", ownerPort, ownerCertificate, peers,
+          List.of(new OwnerPeer(OWNER_A, "127.0.0.1", ownerPort, OWNER_A)),
+          false, OWNER_LEASE_MS, HEARTBEAT_MS);
+      try (ProcessNode ignored = startRuntime(runtime, activationFile, hbaseSite, krb5,
+          "active-a.log", port, false)) {
+        assertTrue(ignored.pid() > 0);
+      }
+      deletePinMarkers(hbase, plan, principal, keytab);
+      try (var control = openOwnerControl(hbase, plan, principal, keytab)) {
+        byte[] before = control.snapshotToken();
+        assertRejectedBinding(runtime, activationFile, hbaseSite, krb5, port, control,
+            before, "table_name", "auth_sessions_b", false);
+        assertRejectedBinding(runtime, activationFile, hbaseSite, krb5, port, control,
+            before, "provider_id", "different-control-provider", false);
+        assertRejectedBinding(runtime, activationFile, hbaseSite, krb5, port, control,
+            before, "trust_domain", "other-domain", true);
+      }
+    }
+  }
 
   @Test
   void authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop() throws Exception {
@@ -897,6 +960,12 @@ class M5AuthenticateGatewayProcessIT {
 
   private static void initializeAuthControl(Configuration configuration, M3TableGroupPlan plan,
       String adminPrincipal, Path adminKeytab) throws Exception {
+    initializeAuthControl(configuration, plan, adminPrincipal, adminKeytab,
+        AUTH_CONTROL_TABLE, TRUST_DOMAIN);
+  }
+
+  private static void initializeAuthControl(Configuration configuration, M3TableGroupPlan plan,
+      String adminPrincipal, Path adminKeytab, String table, String trustDomain) throws Exception {
     var controlScope = new AuthenticationScope("auth-control", plan.source().hbaseProfile().id());
     try (var provider = new HBaseBackendIdentityProvider("m5-control-bootstrap", controlScope,
         configuration, HBaseAuthenticators.kerberosPassword(),
@@ -909,11 +978,89 @@ class M5AuthenticateGatewayProcessIT {
       var salt = new HashSaltStrategy(new SaltProfile(saltProfile.strategyId(),
           saltProfile.encodingVersion(), saltProfile.bucketCount(), saltProfile.saltWidthBytes()));
       var binding = new AuthControlBinding(
-          TableName.valueOf(plan.source().namespace(), AUTH_CONTROL_TABLE), TRUST_DOMAIN, salt);
+          TableName.valueOf(plan.source().namespace(), table), trustDomain, salt);
       try (RequestScope request = RequestScope.withTimeout(Duration.ofSeconds(60))) {
         HBaseAuthControlInitializer.initializeFresh(provider, operator, binding, request)
             .get(60, TimeUnit.SECONDS);
       }
+    }
+  }
+
+  private static void publishActiveFixture(Configuration hbase, M3TableGroupPlan plan,
+      String principal, Path keytab, M3RuntimeConfiguration activation) throws Exception {
+    var input = new BootstrapPlanInput(BootstrapPlanInput.CURRENT_SCHEMA_VERSION, "runtime-test", 1);
+    var bootstrapPlan = BootstrapPlan.create(plan, activation.pinConfiguration(), input);
+    var target = new BootstrapTargetBinding(plan.source().hbaseProfile().id(),
+        plan.source().namespace(), plan.source().tableGroupId(), input.generation());
+    var salt = plan.source().saltProfile();
+    var binding = new AuthControlBinding(TableName.valueOf(plan.source().namespace(), AUTH_CONTROL_TABLE),
+        TRUST_DOMAIN, new HashSaltStrategy(new SaltProfile(salt.strategyId(), salt.encodingVersion(),
+            salt.bucketCount(), salt.saltWidthBytes())));
+    String fingerprint = BootstrapAuthControlContext.authControlBindingFingerprint(binding,
+        "m5-control-provider", new AuthenticationScope("auth-control", HBASE_PROFILE));
+    var registry = new BootstrapRegistryConfiguration("runtime-registry", "bootstrap_operations",
+        "secret://test/runtime-registry", "env://TARGET_TABLE_DDL");
+    var active = BootstrapRegistryRecord.newRegistration(registry, target, bootstrapPlan)
+        .markTablesCreated().markMetadataReady(fingerprint).markActive();
+    try (var operator = KerberosUserContext.fromKeytab(principal, keytab);
+         var connection = ConnectionFactory.createAsyncConnection(hbase, operator.user())
+             .get(60, TimeUnit.SECONDS);
+         var control = openOwnerControl(hbase, plan, principal, keytab);
+         var scope = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+      var admin = connection.getAdmin();
+      for (var schema : plan.source().tables()) {
+        var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
+        var descriptor = admin.getDescriptor(table).get(30, TimeUnit.SECONDS);
+        admin.modifyTable(TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue("etcdhbase.bootstrap.format-version", "1")
+            .setValue("etcdhbase.bootstrap.target-profile-id", target.targetProfileId())
+            .setValue("etcdhbase.bootstrap.generation", Long.toString(target.generation()))
+            .setValue("etcdhbase.bootstrap.plan-digest", bootstrapPlan.digest())
+            .setValue("etcdhbase.bootstrap.operation-id", active.operationId()).build())
+            .get(30, TimeUnit.SECONDS);
+      }
+      assertEquals(active, BootstrapActivationStore.publish(control.records, active, scope)
+          .get(30, TimeUnit.SECONDS));
+    }
+  }
+
+  private static void deletePinMarkers(Configuration hbase, M3TableGroupPlan plan,
+      String principal, Path keytab) throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(principal, keytab);
+         var connection = ConnectionFactory.createAsyncConnection(hbase, operator.user())
+             .get(60, TimeUnit.SECONDS)) {
+      var table = connection.getTable(plan.system().table());
+      table.delete(new Delete(plan.system().row(SystemRecordType.SNAPSHOT_PIN, PIN_CONFIGURATION)))
+          .get(30, TimeUnit.SECONDS);
+      table.delete(new Delete(plan.system().row(SystemRecordType.SNAPSHOT_PIN, PIN_INITIALIZATION)))
+          .get(30, TimeUnit.SECONDS);
+    }
+  }
+
+  private void assertRejectedBinding(Path runtime, Path activation, Path hbaseSite, Path krb5,
+      int port, OwnerControlReader control, byte[] before, String field, String value,
+      boolean changeTrustDomain) throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode configuration = (ObjectNode) mapper.readTree(Files.readAllBytes(runtime));
+    ObjectNode auth = (ObjectNode) configuration.get("authentication");
+    if (changeTrustDomain) {
+      auth.put(field, value);
+      ((ObjectNode) auth.get("auth_control")).put("table_name", "auth_sessions_c");
+    } else {
+      ((ObjectNode) auth.get("auth_control")).put(field, value);
+    }
+    Path bad = temporary.resolve("bad-" + field + ".json");
+    Files.write(bad, mapper.writeValueAsBytes(configuration));
+    AssertionError failure = assertThrows(AssertionError.class, () ->
+        startRuntime(bad, activation, hbaseSite, krb5, "bad-" + field + ".log", port, false));
+    assertTrue(failure.getMessage().contains("bootstrap ACTIVE auth-control binding differs or is missing"),
+        failure.getMessage());
+    assertArrayEquals(before, control.snapshotToken());
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      assertTrue(control.records.read(SystemRecordType.SNAPSHOT_PIN, PIN_CONFIGURATION, scope)
+          .get(30, TimeUnit.SECONDS).isEmpty());
+      assertTrue(control.records.read(SystemRecordType.SNAPSHOT_PIN, PIN_INITIALIZATION, scope)
+          .get(30, TimeUnit.SECONDS).isEmpty());
     }
   }
 
@@ -1177,6 +1324,12 @@ class M5AuthenticateGatewayProcessIT {
       try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
         return control.read(scope).get(30, TimeUnit.SECONDS)
             .orElseThrow(() -> new IllegalStateException("M3 owner control row is missing")).state();
+      }
+    }
+
+    byte[] snapshotToken() throws Exception {
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+        return control.read(scope).get(30, TimeUnit.SECONDS).orElseThrow().comparisonToken();
       }
     }
 

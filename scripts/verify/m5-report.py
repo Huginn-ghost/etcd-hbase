@@ -55,7 +55,8 @@ J50_REQUIRED_TESTS = {
     ("server", "failsafe", "io.etcdhbase.server.M5AuthProcessIT"):
         {"sessionsActivateAllRegisteredHBaseMechanismsAcrossProcessesAndFullRestart"},
     ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
-        {"authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop"},
+        {"authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
+         "activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery"},
     ("server", "failsafe", "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT"):
         {"gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement"},
     ("server", "surefire", "io.etcdhbase.server.auth.AuthSessionServiceTest"):
@@ -890,6 +891,9 @@ J53_REQUIRED_TESTS = {
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
         "resumesV4RootFromEveryDurableImportStage",
         "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
+        "resumesV5RootFromEveryDurableImportStage",
+        "v6ProvesButDoesNotCopyActiveMarker",
+        "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain",
     },
     ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {
         "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",

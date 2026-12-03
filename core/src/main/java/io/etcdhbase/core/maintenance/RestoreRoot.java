@@ -29,7 +29,8 @@ import java.util.regex.Pattern;
  */
 public final class RestoreRoot {
   /** Current wire format: system-record proofs use stable {@code SystemRecordType.id()} values. */
-  public static final int FORMAT_VERSION = 5;
+  public static final int FORMAT_VERSION = 6;
+  private static final int V5_FORMAT_VERSION = 5;
   private static final int LEGACY_FORMAT_VERSION = 4;
   public static final int TRANSFORMATION_VERSION = 4;
   public static final int LOGICAL_NORMALIZATION_VERSION = 1;
@@ -93,7 +94,37 @@ public final class RestoreRoot {
       SystemRecordType.MEMBER_DIRECTORY_PAGE,
       SystemRecordType.MAINTENANCE_ALARM,
       SystemRecordType.DEPLOYMENT_BINDING);
-  private static final int MAX_SYSTEM_RECORD_TYPE_PROOFS = V5_SYSTEM_RECORD_TYPES.size();
+  /** Exact v6 coverage includes the generation-bound ACTIVE marker. */
+  private static final List<SystemRecordType> V6_SYSTEM_RECORD_TYPES = List.of(
+      SystemRecordType.CONTROL,
+      SystemRecordType.INVOCATION,
+      SystemRecordType.MANIFEST,
+      SystemRecordType.CANDIDATE,
+      SystemRecordType.EVENT,
+      SystemRecordType.DECISION,
+      SystemRecordType.MATERIALIZATION,
+      SystemRecordType.ROW_FENCE,
+      SystemRecordType.SNAPSHOT_PIN,
+      SystemRecordType.RECOVERY_CHECKPOINT,
+      SystemRecordType.RESULT,
+      SystemRecordType.TABLE_GROUP_IDENTITY,
+      SystemRecordType.WORKSET,
+      SystemRecordType.LEASE_STATE,
+      SystemRecordType.LEASE_ENUMERATION,
+      SystemRecordType.EXPIRY_CANDIDATE,
+      SystemRecordType.AUXILIARY,
+      SystemRecordType.LEASE_RESULT,
+      SystemRecordType.LEASE_BINDING,
+      SystemRecordType.LEASE_EXPIRY_CHECKPOINT,
+      SystemRecordType.EVENT_REVISION_INDEX,
+      SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+      SystemRecordType.COMPACTION,
+      SystemRecordType.BOOTSTRAP_ACTIVE,
+      SystemRecordType.MEMBER_DIRECTORY_ROOT,
+      SystemRecordType.MEMBER_DIRECTORY_PAGE,
+      SystemRecordType.MAINTENANCE_ALARM,
+      SystemRecordType.DEPLOYMENT_BINDING);
+  private static final int MAX_SYSTEM_RECORD_TYPE_PROOFS = V6_SYSTEM_RECORD_TYPES.size();
   private static final int MAX_IDENTITY_BYTES = 256;
   private static final int MAX_TABLE_ID_BYTES = 128;
   private static final int MAX_PAGE_STREAM_ID_BYTES = 160;
@@ -388,7 +419,8 @@ public final class RestoreRoot {
   }
 
   private static boolean isSupportedFormat(int formatVersion, int transformationVersion) {
-    return (formatVersion == LEGACY_FORMAT_VERSION || formatVersion == FORMAT_VERSION)
+    return (formatVersion == LEGACY_FORMAT_VERSION || formatVersion == V5_FORMAT_VERSION
+        || formatVersion == FORMAT_VERSION)
         && transformationVersion == TRANSFORMATION_VERSION;
   }
 
@@ -509,9 +541,12 @@ public final class RestoreRoot {
         writeBytes(output, typeProof.sourceDigest());
         writeBytes(output, typeProof.targetDigest());
       }
-    }, formatVersion == LEGACY_FORMAT_VERSION
-        ? new byte[] {'E', 'H', 'R', 'L', 2}
-        : new byte[] {'E', 'H', 'R', 'L', 3});
+    }, switch (formatVersion) {
+      case LEGACY_FORMAT_VERSION -> new byte[] {'E', 'H', 'R', 'L', 2};
+      case V5_FORMAT_VERSION -> new byte[] {'E', 'H', 'R', 'L', 3};
+      case FORMAT_VERSION -> new byte[] {'E', 'H', 'R', 'L', 4};
+      default -> throw new IllegalStateException("unsupported restore-root format version");
+    });
   }
 
   /** Aggregate of target-profile guards and indexes rebuilt and then strongly read back. */
@@ -609,7 +644,8 @@ public final class RestoreRoot {
         .map(proof -> Objects.requireNonNull(proof, "systemRecordTypeProof"))
         .sorted(java.util.Comparator.comparingInt(proof -> proof.type().id())).toList();
     List<SystemRecordType> types = canonical.stream().map(SystemRecordTypeProof::type).toList();
-    if (!types.equals(LEGACY_V4_SYSTEM_RECORD_TYPES) && !types.equals(V5_SYSTEM_RECORD_TYPES)) {
+    if (!types.equals(LEGACY_V4_SYSTEM_RECORD_TYPES) && !types.equals(V5_SYSTEM_RECORD_TYPES)
+        && !types.equals(V6_SYSTEM_RECORD_TYPES)) {
       throw new IllegalArgumentException("restore-root system-record types are missing or duplicated");
     }
     return canonical;
@@ -618,7 +654,8 @@ public final class RestoreRoot {
   private static List<SystemRecordType> systemRecordTypesForVersion(int formatVersion) {
     return switch (formatVersion) {
       case LEGACY_FORMAT_VERSION -> LEGACY_V4_SYSTEM_RECORD_TYPES;
-      case FORMAT_VERSION -> V5_SYSTEM_RECORD_TYPES;
+      case V5_FORMAT_VERSION -> V5_SYSTEM_RECORD_TYPES;
+      case FORMAT_VERSION -> V6_SYSTEM_RECORD_TYPES;
       default -> throw new IllegalArgumentException("unsupported restore-root format version");
     };
   }
@@ -894,7 +931,7 @@ public final class RestoreRoot {
           }
           yield expectedTypes.get(typeIdentity);
         }
-        case FORMAT_VERSION -> SystemRecordType.fromId(typeIdentity);
+        case V5_FORMAT_VERSION, FORMAT_VERSION -> SystemRecordType.fromId(typeIdentity);
         default -> throw new IllegalArgumentException("unsupported restore-root format version");
       };
       typeProofs.add(new SystemRecordTypeProof(type,

@@ -574,11 +574,91 @@ class BootstrapRegistryIT {
     assertEquals(Optional.of(advanced), store.read(requested.key()));
     assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, store.claim(requested).decision());
     assertEquals(advanced, store.markTablesCreated(advanced));
+
+    String authControlFingerprint = "sha256:" + "12".repeat(32);
+    BootstrapRegistryRecord metadataReady = assertMetadataReadyAfterUnknownAcknowledgement(
+        table, context, requested, store, advanced, authControlFingerprint);
+    assertActiveAfterUnknownAcknowledgement(
+        table, context, requested, store, metadataReady, authControlFingerprint);
     assertEquals(beforeDescriptor, descriptor(table));
     assertEquals(beforeTables, tableNames());
     System.out.println(
-        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED exact-CAS=true "
-            + "unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
+        "j55-mini-cluster phase-transition=NEW-to-TABLES_CREATED-to-METADATA_READY-to-ACTIVE "
+            + "exact-CAS=true unknown-ack=strong-read-same-row ddl-side-effects=none status=passed");
+  }
+
+  private BootstrapRegistryRecord assertMetadataReadyAfterUnknownAcknowledgement(
+      TableName table, PlanContext context, BootstrapRegistryRecord requested,
+      HBaseBootstrapRegistryStore store, BootstrapRegistryRecord advanced,
+      String authControlFingerprint) throws Exception {
+    AtomicBoolean injectedMetadataReadyUnknown = new AtomicBoolean();
+    AtomicReference<byte[]> metadataReadyReadRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> metadataReadyReadConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore metadataReadyStore =
+        openStore(
+            table,
+            context,
+            registryWriterConnection,
+            name ->
+                injectClientVisibleUnknown(
+                    registryWriterConnection.getTable(name),
+                    injectedMetadataReadyUnknown,
+                    metadataReadyReadRow,
+                    metadataReadyReadConsistency));
+    BootstrapRegistryRecord metadataReady = metadataReadyStore.markMetadataReady(
+        advanced, authControlFingerprint);
+
+    assertTrue(injectedMetadataReadyUnknown.get());
+    assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION, metadataReady.recordVersion());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, metadataReady.phase());
+    assertEquals(authControlFingerprint, metadataReady.authControlBindingFingerprint());
+    assertArrayEquals(requested.key().rowKeyBytes(), metadataReadyReadRow.get());
+    assertEquals(
+        org.apache.hadoop.hbase.client.Consistency.STRONG,
+        metadataReadyReadConsistency.get());
+    assertEquals(Optional.of(metadataReady), store.read(requested.key()));
+    assertEquals(BootstrapRegistryDecision.REUSE_EXISTING, store.claim(requested).decision());
+    assertEquals(metadataReady, store.markMetadataReady(metadataReady, authControlFingerprint));
+    assertThrows(
+        IllegalStateException.class,
+        () -> store.markMetadataReady(metadataReady, "sha256:" + "34".repeat(32)));
+
+    return metadataReady;
+  }
+
+  private void assertActiveAfterUnknownAcknowledgement(
+      TableName table, PlanContext context, BootstrapRegistryRecord requested,
+      HBaseBootstrapRegistryStore store, BootstrapRegistryRecord metadataReady,
+      String authControlFingerprint) throws Exception {
+    AtomicBoolean injectedActiveUnknown = new AtomicBoolean();
+    AtomicReference<byte[]> activeReadRow = new AtomicReference<>();
+    AtomicReference<org.apache.hadoop.hbase.client.Consistency> activeReadConsistency =
+        new AtomicReference<>();
+    HBaseBootstrapRegistryStore activeStore =
+        openStore(
+            table,
+            context,
+            registryWriterConnection,
+            name ->
+                injectClientVisibleUnknown(
+                    registryWriterConnection.getTable(name),
+                    injectedActiveUnknown,
+                    activeReadRow,
+                    activeReadConsistency));
+    BootstrapRegistryRecord active = activeStore.markActive(metadataReady);
+
+    assertTrue(injectedActiveUnknown.get());
+    assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION, active.recordVersion());
+    assertEquals(BootstrapRegistryPhase.ACTIVE, active.phase());
+    assertEquals(metadataReady.operationId(), active.operationId());
+    assertEquals(authControlFingerprint, active.authControlBindingFingerprint());
+    assertArrayEquals(requested.key().rowKeyBytes(), activeReadRow.get());
+    assertEquals(
+        org.apache.hadoop.hbase.client.Consistency.STRONG,
+        activeReadConsistency.get());
+    assertEquals(Optional.of(active), store.read(requested.key()));
+    assertEquals(active, activeStore.markActive(active));
   }
 
   @Test
@@ -694,7 +774,7 @@ class BootstrapRegistryIT {
         createRegisteredBootstrapTables(setup, setup.context());
     assertEquals(created.operationId(), resumed.operationId());
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
-    assertEquals(2, setup.targetDdlConnectionOpens().get());
+    assertEquals(1, setup.targetDdlConnectionOpens().get());
   }
 
   private void assertDifferentPlanIsRejectedBeforeTargetDdl(
@@ -705,7 +785,7 @@ class BootstrapRegistryIT {
         HBaseBootstrapRegistryStore.RegistryException.class,
         () -> createRegisteredBootstrapTables(setup, changedPlan));
     assertEquals(
-        2,
+        1,
         setup.targetDdlConnectionOpens().get(),
         "a conflicting plan must fail before target DDL access");
     assertEquals(

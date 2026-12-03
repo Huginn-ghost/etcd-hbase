@@ -1,7 +1,9 @@
 package io.etcdhbase.hbase.storage;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import io.etcdhbase.spi.salt.SaltProfile;
@@ -57,5 +59,18 @@ class AuthControlBindingTest {
     var otherSalt = new AuthControlBinding(TABLE, "milvus",
         new HashSaltStrategy(new SaltProfile(HashSaltStrategy.STRATEGY_ID, 1, 8, 2)));
     assertThrows(IllegalArgumentException.class, () -> BINDING.validate(otherSalt.descriptor()));
+  }
+
+  @Test
+  void fingerprintsTheStableStorageBinding() {
+    assertEquals(BINDING.fingerprint(), new AuthControlBinding(TABLE, "milvus", SALT).fingerprint());
+    assertNotEquals(BINDING.fingerprint(),
+        new AuthControlBinding(TableName.valueOf("auth", "other"), "milvus", SALT).fingerprint());
+    assertNotEquals(BINDING.fingerprint(),
+        new AuthControlBinding(TABLE, "other-domain", SALT).fingerprint());
+    assertNotEquals(BINDING.fingerprint(),
+        new AuthControlBinding(TABLE, "milvus",
+            new HashSaltStrategy(new SaltProfile(HashSaltStrategy.STRATEGY_ID, 1, 8, 2)))
+            .fingerprint());
   }
 }
