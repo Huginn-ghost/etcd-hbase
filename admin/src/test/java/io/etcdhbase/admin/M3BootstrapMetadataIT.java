@@ -240,17 +240,17 @@ class M3BootstrapMetadataIT {
           new EventHistoryPinManager.Requirement(
               6, 3, ByteKey.copyOf(new byte[32]), Optional.empty(), Optional.empty()),
           scope));
-      ByteKey leaseIdentity = LeaseRecordIdentity.stateVersion(73, 3);
-      ByteKey leaseValue = LeaseStateMessages.encode(LeaseState.grant(
-          new LeaseIdentity(73, 1),
-          60,
-          System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10),
-          3));
-      assertEquals(SystemRecordStore.CreateResult.CREATED,
-          await(records.createIfAbsent(
-              SystemRecordType.LEASE_STATE, leaseIdentity, leaseValue, scope)));
-
       try {
+        ByteKey leaseIdentity = LeaseRecordIdentity.stateVersion(73, 3);
+        ByteKey leaseValue = LeaseStateMessages.encode(LeaseState.grant(
+            new LeaseIdentity(73, 1),
+            60,
+            System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10),
+            3));
+        assertEquals(SystemRecordStore.CreateResult.CREATED,
+            await(records.createIfAbsent(
+                SystemRecordType.LEASE_STATE, leaseIdentity, leaseValue, scope)));
+
         ControlSnapshot beforeRestart = await(control.read(scope)).orElseThrow();
         SnapshotGcBoundary kvBoundaryBeforeRestart = await(
             SnapshotPinManager.open(records, context.pins(), scope)
