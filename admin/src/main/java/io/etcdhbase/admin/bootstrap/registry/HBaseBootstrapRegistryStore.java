@@ -141,46 +141,7 @@ public final class HBaseBootstrapRegistryStore {
       throws IOException {
     Objects.requireNonNull(expected, "expected");
     requireBoundTo(expected.targetBinding());
-    BootstrapRegistryKey key = expected.key();
-    byte[] row = key.rowKeyBytes();
-    byte[] expectedBytes = codec.encode(expected);
-    BootstrapRegistryRecord advanced = expected.markTablesCreated();
-    byte[] advancedBytes = codec.encode(advanced);
-
-    try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED
-          || expected.phase() == BootstrapRegistryPhase.METADATA_READY
-          || expected.phase() == BootstrapRegistryPhase.ACTIVE) {
-        return resolvePhaseTransition(
-            table, key, expected, advanced, expectedBytes, advancedBytes, null);
-      }
-      if (expected.phase() != BootstrapRegistryPhase.NEW) {
-        throw new IllegalArgumentException("only a NEW bootstrap operation can create tables");
-      }
-
-      Put put =
-          new Put(row)
-              .addColumn(FAMILY, QUALIFIER, advancedBytes)
-              .setDurability(Durability.SYNC_WAL);
-      CheckAndMutate compareAndSet =
-          CheckAndMutate.newBuilder(row).ifEquals(FAMILY, QUALIFIER, expectedBytes).build(put);
-      try {
-        if (table.checkAndMutate(compareAndSet).isSuccess()) {
-          return advanced;
-        }
-      } catch (IOException unknownMutationResult) {
-        return resolvePhaseTransition(
-            table,
-            key,
-            expected,
-            advanced,
-            expectedBytes,
-            advancedBytes,
-            unknownMutationResult);
-      }
-      return resolvePhaseTransition(
-          table, key, expected, advanced, expectedBytes, advancedBytes, null);
-    }
+    return transition(expected, expected.markTablesCreated());
   }
 
   /**
@@ -192,48 +153,7 @@ public final class HBaseBootstrapRegistryStore {
       throws IOException {
     Objects.requireNonNull(expected, "expected");
     requireBoundTo(expected.targetBinding());
-    BootstrapRegistryKey key = expected.key();
-    byte[] row = key.rowKeyBytes();
-    BootstrapRegistryRecord advanced =
-        expected.markMetadataReady(authControlBindingFingerprint);
-    byte[] expectedBytes = codec.encode(expected);
-    byte[] advancedBytes = codec.encode(advanced);
-
-    try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.METADATA_READY
-          || expected.phase() == BootstrapRegistryPhase.ACTIVE) {
-        return resolvePhaseTransition(
-            table, key, expected, advanced, expectedBytes, advancedBytes, null);
-      }
-      if (expected.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION
-          || expected.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
-        throw new IllegalArgumentException(
-            "only a TABLES_CREATED bootstrap operation can become METADATA_READY");
-      }
-
-      Put put =
-          new Put(row)
-              .addColumn(FAMILY, QUALIFIER, advancedBytes)
-              .setDurability(Durability.SYNC_WAL);
-      CheckAndMutate compareAndSet =
-          CheckAndMutate.newBuilder(row).ifEquals(FAMILY, QUALIFIER, expectedBytes).build(put);
-      try {
-        if (table.checkAndMutate(compareAndSet).isSuccess()) {
-          return advanced;
-        }
-      } catch (IOException unknownMutationResult) {
-        return resolvePhaseTransition(
-            table,
-            key,
-            expected,
-            advanced,
-            expectedBytes,
-            advancedBytes,
-            unknownMutationResult);
-      }
-      return resolvePhaseTransition(
-          table, key, expected, advanced, expectedBytes, advancedBytes, null);
-    }
+    return transition(expected, expected.markMetadataReady(authControlBindingFingerprint));
   }
 
   /**
@@ -244,21 +164,20 @@ public final class HBaseBootstrapRegistryStore {
       throws IOException {
     Objects.requireNonNull(expected, "expected");
     requireBoundTo(expected.targetBinding());
+    return transition(expected, expected.markActive());
+  }
+
+  private BootstrapRegistryRecord transition(
+      BootstrapRegistryRecord expected, BootstrapRegistryRecord advanced) throws IOException {
     BootstrapRegistryKey key = expected.key();
     byte[] row = key.rowKeyBytes();
-    BootstrapRegistryRecord advanced = expected.markActive();
     byte[] expectedBytes = codec.encode(expected);
     byte[] advancedBytes = codec.encode(advanced);
 
     try (Table table = tableProvider.open(tableName)) {
-      if (expected.phase() == BootstrapRegistryPhase.ACTIVE) {
+      if (expected.equals(advanced)) {
         return resolvePhaseTransition(
             table, key, expected, advanced, expectedBytes, advancedBytes, null);
-      }
-      if (expected.recordVersion() != BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION
-          || expected.phase() != BootstrapRegistryPhase.METADATA_READY) {
-        throw new IllegalArgumentException(
-            "only a METADATA_READY bootstrap operation can become ACTIVE");
       }
 
       Put put =
