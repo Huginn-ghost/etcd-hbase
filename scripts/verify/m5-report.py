@@ -1496,18 +1496,20 @@ def _source_snapshot(repo: Path) -> dict[str, object]:
     parents = _git(repo, "show", "-s", "--format=%P", "HEAD").split()
     status = _git(repo, "status", "--porcelain=v1", "--untracked-files=all")
     changed: list[dict[str, str]] = []
+    source_status: list[str] = []
     excluded = (".artifacts/", "target/", "/target/", "scripts/verify/__pycache__/", ".pyc")
     for line in status.splitlines():
         relative = line[3:].split(" -> ")[-1]
         if any(part in relative for part in excluded):
             continue
+        source_status.append(line)
         candidate = repo / relative
         if not candidate.is_file() or candidate.is_symlink():
             continue
         changed.append({"path": relative, "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
     changed.sort(key=lambda value: value["path"])
     snapshot = {"head": head, "tree": tree, "parents": parents,
-                "working_tree_clean": not bool(status.strip()), "changed_files": changed}
+                "working_tree_clean": not source_status, "changed_files": changed}
     source_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     snapshot["source_sha256"] = source_hash
     base = None

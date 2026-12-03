@@ -910,6 +910,29 @@ class M5J52ReportTest(unittest.TestCase):
                 with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
                     m5_report._validate_task(task, path, repo)
 
+    def test_source_snapshot_ignores_local_python_bytecode_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            for arguments in (
+                ["init", "--quiet"],
+                ["config", "user.name", "Test Author"],
+                ["config", "user.email", "author@example.invalid"],
+            ):
+                subprocess.run(["git", "-C", str(repo), *arguments], check=True, capture_output=True)
+            source = repo / "source.txt"
+            source.write_text("committed source\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "fixture"],
+                           check=True, capture_output=True)
+            cache = repo / "scripts/verify/__pycache__/build_process.cpython-313.pyc"
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b"local bytecode cache")
+
+            snapshot = m5_report._source_snapshot(repo)
+
+            self.assertTrue(snapshot["working_tree_clean"])
+            self.assertEqual([], snapshot["changed_files"])
+
     def test_source_snapshot_preserves_the_first_porcelain_status_column(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
