@@ -66,6 +66,7 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
       fixture.assertAuthoritativeResponse(response);
       fixture.assertJ50AuthorizationAndReadOrder();
       fixture.assertAlarmRecordsWereNotWritten();
+      fixture.awaitRequestCleanup();
       fixture.assertAuthorizedIdentitiesReleased();
     }
   }
@@ -208,6 +209,10 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
       verify(records, never()).compareAndSet(any(), any(), any(), any(), any());
     }
 
+    private void awaitRequestCleanup() {
+      rpc.awaitRequestCleanup();
+    }
+
     private void assertAuthorizedIdentitiesReleased() {
       verify(authorized).release();
       verify(revalidated).release();
@@ -253,6 +258,10 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
       return MaintenanceGrpc.newBlockingStub(channel)
           .withDeadlineAfter(5, TimeUnit.SECONDS)
           .alarm(alarmRequest());
+    }
+
+    private void awaitRequestCleanup() {
+      requests.close();
     }
 
     private static Rpc.AlarmRequest alarmRequest() {
