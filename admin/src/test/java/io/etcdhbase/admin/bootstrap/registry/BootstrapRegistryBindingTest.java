@@ -238,6 +238,55 @@ class BootstrapRegistryBindingTest {
         v1Fields);
     assertEquals(record, codec.decode(encoded));
     assertArrayEquals(encoded, codec.encode(codec.decode(encoded)));
+    assertRecordPhaseTransitions(record, codec);
+    assertEquals(context.plan().operationIdCandidate(), record.operationId());
+    String persistedId = changeLastHexCharacter(record.operationId());
+    BootstrapRegistryRecord persistedRecord =
+        new BootstrapRegistryRecord(
+            record.recordVersion(),
+            record.targetBinding(),
+            record.plan(),
+            persistedId,
+            record.phase(),
+            record.registryTableContract());
+    BootstrapRegistryRecord decodedPersistedRecord =
+        codec.decode(codec.encode(persistedRecord));
+    assertEquals(persistedRecord, decodedPersistedRecord);
+    assertEquals(persistedId, decodedPersistedRecord.operationId());
+    assertTrue(json.contains("\"phase\":\"NEW\""));
+    assertTrue(json.contains("\"family\":\"b\""));
+    assertTrue(json.contains("\"qualifier\":\"r\""));
+    assertTrue(json.contains("\"max_versions\":1"));
+    assertTrue(json.contains("\"ttl_seconds\":-1"));
+    assertTrue(json.contains("\"durability\":\"SYNC_WAL\""));
+    assertEquals(
+        BootstrapRegistryKey.forTarget(context.target()),
+        record.key());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new BootstrapRegistryTableContract("b", "r", 2, -1, "SYNC_WAL"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new BootstrapRegistryTableContract("b", "r", 1, 3600, "SYNC_WAL"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new BootstrapRegistryTableContract("b", "r", 1, -1, "ASYNC_WAL"));
+
+    var mismatchedTarget =
+        new BootstrapTargetBinding(
+            context.target().targetProfileId(),
+            context.target().namespace(),
+            context.target().tableGroupId(),
+            context.target().generation() + 1);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BootstrapRegistryRecord.newRegistration(
+                configuration(), mismatchedTarget, context.plan()));
+  }
+
+  private static void assertRecordPhaseTransitions(
+      BootstrapRegistryRecord record, BootstrapRegistryRecordCodec codec) {
     BootstrapRegistryRecord tablesCreated = record.markTablesCreated();
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, tablesCreated.phase());
     assertEquals(record.operationId(), tablesCreated.operationId());
@@ -290,50 +339,6 @@ class BootstrapRegistryBindingTest {
                 BootstrapRegistryPhase.ACTIVE,
                 record.registryTableContract(),
                 "sha256:invalid"));
-    assertEquals(context.plan().operationIdCandidate(), record.operationId());
-    String persistedId = changeLastHexCharacter(record.operationId());
-    BootstrapRegistryRecord persistedRecord =
-        new BootstrapRegistryRecord(
-            record.recordVersion(),
-            record.targetBinding(),
-            record.plan(),
-            persistedId,
-            record.phase(),
-            record.registryTableContract());
-    BootstrapRegistryRecord decodedPersistedRecord =
-        codec.decode(codec.encode(persistedRecord));
-    assertEquals(persistedRecord, decodedPersistedRecord);
-    assertEquals(persistedId, decodedPersistedRecord.operationId());
-    assertTrue(json.contains("\"phase\":\"NEW\""));
-    assertTrue(json.contains("\"family\":\"b\""));
-    assertTrue(json.contains("\"qualifier\":\"r\""));
-    assertTrue(json.contains("\"max_versions\":1"));
-    assertTrue(json.contains("\"ttl_seconds\":-1"));
-    assertTrue(json.contains("\"durability\":\"SYNC_WAL\""));
-    assertEquals(
-        BootstrapRegistryKey.forTarget(context.target()),
-        record.key());
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new BootstrapRegistryTableContract("b", "r", 2, -1, "SYNC_WAL"));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new BootstrapRegistryTableContract("b", "r", 1, 3600, "SYNC_WAL"));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new BootstrapRegistryTableContract("b", "r", 1, -1, "ASYNC_WAL"));
-
-    var mismatchedTarget =
-        new BootstrapTargetBinding(
-            context.target().targetProfileId(),
-            context.target().namespace(),
-            context.target().tableGroupId(),
-            context.target().generation() + 1);
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            BootstrapRegistryRecord.newRegistration(
-                configuration(), mismatchedTarget, context.plan()));
   }
 
   @Test
