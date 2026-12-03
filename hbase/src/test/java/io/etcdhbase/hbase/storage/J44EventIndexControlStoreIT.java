@@ -201,13 +201,58 @@ class J44EventIndexControlStoreIT {
       assertFalse(M1TestEnvironment.await(oldStore.compareAndSet(beforeUpgrade,
           beforeUpgrade.state().heartbeat("owner", beforeUpgrade.state().ownerEpoch(), 200), scope)));
 
+      var beforeInvalidCandidate = M1TestEnvironment.await(newStore.read(scope)).orElseThrow();
+      var beforeInvalidState = beforeInvalidCandidate.state();
+      assertEquals(CommitState.EVENT_INDEX_FORMAT_VERSION, beforeInvalidState.formatVersion());
+      byte[] pendingNamespaceBytes = new byte[16];
+      pendingNamespaceBytes[0] = 0x51;
+      var pendingNamespace = ByteKey.copyOf(pendingNamespaceBytes);
+      var reservedCandidate = beforeInvalidState.reserveEventRegistry(
+          "owner", beforeInvalidState.ownerEpoch(), 20, pendingNamespace);
+      assertTrue(M1TestEnvironment.await(newStore.compareAndSet(
+          beforeInvalidCandidate, reservedCandidate, scope)));
+      var reservedSnapshot = M1TestEnvironment.await(newStore.read(scope)).orElseThrow();
+      assertEquals(Optional.of(pendingNamespace), reservedSnapshot.state().pendingEventRegistryNamespace());
+      byte[] invalidNamespaceBytes = new byte[16];
+      invalidNamespaceBytes[0] = 0x52;
+      var invalidRegistryNamespace = ByteKey.copyOf(invalidNamespaceBytes);
+      var unreservedCandidate = CommitState.restore(
+          CommitState.EVENT_REGISTRY_FORMAT_VERSION,
+          reservedSnapshot.state().profileFingerprint(),
+          reservedSnapshot.state().ownerInstance(),
+          Math.addExact(reservedSnapshot.state().ownerEpoch(), 1),
+          reservedSnapshot.state().ownerLeaseDeadlineEpochMillis(),
+          Math.addExact(reservedSnapshot.state().stateVersion(), 1),
+          reservedSnapshot.state().publishedSequence(),
+          reservedSnapshot.state().publishedRevision(),
+          reservedSnapshot.state().finalizedSequence(),
+          reservedSnapshot.state().finalizedRevision(),
+          reservedSnapshot.state().publication(),
+          reservedSnapshot.state().compactRevision(),
+          Optional.of(invalidRegistryNamespace),
+          Optional.empty(),
+          reservedSnapshot.state().eventRegistryAttempts(),
+          reservedSnapshot.state().supportsAuthorizationBarrier(),
+          reservedSnapshot.state().authorizationBarrierGeneration());
+      var invalidCandidateFailure = assertThrows(ExecutionException.class,
+          () -> M1TestEnvironment.await(newStore.compareAndSet(
+              reservedSnapshot, unreservedCandidate, scope)));
+      assertEquals(IllegalArgumentException.class, invalidCandidateFailure.getCause().getClass());
+      assertEquals("invalid control format upgrade", invalidCandidateFailure.getCause().getMessage());
+      var afterInvalidCandidate = M1TestEnvironment.await(newStore.read(scope)).orElseThrow();
+      assertArrayEquals(reservedSnapshot.comparisonToken(), afterInvalidCandidate.comparisonToken());
+      assertEquals(CommitState.EVENT_INDEX_FORMAT_VERSION, afterInvalidCandidate.state().formatVersion());
+      assertTrue(afterInvalidCandidate.state().eventRegistryNamespace().isEmpty());
+      assertEquals(Optional.of(pendingNamespace), afterInvalidCandidate.state().pendingEventRegistryNamespace());
+
       var records = M1TestEnvironment.await(HBaseSystemRecordStore.open(
           environment.factory(), environment.identity(), binding, scope));
       var pinConfiguration = new SnapshotPinConfiguration(1, 2, Duration.ofMinutes(1));
       var clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
       var selected = M1TestEnvironment.await(new EventHistoryRegistryUpgrade(
           records, newStore, pinConfiguration, clock)
-          .upgrade(new CommitOwnerService.OwnerToken("owner", eventIndex.ownerEpoch()), scope));
+          .upgrade(new CommitOwnerService.OwnerToken(
+              "owner", afterInvalidCandidate.state().ownerEpoch()), scope));
       var selectedState = M1TestEnvironment.await(newStore.read(scope)).orElseThrow().state();
       assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION, selectedState.formatVersion());
       assertEquals(selected.owner().epoch(), selectedState.ownerEpoch());

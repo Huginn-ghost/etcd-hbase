@@ -34,6 +34,7 @@ import io.etcdhbase.core.commit.SelectedSequenceReader;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.kv.PutCommand;
@@ -76,6 +77,7 @@ class EventBackfillPublicationIT {
         enableCapabilities(fixture, scope);
         var stores = TableGroupStores.open(fixture.factory(), fixture.identity(), fixture.system(),
             fixture.primary(), fixture.current(), PINS, scope).join();
+        var staleOwner = owner;
         owner = new AuxiliaryFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
         owner = new LeaseBindingFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
         owner = new LeaseExpiryFormatUpgrade(stores.control()).upgrade(owner, now, scope).join();
@@ -101,7 +103,32 @@ class EventBackfillPublicationIT {
           var state = stores.control().read(scope).join().orElseThrow().state();
           assertEquals(2, state.finalizedSequence());
           assertEquals(2, state.finalizedRevision());
-          assertTrue(new HBaseEventRevisionIndexRepository(stores.records()).read(2, scope).join().isEmpty());
+          var eventIndex = new HBaseEventRevisionIndexRepository(stores.records());
+          assertTrue(eventIndex.read(2, scope).join().isEmpty());
+          var beforeStaleWriter = stores.control().read(scope).join().orElseThrow();
+          var currentState = beforeStaleWriter.state();
+          assertTrue(currentState.ownerEpoch() > staleOwner.epoch());
+          assertEquals(staleOwner.instance(), currentState.ownerInstance().orElseThrow());
+          assertFalse(currentState.ownerLeaseExpired(System.currentTimeMillis()));
+          var staleWriterBinding = InvocationBinding.begin(InvocationId.create(), AUTHORIZATION, AUTHORIZATION,
+              TransactionId.create(), staleOwner.epoch(), currentState.publishedSequence(),
+              currentState.publishedRevision());
+          var beforeCheckpoint = stores.records().latestAtOrBefore(
+              SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+              EventIndexBackfillCheckpoint.routePrefix(), beforeStaleWriter.state().finalizedSequence(), scope)
+              .join().orElseThrow();
+          assertFalse(EventIndexBackfillCheckpoint.decode(beforeCheckpoint.value()).complete());
+
+          rejectLateLegacyPut(fixture, stores, staleOwner, staleWriterBinding);
+
+          var afterStaleWriter = stores.control().read(scope).join().orElseThrow();
+          assertArrayEquals(beforeStaleWriter.comparisonToken(), afterStaleWriter.comparisonToken());
+          var afterCheckpoint = stores.records().latestAtOrBefore(
+              SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+              EventIndexBackfillCheckpoint.routePrefix(), afterStaleWriter.state().finalizedSequence(), scope)
+              .join().orElseThrow();
+          assertEquals(beforeCheckpoint.value(), afterCheckpoint.value());
+          assertTrue(eventIndex.read(2, scope).join().isEmpty());
 
           var reopened = TableGroupStores.open(fixture.factory(), fixture.identity(), fixture.system(),
               fixture.primary(), fixture.current(), PINS, scope).join();
@@ -252,6 +279,48 @@ class EventBackfillPublicationIT {
         stores.invocations(), handoff, stores.finalizer());
     return new EventBackfillCycle(fixture.system().tableGroupId(), ownerLane, stores, pins, invocations,
         preparation, publisher, budgets, fixture.identity(), AUTHORIZATION, Clock.systemUTC());
+  }
+
+  private static void rejectLateLegacyPut(M3TestEnvironment fixture, TableGroupStores stores,
+      CommitOwnerService.OwnerToken staleOwner, InvocationBinding staleBinding) throws Exception {
+    var tableGroup = fixture.system().tableGroupId();
+    var limits = new BudgetManager.Limits(4, 4, 4, 4, 4, 1L << 20, 256L << 20);
+    var budgets = new BudgetManager(limits, Map.of(tableGroup, limits), limits);
+    try (var scope = RequestScope.withTimeout(TIMEOUT);
+         var account = budgets.admit(tableGroup, scope,
+             new BudgetManager.Reservation(64L << 10, 64L << 10, 2L << 20, 16L << 20, 64L << 20))) {
+      var worker = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4));
+      var handoff = new BoundedPublicationHandoff(1, 1, TIMEOUT);
+      try {
+        var invocations = new InvocationService(stores.invocations());
+        var preparation = new PutCommitPreparation(new ResultPreparation(stores.resultRepository()), stores.results(),
+            new ManifestPreparation(stores.manifestRepository(),
+                new ManifestPreparation.Limits(1, 4L << 20, 1, 8L << 20)), invocations);
+        var publisher = new CommitPublisher(stores.control(), stores.outcomes(),
+            new CommitPlanVerifier(stores.manifests(), stores.materialization(), stores.results(),
+                stores.auxiliaryMaterialization(), new AuxiliaryLeasePlanVerifier(
+                    LeaseStateMessages::decode, LeaseBindingMessages::decode)),
+            stores.invocations(), handoff, stores.finalizer());
+        var executor = new PutMutationExecutor(tableGroup, fixture.system().profileFingerprint(),
+            stores.control(), stores.views(), stores.manifests(), fixture.factory(), fixture.primary(), worker,
+            preparation, publisher, 5L << 20, 8L << 20);
+        var failure = assertThrows(CompletionException.class,
+            () -> executor.executeNew(new PutCommand(ByteKey.copyOf(new byte[] {9, 0, (byte) 0xff}),
+                new byte[] {7, 3}, 0, false, false, false), staleBinding, staleOwner, fixture.identity(),
+                serviceProof(fixture, stores, scope), scope, account).join());
+        Throwable cause = failure;
+        while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+        assertEquals(BackendFailure.Category.UNAVAILABLE,
+            ((BackendFailure) cause).category());
+      } finally {
+        handoff.close();
+        handoff.drained().join();
+        worker.shutdown();
+        if (!worker.awaitTermination(30, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("late legacy Put worker did not stop");
+        }
+      }
+    }
   }
 
   @Test
