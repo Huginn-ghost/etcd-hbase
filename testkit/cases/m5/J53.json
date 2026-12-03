@@ -164,6 +164,9 @@
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
         "resumesV4RootFromEveryDurableImportStage",
         "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
+        "resumesV5RootFromEveryDurableImportStage",
+        "v6ProvesButDoesNotCopyActiveMarker",
+        "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain",
         "durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry",
         "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites"
       ]

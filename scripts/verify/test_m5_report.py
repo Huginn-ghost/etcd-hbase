@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 
@@ -105,6 +106,50 @@ class M5ReportTest(unittest.TestCase):
         }
         (artifact / "run.json").write_text(
             json.dumps(run, ensure_ascii=False), encoding="utf-8")
+
+    def _assert_required_test_method_rejected(
+            self, original: dict, path: Path, repo: Path, class_name: str, method: str) -> None:
+        task = json.loads(json.dumps(original))
+        suite = next(test for test in task["tests"] if test["class"] == class_name)
+        if len(suite["methods"]) == 1:
+            task["tests"].remove(suite)
+        else:
+            suite["methods"].remove(method)
+        with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+            m5_report._validate_task(task, path, repo)
+
+    def _assert_maven_profile_rejects(
+            self, repo: Path, module: str, pom: Path, changed_pom: str,
+            check: str, error_pattern: str | None = None) -> None:
+        pom.write_text(changed_pom, encoding="utf-8")
+        with self.subTest(module=module, check=check):
+            if error_pattern is None:
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+            else:
+                with self.assertRaisesRegex(m5_report.ReportError, error_pattern):
+                    m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+    def _assert_j55_module_profile_rejects_invalid_setup(
+            self, module: str, required_include: str) -> None:
+        source_root = Path(__file__).parents[2]
+        original = (source_root / module / "pom.xml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            pom = repo / module / "pom.xml"
+            pom.parent.mkdir(parents=True)
+            pom.write_text(original, encoding="utf-8")
+            m5_report._validate_maven_profile(repo, module, "m5-j55-public")
+
+            missing_suite = original.replace(required_include, "**/MissingIT.java")
+            self._assert_maven_profile_rejects(
+                repo, module, pom, missing_suite, "required suite omission")
+            if module == "admin":
+                shared_fork = original.replace("<reuseForks>false</reuseForks>",
+                                               "<reuseForks>true</reuseForks>")
+                self._assert_maven_profile_rejects(
+                    repo, module, pom, shared_fork, "shared secure MiniCluster fork",
+                    "isolate secure MiniCluster")
 
     def test_j52_cannot_omit_a_real_backend_adapter_or_completion_scenario(self) -> None:
         repo = Path(__file__).parents[2]
@@ -210,6 +255,86 @@ class M5ReportTest(unittest.TestCase):
                     with self.assertRaises(m5_report.ReportError):
                         m5_report._validate_maven_profile(repo, "hbase", "m5-j53-public")
 
+    def test_j55_cannot_omit_a_bootstrap_format_or_backfill_failure_scenario(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J55.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        m5_report._validate_task(original, path, repo)
+        backfill_suite = (
+            "server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT")
+        self.assertIn("rejectsMissingEventPageWithoutAdvancingBackfillOnBothLayouts",
+                      m5_report.J55_REQUIRED_TESTS[backfill_suite])
+
+        for field in ("backend_adapters", "layouts", "scenarios"):
+            task = json.loads(json.dumps(original))
+            task[field].pop()
+            with self.subTest(field=field):
+                with self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_task(task, path, repo)
+
+        for (_module, _kind, class_name), methods in m5_report.J55_REQUIRED_TESTS.items():
+            for method in methods:
+                with self.subTest(class_name=class_name, missing=method):
+                    self._assert_required_test_method_rejected(
+                        original, path, repo, class_name, method)
+
+    def test_j55_profiles_cannot_skip_or_omit_a_bootstrap_or_runtime_suite(self) -> None:
+        cases = (
+            ("admin", "**/BootstrapRegistryIT.java"),
+            ("hbase", "**/J44EventIndexControlStoreIT.java"),
+            ("server", "**/M3TableGroupRuntimeIT.java"),
+        )
+        for module, required_include in cases:
+            self._assert_j55_module_profile_rejects_invalid_setup(module, required_include)
+
+    def test_j55_rejects_full_process_restart_claim(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J55.json"
+        task = json.loads(path.read_text(encoding="utf-8"))
+        task["scenarios"].remove("partial-metadata-j50-auth-control-and-provider-reopen")
+        task["scenarios"].append("partial-metadata-j50-auth-control-and-full-process-restart")
+
+        with self.assertRaisesRegex(m5_report.ReportError, "scenarios are incomplete"):
+            m5_report._validate_task(task, path, repo)
+
+    def test_j55_run_records_unverified_restart_and_acceptance(self) -> None:
+        source = Path(__file__).parents[2] / "testkit/cases/m5/J55.json"
+        task = json.loads(source.read_text(encoding="utf-8"))
+        (self.registry / "J55.json").write_text(json.dumps(task), encoding="utf-8")
+        artifact = self.repo / "j55-run"
+        artifact.mkdir()
+        with patch.object(m5_report, "_load_task", return_value=task), \
+                patch.object(m5_report, "_source_snapshot", return_value={}), \
+                patch.object(m5_report, "_java_version", return_value="test-java"):
+            m5_report.init_run(self.repo, "J55", "public", artifact)
+
+        run = json.loads((artifact / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual("J55", run["task"])
+        self.assertEqual([
+            "bootstrap recovery after all application JVMs stop and restart",
+            "bootstrap recovery after all Pods are recreated",
+            "target-environment acceptance",
+        ], run["unverified"])
+
+    def test_parameterized_maven_case_exposes_its_source_method_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "TEST-Parameterized.xml"
+            suite = ET.Element("testsuite", {
+                "name": "Parameterized",
+                "tests": "1",
+                "failures": "0",
+                "errors": "0",
+                "skipped": "0",
+            })
+            ET.SubElement(suite, "testcase", {
+                "classname": "io.etcdhbase.admin.BootstrapTableGroupCompatibilityIT",
+                "name": "evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission(String)[1]",
+            })
+            ET.ElementTree(suite).write(report, encoding="utf-8", xml_declaration=True)
+
+            names = m5_report._test_report(report)[4]
+            self.assertIn("evaluatesPersistedEvidenceAndRejectsCellAuthorizedAdmission", names)
+
 
     def test_registry_uses_repository_root_for_maven_profiles(self) -> None:
         registered = m5_report._validate_registry(self.registry)
@@ -226,8 +351,16 @@ class M5ReportTest(unittest.TestCase):
             "DeploymentBindingLifecycleIT#gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement,"
             "HBaseAuthControlIT#provisionsExactDescriptorAndPersistsSessionAuthorityAndSlotCas,"
             "M5AuthProcessIT#sessionsActivateAllRegisteredHBaseMechanismsAcrossProcessesAndFullRestart,"
-            "M5AuthenticateGatewayProcessIT#authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
+            "M5AuthenticateGatewayProcessIT#activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery+"
+            "authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
             failsafe)
+
+    def test_j50_cannot_omit_active_runtime_binding_test(self) -> None:
+        suite = next(test for test in self.task["tests"]
+                     if test["class"] == "io.etcdhbase.server.M5AuthenticateGatewayProcessIT")
+        suite["methods"].remove("activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery")
+        with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+            m5_report._validate_task(self.task, self.registry / "J50.json", self.repo)
 
     def test_registry_rejects_duplicate_json_keys_and_unknown_tasks(self) -> None:
         path = self.registry / "J50.json"
@@ -512,7 +645,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J56"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)
@@ -1163,6 +1296,27 @@ class M5J53ReportTest(unittest.TestCase):
         self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)
         self.assertIn("resumesV4RootFromEveryDurableImportStage", failsafe)
         self.assertIn("rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress", failsafe)
+        rebuild_selector = next(selector for selector in failsafe.split(",")
+                                if selector.startswith("J53GenerationRebuildIT#"))
+        selected_methods = set(rebuild_selector.split("#", 1)[1].split("+"))
+        self.assertTrue({
+            "resumesV5RootFromEveryDurableImportStage",
+            "v6ProvesButDoesNotCopyActiveMarker",
+            "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain",
+        }.issubset(selected_methods))
+
+    def test_j53_rejects_each_missing_new_restore_format_method(self) -> None:
+        for missing in (
+                "resumesV5RootFromEveryDurableImportStage",
+                "v6ProvesButDoesNotCopyActiveMarker",
+                "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain"):
+            task = json.loads(json.dumps(self.task))
+            suite = next(test for test in task["tests"]
+                         if test["class"] == "io.etcdhbase.admin.J53GenerationRebuildIT")
+            suite["methods"].remove(missing)
+            with self.subTest(missing=missing), self.assertRaisesRegex(
+                    m5_report.ReportError, "required test methods are missing"):
+                m5_report._validate_task(task, self.path, self.repo)
 
     def test_j53_requires_the_real_admin_maven_profile(self) -> None:
         task = json.loads(json.dumps(self.task))

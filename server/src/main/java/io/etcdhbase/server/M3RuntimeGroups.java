@@ -3,6 +3,7 @@ package io.etcdhbase.server;
 import static io.etcdhbase.spi.identity.BackendIdentityProvider.DEVELOPMENT_NO_AUTH_PROVIDER_ID;
 
 import io.etcdhbase.admin.M3TableGroupPlan;
+import io.etcdhbase.admin.bootstrap.BootstrapAuthControlContext;
 import io.etcdhbase.admin.TableGroupInitializationPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
 import io.etcdhbase.admin.config.DevelopmentHBaseConfiguration;
@@ -259,7 +260,8 @@ final class M3RuntimeGroups implements AutoCloseable {
             resources);
         runtime = startRuntime(plan, configuration, activation, budgets, scans,
             identity.connections(), identity.identity(), startup, leaseTimeSourceFactory,
-            ownerForwarding, leaseTimers, identity.sessionFactory(), metrics, ready -> {
+            ownerForwarding, leaseTimers, identity.sessionFactory(), identity.authControlFingerprint(),
+            metrics, ready -> {
               resources.startRecovery(activation.startupTimeoutMs());
               awaitAuthRecovery(resources, activation.startupTimeoutMs());
               startupListener.servicesReady(plan.source().tableGroupId(), ready, () -> {
@@ -329,7 +331,8 @@ final class M3RuntimeGroups implements AutoCloseable {
       }
       HBaseBackendIdentityProvider provider = createDevelopmentProvider(source, activation);
       resources.backendProvider = provider;
-      return new IdentityActivation(provider, authenticate(provider, source, activation), null);
+      return new IdentityActivation(provider, authenticate(provider, source, activation), null,
+          Optional.empty());
     }
 
     M3AuthenticationConfiguration auth = configuration.authentication();
@@ -342,15 +345,16 @@ final class M3RuntimeGroups implements AutoCloseable {
     if (identityDomain == null) {
       throw new IllegalArgumentException("secure endpoint backend identity domain is required");
     }
-    HBaseAuthSessionStore store = openAuthControlStore(configuration, activation, auth, startup,
+    OpenedAuthControl control = openAuthControl(configuration, activation, auth, startup,
         resources);
     CredentialEnvelopeProtector protector = createCredentialProtector(auth, resources);
     M3TableGroupRuntime.AuthSessionFactory sessionFactory = (clusterId, commitControl) -> {
       ByteKey dataset = datasetDigest(source.fingerprint(), auth.trustDomain(), clusterId);
-      return createAuthSessions(store, protector, business.identities(), auth, business.scope(),
+      return createAuthSessions(control.store(), protector, business.identities(), auth, business.scope(),
           business.endpointProviderId(), identityDomain, dataset, commitControl, resources);
     };
-    return new IdentityActivation(business.router(), business.serviceIdentity(), sessionFactory);
+    return new IdentityActivation(business.router(), business.serviceIdentity(), sessionFactory,
+        Optional.of(control.fingerprint()));
   }
 
   static AuthSessionService createAuthSessions(HBaseAuthSessionStore store,
@@ -412,6 +416,12 @@ final class M3RuntimeGroups implements AutoCloseable {
   static HBaseAuthSessionStore openAuthControlStore(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, M3AuthenticationConfiguration auth, RequestScope startup,
       GroupResources resources) throws Exception {
+    return openAuthControl(configuration, activation, auth, startup, resources).store();
+  }
+
+  private static OpenedAuthControl openAuthControl(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, M3AuthenticationConfiguration auth, RequestScope startup,
+      GroupResources resources) throws Exception {
     AuthControl configuredControl = auth.authControl();
     HBaseProfile controlProfile = hbaseProfile(configuration, configuredControl.hbaseProfileId());
     ClientProfile controlClient = clientProfile(auth, configuredControl.clientProfileId());
@@ -431,8 +441,10 @@ final class M3RuntimeGroups implements AutoCloseable {
     resources.authControlProvider = controlProvider;
     AuthorizedBackendIdentity controlIdentity = activateConfiguredIdentity(controlProvider,
         configuredControl.identity(), auth.secretDirectory(), controlScope, activation);
-    return HBaseAuthSessionStore.open(controlProvider, controlIdentity,
+    HBaseAuthSessionStore store = HBaseAuthSessionStore.open(controlProvider, controlIdentity,
         binding, startup).get(activation.startupTimeoutMs(), TimeUnit.MILLISECONDS);
+    return new OpenedAuthControl(store, BootstrapAuthControlContext.authControlBindingFingerprint(
+        binding, controlIdentity.providerId(), controlIdentity.scope()));
   }
 
   private static CredentialEnvelopeProtector createCredentialProtector(
@@ -484,7 +496,8 @@ final class M3RuntimeGroups implements AutoCloseable {
       AuthorizedBackendIdentity identity, RequestScope startup,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
-      M3TableGroupRuntime.AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      M3TableGroupRuntime.AuthSessionFactory authSessionFactory,
+      Optional<String> authControlFingerprint, RequestMetrics metrics,
       Consumer<M3TableGroupRuntime> servicesReady) throws Exception {
     if (authSessionFactory != null) {
       if (leaseTimeSourceFactory.isPresent()) {
@@ -493,7 +506,8 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
     return M3TableGroupRuntime.openDuringRuntimeStartup(plan, activation, configuration.resources(),
         connections, identity, budgets, scans, startup, leaseTimeSourceFactory,
-        ownerForwarding, leaseTimers, authSessionFactory, metrics, servicesReady);
+        ownerForwarding, leaseTimers, authSessionFactory, metrics, servicesReady,
+        authControlFingerprint);
   }
 
   private static HBaseBackendIdentityProvider createSecureProvider(
@@ -797,7 +811,10 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   private record IdentityActivation(HBaseConnectionFactory connections,
       AuthorizedBackendIdentity identity,
-      M3TableGroupRuntime.AuthSessionFactory sessionFactory) {}
+      M3TableGroupRuntime.AuthSessionFactory sessionFactory,
+      Optional<String> authControlFingerprint) {}
+
+  private record OpenedAuthControl(HBaseAuthSessionStore store, String fingerprint) {}
 
   private record SecureBusinessIdentity(HBaseConnectionRouter router,
       AuthorizedBackendIdentity serviceIdentity, ProviderSessionIdentityManager identities,

@@ -318,6 +318,19 @@ public final class M3TableGroupInitializer {
         clusterId);
   }
 
+  /** Reads the NEW state before target or auth-control tables exist. */
+  static Optional<BootstrapStatusResult> statusBeforeTablesCreated(
+      M3TableGroupPlan plan, SnapshotPinConfiguration pins, BootstrapPlanInput input,
+      BootstrapRegistryConfiguration configuration, HBaseBootstrapRegistryStore registry)
+      throws Exception {
+    BootstrapPlan bootstrapPlan = BootstrapPlan.create(plan, pins, input);
+    BootstrapInvocation invocation = bootstrapInvocation(plan, input, bootstrapPlan, configuration, registry);
+    BootstrapRegistryRecord operation = readExactBootstrapOperation(registry, invocation);
+    if (operation.phase() != BootstrapRegistryPhase.NEW) return Optional.empty();
+    return Optional.of(new BootstrapStatusResult(BootstrapActivationStatus.NEW,
+        operation.phase(), operation.operationId(), operation.plan().digest()));
+  }
+
   /**
    * Reads the persisted J55 operation state without initializing or changing table-group data.
    * An ACTIVE marker written before the registry CAS is reported separately so resume can repair
@@ -334,6 +347,12 @@ public final class M3TableGroupInitializer {
     BootstrapInvocation invocation = bootstrapInvocation(
         plan, pinConfiguration, input, registryConfiguration, registry, authControlContext);
     BootstrapRegistryRecord operation = readExactBootstrapOperation(registry, invocation);
+    if ((operation.phase() == BootstrapRegistryPhase.METADATA_READY
+            || operation.phase() == BootstrapRegistryPhase.ACTIVE)
+        && !operation.authControlBindingFingerprint().equals(
+            authControlContext.authControlBindingFingerprint())) {
+      throw new IllegalStateException("bootstrap auth-control binding does not match the registered operation");
+    }
     BootstrapActivationStatus status;
 
     if (operation.phase() == BootstrapRegistryPhase.NEW) {

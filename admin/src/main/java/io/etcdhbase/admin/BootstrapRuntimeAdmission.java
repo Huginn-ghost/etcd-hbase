@@ -85,6 +85,7 @@ public final class BootstrapRuntimeAdmission {
       Map<TableName, TableDescriptor> descriptors,
       Optional<BootstrapRegistryRecord> activeMarker,
       Optional<ControlSnapshot> controlState,
+      Optional<String> authControlBindingFingerprint,
       long persistedClusterId) {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(pins, "pins");
@@ -92,6 +93,7 @@ public final class BootstrapRuntimeAdmission {
     Objects.requireNonNull(descriptors, "descriptors");
     Objects.requireNonNull(activeMarker, "activeMarker");
     Objects.requireNonNull(controlState, "controlState");
+    Objects.requireNonNull(authControlBindingFingerprint, "authControlBindingFingerprint");
     if (persistedClusterId == 0) {
       throw new IllegalStateException("table-group persistent identity is missing");
     }
@@ -114,6 +116,10 @@ public final class BootstrapRuntimeAdmission {
         || active.recordVersion() != BootstrapRegistryRecord.ACTIVE_RECORD_VERSION
         || !descriptorTarget.orElseThrow().equals(active.targetBinding())) {
       throw new IllegalStateException("bootstrap ACTIVE marker does not match the table group");
+    }
+    if (authControlBindingFingerprint.isEmpty()
+        || !active.authControlBindingFingerprint().equals(authControlBindingFingerprint.orElseThrow())) {
+      throw new IllegalStateException("bootstrap ACTIVE auth-control binding differs or is missing");
     }
     var source = plan.source();
     BootstrapPlan bootstrapPlan = BootstrapPlan.create(

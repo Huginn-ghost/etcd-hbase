@@ -203,7 +203,7 @@
       "module": "server",
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
-      "methods": ["authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop"]
+      "methods": ["authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop", "activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery"]
     },
     {
       "module": "server",
