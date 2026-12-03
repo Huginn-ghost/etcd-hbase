@@ -888,6 +888,8 @@ J53_REQUIRED_TESTS = {
         "rejectsBindingCodecAndDescriptorMismatchesBeforeProgressOrTargetWrites",
         "rejectsOversizedSourceRowWithoutAdvancingThePageOrPublishingRoot",
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
+        "resumesV4RootFromEveryDurableImportStage",
+        "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
     },
     ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {
         "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",

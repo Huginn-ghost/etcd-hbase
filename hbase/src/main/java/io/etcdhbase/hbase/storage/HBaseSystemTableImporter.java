@@ -17,11 +17,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -213,10 +215,38 @@ public final class HBaseSystemTableImporter {
     return proveImportedTable(connection, mapping, source, target, plan, limits);
   }
 
+  /** Reconstructs a historical proof, rejecting records outside its persisted domain. */
+  public static RestoreRoot.SystemTableProof verifyImportedTable(AsyncConnection connection,
+      GenerationRebuildPlan plan, SystemTableBinding source, SystemTableBinding target,
+      TableDescriptor sourceDescriptor, TableDescriptor targetDescriptor,
+      HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes) throws IOException {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(limits, "limits");
+    List<SystemRecordType> types = List.copyOf(proofTypes);
+    Set<SystemRecordType> domain = EnumSet.noneOf(SystemRecordType.class);
+    if (!domain.addAll(types) || domain.size() != types.size()) {
+      throw new IllegalArgumentException("system proof domain is empty or contains duplicates");
+    }
+    GenerationRebuildPlan.SystemTableMapping mapping = plan.systemTableMapping();
+    validateMapping(mapping, source, target, sourceDescriptor, targetDescriptor);
+    validateSourceIdentity(connection, source, plan.source().clusterId(), limits.operationTimeout());
+    return proveImportedTable(connection, mapping, source, target, plan, limits, types);
+  }
+
   private static RestoreRoot.SystemTableProof proveImportedTable(AsyncConnection connection,
       GenerationRebuildPlan.SystemTableMapping mapping, SystemTableBinding source,
       SystemTableBinding target, GenerationRebuildPlan plan,
       HBaseStorageTableImporter.Limits limits) throws IOException {
+    return proveImportedTable(connection, mapping, source, target, plan, limits,
+        List.of(SystemRecordType.values()));
+  }
+
+  private static RestoreRoot.SystemTableProof proveImportedTable(AsyncConnection connection,
+      GenerationRebuildPlan.SystemTableMapping mapping, SystemTableBinding source,
+      SystemTableBinding target, GenerationRebuildPlan plan,
+      HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes) throws IOException {
+    Set<SystemRecordType> domain = EnumSet.copyOf(proofTypes);
     var sourcePhysical = new PhysicalEvidence();
     var targetPhysical = new PhysicalEvidence();
     Map<SystemRecordType, TypeEvidence> sourceTypes = typeEvidence();
@@ -226,12 +256,20 @@ public final class HBaseSystemTableImporter {
 
     scanVisibleTable(sourceTable, source, limits, row -> {
       DecodedRecord decoded = decodeRow(source, row, plan.source().clusterId());
+      if (!domain.contains(decoded.type())) {
+        throw new IllegalStateException("source system record is outside the restore-root domain: "
+            + decoded.type());
+      }
       sourcePhysical.add(row);
       TypeEvidence evidence = sourceTypes.get(decoded.type());
       evidence.addSource(row, decoded, source.family());
     });
     scanVisibleTable(targetTable, target, limits, row -> {
       DecodedRecord decoded = decodeRow(target, row, plan.target().clusterId());
+      if (!domain.contains(decoded.type())) {
+        throw new IllegalStateException("target system record is outside the restore-root domain: "
+            + decoded.type());
+      }
       if (!mapping.retainedRecordTypes().contains(decoded.type())) {
         throw new IllegalArgumentException("excluded system record reached the rebuild target");
       }
@@ -243,8 +281,8 @@ public final class HBaseSystemTableImporter {
           plan.source().clusterId());
     });
 
-    List<RestoreRoot.SystemRecordTypeProof> proofs = new ArrayList<>(SystemRecordType.values().length);
-    for (SystemRecordType type : SystemRecordType.values()) {
+    List<RestoreRoot.SystemRecordTypeProof> proofs = new ArrayList<>(proofTypes.size());
+    for (SystemRecordType type : proofTypes) {
       TypeEvidence sourceEvidence = sourceTypes.get(type);
       TypeEvidence targetEvidence = targetTypes.get(type);
       boolean retained = mapping.retainedRecordTypes().contains(type);

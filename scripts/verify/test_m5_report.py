@@ -912,6 +912,8 @@ class M5J53ReportTest(unittest.TestCase):
         self.assertIn("refusesToPersistRestoreRootWithPageReceiptsDifferentFromDurableProgress", failsafe)
         self.assertIn("durableProgressCasFailurePreservesTheWinningCursorAndAllowsRetry", failsafe)
         self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)
+        self.assertIn("resumesV4RootFromEveryDurableImportStage", failsafe)
+        self.assertIn("rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress", failsafe)
 
     def test_j53_requires_the_real_admin_maven_profile(self) -> None:
         task = json.loads(json.dumps(self.task))

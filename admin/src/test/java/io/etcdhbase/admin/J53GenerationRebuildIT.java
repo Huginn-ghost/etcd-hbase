@@ -180,6 +180,84 @@ class J53GenerationRebuildIT {
     return root;
   }
 
+  @Test
+  void resumesV4RootFromEveryDurableImportStage() throws Exception {
+    for (GenerationRebuildProgress.Stage stage : List.of(
+        GenerationRebuildProgress.Stage.IMPORT_STARTED,
+        GenerationRebuildProgress.Stage.DATA_IMPORTED,
+        GenerationRebuildProgress.Stage.TARGET_VERIFIED)) {
+      Fixture fixture = createFixture(16, "legacy_" + stage.name().toLowerCase());
+      RestoreRoot root = interruptAfterLegacyRoot(fixture);
+      GenerationRebuildProgress before = fixture.progressStore()
+          .load(fixture.plan(), fixture.sourceCut()).orElseThrow();
+      if (stage != GenerationRebuildProgress.Stage.IMPORT_STARTED) {
+        GenerationRebuildProgress imported = before.dataImported(root);
+        assertTrue(fixture.progressStore().compareAndSet(before, imported));
+        before = imported;
+      }
+      if (stage == GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
+        GenerationRebuildProgress verified = before.targetVerified(root);
+        assertTrue(fixture.progressStore().compareAndSet(before, verified));
+        before = verified;
+      }
+
+      RestoreRoot resumed = importer(fixture, fixture.progressStore()).importAndVerify(
+          fixture.plan(), fixture.sourceCut(), fixture.storagePairs(), sourceSystem,
+          fixture.targetSystem());
+      GenerationRebuildProgress after = fixture.progressStore()
+          .load(fixture.plan(), fixture.sourceCut()).orElseThrow();
+      assertArrayEquals(root.encode(), resumed.encode(), stage.name());
+      assertArrayEquals(root.encode(), fixture.progressStore()
+          .loadRoot(fixture.plan(), fixture.sourceCut()).orElseThrow().encode());
+      assertEquals(before.pageCheckpoints(), after.pageCheckpoints());
+      assertEquals(before.receipts(), after.receipts().subList(0, before.receipts().size()));
+      assertEquals(GenerationRebuildProgress.Stage.TARGET_VERIFIED,
+          after.completedStage().orElseThrow());
+      assertEquals(Optional.of(root.digest()),
+          after.resultDigest(GenerationRebuildProgress.Stage.TARGET_VERIFIED));
+    }
+  }
+
+  @Test
+  void rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress() throws Exception {
+    Fixture fixture = createFixture(16, "legacy_extra_type");
+    RestoreRoot root = interruptAfterLegacyRoot(fixture);
+    GenerationRebuildProgress before = fixture.progressStore()
+        .load(fixture.plan(), fixture.sourceCut()).orElseThrow();
+    ByteKey identity = ByteKey.copyOf(new byte[] {'x'});
+    for (SystemTableBinding binding : List.of(sourceSystem, fixture.targetSystem())) {
+      byte[] row = binding.row(SystemRecordType.MEMBER_DIRECTORY_ROOT, identity);
+      await(connection.getTable(binding.table()).put(new Put(row)
+          .addColumn(binding.family(), SYSTEM_VALUE, new byte[] {1})));
+      try {
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+            () -> importer(fixture, fixture.progressStore()).importAndVerify(
+                fixture.plan(), fixture.sourceCut(), fixture.storagePairs(), sourceSystem,
+                fixture.targetSystem()));
+        assertTrue(failure.getMessage().contains("outside the restore-root domain"));
+        assertTrue(before.sameState(fixture.progressStore()
+            .load(fixture.plan(), fixture.sourceCut()).orElseThrow()));
+        assertArrayEquals(root.encode(), fixture.progressStore()
+            .loadRoot(fixture.plan(), fixture.sourceCut()).orElseThrow().encode());
+      } finally {
+        await(connection.getTable(binding.table()).delete(new Delete(row)));
+      }
+    }
+  }
+
+  private RestoreRoot interruptAfterLegacyRoot(Fixture fixture) throws Exception {
+    var fault = new PersistLegacyRootThenInterruptStore(fixture.progressStore());
+    assertThrows(IOException.class, () -> importer(fixture, fault).importAndVerify(
+        fixture.plan(), fixture.sourceCut(), fixture.storagePairs(), sourceSystem,
+        fixture.targetSystem()));
+    RestoreRoot root = fixture.progressStore().loadRoot(fixture.plan(), fixture.sourceCut())
+        .orElseThrow();
+    assertEquals(4, root.formatVersion());
+    assertEquals(GenerationRebuildProgress.Stage.IMPORT_STARTED, fixture.progressStore()
+        .load(fixture.plan(), fixture.sourceCut()).orElseThrow().completedStage().orElseThrow());
+    return root;
+  }
+
   private void assertStorageBindingsUseTargetSalt(Fixture fixture) {
     for (StorageTablePair pair : fixture.storagePairs()) {
       ByteKey sourceRow = ByteKey.copyOf(pair.source().codec().encode(
@@ -732,6 +810,54 @@ class J53GenerationRebuildIT {
       List<StorageTablePair> storagePairs, SystemTableBinding targetSystem,
       HashSaltStrategy targetSystemSalt, TableName progressTable,
       HBaseGenerationRebuildProgressStore progressStore, int pageRows) {}
+
+  private static final class PersistLegacyRootThenInterruptStore
+      implements GenerationRebuildProgressStore {
+    private final GenerationRebuildProgressStore delegate;
+
+    private PersistLegacyRootThenInterruptStore(GenerationRebuildProgressStore delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Optional<GenerationRebuildProgress> load(GenerationRebuildPlan plan,
+        RestoreRoot.SourceCut sourceCut) throws IOException {
+      return delegate.load(plan, sourceCut);
+    }
+
+    @Override
+    public Optional<RestoreRoot> loadRoot(GenerationRebuildPlan plan,
+        RestoreRoot.SourceCut sourceCut) throws IOException {
+      return delegate.loadRoot(plan, sourceCut);
+    }
+
+    @Override
+    public boolean createIfAbsent(GenerationRebuildProgress initial) throws IOException {
+      return delegate.createIfAbsent(initial);
+    }
+
+    @Override
+    public boolean compareAndSet(GenerationRebuildProgress expected,
+        GenerationRebuildProgress replacement) throws IOException {
+      return delegate.compareAndSet(expected, replacement);
+    }
+
+    @Override
+    public boolean createRootIfAbsent(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
+        RestoreRoot root) throws IOException {
+      try {
+        RestoreRoot legacy = LegacyV4RootFixture.fromV5(root, plan);
+        if (!delegate.createRootIfAbsent(plan, sourceCut, legacy)) {
+          throw new IOException("failed to create the historical root");
+        }
+      } catch (IOException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new IOException("cannot create historical root fixture", failure);
+      }
+      throw new IOException("simulated interruption after durable root");
+    }
+  }
 
   private static final class MismatchedRootStore implements GenerationRebuildProgressStore {
     private final GenerationRebuildProgressStore delegate;
