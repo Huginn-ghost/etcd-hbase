@@ -35,14 +35,17 @@ generation must not be reported as physically reclaimed.
 
 ## Restore-Root Format Compatibility
 
-The restore-root writer uses format v5 and records the fixed set of system-record types by stable
-ID, including `MEMBER_DIRECTORY_ROOT=33` and `MEMBER_DIRECTORY_PAGE=34`. New readers also accept the
-fixed v4 25-type ordinal mapping. A v4-only reader rejects a v5 root by its format header; an
-operation that has persisted a v5 root must be resumed with a v5-capable admin importer. The
-importer writes to a caller-owned fresh target after all import streams complete, reads the root
-back for verification, and does not switch the active binding. Do not downgrade the importer while
-resuming such an operation. Adding a record type requires a new numbered format with a fixed
-coverage set and explicit support for the required older readers.
+The restore-root writer uses format v6 and records a fixed set of system-record types by stable
+ID, including `BOOTSTRAP_ACTIVE=24`, `MEMBER_DIRECTORY_ROOT=33` and
+`MEMBER_DIRECTORY_PAGE=34`. Readers retain the exact v4 ordinal and v5 stable-ID coverage and
+preserve their existing logical digests. When resuming an older root, the importer rejects records
+outside that root's fixed domain on either side; it does not silently reinterpret the old proof.
+The ACTIVE marker is generation-bound: v6 proves the source marker but does not copy it to the
+fresh target. The target needs its own authorized activation. A v4- or v5-only reader rejects a v6
+root, so do not downgrade the importer while resuming that operation. The importer writes to a
+caller-owned fresh target after all import streams complete, reads the root back for verification,
+and does not switch the active binding. Adding a record type requires a new numbered format with a
+fixed coverage set and explicit support for the required older readers.
 
 Physical reclamation belongs to the fenced physical-table-generation rebuild defined by the M5
 maintenance design. J53/J57 work that performs such a rebuild must explicitly account for

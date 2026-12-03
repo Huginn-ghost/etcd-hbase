@@ -10,8 +10,8 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
 
-/** Constructs the historical v4 wire representation from a real, empty-new-domain v5 proof. */
-final class LegacyV4RootFixture {
+/** Constructs the historical wire representation from a real, empty-new-domain current proof. */
+final class HistoricalRestoreRootFixture {
   private static final List<SystemRecordType> V4_TYPES = List.of(
       SystemRecordType.CONTROL, SystemRecordType.INVOCATION, SystemRecordType.MANIFEST,
       SystemRecordType.CANDIDATE, SystemRecordType.EVENT, SystemRecordType.DECISION,
@@ -24,9 +24,20 @@ final class LegacyV4RootFixture {
       SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT, SystemRecordType.COMPACTION,
       SystemRecordType.MAINTENANCE_ALARM, SystemRecordType.DEPLOYMENT_BINDING);
 
-  private LegacyV4RootFixture() {}
+  private static final List<SystemRecordType> V5_TYPES = java.util.stream.Stream.concat(
+      V4_TYPES.stream(), java.util.stream.Stream.of(
+          SystemRecordType.MEMBER_DIRECTORY_ROOT, SystemRecordType.MEMBER_DIRECTORY_PAGE))
+      .sorted(java.util.Comparator.comparingInt(SystemRecordType::id)).toList();
 
-  static RestoreRoot fromV5(RestoreRoot root, GenerationRebuildPlan plan) throws Exception {
+  private HistoricalRestoreRootFixture() {}
+
+  static RestoreRoot fromCurrent(RestoreRoot root, GenerationRebuildPlan plan, int version)
+      throws Exception {
+    List<SystemRecordType> historicalTypes = switch (version) {
+      case 4 -> V4_TYPES;
+      case 5 -> V5_TYPES;
+      default -> throw new IllegalArgumentException("unsupported fixture version");
+    };
     byte[] encoded = root.encode();
     ByteBuffer input = ByteBuffer.wrap(encoded, 0, encoded.length - 32);
     input.position(12);
@@ -46,9 +57,9 @@ final class LegacyV4RootFixture {
     var bytes = new ByteArrayOutputStream();
     var output = new DataOutputStream(bytes);
     byte[] prefix = Arrays.copyOf(encoded, countOffset);
-    ByteBuffer.wrap(prefix).putInt(4, 4);
+    ByteBuffer.wrap(prefix).putInt(4, version);
     output.write(prefix);
-    output.writeInt(V4_TYPES.size());
+    output.writeInt(historicalTypes.size());
     int written = 0;
     for (int i = 0; i < count; i++) {
       SystemRecordType type = SystemRecordType.fromId(input.getInt());
@@ -58,18 +69,18 @@ final class LegacyV4RootFixture {
       skip(input, 2 * Long.BYTES);
       skipBytes(input);
       skipBytes(input);
-      int ordinal = V4_TYPES.indexOf(type);
+      int ordinal = historicalTypes.indexOf(type);
       if (ordinal < 0) {
         if (sourceRows != 0 || targetRows != 0) {
-          throw new IllegalArgumentException("v4 fixture cannot contain newer record types");
+          throw new IllegalArgumentException("historical fixture cannot contain newer record types");
         }
       } else {
-        if (ordinal != written++) throw new IllegalArgumentException("unexpected v4 type order");
-        output.writeInt(ordinal);
+        if (ordinal != written++) throw new IllegalArgumentException("unexpected historical type order");
+        output.writeInt(version == 4 ? ordinal : type.id());
         output.write(encoded, valueStart, input.position() - valueStart);
       }
     }
-    if (written != V4_TYPES.size()) throw new IllegalArgumentException("missing v4 type");
+    if (written != historicalTypes.size()) throw new IllegalArgumentException("missing historical type");
     output.write(encoded, input.position(), encoded.length - 32 - input.position());
     output.flush();
     byte[] payload = bytes.toByteArray();
