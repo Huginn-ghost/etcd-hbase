@@ -346,22 +346,10 @@ class M3BootstrapMetadataIT {
     Configuration backend = environment.backend();
     String realm = environment.realm();
     PlanContext context = environment.context();
-    BootstrapRegistryConfiguration registryConfiguration = environment.registryConfiguration();
     HBaseBootstrapRegistryStore registry = environment.registry();
-    Connection descriptorConnection = environment.descriptorConnection();
     BootstrapRegistryRecord claimed = snapshot.claimed();
-    M3TableGroupInitializer.BootstrapTablesResult tables = snapshot.tables();
-    M3TableGroupInitializer.BootstrapMetadataResult initialized = snapshot.initialized();
-    ControlSnapshot beforeRestart = snapshot.beforeRestart();
-    SnapshotGcBoundary kvBoundaryBeforeRestart = snapshot.kvBoundary();
-    SnapshotGcBoundary eventBoundaryBeforeRestart = snapshot.eventBoundary();
-    ByteKey selectedNamespace = snapshot.selectedNamespace();
-    ByteKey leaseIdentity = snapshot.leaseIdentity();
-    ByteKey leaseValue = snapshot.leaseValue();
     HBaseBackendIdentityProvider restartedProvider = access.provider();
     AuthorizedBackendIdentity restartedIdentity = access.identity();
-    HBaseSystemRecordStore restartedRecords = access.records();
-    HBaseCommitControlStore restartedControl = access.control();
     RequestScope restartedScope = access.scope();
     AuthControlBinding authBinding = new AuthControlBinding(
         TableName.valueOf("default", "m5_auth_" + token()),
@@ -407,51 +395,10 @@ class M3BootstrapMetadataIT {
       assertRejectsUntrustedIdentities(
           environment, claimed, authContext, managementConnections,
           authControlAdministratorConnections, authControlConnections);
-      M3TableGroupInitializer.BootstrapMetadataReadyResult ready =
-          M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
-              context.physicalPlan(),
-              context.pins(),
-              context.input(),
-              context.plan().digest(),
-              registryConfiguration,
-              registry,
-              authContext);
-      assertEquals(BootstrapRegistryPhase.METADATA_READY, ready.phase());
-      assertTableRetryDoesNotOpenTarget(
-          context, registryConfiguration, registry, tables, BootstrapRegistryPhase.METADATA_READY);
-      assertEquals(initialized.operationId(), ready.operationId());
-      assertEquals(initialized.clusterId(), ready.clusterId());
-      assertEquals(authContext.authControlBindingFingerprint(),
-          ready.authControlBindingFingerprint());
-      assertTrue(managementConnections.connectionRequests() > 0,
-          "business metadata must use the target management profile");
-      assertTrue(authControlAdministratorConnections.connectionRequests() > 0,
-          "auth-control descriptor checks must use the auth-control administrator");
-      assertTrue(authControlConnections.connectionRequests() > 0,
-          "auth-control records must use the auth-control service identity");
-
-      BootstrapRegistryRecord persistedReady =
-          registry.read(claimed.key()).orElseThrow();
-      assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION,
-          persistedReady.recordVersion());
-      assertEquals(BootstrapRegistryPhase.METADATA_READY, persistedReady.phase());
-      assertEquals(ready.authControlBindingFingerprint(),
-          persistedReady.authControlBindingFingerprint());
+      byte[] readyBytes = initializeAndVerifyAuthMetadata(
+          environment, snapshot, authContext, managementConnections,
+          authControlAdministratorConnections, authControlConnections);
       BootstrapRegistryRecordCodec recordCodec = new BootstrapRegistryRecordCodec();
-      byte[] readyBytes = recordCodec.encode(persistedReady);
-
-      M3TableGroupInitializer.BootstrapMetadataReadyResult repeated =
-          M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
-              context.physicalPlan(),
-              context.pins(),
-              context.input(),
-              context.plan().digest(),
-              registryConfiguration,
-              registry,
-              authContext);
-      assertEquals(ready, repeated);
-      assertArrayEquals(readyBytes, recordCodec.encode(
-          registry.read(claimed.key()).orElseThrow()));
 
       assertMismatchedAndMissingAuthControlRejected(
           environment, snapshot, access, authContext, recordCodec, readyBytes);
@@ -469,71 +416,154 @@ class M3BootstrapMetadataIT {
       assertTrue(await(restoredAuthStore.readRegistry(restartedScope)
           .toCompletableFuture()).isEmpty());
 
-      M3TableGroupInitializer.BootstrapStatusResult beforeActivation =
-          M3TableGroupInitializer.statusBootstrap(
-              context.physicalPlan(),
-              context.pins(),
-              context.input(),
-              registryConfiguration,
-              registry,
-              authContext);
-      assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.METADATA_READY,
-          beforeActivation.status());
-      assertEquals(BootstrapRegistryPhase.METADATA_READY,
-          beforeActivation.registryPhase());
-      assertTrue(await(BootstrapActivationStore.read(
-          restartedRecords, context.target(), restartedScope)).isEmpty());
-      assertArrayEquals(readyBytes, recordCodec.encode(
-          registry.read(claimed.key()).orElseThrow()),
-          "status must leave the external operation unchanged");
-
-      M3TableGroupInitializer.BootstrapActivationResult activated =
-          M3TableGroupInitializer.resumeBootstrap(
-              context.physicalPlan(),
-              context.pins(),
-              context.input(),
-              context.plan().digest(),
-              registryConfiguration,
-              registry,
-              authContext);
-      assertEquals(BootstrapRegistryPhase.ACTIVE, activated.phase());
-      assertTableRetryDoesNotOpenTarget(
-          context, registryConfiguration, registry, tables, BootstrapRegistryPhase.ACTIVE);
-      assertEquals(initialized.clusterId(), activated.clusterId());
-      BootstrapRegistryRecord persistedActive =
-          registry.read(claimed.key()).orElseThrow();
-      assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION,
-          persistedActive.recordVersion());
-      assertEquals(BootstrapRegistryPhase.ACTIVE, persistedActive.phase());
-      assertEquals(activated.operationId(), persistedActive.operationId());
-      assertEquals(Optional.of(persistedActive), await(BootstrapActivationStore.read(
-          restartedRecords, context.target(), restartedScope)));
-      byte[] activeBytes = recordCodec.encode(persistedActive);
-      assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.ACTIVE,
-          M3TableGroupInitializer.statusBootstrap(
-              context.physicalPlan(),
-              context.pins(),
-              context.input(),
-              registryConfiguration,
-              registry,
-              authContext).status());
-      assertArrayEquals(beforeRestart.comparisonToken(),
-          await(restartedControl.read(restartedScope)).orElseThrow().comparisonToken());
-      assertEquals(kvBoundaryBeforeRestart, await(SnapshotPinManager.open(
-          restartedRecords, context.pins(), restartedScope)
-          .thenCompose(manager -> manager.readBoundary(restartedScope))));
-      assertEquals(eventBoundaryBeforeRestart, await(EventHistoryPinManager.openSelected(
-          restartedRecords,
-          restartedControl,
-          context.pins(),
-          Clock.systemUTC(),
-          restartedScope).thenCompose(manager -> manager.readBoundary(restartedScope))));
-      assertEquals(leaseValue, await(restartedRecords.read(
-          SystemRecordType.LEASE_STATE, leaseIdentity, restartedScope)).orElseThrow());
-
+      ActiveEvidence active = assertActivation(
+          environment, snapshot, access, authContext, recordCodec, readyBytes);
       assertActiveAfterProcessRestart(
-          environment, snapshot, authBinding, persistedActive, activeBytes);
+          environment, snapshot, authBinding, active.record(), active.bytes());
     }
+  }
+
+  private static byte[] initializeAndVerifyAuthMetadata(
+      RecoveryEnvironment environment, RecoverySnapshot snapshot,
+      BootstrapAuthControlContext authContext, ObservedConnectionFactory managementConnections,
+      ObservedConnectionFactory authControlAdministratorConnections,
+      ObservedConnectionFactory authControlConnections) throws Exception {
+    PlanContext context = environment.context();
+    BootstrapRegistryConfiguration registryConfiguration = environment.registryConfiguration();
+    HBaseBootstrapRegistryStore registry = environment.registry();
+    BootstrapRegistryRecord claimed = snapshot.claimed();
+    M3TableGroupInitializer.BootstrapTablesResult tables = snapshot.tables();
+    M3TableGroupInitializer.BootstrapMetadataResult initialized = snapshot.initialized();
+    M3TableGroupInitializer.BootstrapMetadataReadyResult ready =
+        M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+            context.physicalPlan(),
+            context.pins(),
+            context.input(),
+            context.plan().digest(),
+            registryConfiguration,
+            registry,
+            authContext);
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, ready.phase());
+    assertTableRetryDoesNotOpenTarget(
+        context, registryConfiguration, registry, tables, BootstrapRegistryPhase.METADATA_READY);
+    assertEquals(initialized.operationId(), ready.operationId());
+    assertEquals(initialized.clusterId(), ready.clusterId());
+    assertEquals(authContext.authControlBindingFingerprint(),
+        ready.authControlBindingFingerprint());
+    assertTrue(managementConnections.connectionRequests() > 0,
+        "business metadata must use the target management profile");
+    assertTrue(authControlAdministratorConnections.connectionRequests() > 0,
+        "auth-control descriptor checks must use the auth-control administrator");
+    assertTrue(authControlConnections.connectionRequests() > 0,
+        "auth-control records must use the auth-control service identity");
+
+    BootstrapRegistryRecord persistedReady =
+        registry.read(claimed.key()).orElseThrow();
+    assertEquals(BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION,
+        persistedReady.recordVersion());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY, persistedReady.phase());
+    assertEquals(ready.authControlBindingFingerprint(),
+        persistedReady.authControlBindingFingerprint());
+    BootstrapRegistryRecordCodec recordCodec = new BootstrapRegistryRecordCodec();
+    byte[] readyBytes = recordCodec.encode(persistedReady);
+
+    M3TableGroupInitializer.BootstrapMetadataReadyResult repeated =
+        M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+            context.physicalPlan(),
+            context.pins(),
+            context.input(),
+            context.plan().digest(),
+            registryConfiguration,
+            registry,
+            authContext);
+    assertEquals(ready, repeated);
+    assertArrayEquals(readyBytes, recordCodec.encode(
+        registry.read(claimed.key()).orElseThrow()));
+
+    return readyBytes;
+  }
+
+  private static ActiveEvidence assertActivation(
+      RecoveryEnvironment environment, RecoverySnapshot snapshot, RestartAccess access,
+      BootstrapAuthControlContext authContext, BootstrapRegistryRecordCodec recordCodec,
+      byte[] readyBytes) throws Exception {
+    PlanContext context = environment.context();
+    BootstrapRegistryConfiguration registryConfiguration = environment.registryConfiguration();
+    HBaseBootstrapRegistryStore registry = environment.registry();
+    BootstrapRegistryRecord claimed = snapshot.claimed();
+    M3TableGroupInitializer.BootstrapTablesResult tables = snapshot.tables();
+    M3TableGroupInitializer.BootstrapMetadataResult initialized = snapshot.initialized();
+    ControlSnapshot beforeRestart = snapshot.beforeRestart();
+    SnapshotGcBoundary kvBoundaryBeforeRestart = snapshot.kvBoundary();
+    SnapshotGcBoundary eventBoundaryBeforeRestart = snapshot.eventBoundary();
+    ByteKey leaseIdentity = snapshot.leaseIdentity();
+    ByteKey leaseValue = snapshot.leaseValue();
+    HBaseSystemRecordStore restartedRecords = access.records();
+    HBaseCommitControlStore restartedControl = access.control();
+    RequestScope restartedScope = access.scope();
+    M3TableGroupInitializer.BootstrapStatusResult beforeActivation =
+        M3TableGroupInitializer.statusBootstrap(
+            context.physicalPlan(),
+            context.pins(),
+            context.input(),
+            registryConfiguration,
+            registry,
+            authContext);
+    assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.METADATA_READY,
+        beforeActivation.status());
+    assertEquals(BootstrapRegistryPhase.METADATA_READY,
+        beforeActivation.registryPhase());
+    assertTrue(await(BootstrapActivationStore.read(
+        restartedRecords, context.target(), restartedScope)).isEmpty());
+    assertArrayEquals(readyBytes, recordCodec.encode(
+        registry.read(claimed.key()).orElseThrow()),
+        "status must leave the external operation unchanged");
+
+    M3TableGroupInitializer.BootstrapActivationResult activated =
+        M3TableGroupInitializer.resumeBootstrap(
+            context.physicalPlan(),
+            context.pins(),
+            context.input(),
+            context.plan().digest(),
+            registryConfiguration,
+            registry,
+            authContext);
+    assertEquals(BootstrapRegistryPhase.ACTIVE, activated.phase());
+    assertTableRetryDoesNotOpenTarget(
+        context, registryConfiguration, registry, tables, BootstrapRegistryPhase.ACTIVE);
+    assertEquals(initialized.clusterId(), activated.clusterId());
+    BootstrapRegistryRecord persistedActive =
+        registry.read(claimed.key()).orElseThrow();
+    assertEquals(BootstrapRegistryRecord.ACTIVE_RECORD_VERSION,
+        persistedActive.recordVersion());
+    assertEquals(BootstrapRegistryPhase.ACTIVE, persistedActive.phase());
+    assertEquals(activated.operationId(), persistedActive.operationId());
+    assertEquals(Optional.of(persistedActive), await(BootstrapActivationStore.read(
+        restartedRecords, context.target(), restartedScope)));
+    byte[] activeBytes = recordCodec.encode(persistedActive);
+    assertEquals(M3TableGroupInitializer.BootstrapActivationStatus.ACTIVE,
+        M3TableGroupInitializer.statusBootstrap(
+            context.physicalPlan(),
+            context.pins(),
+            context.input(),
+            registryConfiguration,
+            registry,
+            authContext).status());
+    assertArrayEquals(beforeRestart.comparisonToken(),
+        await(restartedControl.read(restartedScope)).orElseThrow().comparisonToken());
+    assertEquals(kvBoundaryBeforeRestart, await(SnapshotPinManager.open(
+        restartedRecords, context.pins(), restartedScope)
+        .thenCompose(manager -> manager.readBoundary(restartedScope))));
+    assertEquals(eventBoundaryBeforeRestart, await(EventHistoryPinManager.openSelected(
+        restartedRecords,
+        restartedControl,
+        context.pins(),
+        Clock.systemUTC(),
+        restartedScope).thenCompose(manager -> manager.readBoundary(restartedScope))));
+    assertEquals(leaseValue, await(restartedRecords.read(
+        SystemRecordType.LEASE_STATE, leaseIdentity, restartedScope)).orElseThrow());
+
+    return new ActiveEvidence(persistedActive, activeBytes);
   }
 
   private static void assertRejectsUntrustedIdentities(
@@ -1108,6 +1138,8 @@ class M3BootstrapMetadataIT {
       M3TableGroupInitializer.BootstrapMetadataResult initialized, ControlSnapshot beforeRestart,
       SnapshotGcBoundary kvBoundary, SnapshotGcBoundary eventBoundary, ByteKey selectedNamespace,
       ByteKey leaseIdentity, ByteKey leaseValue) {}
+
+  private record ActiveEvidence(BootstrapRegistryRecord record, byte[] bytes) {}
 
   private record RestartAccess(
       HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
