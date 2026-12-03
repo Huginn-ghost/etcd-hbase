@@ -204,19 +204,12 @@ public final class M3TableGroupInitializer {
           "bootstrap confirmation does not match the current plan summary");
     }
 
-    var source = plan.source();
-    BootstrapPlanReference planReference = BootstrapPlanReference.from(bootstrapPlan);
-    BootstrapTargetBinding target = new BootstrapTargetBinding(
-        source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
-    planReference.requireMatches(target);
-    registryConfiguration.requireSeparateFromRuntimeDataIdentity(
-        source.hbaseProfile().credentialReference());
-    registry.requireBoundTo(registryConfiguration, target);
+    BootstrapInvocation invocation = bootstrapInvocation(
+        plan, input, bootstrapPlan, registryConfiguration, registry);
     requireRuntimeDataIdentity(plan, identity);
 
-    BootstrapRegistryRecord expectedRegistration = BootstrapRegistryRecord
-        .newRegistration(registryConfiguration, target, planReference)
-        .markTablesCreated();
+    BootstrapRegistryRecord expectedRegistration =
+        invocation.expectedRegistration().markTablesCreated();
     BootstrapRegistryRecord registered = requireBootstrapTablesCreatedRegistration(
         registry, expectedRegistration);
     List<TableName> tables = expectedBootstrapTables(plan);
@@ -276,19 +269,12 @@ public final class M3TableGroupInitializer {
           "bootstrap confirmation does not match the current plan summary");
     }
 
-    var source = plan.source();
-    BootstrapPlanReference planReference = BootstrapPlanReference.from(bootstrapPlan);
-    BootstrapTargetBinding target = new BootstrapTargetBinding(
-        source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
-    planReference.requireMatches(target);
-    registryConfiguration.requireSeparateFromRuntimeDataIdentity(
-        source.hbaseProfile().credentialReference());
-    registry.requireBoundTo(registryConfiguration, target);
+    BootstrapInvocation invocation = bootstrapInvocation(
+        plan, input, bootstrapPlan, registryConfiguration, registry);
     authControlContext.validateForBootstrap(plan);
 
-    BootstrapRegistryRecord expectedRegistration = BootstrapRegistryRecord
-        .newRegistration(registryConfiguration, target, planReference)
-        .markTablesCreated();
+    BootstrapRegistryRecord expectedRegistration =
+        invocation.expectedRegistration().markTablesCreated();
     String authControlFingerprint = authControlContext.authControlBindingFingerprint();
     BootstrapRegistryRecord registered = requireBootstrapMetadataRegistration(
         registry, expectedRegistration, null, authControlFingerprint);
@@ -779,9 +765,7 @@ public final class M3TableGroupInitializer {
     BootstrapRegistryRecord expected = invocation.expectedRegistration();
     BootstrapRegistryRecord observed = registry.read(expected.key()).orElseThrow(
         () -> new IllegalStateException("bootstrap registration is missing"));
-    if (!expected.targetBinding().equals(observed.targetBinding())
-        || !expected.plan().equals(observed.plan())
-        || !expected.registryTableContract().equals(observed.registryTableContract())) {
+    if (!sameBootstrapPlan(expected, observed)) {
       throw new IllegalStateException("bootstrap registration does not match the exact plan");
     }
     if (expectedOperationId != null && !expectedOperationId.equals(observed.operationId())) {
@@ -826,6 +810,15 @@ public final class M3TableGroupInitializer {
     Objects.requireNonNull(authControlContext, "authControlContext");
 
     BootstrapPlan bootstrapPlan = BootstrapPlan.create(plan, pinConfiguration, input);
+    BootstrapInvocation invocation = bootstrapInvocation(
+        plan, input, bootstrapPlan, registryConfiguration, registry);
+    authControlContext.validateForBootstrap(plan);
+    return invocation;
+  }
+
+  private static BootstrapInvocation bootstrapInvocation(
+      M3TableGroupPlan plan, BootstrapPlanInput input, BootstrapPlan bootstrapPlan,
+      BootstrapRegistryConfiguration registryConfiguration, HBaseBootstrapRegistryStore registry) {
     var source = plan.source();
     BootstrapTargetBinding target = new BootstrapTargetBinding(
         source.hbaseProfile().id(), source.namespace(), source.tableGroupId(), input.generation());
@@ -834,8 +827,6 @@ public final class M3TableGroupInitializer {
     registryConfiguration.requireSeparateFromRuntimeDataIdentity(
         source.hbaseProfile().credentialReference());
     registry.requireBoundTo(registryConfiguration, target);
-    authControlContext.validateForBootstrap(plan);
-
     BootstrapRegistryRecord expectedRegistration = BootstrapRegistryRecord.newRegistration(
         registryConfiguration, target, planReference);
     return new BootstrapInvocation(bootstrapPlan, target, expectedRegistration);
@@ -847,9 +838,7 @@ public final class M3TableGroupInitializer {
       throws java.io.IOException {
     BootstrapRegistryRecord expected = invocation.expectedRegistration();
     BootstrapRegistryRecord observed = registry.read(expected.key()).orElse(expected);
-    if (!expected.targetBinding().equals(observed.targetBinding())
-        || !expected.plan().equals(observed.plan())
-        || !expected.registryTableContract().equals(observed.registryTableContract())) {
+    if (!sameBootstrapPlan(expected, observed)) {
       throw new IllegalStateException("bootstrap registration does not match the exact plan");
     }
     return observed;
@@ -883,9 +872,7 @@ public final class M3TableGroupInitializer {
       throws java.io.IOException {
     BootstrapRegistryRecord observed = registry.read(expectedTableCreated.key()).orElseThrow(
         () -> new IllegalStateException("bootstrap registration is missing"));
-    if (!expectedTableCreated.targetBinding().equals(observed.targetBinding())
-        || !expectedTableCreated.plan().equals(observed.plan())
-        || !expectedTableCreated.registryTableContract().equals(observed.registryTableContract())) {
+    if (!sameBootstrapPlan(expectedTableCreated, observed)) {
       throw new IllegalStateException("bootstrap registration does not match the exact plan");
     }
     if (expectedOperationId != null && !expectedOperationId.equals(observed.operationId())) {
@@ -914,15 +901,20 @@ public final class M3TableGroupInitializer {
       throws java.io.IOException {
     BootstrapRegistryRecord observed = registry.read(expectedPlan.key()).orElseThrow(
         () -> new IllegalStateException("bootstrap registration is missing"));
-    if (!expectedPlan.targetBinding().equals(observed.targetBinding())
-        || !expectedPlan.plan().equals(observed.plan())
-        || !expectedPlan.registryTableContract().equals(observed.registryTableContract())
+    if (!sameBootstrapPlan(expectedPlan, observed)
         || observed.recordVersion() != BootstrapRegistryRecord.INITIAL_RECORD_VERSION
         || observed.phase() != BootstrapRegistryPhase.TABLES_CREATED) {
       throw new IllegalStateException(
           "bootstrap registration is not the exact TABLES_CREATED plan");
     }
     return observed;
+  }
+
+  private static boolean sameBootstrapPlan(
+      BootstrapRegistryRecord expected, BootstrapRegistryRecord observed) {
+    return expected.targetBinding().equals(observed.targetBinding())
+        && expected.plan().equals(observed.plan())
+        && expected.registryTableContract().equals(observed.registryTableContract());
   }
 
   private static long installBusinessMetadata(
