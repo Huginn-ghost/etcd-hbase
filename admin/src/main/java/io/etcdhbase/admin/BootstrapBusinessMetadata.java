@@ -69,6 +69,17 @@ final class BootstrapBusinessMetadata {
     return clusterId;
   }
 
+  static void verifyUnchanged(
+      M3TableGroupPlan plan, SnapshotPinConfiguration pinConfiguration,
+      AuthorizedBackendIdentity identity, HBaseConnectionFactory connections,
+      RequestScope scope, long expectedClusterId) throws Exception {
+    verifyBinding(plan, identity, connections, scope);
+    long verifiedClusterId = initialize(plan, pinConfiguration, identity, connections, scope);
+    if (verifiedClusterId != expectedClusterId) {
+      throw new IllegalStateException("cluster ID changed during bootstrap metadata verification");
+    }
+  }
+
   private static void initializeEventPinsIfRequired(
       M3TableGroupPlan plan,
       HBaseSystemRecordStore records,

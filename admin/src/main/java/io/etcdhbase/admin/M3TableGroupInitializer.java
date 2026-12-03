@@ -21,8 +21,6 @@ import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.TableGroupIdentityService;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
-import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
-import io.etcdhbase.hbase.storage.HBaseAuthSessionStore;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
@@ -283,38 +281,11 @@ public final class M3TableGroupInitializer {
 
         BootstrapRegistryRecord beforeAuthControl = requireBootstrapMetadataRegistration(
             registry, expectedRegistration, registered.operationId(), authControlFingerprint);
-        if (beforeAuthControl.phase() == BootstrapRegistryPhase.METADATA_READY) {
-          await(HBaseAuthControlInitializer.verifyExistingBinding(
-              authControlContext.authControlAdministratorConnections(),
-              authControlContext.authControlAdministratorIdentity(),
-              authControlContext.binding(),
-              scope), BOOTSTRAP_TIMEOUT);
-        } else {
-          await(HBaseAuthControlInitializer.initializeOrVerify(
-              authControlContext.authControlAdministratorConnections(),
-              authControlContext.authControlAdministratorIdentity(),
-              authControlContext.binding(),
-              scope), BOOTSTRAP_TIMEOUT);
-        }
-        HBaseAuthSessionStore authStore = await(HBaseAuthSessionStore.open(
-            authControlContext.authControlConnections(),
-            authControlContext.authControlIdentity(),
-            authControlContext.binding(),
-            scope), BOOTSTRAP_TIMEOUT);
-        // A strong read validates the existing auth metadata without creating or resetting it.
-        await(authStore.readRegistry(scope).toCompletableFuture(), BOOTSTRAP_TIMEOUT);
+        BootstrapAuthControlMetadata.initializeOrVerify(authControlContext, beforeAuthControl, scope);
 
-        BootstrapBusinessMetadata.verifyBinding(plan, authControlContext.managementIdentity(),
-            authControlContext.managementConnections(), scope);
-        long verifiedClusterId = BootstrapBusinessMetadata.initialize(
-            plan,
-            pinConfiguration,
-            authControlContext.managementIdentity(),
-            authControlContext.managementConnections(),
-            scope);
-        if (verifiedClusterId != clusterId) {
-          throw new IllegalStateException("cluster ID changed during bootstrap metadata verification");
-        }
+        BootstrapBusinessMetadata.verifyUnchanged(
+            plan, pinConfiguration, authControlContext.managementIdentity(),
+            authControlContext.managementConnections(), scope, clusterId);
 
         BootstrapRegistryRecord current = requireBootstrapMetadataRegistration(
             registry, expectedRegistration, registered.operationId(), authControlFingerprint);
