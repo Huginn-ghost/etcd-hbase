@@ -43,7 +43,7 @@ class MavenCachePolicyTest(unittest.TestCase):
     def test_actual_workflows_keep_public_pins_and_cache_barriers(self):
         result = POLICY.static_policy()
         self.assertTrue(result["public_maven_only"])
-        self.assertEqual(4, result["immutable_action_pins"])
+        self.assertEqual(5, result["immutable_action_pins"])
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(16, result["maven_consumer_workflows"])
@@ -64,6 +64,19 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("maven-wrapper-startup-*.log", workflow)
         self.assertIn("retention-days: 7", workflow)
         self.assertNotIn("build/ci-action-lock.json", POLICY.MAVEN_CACHE_INPUTS)
+
+    def test_m5_j56_2_uses_the_same_run_j56_package_artifact(self):
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text()
+        jobs = POLICY.workflow_job_blocks(workflow)
+        job = jobs["j56_2"]
+        lock = json.loads((ROOT / "build/ci-action-lock.json").read_text())
+        download_pin = lock["actions"]["actions/download-artifact"]
+        self.assertIn("    needs:\n      - j56\n", job)
+        self.assertIn(f"uses: actions/download-artifact@{download_pin}", job)
+        self.assertIn("name: m5-j56-${{ github.run_id }}-${{ github.run_attempt }}", job)
+        self.assertIn("--task J56.2", job)
+        self.assertIn('--j56-package-root ".artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}"', job)
+        self.assertIn("      - j56_2\n", jobs["summary"])
 
     def test_consumer_rejects_incomplete_keys_and_failed_preparation_bypass(self):
         workflow = ROOT / ".github/workflows/m3.yml"
