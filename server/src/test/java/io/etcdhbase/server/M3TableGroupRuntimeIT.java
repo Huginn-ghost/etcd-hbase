@@ -38,6 +38,7 @@ import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
+import io.etcdhbase.server.auth.AuthSessionService;
 import io.etcdhbase.server.commit.TableGroupStores;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
@@ -56,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -69,6 +71,7 @@ import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.Mockito;
 
 /** Real HBase and Java RPC coverage for one explicitly local owner runtime. */
 @Timeout(300)
@@ -210,9 +213,6 @@ class M3TableGroupRuntimeIT {
             assertFalse(plan.system().supportsEventRevisionIndex(descriptor));
           }
 
-          assertBootstrapRuntimeAdmission(plan, cluster.clientConfiguration(), provider,
-              identity, initialized.clusterId());
-
           long v4OwnerEpoch;
           try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
             var control = HBaseCommitControlStore.open(provider, identity, plan.system(), scope)
@@ -235,15 +235,23 @@ class M3TableGroupRuntimeIT {
             v4OwnerEpoch = v4.ownerEpoch();
           }
 
+          // Runtime admission must receive the fingerprint published by this ACTIVE fixture.
+          String authControlBindingFingerprint = assertBootstrapRuntimeAdmission(
+              plan, cluster.clientConfiguration(), provider, identity, initialized.clusterId());
+
           var activation = m4Activation("1");
-          var limits = new BudgetManager.Limits(
-              6, 4, 8, 4, 8, 4L << 20, 1_024L << 20);
-          var budgets = new BudgetManager(
-              limits, Map.of(plan.source().tableGroupId(), limits), limits);
+          var runtimeConfiguration = new RuntimeConfiguration(1, List.of(
+              new RuntimeConfiguration.Listener(
+                  "m5-it", "127.0.0.1", 0, plan.source().tableGroupId())),
+              List.of(), List.of(), List.of(), RESOURCES);
+          var budgets = M3RuntimeBudgets.create(runtimeConfiguration, activation);
           try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
                var startup = RequestScope.withTimeout(Duration.ofSeconds(90))) {
-            M3TableGroupRuntime runtime = M3TableGroupRuntime.open(
-                plan, activation, RESOURCES, provider, identity, budgets, scans, startup);
+            M3TableGroupRuntime runtime = M3TableGroupRuntime.openAuthenticated(
+                plan, activation, RESOURCES, provider, identity, budgets, scans, startup,
+                null, null,
+                (ignoredClusterId, ignoredControl) -> Mockito.mock(AuthSessionService.class),
+                Optional.of(authControlBindingFingerprint));
             try {
               try (var verify = RequestScope.withTimeout(Duration.ofSeconds(30))) {
                 var control = HBaseCommitControlStore.open(provider, identity, plan.system(), verify)
@@ -346,7 +354,7 @@ class M3TableGroupRuntimeIT {
         SNAPSHOT_PIN_INITIALIZATION_ID, scope).get(30, TimeUnit.SECONDS).isEmpty());
   }
 
-  private static void assertBootstrapRuntimeAdmission(
+  private static String assertBootstrapRuntimeAdmission(
       M3TableGroupPlan plan,
       org.apache.hadoop.conf.Configuration configuration,
       HBaseBackendIdentityProvider provider,
@@ -403,6 +411,7 @@ class M3TableGroupRuntimeIT {
               active.authControlBindingFingerprint())).get(30, TimeUnit.SECONDS);
       assertEquals(expectedClusterId, admitted.clusterId());
     }
+    return active.authControlBindingFingerprint();
   }
 
   private static void markBootstrapDescriptors(
