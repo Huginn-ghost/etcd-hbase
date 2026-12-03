@@ -79,6 +79,24 @@ def _write_lock(path: Path, content: bytes) -> None:
 
 
 class J591PublicBuildTest(unittest.TestCase):
+    def test_workflow_uses_protected_main_events_only(self) -> None:
+        workflow_path = ROOT / ".github" / "workflows" / "j59-1-public-build.yml"
+        content = workflow_path.read_text(encoding="utf-8")
+        events = content.partition("on:\n")[2].partition("\npermissions:\n")[0]
+
+        self.assertEqual(
+            "  push:\n"
+            "    branches:\n"
+            "      - main\n"
+            "  pull_request:\n"
+            "    branches:\n"
+            "      - main\n"
+            "  merge_group:\n"
+            "    types:\n"
+            "      - checks_requested\n",
+            events,
+        )
+
     def test_download_retries_with_bounded_backoff_and_verifies_digest(self) -> None:
         content = b"locked Temurin archive"
         calls: list[tuple[str, int]] = []
