@@ -62,31 +62,44 @@ public final class HBaseAuthControlInitializer {
     Objects.requireNonNull(binding, "binding");
     Objects.requireNonNull(scope, "scope");
     var request = new HBaseRequestContext(scope);
-    return request.borrowConnection(connections, operatorIdentity).thenCompose(connection -> {
-      var admin = connection.getAdmin();
-      return HBaseRequestCompletion.startRequest(scope,
-          () -> admin.tableExists(binding.table())).thenCompose(exists -> {
-            if (exists) {
-              return acceptExisting
-                  ? verifyExisting(admin, binding, scope)
-                  : CompletableFuture.failedFuture(new IllegalStateException(
-                      "auth-control table already exists; fresh initialization was refused"));
-            }
-            byte[][] splits = binding.splitKeys().toArray(byte[][]::new);
-            CompletableFuture<Void> create = HBaseRequestCompletion.startRequest(
-                scope, () -> admin.createTable(binding.descriptor(), splits));
-            return create.handle((ignored, failure) -> failure).thenCompose(failure -> {
-              if (failure == null) return verifyExisting(admin, binding, scope);
-              if (!acceptExisting) return CompletableFuture.failedFuture(failure);
-              return verifyExisting(admin, binding, scope).handle((ignored, verifyFailure) -> {
-                if (verifyFailure == null) return null;
-                Throwable createFailure = unwrap(failure);
-                Throwable descriptorFailure = unwrap(verifyFailure);
-                if (createFailure != descriptorFailure) createFailure.addSuppressed(descriptorFailure);
-                throw new CompletionException(createFailure);
-              });
-            });
-          });
+    return request.borrowConnection(connections, operatorIdentity).thenCompose(connection ->
+        initializeWithAdmin(connection.getAdmin(), binding, scope, acceptExisting));
+  }
+
+  private static CompletableFuture<Void> initializeWithAdmin(
+      AsyncAdmin admin, AuthControlBinding binding, RequestScope scope, boolean acceptExisting) {
+    return HBaseRequestCompletion.startRequest(scope, () -> admin.tableExists(binding.table()))
+        .thenCompose(exists -> {
+          if (exists) {
+            return acceptExisting
+                ? verifyExisting(admin, binding, scope)
+                : CompletableFuture.failedFuture(new IllegalStateException(
+                    "auth-control table already exists; fresh initialization was refused"));
+          }
+          return createAndVerify(admin, binding, scope, acceptExisting);
+        });
+  }
+
+  private static CompletableFuture<Void> createAndVerify(
+      AsyncAdmin admin, AuthControlBinding binding, RequestScope scope, boolean acceptExisting) {
+    byte[][] splits = binding.splitKeys().toArray(byte[][]::new);
+    CompletableFuture<Void> create = HBaseRequestCompletion.startRequest(
+        scope, () -> admin.createTable(binding.descriptor(), splits));
+    return create.handle((ignored, failure) -> failure).thenCompose(failure -> {
+      if (failure == null) return verifyExisting(admin, binding, scope);
+      if (!acceptExisting) return CompletableFuture.failedFuture(failure);
+      return verifyAfterUnknownCreate(admin, binding, scope, failure);
+    });
+  }
+
+  private static CompletableFuture<Void> verifyAfterUnknownCreate(
+      AsyncAdmin admin, AuthControlBinding binding, RequestScope scope, Throwable failure) {
+    return verifyExisting(admin, binding, scope).handle((ignored, verifyFailure) -> {
+      if (verifyFailure == null) return null;
+      Throwable createFailure = unwrap(failure);
+      Throwable descriptorFailure = unwrap(verifyFailure);
+      if (createFailure != descriptorFailure) createFailure.addSuppressed(descriptorFailure);
+      throw new CompletionException(createFailure);
     });
   }
 
@@ -98,13 +111,17 @@ public final class HBaseAuthControlInitializer {
             return CompletableFuture.failedFuture(new IllegalStateException(
                 "auth-control table is missing after initialization"));
           }
-          return HBaseRequestCompletion.startRequest(scope,
-              () -> admin.getDescriptor(binding.table())).thenCompose(descriptor -> {
-                binding.validate(descriptor);
-                return HBaseRequestCompletion.startRequest(
-                    scope, () -> admin.getRegions(binding.table()))
-                    .thenAccept(regions -> requireInitialRegions(binding, regions));
-              });
+          return verifyDescriptorAndRegions(admin, binding, scope);
+        });
+  }
+
+  private static CompletableFuture<Void> verifyDescriptorAndRegions(
+      AsyncAdmin admin, AuthControlBinding binding, RequestScope scope) {
+    return HBaseRequestCompletion.startRequest(scope, () -> admin.getDescriptor(binding.table()))
+        .thenCompose(descriptor -> {
+          binding.validate(descriptor);
+          return HBaseRequestCompletion.startRequest(scope, () -> admin.getRegions(binding.table()))
+              .thenAccept(regions -> requireInitialRegions(binding, regions));
         });
   }
 
@@ -115,28 +132,36 @@ public final class HBaseAuthControlInitializer {
    */
   static void requireInitialRegions(
       AuthControlBinding binding, List<RegionInfo> regions) {
+    List<RegionInfo> ordered = livePrimaryRegions(regions);
+    List<byte[]> expectedStarts = new ArrayList<>();
+    expectedStarts.add(new byte[0]);
+    expectedStarts.addAll(binding.splitKeys());
+    List<RegionInfo> uniqueRanges = contiguousUniqueRanges(ordered);
+    requireCompleteRanges(uniqueRanges);
+    requireSaltBoundaries(uniqueRanges, expectedStarts);
+  }
+
+  private static List<RegionInfo> livePrimaryRegions(List<RegionInfo> regions) {
     if (regions == null || regions.isEmpty()) {
-      throw new IllegalArgumentException(
-          "auth-control table regions do not match the configured salt binding");
+      throw invalidRegions();
     }
     List<RegionInfo> ordered = new ArrayList<>(regions.size());
     for (RegionInfo region : regions) {
       if (region == null) {
-        throw new IllegalArgumentException(
-            "auth-control table regions do not match the configured salt binding");
+        throw invalidRegions();
       }
       if (region.getReplicaId() == 0 && !region.isSplitParent()) {
         ordered.add(region);
       }
     }
     if (ordered.isEmpty()) {
-      throw new IllegalArgumentException(
-          "auth-control table regions do not match the configured salt binding");
+      throw invalidRegions();
     }
     ordered.sort(Comparator.comparing(RegionInfo::getStartKey, Arrays::compareUnsigned));
-    List<byte[]> expectedStarts = new ArrayList<>();
-    expectedStarts.add(new byte[0]);
-    expectedStarts.addAll(binding.splitKeys());
+    return ordered;
+  }
+
+  private static List<RegionInfo> contiguousUniqueRanges(List<RegionInfo> ordered) {
     List<RegionInfo> uniqueRanges = new ArrayList<>();
     for (RegionInfo region : ordered) {
       if (!uniqueRanges.isEmpty()) {
@@ -148,16 +173,18 @@ public final class HBaseAuthControlInitializer {
         }
         if (previous.getEndKey().length == 0
             || !Arrays.equals(previous.getEndKey(), region.getStartKey())) {
-          throw new IllegalArgumentException(
-              "auth-control table regions do not match the configured salt binding");
+          throw invalidRegions();
         }
       }
       uniqueRanges.add(region);
     }
+    return uniqueRanges;
+  }
+
+  private static void requireCompleteRanges(List<RegionInfo> uniqueRanges) {
     if (uniqueRanges.get(0).getStartKey().length != 0
         || uniqueRanges.get(uniqueRanges.size() - 1).getEndKey().length != 0) {
-      throw new IllegalArgumentException(
-          "auth-control table regions do not match the configured salt binding");
+      throw invalidRegions();
     }
     for (int index = 0; index < uniqueRanges.size(); index++) {
       RegionInfo region = uniqueRanges.get(index);
@@ -165,18 +192,25 @@ public final class HBaseAuthControlInitializer {
       byte[] end = region.getEndKey();
       if ((end.length == 0 && index + 1 < uniqueRanges.size())
           || (end.length != 0 && Arrays.compareUnsigned(start, end) >= 0)) {
-        throw new IllegalArgumentException(
-            "auth-control table regions do not match the configured salt binding");
+        throw invalidRegions();
       }
     }
+  }
+
+  private static void requireSaltBoundaries(
+      List<RegionInfo> uniqueRanges, List<byte[]> expectedStarts) {
     for (int index = 1; index < expectedStarts.size(); index++) {
       byte[] expectedStart = expectedStarts.get(index);
       if (uniqueRanges.stream().noneMatch(region ->
           Arrays.equals(region.getStartKey(), expectedStart))) {
-        throw new IllegalArgumentException(
-            "auth-control table regions do not match the configured salt binding");
+        throw invalidRegions();
       }
     }
+  }
+
+  private static IllegalArgumentException invalidRegions() {
+    return new IllegalArgumentException(
+        "auth-control table regions do not match the configured salt binding");
   }
 
   private static Throwable unwrap(Throwable failure) {
