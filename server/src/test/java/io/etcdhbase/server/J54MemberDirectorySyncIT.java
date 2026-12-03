@@ -20,6 +20,8 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.membership.DeploymentBinding;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.identity.HBaseAccessVerifiers;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
@@ -30,6 +32,7 @@ import io.etcdhbase.hbase.storage.HBaseMemberDirectoryStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.auth.J50DeploymentBindingAuthorizer;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
+import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.membership.DeploymentBindingLifecycle;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
@@ -118,6 +121,7 @@ class J54MemberDirectorySyncIT {
 
         runMemberDirectoryScenario(root, initialization, source.tableGroupId(), plan,
             identities, identity, ownerACertificate, ownerBCertificate);
+        verifyDirectoryAndAuxiliaryManifest(plan, identities, identity);
       }
     }
   }
@@ -309,9 +313,37 @@ class J54MemberDirectorySyncIT {
         .toCompletableFuture().get(30, TimeUnit.SECONDS);
     TableDescriptor descriptor = connection.getAdmin().getDescriptor(plan.system().table())
         .get(30, TimeUnit.SECONDS);
+    assertManifestMatchesCategories(descriptor);
     TableDescriptor enabled = plan.system().withMemberDirectoryCapability(
         plan.system().withDeploymentBindingCapability(descriptor));
+    assertTrue(plan.system().supportsDeploymentBindings(enabled));
+    assertTrue(plan.system().supportsMemberDirectory(enabled));
+    assertManifestMatchesCategories(enabled);
     connection.getAdmin().modifyTable(enabled).get(30, TimeUnit.SECONDS);
+  }
+
+  private static void verifyDirectoryAndAuxiliaryManifest(M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider identities, AuthorizedBackendIdentity identity) throws Exception {
+    AsyncConnection connection = identities.connectionFor(identity)
+        .toCompletableFuture().get(30, TimeUnit.SECONDS);
+    TableDescriptor descriptor = connection.getAdmin().getDescriptor(plan.system().table())
+        .get(30, TimeUnit.SECONDS);
+    assertTrue(plan.system().supportsDeploymentBindings(descriptor));
+    assertTrue(plan.system().supportsMemberDirectory(descriptor));
+    assertTrue(plan.system().supportsAuxiliary(descriptor));
+    assertManifestMatchesCategories(descriptor);
+  }
+
+  private static void assertManifestMatchesCategories(TableDescriptor descriptor) {
+    String encoded = descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE);
+    assertTrue(encoded != null, "fresh system table must declare its schema manifest");
+    Set<String> manifestCategories = SchemaCapabilityManifest.parse(encoded).capabilities().stream()
+        .map(SchemaCapability::id)
+        .filter(id -> id.startsWith("system.record."))
+        .map(id -> id.substring("system.record.".length()))
+        .collect(Collectors.toSet());
+    Set<String> categories = Set.of(descriptor.getValue("etcdhbase.m0.record-categories").split(","));
+    assertEquals(categories, manifestCategories);
   }
 
   private static InitializationConfiguration initialization(Path root, int clientPort) throws Exception {
@@ -343,13 +375,17 @@ class J54MemberDirectorySyncIT {
         initialization.tableGroups(), RESOURCES);
   }
 
-  private static M3RuntimeConfiguration activation(String memberId) {
-    return new M3RuntimeConfiguration(memberId, 3_000, 300, 60_000, 30_000,
-        512L << 20, 1_572_864, 2, 16, 60_000);
+  private static M3RuntimeConfiguration activation(String memberId) throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    Path example = WireProcesses.repositoryRoot().resolve("config/examples/m4/activation.json");
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(example));
+    tree.put("member_id", memberId).put("owner_lease_ms", 3_000).put("heartbeat_ms", 300);
+    return new M3RuntimeConfigurationLoader(M3RuntimeConfiguration.ActivationProfile.PUBLIC_TEST)
+        .load(new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
   }
 
   private static M3RuntimeConfiguration ownerActivation(String memberId, String instanceId,
-      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) {
+      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) throws Exception {
     M3RuntimeConfiguration base = activation(memberId);
     return new M3RuntimeConfiguration(base.memberId(), base.ownerLeaseMs(), base.heartbeatMs(),
         base.startupTimeoutMs(), base.shutdownTimeoutMs(), base.memoryBytes(),

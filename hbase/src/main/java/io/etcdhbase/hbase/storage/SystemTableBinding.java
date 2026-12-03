@@ -276,19 +276,17 @@ public final class SystemTableBinding {
 
   /** Declares the root and immutable-page record domains without changing existing rows. */
   public TableDescriptor withMemberDirectoryCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsMemberDirectory(descriptor)) return descriptor;
     String format = descriptor.getValue(MEMBER_DIRECTORY_FORMAT_KEY);
     if (format != null && !MEMBER_DIRECTORY_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException("system table declares an unsupported member directory format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(MEMBER_DIRECTORY_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue(MEMBER_DIRECTORY_FORMAT_KEY, MEMBER_DIRECTORY_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, MEMBER_DIRECTORY_RECORD_CATEGORIES))
+            .setValue(MEMBER_DIRECTORY_FORMAT_KEY, MEMBER_DIRECTORY_FORMAT_VALUE)
+            .build();
     if (!supportsMemberDirectory(upgraded)) {
       throw new IllegalStateException("member directory descriptor capability could not be constructed");
     }

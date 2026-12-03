@@ -48,7 +48,8 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
           new FormatMarker("etcdhbase.m4.event-index-format", List.of("1")),
           new FormatMarker("etcdhbase.m5.compaction-format", List.of("1")),
           new FormatMarker("etcdhbase.m5.maintenance-alarm-format", List.of("1")),
-          new FormatMarker("etcdhbase.m5.deployment-binding-format", List.of("1")));
+          new FormatMarker("etcdhbase.m5.deployment-binding-format", List.of("1")),
+          new FormatMarker("etcdhbase.m5.member-directory-format", List.of("1")));
   private static final List<SupportedCapability> SUPPORTED_CAPABILITIES =
       List.of(
           new SupportedCapability(
@@ -101,7 +102,13 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
               "etcdhbase.m5.deployment-binding-format",
               CommitState.FORMAT_VERSION,
               CommitState.FORMAT_VERSION,
-              (binding, descriptor) -> withDeploymentBindingCapability(descriptor)));
+              (binding, descriptor) -> withDeploymentBindingCapability(descriptor)),
+          new SupportedCapability(
+              "member directory",
+              "etcdhbase.m5.member-directory-format",
+              CommitState.FORMAT_VERSION,
+              CommitState.FORMAT_VERSION,
+              SystemTableBinding::withMemberDirectoryCapability));
 
   @Test
   void completeBootstrapEvidenceIsCompatibleForBothHistoryLayouts() throws Exception {

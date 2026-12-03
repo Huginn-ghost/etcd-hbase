@@ -27,7 +27,8 @@
     "authorization-read-acl",
     "two-endpoint-go-sync-and-etcdctl-member-list",
     "durable-revocation-fence",
-    "expired-member-removal"
+    "expired-member-removal",
+    "fresh-manifest-directory-and-m4-upgrade-compatibility"
   ],
   "tests": [
     {
@@ -99,6 +100,28 @@
       "methods": [
         "durableRevocationBetweenFenceReadAndRootCasMakesStalePublicationUnreadable",
         "activeMemberRenewalRemovesAnExpiredMemberFromThePersistedDirectory"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.storage.SystemTableBindingTest",
+      "methods": [
+        "memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "surefire",
+      "class": "io.etcdhbase.admin.BootstrapTableGroupCompatibilityEvaluatorTest",
+      "methods": [
+        "legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible",
+        "unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts",
+        "unknownCapabilityFormatsRemainUnknownWithKnownExtendedCategoriesForBothLayouts",
+        "knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities",
+        "supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts",
+        "missingCapabilityFormatMarkerConflictsWithDeclaredCapability",
+        "manifestDeclarationsMustMatchDescriptorCategories"
       ]
     }
   ]

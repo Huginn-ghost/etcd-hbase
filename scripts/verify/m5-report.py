@@ -993,6 +993,7 @@ J54_SCENARIOS = {
     'two-endpoint-go-sync-and-etcdctl-member-list',
     'durable-revocation-fence',
     'expired-member-removal',
+    'fresh-manifest-directory-and-m4-upgrade-compatibility',
 }
 J54_REQUIRED_TESTS = {
     ('core', 'surefire', 'io.etcdhbase.core.membership.MemberDirectoryLifecycleTest'): {
@@ -1021,6 +1022,18 @@ J54_REQUIRED_TESTS = {
         'corruptStoredDirectoryDataMapsToDataLossWithoutReturningMembers',
         'revisionBarrierFailureIsUnavailableAndDoesNotReturnMembers',
         'unsupportedDirectoryCapabilityReturnsUnavailableWithoutReadingRevision',
+    },
+    ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.SystemTableBindingTest'): {
+        'memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat',
+    },
+    ('admin', 'surefire', 'io.etcdhbase.admin.BootstrapTableGroupCompatibilityEvaluatorTest'): {
+        'legacyDescriptorsRemainReadableButNeverBecomeWriteCompatible',
+        'unknownCapabilityFormatMarkersFailClosedForBothHistoryLayouts',
+        'unknownCapabilityFormatsRemainUnknownWithKnownExtendedCategoriesForBothLayouts',
+        'knownCapabilityFormatMarkersRequireMatchingDescriptorCapabilities',
+        'supportedSystemCapabilityDeclarationsRemainCompatibleForBothHistoryLayouts',
+        'missingCapabilityFormatMarkerConflictsWithDeclaredCapability',
+        'manifestDeclarationsMustMatchDescriptorCategories',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.J54MemberDirectoryStoreIT'): {
         'rejectsStoredRootAndPageIdentityMismatchesAsCorrupt',
@@ -1053,7 +1066,7 @@ def _validate_j54(task: dict[str, object], repo: Path) -> None:
         raise ReportError("J54.4 must execute HBase and server integration profiles")
     for entry in profiles:
         _validate_maven_profile(repo, entry["module"], entry["id"])
-    _validate_suites(task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "server"})
+    _validate_suites(task, repo, "J54", J54_REQUIRED_TESTS, {"core", "hbase", "admin", "server"})
 
 def _verify_j52_oracle(commands: list[dict[str, object]], artifact_root: Path) -> None:
     oracle = [entry for entry in commands if entry.get("name") == "native-oracle"]
