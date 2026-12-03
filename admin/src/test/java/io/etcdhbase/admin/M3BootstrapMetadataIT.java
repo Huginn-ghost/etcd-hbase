@@ -404,67 +404,9 @@ class M3BootstrapMetadataIT {
           authControlConnections,
           authControlIdentity,
           authBinding);
-      AuthenticationScope managementScope = new AuthenticationScope(
-          context.source().tableGroupId(), context.source().hbaseProfile().id());
-      var wrongManagementContext = new BootstrapAuthControlContext(
-          managementConnections,
-          restartedIdentity,
-          "wrong-management-provider",
-          managementScope,
-          authControlAdministratorConnections,
-          authControlAdministratorIdentity,
-          AUTH_CONTROL_ADMIN_PROVIDER_ID,
-          authControlConnections,
-          authControlIdentity,
-          AUTH_CONTROL_PROVIDER_ID,
-          AUTH_CONTROL_SCOPE,
-          authBinding);
-      assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
-          () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
-              context.physicalPlan(), context.pins(), context.input(),
-              context.plan().digest(), registryConfiguration, registry,
-              wrongManagementContext));
-      var wrongAuthScopeContext = new BootstrapAuthControlContext(
-          managementConnections,
-          restartedIdentity,
-          context.source().identityProviderId(),
-          managementScope,
-          authControlAdministratorConnections,
-          authControlAdministratorIdentity,
-          AUTH_CONTROL_ADMIN_PROVIDER_ID,
-          authControlConnections,
-          authControlIdentity,
-          AUTH_CONTROL_PROVIDER_ID,
-          new AuthenticationScope("wrong-auth-control", "auth-control"),
-          authBinding);
-      assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
-          () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
-              context.physicalPlan(), context.pins(), context.input(),
-              context.plan().digest(), registryConfiguration, registry,
-              wrongAuthScopeContext));
-      var wrongAuthControlAdministratorContext = new BootstrapAuthControlContext(
-          managementConnections,
-          restartedIdentity,
-          context.source().identityProviderId(),
-          managementScope,
-          authControlAdministratorConnections,
-          authControlAdministratorIdentity,
-          "wrong-auth-control-admin-provider",
-          authControlConnections,
-          authControlIdentity,
-          AUTH_CONTROL_PROVIDER_ID,
-          AUTH_CONTROL_SCOPE,
-          authBinding);
-      assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
-          () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
-              context.physicalPlan(), context.pins(), context.input(),
-              context.plan().digest(), registryConfiguration, registry,
-              wrongAuthControlAdministratorContext));
-      assertEquals(0, managementConnections.connectionRequests());
-      assertEquals(0, authControlAdministratorConnections.connectionRequests());
-      assertEquals(0, authControlConnections.connectionRequests());
-      assertEquals(BootstrapRegistryPhase.TABLES_CREATED,
-          registry.read(claimed.key()).orElseThrow().phase());
+      assertRejectsUntrustedIdentities(
+          environment, claimed, authContext, managementConnections,
+          authControlAdministratorConnections, authControlConnections);
       M3TableGroupInitializer.BootstrapMetadataReadyResult ready =
           M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
               context.physicalPlan(),
@@ -650,6 +592,82 @@ class M3BootstrapMetadataIT {
       assertActiveAfterProcessRestart(
           environment, snapshot, authBinding, persistedActive, activeBytes);
     }
+  }
+
+  private static void assertRejectsUntrustedIdentities(
+      RecoveryEnvironment environment, BootstrapRegistryRecord claimed,
+      BootstrapAuthControlContext authContext, ObservedConnectionFactory managementConnections,
+      ObservedConnectionFactory authControlAdministratorConnections,
+      ObservedConnectionFactory authControlConnections) throws Exception {
+    PlanContext context = environment.context();
+    BootstrapRegistryConfiguration registryConfiguration = environment.registryConfiguration();
+    HBaseBootstrapRegistryStore registry = environment.registry();
+    AuthorizedBackendIdentity restartedIdentity = authContext.managementIdentity();
+    AuthorizedBackendIdentity authControlAdministratorIdentity =
+        authContext.authControlAdministratorIdentity();
+    AuthorizedBackendIdentity authControlIdentity = authContext.authControlIdentity();
+    AuthControlBinding authBinding = authContext.binding();
+    AuthenticationScope managementScope = new AuthenticationScope(
+        context.source().tableGroupId(), context.source().hbaseProfile().id());
+    var wrongManagementContext = new BootstrapAuthControlContext(
+        managementConnections,
+        restartedIdentity,
+        "wrong-management-provider",
+        managementScope,
+        authControlAdministratorConnections,
+        authControlAdministratorIdentity,
+        AUTH_CONTROL_ADMIN_PROVIDER_ID,
+        authControlConnections,
+        authControlIdentity,
+        AUTH_CONTROL_PROVIDER_ID,
+        AUTH_CONTROL_SCOPE,
+        authBinding);
+    assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+        () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+            context.physicalPlan(), context.pins(), context.input(),
+            context.plan().digest(), registryConfiguration, registry,
+            wrongManagementContext));
+    var wrongAuthScopeContext = new BootstrapAuthControlContext(
+        managementConnections,
+        restartedIdentity,
+        context.source().identityProviderId(),
+        managementScope,
+        authControlAdministratorConnections,
+        authControlAdministratorIdentity,
+        AUTH_CONTROL_ADMIN_PROVIDER_ID,
+        authControlConnections,
+        authControlIdentity,
+        AUTH_CONTROL_PROVIDER_ID,
+        new AuthenticationScope("wrong-auth-control", "auth-control"),
+        authBinding);
+    assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+        () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+            context.physicalPlan(), context.pins(), context.input(),
+            context.plan().digest(), registryConfiguration, registry,
+            wrongAuthScopeContext));
+    var wrongAuthControlAdministratorContext = new BootstrapAuthControlContext(
+        managementConnections,
+        restartedIdentity,
+        context.source().identityProviderId(),
+        managementScope,
+        authControlAdministratorConnections,
+        authControlAdministratorIdentity,
+        "wrong-auth-control-admin-provider",
+        authControlConnections,
+        authControlIdentity,
+        AUTH_CONTROL_PROVIDER_ID,
+        AUTH_CONTROL_SCOPE,
+        authBinding);
+    assertThrows(io.etcdhbase.spi.identity.BackendIdentityException.class,
+        () -> M3TableGroupInitializer.initializeBootstrapMetadataAndAuthControl(
+            context.physicalPlan(), context.pins(), context.input(),
+            context.plan().digest(), registryConfiguration, registry,
+            wrongAuthControlAdministratorContext));
+    assertEquals(0, managementConnections.connectionRequests());
+    assertEquals(0, authControlAdministratorConnections.connectionRequests());
+    assertEquals(0, authControlConnections.connectionRequests());
+    assertEquals(BootstrapRegistryPhase.TABLES_CREATED,
+        registry.read(claimed.key()).orElseThrow().phase());
   }
 
   private static M3TableGroupInitializer.BootstrapMetadataResult initializeMetadata(
