@@ -37,6 +37,9 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   private final Map<WatchReplayOpenResourceFailureStage, LongAdder> watchReplayOpenResourceFailures;
   private final AtomicReference<BudgetManager.AdmissionFailureSnapshot>
       watchReplayLookupAdmissionFailure = new AtomicReference<>();
+  private final AtomicLong tableGroupSizeSampleSequence = new AtomicLong();
+  private final AtomicReference<SequencedTableGroupSizeSample> tableGroupSizeSample =
+      new AtomicReference<>();
   private final LongAdder putOutputBytes = new LongAdder();
   private final LongAdder txnOutputBytes = new LongAdder();
   private final LongAdder leaseRenewalRequests = new LongAdder();
@@ -440,6 +443,36 @@ public final class RequestMetrics implements RequestCompletionRecorder {
         leaseExpiryWindowStopExclusive.get());
   }
 
+  /** Reserves ordering for a Status sample before its asynchronous HBase reads begin. */
+  public long beginTableGroupSizeSample() {
+    return tableGroupSizeSampleSequence.updateAndGet(current -> {
+      if (current == Long.MAX_VALUE) {
+        throw new IllegalStateException("table-group size sample sequence is exhausted");
+      }
+      return current + 1;
+    });
+  }
+
+  /** Records a bounded sample only if no later-started Status read has completed first. */
+  public void recordTableGroupSizeSample(long sequence, String tableGroupId, int physicalTableCount,
+      long sampledAtEpochMillis, boolean available, long compressedBytes, long uncompressedBytes) {
+    if (sequence < 1 || sequence > tableGroupSizeSampleSequence.get()) {
+      throw new IllegalArgumentException("table-group size sample sequence was not reserved");
+    }
+    var sample = new SequencedTableGroupSizeSample(sequence, new TableGroupSizeSnapshot(
+        tableGroupId, physicalTableCount, sampledAtEpochMillis, available,
+        compressedBytes, uncompressedBytes));
+    SequencedTableGroupSizeSample current;
+    do {
+      current = tableGroupSizeSample.get();
+      if (current != null && current.sequence() >= sequence) return;
+    } while (!tableGroupSizeSample.compareAndSet(current, sample));
+  }
+
+  public Optional<TableGroupSizeSnapshot> tableGroupSizeSample() {
+    return Optional.ofNullable(tableGroupSizeSample.get()).map(SequencedTableGroupSizeSample::sample);
+  }
+
   public void recordPutStage(PutStage stage, long elapsedNanos) {
     Objects.requireNonNull(stage, "stage");
     if (elapsedNanos < 0) throw new IllegalArgumentException("elapsedNanos must not be negative");
@@ -546,6 +579,21 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   }
 
   public record Snapshot(long completed, long totalElapsedNanos, long cleanupFailures) {}
+
+  public record TableGroupSizeSnapshot(String tableGroupId, int physicalTableCount,
+      long sampledAtEpochMillis, boolean available, long compressedBytes, long uncompressedBytes) {
+    public TableGroupSizeSnapshot {
+      Objects.requireNonNull(tableGroupId, "tableGroupId");
+      if (tableGroupId.isBlank() || tableGroupId.length() > 64
+          || physicalTableCount < 1 || physicalTableCount > 64 || sampledAtEpochMillis < 1
+          || compressedBytes < 0 || uncompressedBytes < 0
+          || (!available && (compressedBytes != 0 || uncompressedBytes != 0))) {
+        throw new IllegalArgumentException("table-group size sample is invalid");
+      }
+    }
+  }
+
+  private record SequencedTableGroupSizeSample(long sequence, TableGroupSizeSnapshot sample) {}
 
   public record StageSnapshot(long count, long totalNanos) {}
   public record LeaseExpirySnapshot(long scanRows, long scanBytes, long candidates,

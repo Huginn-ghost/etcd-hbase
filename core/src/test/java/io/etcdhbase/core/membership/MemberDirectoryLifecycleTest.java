@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -355,6 +356,54 @@ class MemberDirectoryLifecycleTest {
               () -> fixture.lifecycle.publish(fences, fixture.scope).thenApply(ignored -> 74L));
       assertDirectoryFailure(changed, Reason.CONCURRENT_PUBLICATION);
       assertEquals(2, fixture.directoryStore.root("group-a").orElseThrow().generation());
+    }
+  }
+
+  @Test
+  void resolvesOnlyOneActiveMemberForAnInstanceDigest() {
+    try (Fixture fixture = new Fixture()) {
+      DeploymentBinding active = activeBinding(52, DEFAULT_EXPIRY);
+      fixture.bindingStore.put(active);
+      fixture.lifecycle.publish(List.of(fence(active)), fixture.scope).join();
+
+      assertEquals(OptionalLong.of(active.memberId()), fixture.lifecycle
+          .memberIdForInstanceDigest("group-a", active.instanceDigest(), fixture.scope).join());
+      assertEquals(OptionalLong.empty(), fixture.lifecycle
+          .memberIdForInstanceDigest("group-a", digest(9), fixture.scope).join());
+    }
+  }
+
+  @Test
+  void rejectsAmbiguousRevokedAndExpiredInstanceDigestMappings() {
+    try (Fixture fixture = new Fixture()) {
+      DeploymentBinding first = activeBinding(53, DEFAULT_EXPIRY);
+      DeploymentBinding second = activeBinding(54, DEFAULT_EXPIRY);
+      fixture.bindingStore.put(first);
+      fixture.bindingStore.put(second);
+      fixture.lifecycle.publish(List.of(fence(first), fence(second)), fixture.scope).join();
+
+      assertDirectoryFailure(fixture.lifecycle.memberIdForInstanceDigest(
+          "group-a", first.instanceDigest(), fixture.scope), Reason.CORRUPT);
+    }
+
+    try (Fixture fixture = new Fixture()) {
+      DeploymentBinding active = activeBinding(55, DEFAULT_EXPIRY);
+      fixture.bindingStore.put(active);
+      fixture.lifecycle.publish(List.of(fence(active)), fixture.scope).join();
+      fixture.bindingStore.put(active.beginRevocation());
+
+      assertDirectoryFailure(fixture.lifecycle.memberIdForInstanceDigest(
+          "group-a", active.instanceDigest(), fixture.scope), Reason.UNAVAILABLE);
+    }
+
+    try (Fixture fixture = new Fixture()) {
+      DeploymentBinding active = activeBinding(56, DEFAULT_EXPIRY);
+      fixture.bindingStore.put(active);
+      fixture.lifecycle.publish(List.of(fence(active)), fixture.scope).join();
+      fixture.clock.set(Instant.ofEpochMilli(DEFAULT_EXPIRY));
+
+      assertDirectoryFailure(fixture.lifecycle.memberIdForInstanceDigest(
+          "group-a", active.instanceDigest(), fixture.scope), Reason.UNAVAILABLE);
     }
   }
 

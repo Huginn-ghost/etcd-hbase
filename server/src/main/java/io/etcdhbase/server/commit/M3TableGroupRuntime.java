@@ -72,6 +72,7 @@ import java.time.Duration;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -960,17 +961,32 @@ public final class M3TableGroupRuntime implements AutoCloseable {
                   return ResponseHeaderFactory.create(stores.clusterId(), activation.memberIdBits(),
                       snapshot.state().publishedRevision(), 0);
                 })));
-    var memberListReadTables = new java.util.ArrayList<org.apache.hadoop.hbase.TableName>();
-    memberListReadTables.add(plan.system().table());
-    memberListReadTables.add(plan.primary().table());
-    plan.current().ifPresent(current -> memberListReadTables.add(current.table()));
+    var tableGroupTables = tableGroupTables(plan);
+    var memberDirectory = memberDirectoryLifecycle(stores);
     var memberList = new MemberListGateway(plan.source().tableGroupId(), identity, authorization,
-        stores.clusterId(), activation.memberIdBits(), stores.control(),
-        memberDirectoryLifecycle(stores), connections, memberListReadTables, authSessions);
+        stores.clusterId(), activation.memberIdBits(), stores.control(), memberDirectory,
+        connections, tableGroupTables, authSessions);
     ClusterService clusterService = new ClusterService(memberList);
+    MaintenanceAlarmReader alarmReader = maintenanceAlarmReader(stores);
+    var sizeReader = new HBaseTableGroupSizeReader(connections, identity, tableGroupTables);
+    var statusConfiguration = new M3MaintenanceStatusReader.Configuration(
+        plan.source().tableGroupId(), stores.clusterId(), activation.memberIdBits(),
+        ApplicationBuildVersion.current(), tableGroupTables.size(), business.metrics(),
+        Clock.systemUTC(), owner::currentToken,
+        (ownerInstance, scope) -> {
+          Optional<ByteKey> digest = OwnerIncarnation.digestFromInstance(ownerInstance);
+          if (memberDirectory.isEmpty() || digest.isEmpty()) {
+            return CompletableFuture.completedFuture(OptionalLong.empty());
+          }
+          return memberDirectory.orElseThrow().memberIdForInstanceDigest(
+              plan.source().tableGroupId(), digest.orElseThrow(), scope);
+        });
+    var statusReader = new M3MaintenanceStatusReader(stores.control(), alarmReader,
+        sizeReader::read, statusConfiguration);
     MaintenanceService maintenanceService = createMaintenanceService(stores,
         plan.source().tableGroupId(), identity, authorization, authSessions,
-        business.txnReads()::invalidateAuthorization, activation.memberIdBits());
+        business.txnReads()::invalidateAuthorization, activation.memberIdBits(),
+        alarmReader, statusReader);
     return new ServiceComponents(new KvService(gateway, txnGateway, txnGateway::deleteRange,
         txnGateway::range).withCompact(assembleCompactGateway(activation, stores, pending, owner,
             compactAuthorization, compactions, physicalHistory, ownerForwarding == null ? Optional.empty()
@@ -989,25 +1005,42 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         Clock.systemUTC()));
   }
 
+  private static java.util.List<org.apache.hadoop.hbase.TableName> tableGroupTables(
+      M3TableGroupPlan plan) {
+    var tables = new java.util.ArrayList<org.apache.hadoop.hbase.TableName>();
+    tables.add(plan.system().table());
+    tables.add(plan.primary().table());
+    plan.current().ifPresent(current -> tables.add(current.table()));
+    return java.util.List.copyOf(tables);
+  }
+
+  private static MaintenanceAlarmReader maintenanceAlarmReader(TableGroupStores stores) {
+    if (!stores.records().supportsMaintenanceAlarms()) return null;
+    return new MaintenanceAlarmService(new HBaseMaintenanceAlarmStore(stores.records()));
+  }
+
   static MaintenanceService createMaintenanceService(TableGroupStores stores, String tableGroupId,
       AuthorizedBackendIdentity identity, ByteKey authorization, AuthSessionService authSessions,
       Consumer<ByteKey> invalidateReadAuthorization, long memberId) {
+    return createMaintenanceService(stores, tableGroupId, identity, authorization, authSessions,
+        invalidateReadAuthorization, memberId, maintenanceAlarmReader(stores), null);
+  }
+
+  static MaintenanceService createMaintenanceService(TableGroupStores stores, String tableGroupId,
+      AuthorizedBackendIdentity identity, ByteKey authorization, AuthSessionService authSessions,
+      Consumer<ByteKey> invalidateReadAuthorization, long memberId,
+      MaintenanceAlarmReader alarmReader, MaintenanceService.StatusReader statusReader) {
     Objects.requireNonNull(stores, "stores");
     Objects.requireNonNull(tableGroupId, "tableGroupId");
     Objects.requireNonNull(identity, "identity");
     Objects.requireNonNull(authorization, "authorization");
     Objects.requireNonNull(invalidateReadAuthorization, "invalidateReadAuthorization");
 
-    var records = stores.records();
-    if (!records.supportsMaintenanceAlarms()) return new MaintenanceService();
-
-    MaintenanceAlarmReader alarmReader =
-        new MaintenanceAlarmService(new HBaseMaintenanceAlarmStore(records));
     var requestIdentities = new AuthenticatedRequestIdentityResolver(
         tableGroupId, identity, authorization, authSessions, invalidateReadAuthorization);
     return new MaintenanceService(alarmReader,
         (authToken, scope) -> requestIdentities.resolve(authToken, scope)
-            .thenApply(resolved -> new MaintenanceService.AlarmRequestAccess() {
+            .thenApply(resolved -> new MaintenanceService.MaintenanceRequestAccess() {
               @Override
               public CompletableFuture<Void> revalidate(RequestScope requestScope) {
                 return requestIdentities.revalidate(resolved, requestScope);
@@ -1023,7 +1056,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
               new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
           return ResponseHeaderFactory.create(stores.clusterId(), memberId,
               snapshot.state().publishedRevision(), 0);
-        }));
+        }), statusReader);
   }
 
   private static Optional<CompactGateway.PhysicalCompletion> assembleHistoryGc(M3TableGroupPlan plan,

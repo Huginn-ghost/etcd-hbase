@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -288,6 +289,33 @@ public final class MemberDirectoryLifecycle {
   }
 
   /**
+   * Resolves one active member by the opaque instance digest stored in its durable binding.
+   * The root, pages, binding fences, expiry and revocation state are checked on every call.
+   */
+  public CompletableFuture<OptionalLong> memberIdForInstanceDigest(
+      String tableGroupId, ByteKey instanceDigest, RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    ByteKey checkedDigest = Objects.requireNonNull(instanceDigest, "instanceDigest");
+    if (checkedDigest.length() != 32) {
+      throw new IllegalArgumentException("instance digest must contain a 32-byte SHA-256 digest");
+    }
+    String checkedTableGroup = requireIdentifier(tableGroupId, "tableGroupId");
+    return readLiveRoot(checkedTableGroup, scope).thenCompose(root ->
+        readValidatedBindings(root, scope).thenApply(bindings -> {
+          long foundMemberId = 0;
+          for (DeploymentBinding binding : bindings) {
+            if (!binding.instanceDigest().equals(checkedDigest)) continue;
+            if (foundMemberId != 0) {
+              throw corrupt("member directory contains a duplicate instance digest");
+            }
+            foundMemberId = binding.memberId();
+          }
+          return foundMemberId == 0
+              ? OptionalLong.empty() : OptionalLong.of(foundMemberId);
+        }));
+  }
+
+  /**
    * Reads the revision only while the same strong directory root remains current. A concurrent
    * publication makes the header ambiguous, so this call fails closed instead of pairing a
    * revision observed beside one root with members from another generation.
@@ -343,6 +371,18 @@ public final class MemberDirectoryLifecycle {
   }
 
   private CompletableFuture<Snapshot> readSnapshot(Root root, RequestScope scope) {
+    return readValidatedBindings(root, scope).thenApply(current -> {
+      List<Member> members = new ArrayList<>(current.size());
+      for (DeploymentBinding binding : current) {
+        members.add(new Member(binding.memberId(), binding.incarnation(), binding.clientUrls(),
+            Instant.ofEpochMilli(binding.expiresAtEpochMillis())));
+      }
+      return new Snapshot(root.generation(), root.generationId(), root.expiresAt(), members);
+    });
+  }
+
+  private CompletableFuture<List<DeploymentBinding>> readValidatedBindings(
+      Root root, RequestScope scope) {
     if (!root.expiresAt().isAfter(clock.instant())) {
       return CompletableFuture.failedFuture(unavailable("member directory root has expired"));
     }
@@ -359,17 +399,14 @@ public final class MemberDirectoryLifecycle {
         if (!root.expiresAt().equals(earliestBindingExpiry)) {
           throw corrupt("member directory expiry does not match its bindings");
         }
-        List<Member> members = new ArrayList<>(current.size());
         for (int index = 0; index < current.size(); index++) {
           DeploymentBinding binding = current.get(index);
           if (!fences.get(index).matches(binding) || binding.phase() != Phase.ACTIVE
               || !binding.acceptsNewOperationsAt(completedAt)) {
             throw unavailable("member binding fence is expired or no longer current");
           }
-          members.add(new Member(binding.memberId(), binding.incarnation(), binding.clientUrls(),
-              Instant.ofEpochMilli(binding.expiresAtEpochMillis())));
         }
-        return new Snapshot(root.generation(), root.generationId(), root.expiresAt(), members);
+        return current;
       });
     });
   }

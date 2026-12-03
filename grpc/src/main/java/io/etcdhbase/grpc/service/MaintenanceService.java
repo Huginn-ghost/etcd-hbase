@@ -19,16 +19,18 @@ import java.util.function.Supplier;
 /** M0 Maintenance surface with an optional read-only alarm handler. */
 public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBase {
   private final MaintenanceAlarmReader alarmReader;
-  private final AlarmAccessResolver alarmAccessResolver;
+  private final MaintenanceAccessResolver accessResolver;
   private final AlarmHeaderReader alarmHeaderReader;
+  private final StatusReader statusReader;
   private final Supplier<RequestScope> currentScope;
   private final Supplier<Optional<String>> currentAuthToken;
 
   /** Keeps the M0 service surface explicitly unimplemented until a table-group handler is wired. */
   public MaintenanceService() {
     this.alarmReader = null;
-    this.alarmAccessResolver = null;
+    this.accessResolver = null;
     this.alarmHeaderReader = null;
+    this.statusReader = null;
     this.currentScope = RequestScopeInterceptor::currentScope;
     this.currentAuthToken = RequestScopeInterceptor::currentAuthToken;
   }
@@ -39,17 +41,28 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
    * table-group header for this request.
    */
   public MaintenanceService(MaintenanceAlarmReader alarmReader,
-      AlarmAccessResolver alarmAccessResolver, AlarmHeaderReader alarmHeaderReader) {
-    this(alarmReader, alarmAccessResolver, alarmHeaderReader,
+      MaintenanceAccessResolver accessResolver, AlarmHeaderReader alarmHeaderReader) {
+    this(alarmReader, accessResolver, alarmHeaderReader, null,
+        RequestScopeInterceptor::currentScope, RequestScopeInterceptor::currentAuthToken);
+  }
+
+  /** Creates a table-group maintenance service with read-only Alarm and Status handlers. */
+  public MaintenanceService(MaintenanceAlarmReader alarmReader,
+      MaintenanceAccessResolver accessResolver, AlarmHeaderReader alarmHeaderReader,
+      StatusReader statusReader) {
+    this(alarmReader, accessResolver, alarmHeaderReader, statusReader,
         RequestScopeInterceptor::currentScope, RequestScopeInterceptor::currentAuthToken);
   }
 
   MaintenanceService(MaintenanceAlarmReader alarmReader,
-      AlarmAccessResolver alarmAccessResolver, AlarmHeaderReader alarmHeaderReader,
+      MaintenanceAccessResolver accessResolver, AlarmHeaderReader alarmHeaderReader,
+      StatusReader statusReader,
       Supplier<RequestScope> currentScope, Supplier<Optional<String>> currentAuthToken) {
-    this.alarmReader = Objects.requireNonNull(alarmReader, "alarmReader");
-    this.alarmAccessResolver = Objects.requireNonNull(alarmAccessResolver, "alarmAccessResolver");
-    this.alarmHeaderReader = Objects.requireNonNull(alarmHeaderReader, "alarmHeaderReader");
+    this.alarmReader = alarmReader;
+    this.accessResolver = Objects.requireNonNull(accessResolver, "accessResolver");
+    this.alarmHeaderReader = alarmReader == null ? alarmHeaderReader
+        : Objects.requireNonNull(alarmHeaderReader, "alarmHeaderReader");
+    this.statusReader = statusReader;
     this.currentScope = Objects.requireNonNull(currentScope, "currentScope");
     this.currentAuthToken = Objects.requireNonNull(currentAuthToken, "currentAuthToken");
   }
@@ -97,7 +110,7 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
 
   private CompletableFuture<Rpc.AlarmResponse> readAlarmResponse(
       Rpc.AlarmRequest request, Optional<String> authToken, RequestScope scope) {
-    return invoke(() -> alarmAccessResolver.authorize(authToken, scope),
+    return invoke(() -> accessResolver.authorize(authToken, scope),
         "alarm authorization future").thenCompose(access -> {
           if (access == null) {
             return CompletableFuture.failedFuture(
@@ -172,7 +185,53 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
   @Override
   public void status(
       Rpc.StatusRequest request, StreamObserver<Rpc.StatusResponse> responseObserver) {
-    UnimplementedStreams.failUnary(responseObserver, "Maintenance.Status");
+    Objects.requireNonNull(responseObserver, "responseObserver");
+    Objects.requireNonNull(request, "request");
+    if (statusReader == null) {
+      UnimplementedStreams.failUnary(responseObserver, "Maintenance.Status");
+      return;
+    }
+
+    final RequestScope scope;
+    final Optional<String> authToken;
+    try {
+      scope = Objects.requireNonNull(currentScope.get(), "request scope");
+      authToken = Objects.requireNonNull(currentAuthToken.get(), "auth token context");
+    } catch (RuntimeException failure) {
+      responseObserver.onError(ErrorProjection.project(failure));
+      return;
+    }
+
+    readStatusResponse(authToken, scope).whenComplete((response, failure) -> {
+      if (failure != null) {
+        responseObserver.onError(ErrorProjection.project(failure));
+      } else {
+        responseObserver.onNext(response);
+        responseObserver.onCompleted();
+      }
+    });
+  }
+
+  private CompletableFuture<Rpc.StatusResponse> readStatusResponse(
+      Optional<String> authToken, RequestScope scope) {
+    return invoke(() -> accessResolver.authorize(authToken, scope),
+        "maintenance status authorization future").thenCompose(access -> {
+          if (access == null) {
+            return CompletableFuture.failedFuture(
+                new IllegalStateException("maintenance status authorization returned no access lease"));
+          }
+          access.releaseAfterPhysicalDrain(scope);
+          return invoke(() -> statusReader.read(scope), "maintenance status future")
+              .thenCompose(response -> {
+                if (response == null) {
+                  return CompletableFuture.failedFuture(
+                      new IllegalStateException("maintenance status reader returned no response"));
+                }
+                return invoke(() -> access.revalidate(scope),
+                    "maintenance status access revalidation future")
+                    .thenApply(ignored -> response);
+              });
+        });
   }
 
   @Override
@@ -211,13 +270,19 @@ public final class MaintenanceService extends MaintenanceGrpc.MaintenanceImplBas
   }
 
   @FunctionalInterface
-  public interface AlarmAccessResolver {
-    CompletableFuture<AlarmRequestAccess> authorize(Optional<String> authToken, RequestScope scope);
+  public interface MaintenanceAccessResolver {
+    CompletableFuture<MaintenanceRequestAccess> authorize(
+        Optional<String> authToken, RequestScope scope);
   }
 
-  public interface AlarmRequestAccess {
+  public interface MaintenanceRequestAccess {
     CompletableFuture<Void> revalidate(RequestScope scope);
     void releaseAfterPhysicalDrain(RequestScope scope);
+  }
+
+  @FunctionalInterface
+  public interface StatusReader {
+    CompletableFuture<Rpc.StatusResponse> read(RequestScope scope);
   }
 
   @FunctionalInterface

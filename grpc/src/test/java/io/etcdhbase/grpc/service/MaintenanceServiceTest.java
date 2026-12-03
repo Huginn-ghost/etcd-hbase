@@ -176,12 +176,71 @@ class MaintenanceServiceTest {
   }
 
   @Test
+  void statusUsesJ50AccessAndRevalidatesAfterReading() {
+    try (var fixture = new Fixture()) {
+      var expected = Rpc.StatusResponse.newBuilder().setVersion("v-test").build();
+      var observer = new Observer<Rpc.StatusResponse>();
+
+      fixture.service.status(Rpc.StatusRequest.getDefaultInstance(), observer);
+
+      assertEquals(List.of("authorize", "release", "status"), fixture.events);
+      assertTrue(observer.values.isEmpty());
+      assertFalse(observer.completed);
+      assertSame(fixture.scope, fixture.authorizedScope);
+      assertSame(fixture.scope, fixture.releaseScope);
+      assertSame(fixture.scope, fixture.statusScope);
+      assertEquals(AUTH_TOKEN, fixture.tokenSeen);
+
+      fixture.statusResponse.complete(expected);
+
+      assertEquals(List.of("authorize", "release", "status", "revalidate"), fixture.events);
+      assertSame(fixture.scope, fixture.revalidationScope);
+      assertNull(observer.failure);
+      assertTrue(observer.completed);
+      assertEquals(List.of(expected), observer.values);
+    }
+  }
+
+  @Test
+  void statusAuthorizationDenialOccursBeforeReading() {
+    try (var fixture = new Fixture()) {
+      fixture.authorizationResult = CompletableFuture.failedFuture(
+          new BackendFailure(BackendFailure.Category.PERMISSION));
+      var observer = new Observer<Rpc.StatusResponse>();
+
+      fixture.service.status(Rpc.StatusRequest.getDefaultInstance(), observer);
+
+      assertError(observer, Status.Code.PERMISSION_DENIED, "etcdserver: permission denied");
+      assertEquals(List.of("authorize"), fixture.events);
+    }
+  }
+
+  @Test
+  void statusRevalidationDenialDoesNotReturnStatusData() {
+    try (var fixture = new Fixture()) {
+      fixture.statusResponse.complete(Rpc.StatusResponse.newBuilder().setVersion("v-test").build());
+      fixture.revalidationResult = CompletableFuture.failedFuture(
+          new BackendFailure(BackendFailure.Category.PERMISSION));
+      var observer = new Observer<Rpc.StatusResponse>();
+
+      fixture.service.status(Rpc.StatusRequest.getDefaultInstance(), observer);
+
+      assertError(observer, Status.Code.PERMISSION_DENIED, "etcdserver: permission denied");
+      assertEquals(List.of("authorize", "release", "status", "revalidate"), fixture.events);
+    }
+  }
+
+  @Test
   void protocolOnlyConstructorRemainsUnimplemented() {
     var observer = new Observer<Rpc.AlarmResponse>();
+    var statusObserver = new Observer<Rpc.StatusResponse>();
 
-    new MaintenanceService().alarm(alarmRequest(0, Rpc.AlarmType.NONE), observer);
+    MaintenanceService service = new MaintenanceService();
+    service.alarm(alarmRequest(0, Rpc.AlarmType.NONE), observer);
+    service.status(Rpc.StatusRequest.getDefaultInstance(), statusObserver);
 
     assertError(observer, Status.Code.UNIMPLEMENTED, null);
+    assertError(statusObserver, Status.Code.UNIMPLEMENTED, null);
   }
 
   private static void assertSpecificAlarm(
@@ -240,18 +299,20 @@ class MaintenanceServiceTest {
     private final Map<MaintenanceAlarm.Type, MaintenanceAlarm> specificAlarms =
         new EnumMap<>(MaintenanceAlarm.Type.class);
     private final CompletableFuture<List<MaintenanceAlarm>> allAlarms = new CompletableFuture<>();
-    private CompletableFuture<MaintenanceService.AlarmRequestAccess> authorizationResult;
+    private CompletableFuture<MaintenanceService.MaintenanceRequestAccess> authorizationResult;
     private CompletableFuture<Void> revalidationResult = CompletableFuture.completedFuture(null);
     private Optional<String> tokenSeen;
     private RequestScope authorizedScope;
     private RequestScope releaseScope;
     private RequestScope headerScope;
     private RequestScope readScope;
+    private RequestScope statusScope;
     private RequestScope revalidationScope;
+    private final CompletableFuture<Rpc.StatusResponse> statusResponse = new CompletableFuture<>();
     private final MaintenanceService service;
 
     private Fixture() {
-      var access = new MaintenanceService.AlarmRequestAccess() {
+      var access = new MaintenanceService.MaintenanceRequestAccess() {
         @Override
         public CompletableFuture<Void> revalidate(RequestScope requestScope) {
           events.add("revalidate");
@@ -284,10 +345,11 @@ class MaintenanceServiceTest {
         }
       };
       service = new MaintenanceService(alarmReader, this::authorize, this::readHeader,
+          this::readStatus,
           () -> scope, () -> AUTH_TOKEN);
     }
 
-    private CompletableFuture<MaintenanceService.AlarmRequestAccess> authorize(
+    private CompletableFuture<MaintenanceService.MaintenanceRequestAccess> authorize(
         Optional<String> suppliedToken, RequestScope requestScope) {
       events.add("authorize");
       tokenSeen = suppliedToken;
@@ -299,6 +361,12 @@ class MaintenanceServiceTest {
       events.add("header");
       headerScope = requestScope;
       return CompletableFuture.completedFuture(header);
+    }
+
+    private CompletableFuture<Rpc.StatusResponse> readStatus(RequestScope requestScope) {
+      events.add("status");
+      statusScope = requestScope;
+      return statusResponse;
     }
 
     @Override
