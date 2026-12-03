@@ -41,7 +41,7 @@ class RestoreRootTest {
     RestoreRoot reordered = create(plan, SOURCE_CUT, List.of(proofs.getFirst()),
         reorderedSystemProof, reorderedPages);
 
-    assertEquals(5, root.formatVersion());
+    assertEquals(6, root.formatVersion());
     assertEquals(4, root.transformationVersion());
     assertEquals(plan.target().generationId(), root.targetGenerationId());
     assertEquals(plan.target().clusterId(), root.targetClusterId());
@@ -49,8 +49,9 @@ class RestoreRootTest {
     assertEquals(plan.target().descriptorDigest(), root.targetDescriptorDigest());
     assertEquals(root.digest(), reordered.digest());
     assertArrayEquals(root.encode(), reordered.encode());
-    assertEquals(33, root.systemTableProof().recordTypeProofs().get(23).type().id());
-    assertEquals(34, root.systemTableProof().recordTypeProofs().get(24).type().id());
+    assertEquals(24, root.systemTableProof().recordTypeProofs().get(23).type().id());
+    assertEquals(33, root.systemTableProof().recordTypeProofs().get(24).type().id());
+    assertEquals(34, root.systemTableProof().recordTypeProofs().get(25).type().id());
     assertNotEquals(root.sourcePhysicalClosureDigest(), root.targetPhysicalContentDigest());
     assertEquals(root.logicalClosureDigest(), reordered.logicalClosureDigest());
     assertEquals(root.targetDerivedContentDigest(), reordered.targetDerivedContentDigest());
@@ -88,6 +89,60 @@ class RestoreRootTest {
     assertEquals("49efd190951c867ba4c5f5a29e398ece1149b7e3bdc88f52c1584ec99a927a44",
         java.util.HexFormat.of().formatHex(decoded.logicalClosureDigest().bytes()));
     assertArrayEquals(encoded, decoded.encode());
+  }
+
+  @Test
+  void decodesFixedV5SampleWithoutChangingItsDigestOrEncoding() throws IOException {
+    byte[] encoded;
+    try (var fixture = RestoreRootTest.class.getResourceAsStream(
+        "/restore-root-v5-f176.base64")) {
+      assertNotNull(fixture);
+      encoded = Base64.getMimeDecoder().decode(fixture.readAllBytes());
+    }
+    var plan = plan();
+    RestoreRoot decoded = RestoreRoot.decode(encoded, plan);
+    assertEquals(5, decoded.formatVersion());
+    assertEquals(27, decoded.systemTableProof().recordTypeProofs().size());
+    assertFalse(decoded.systemTableProof().recordTypeProofs().stream()
+        .anyMatch(proof -> proof.type() == SystemRecordType.BOOTSTRAP_ACTIVE));
+    assertEquals("a0e8f57168e38786ae1310725c4cf129def1928e76e023719fe405aed938b26d",
+        java.util.HexFormat.of().formatHex(decoded.logicalClosureDigest().bytes()));
+    assertArrayEquals(encoded, decoded.encode());
+    decoded.verify(plan, SOURCE_CUT);
+  }
+
+  @Test
+  void currentRootRequiresAndExcludesGenerationBoundActiveMarker() {
+    var plan = plan();
+    var storage = proofs(plan);
+    var system = systemProof(plan);
+    var checkpoints = pageCheckpoints(plan, SOURCE_CUT, storage, system);
+    var active = system.recordTypeProofs().get(SystemRecordType.BOOTSTRAP_ACTIVE.ordinal());
+    assertEquals(1, active.sourceRowCount());
+    assertEquals(0, active.targetRowCount());
+
+    var withoutActive = new ArrayList<>(system.recordTypeProofs());
+    withoutActive.removeIf(proof -> proof.type() == SystemRecordType.BOOTSTRAP_ACTIVE);
+    var oldCoverage = new RestoreRoot.SystemTableProof(system.tableId(), system.sourcePhysicalTable(),
+        system.targetPhysicalTable(), system.sourceBindingFingerprint(), system.targetBindingFingerprint(),
+        system.sourceKeyCodecFormat(), system.targetKeyCodecFormat(),
+        physical(system.sourcePhysical().rowCount() - 1, system.sourcePhysical().cellCount() - 1,
+            system.sourcePhysical().encodedBytes(), 31), system.targetPhysical(), withoutActive);
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, storage, oldCoverage, checkpoints));
+
+    var copiedActive = new ArrayList<>(system.recordTypeProofs());
+    copiedActive.set(SystemRecordType.BOOTSTRAP_ACTIVE.ordinal(), new RestoreRoot.SystemRecordTypeProof(
+        active.type(), active.sourceRowCount(), 1, active.sourceRetiredRowCount(), 0,
+        active.sourceDigest(), active.sourceDigest()));
+    var targetPhysical = system.targetPhysical();
+    var invalid = new RestoreRoot.SystemTableProof(system.tableId(), system.sourcePhysicalTable(),
+        system.targetPhysicalTable(), system.sourceBindingFingerprint(), system.targetBindingFingerprint(),
+        system.sourceKeyCodecFormat(), system.targetKeyCodecFormat(), system.sourcePhysical(),
+        physical(targetPhysical.rowCount() + 1, targetPhysical.cellCount() + 1,
+            targetPhysical.encodedBytes(), 32), copiedActive);
+    assertThrows(IllegalArgumentException.class,
+        () -> create(plan, SOURCE_CUT, storage, invalid, checkpoints));
   }
 
   @Test
@@ -165,6 +220,7 @@ class RestoreRootTest {
     assertNotEquals(
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).sourceDigest(),
         typeProofs.get(SystemRecordType.TABLE_GROUP_IDENTITY.ordinal()).targetDigest());
+    assertEquals(0, typeProofs.get(SystemRecordType.BOOTSTRAP_ACTIVE.ordinal()).targetRowCount());
     assertEquals(0, typeProofs.get(SystemRecordType.MAINTENANCE_ALARM.ordinal()).targetRowCount());
     assertEquals(SystemRecordType.MEMBER_DIRECTORY_ROOT,
         typeProofs.get(SystemRecordType.MEMBER_DIRECTORY_ROOT.ordinal()).type());
