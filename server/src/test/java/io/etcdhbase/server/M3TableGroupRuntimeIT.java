@@ -41,6 +41,7 @@ import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.commit.TableGroupStores;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
+import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
