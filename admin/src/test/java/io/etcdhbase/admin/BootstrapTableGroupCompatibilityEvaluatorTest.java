@@ -146,6 +146,7 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
               value.descriptors(),
               Optional.empty(),
               Optional.of(value.controlState()),
+              Optional.of(authControlFingerprint),
               17L),
           fixture + " must reject a missing ACTIVE marker");
 
@@ -165,6 +166,7 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
               value.descriptors(),
               Optional.of(mismatched),
               Optional.of(value.controlState()),
+              Optional.of(authControlFingerprint),
               17L),
           fixture + " must reject an ACTIVE marker for another operation");
 
@@ -175,7 +177,15 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
           value.descriptors(),
           Optional.of(active),
           Optional.of(value.controlState()),
+          Optional.of(authControlFingerprint),
           17L);
+      for (Optional<String> wrong : List.of(Optional.<String>empty(),
+          Optional.of("sha256:" + "cd".repeat(32)))) {
+        assertThrows(IllegalStateException.class, () ->
+            BootstrapRuntimeAdmission.requireRuntimeAdmission(value.tableGroupPlan(), pins,
+                Optional.of(CLUSTER_ID), value.descriptors(), Optional.of(active),
+                Optional.of(value.controlState()), wrong, 17L), fixture);
+      }
     }
   }
 

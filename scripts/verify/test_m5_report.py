@@ -225,8 +225,16 @@ class M5ReportTest(unittest.TestCase):
             "DeploymentBindingLifecycleIT#gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement,"
             "HBaseAuthControlIT#provisionsExactDescriptorAndPersistsSessionAuthorityAndSlotCas,"
             "M5AuthProcessIT#sessionsActivateAllRegisteredHBaseMechanismsAcrossProcessesAndFullRestart,"
-            "M5AuthenticateGatewayProcessIT#authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
+            "M5AuthenticateGatewayProcessIT#activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery+"
+            "authenticatesOnAThenUsesBGetPutTxnAndReactivatesAfterFullStop",
             failsafe)
+
+    def test_j50_cannot_omit_active_runtime_binding_test(self) -> None:
+        suite = next(test for test in self.task["tests"]
+                     if test["class"] == "io.etcdhbase.server.M5AuthenticateGatewayProcessIT")
+        suite["methods"].remove("activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery")
+        with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+            m5_report._validate_task(self.task, self.registry / "J50.json", self.repo)
 
     def test_registry_rejects_duplicate_json_keys_and_unknown_tasks(self) -> None:
         path = self.registry / "J50.json"

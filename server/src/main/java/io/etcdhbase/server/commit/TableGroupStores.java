@@ -123,11 +123,20 @@ public final class TableGroupStores {
   public static CompletableFuture<TableGroupStores> openConfigured(HBaseConnectionFactory factory,
       AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
       SnapshotPinConfiguration pinConfiguration, RequestScope scope) {
+    return openConfigured(factory, identity, plan, pinConfiguration, scope, Optional.empty());
+  }
+
+  /** Opens a configured group with the trusted runtime's auth-control binding fingerprint. */
+  public static CompletableFuture<TableGroupStores> openConfigured(HBaseConnectionFactory factory,
+      AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
+      SnapshotPinConfiguration pinConfiguration, RequestScope scope,
+      Optional<String> authControlBindingFingerprint) {
     Objects.requireNonNull(factory, "factory");
     Objects.requireNonNull(identity, "identity");
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(pinConfiguration, "pinConfiguration");
     Objects.requireNonNull(scope, "scope");
+    Objects.requireNonNull(authControlBindingFingerprint, "authControlBindingFingerprint");
     var source = plan.source();
     var expected = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
     if (!expected.equals(identity.scope()) || !source.identityProviderId().equals(identity.providerId())
@@ -157,7 +166,7 @@ public final class TableGroupStores {
         }
         return new BootstrapDescriptorEvidence(Map.copyOf(actualDescriptors), Optional.of(actualCluster));
       }).thenCompose(evidence -> verifyAdmissionThenOpen(
-          factory, identity, plan, pinConfiguration, scope, evidence));
+          factory, identity, plan, pinConfiguration, scope, evidence, authControlBindingFingerprint));
     });
   }
 
@@ -199,20 +208,23 @@ public final class TableGroupStores {
       M3TableGroupPlan plan,
       SnapshotPinConfiguration pinConfiguration,
       RequestScope scope,
-      BootstrapDescriptorEvidence evidence) {
+      BootstrapDescriptorEvidence evidence, Optional<String> authControlBindingFingerprint) {
     return HBaseSystemRecordStore.open(factory, identity, plan.system(), scope)
         .thenCompose(records -> openAdmissionControl(
-            factory, identity, plan, pinConfiguration, scope, evidence, records));
+            factory, identity, plan, pinConfiguration, scope, evidence, records,
+            authControlBindingFingerprint));
   }
 
   private static CompletableFuture<TableGroupStores> openAdmissionControl(
       HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
       SnapshotPinConfiguration pinConfiguration, RequestScope scope,
-      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records) {
+      BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records,
+      Optional<String> authControlBindingFingerprint) {
     return HBaseCommitControlStore.open(factory, identity, plan.system(), scope)
         .thenCompose(control -> readAdmissionEvidence(records, control, plan, scope, evidence)
             .thenCompose(reads -> verifyAdmissionAndOpenStores(factory, identity, plan,
-                pinConfiguration, scope, evidence, records, control, reads)));
+                pinConfiguration, scope, evidence, records, control, reads,
+                authControlBindingFingerprint)));
   }
 
   private static CompletableFuture<RuntimeAdmissionEvidence> readAdmissionEvidence(
@@ -230,7 +242,8 @@ public final class TableGroupStores {
       HBaseConnectionFactory factory, AuthorizedBackendIdentity identity, M3TableGroupPlan plan,
       SnapshotPinConfiguration pinConfiguration, RequestScope scope,
       BootstrapDescriptorEvidence evidence, HBaseSystemRecordStore records,
-      HBaseCommitControlStore control, RuntimeAdmissionEvidence reads) {
+      HBaseCommitControlStore control, RuntimeAdmissionEvidence reads,
+      Optional<String> authControlBindingFingerprint) {
     return readClusterIdentity(records, scope).thenCompose(persistedClusterId -> {
       var controlState = reads.controlState();
       var state = controlState.orElseThrow(() ->
@@ -240,7 +253,7 @@ public final class TableGroupStores {
       }
       BootstrapRuntimeAdmission.requireRuntimeAdmission(
           plan, pinConfiguration, evidence.backendClusterId(), evidence.descriptors(),
-          reads.activeMarker(), controlState, persistedClusterId);
+          reads.activeMarker(), controlState, authControlBindingFingerprint, persistedClusterId);
       return openReadyStores(factory, identity, plan.system(), plan.primary(), plan.current(),
           pinConfiguration, scope, records, control, persistedClusterId);
     });

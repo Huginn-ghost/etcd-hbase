@@ -99,13 +99,22 @@ public final class BootstrapAuthControlContext {
 
   /** Stable storage and service-identity binding; live credentials are deliberately excluded. */
   public String authControlBindingFingerprint() {
+    return authControlBindingFingerprint(binding, authControlProviderId, authControlScope);
+  }
+
+  /** Computes the same binding from the trusted runtime's actual auth-control configuration. */
+  public static String authControlBindingFingerprint(
+      AuthControlBinding binding, String providerId, AuthenticationScope scope) {
+    Objects.requireNonNull(binding, "binding");
+    requireProviderId(providerId, "providerId");
+    Objects.requireNonNull(scope, "scope");
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       update(digest, "etcd-hbase/bootstrap-auth-control-binding/v1");
       update(digest, binding.fingerprint());
-      update(digest, authControlProviderId);
-      update(digest, authControlScope.tableGroupId());
-      update(digest, authControlScope.connectionProfileId());
+      update(digest, providerId);
+      update(digest, scope.tableGroupId());
+      update(digest, scope.connectionProfileId());
       return "sha256:" + HexFormat.of().formatHex(digest.digest());
     } catch (NoSuchAlgorithmException impossible) {
       throw new IllegalStateException("SHA-256 is unavailable", impossible);

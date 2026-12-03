@@ -169,9 +169,21 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       BudgetManager budgets, ScanScheduler scans, RequestScope startup,
       OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
       AuthSessionFactory authSessionFactory) throws Exception {
+    return openAuthenticated(plan, activation, limits, connections, identity, budgets, scans,
+        startup, ownerForwarding, leaseTimers, authSessionFactory, Optional.empty());
+  }
+
+  /** Uses the fingerprint of the auth-control store opened by trusted runtime assembly. */
+  public static M3TableGroupRuntime openAuthenticated(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      BudgetManager budgets, ScanScheduler scans, RequestScope startup,
+      OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, Optional<String> authControlBindingFingerprint)
+      throws Exception {
     return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
         Optional.empty(), SYSTEM_LEASE_TIME_SOURCE, ownerForwarding, leaseTimers,
-        Objects.requireNonNull(authSessionFactory, "authSessionFactory"));
+        Objects.requireNonNull(authSessionFactory, "authSessionFactory"), authControlBindingFingerprint);
   }
 
   /** Uses an explicit time source for runtime readiness and lease-boundary tests. */
@@ -231,6 +243,19 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       OwnerForwardingRuntime ownerForwarding,
       ScheduledExecutorService leaseTimers,
       AuthSessionFactory authSessionFactory) throws Exception {
+    return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
+        cacheLimits, leaseTimeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
+        Optional.empty());
+  }
+
+  private static M3TableGroupRuntime openInternal(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity, BudgetManager budgets,
+      ScanScheduler scans, RequestScope startup, Optional<CacheLimits> cacheLimits,
+      BiFunction<Long, Integer, LeaseTimeSource> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, Optional<String> authControlBindingFingerprint)
+      throws Exception {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(activation, "activation");
     Objects.requireNonNull(limits, "limits");
@@ -241,6 +266,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     Objects.requireNonNull(startup, "startup");
     Objects.requireNonNull(cacheLimits, "cacheLimits");
     Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory");
+    Objects.requireNonNull(authControlBindingFingerprint, "authControlBindingFingerprint");
     if (activation.m4LeaseApiEnabled()
         && activation.activationProfile() == M3RuntimeConfiguration.ActivationProfile.PRODUCTION
         && (authSessionFactory == null || plan.source().hbaseProfile().authenticationMode()
@@ -257,7 +283,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     Pending pending = null;
     try {
       var stores = await(TableGroupStores.openConfigured(connections, identity, plan,
-          activation.pinConfiguration(), startup), startup);
+          activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
       AuthSessionService authSessions;
       if (!activation.m4LeaseApiEnabled()) {
         verifyLeaseDisabledFormat(stores, startup);
@@ -286,7 +312,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           ensureM4LeaseExpiryFormat(plan, connections, identity, owner, startup);
           ensureM4EventIndexFormat(plan, connections, identity, owner, startup);
           stores = await(TableGroupStores.openConfigured(connections, identity, plan,
-              activation.pinConfiguration(), startup), startup);
+              activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
           verifyLeaseExpiryFormat(stores, startup);
           verifyEventIndexFormat(stores, startup);
           invocations = new InvocationService(stores.invocations());

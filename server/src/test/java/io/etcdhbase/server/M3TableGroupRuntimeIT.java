@@ -293,7 +293,8 @@ class M3TableGroupRuntimeIT {
           .get(30, TimeUnit.SECONDS));
 
       TableGroupStores admitted = TableGroupStores.openConfigured(
-          provider, identity, plan, PINS, scope).get(30, TimeUnit.SECONDS);
+          provider, identity, plan, PINS, scope, java.util.Optional.of(
+              active.authControlBindingFingerprint())).get(30, TimeUnit.SECONDS);
       assertEquals(expectedClusterId, admitted.clusterId());
     }
   }
