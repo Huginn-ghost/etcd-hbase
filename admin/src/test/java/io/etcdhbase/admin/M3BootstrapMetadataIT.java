@@ -177,6 +177,8 @@ class M3BootstrapMetadataIT {
             assertEquals(BootstrapRegistryPhase.TABLES_CREATED, initialized.phase());
             assertEquals(partialClusterId, initialized.clusterId());
             assertNotEquals(0, initialized.clusterId());
+            assertTableRetryDoesNotOpenTarget(
+                context, registryConfiguration, registry, tables, BootstrapRegistryPhase.TABLES_CREATED);
 
             ControlSnapshot initialControl = await(control.read(scope)).orElseThrow();
             assertEquals(CommitState.EVENT_INDEX_FORMAT_VERSION,
@@ -422,6 +424,8 @@ class M3BootstrapMetadataIT {
                           registry,
                           authContext);
                   assertEquals(BootstrapRegistryPhase.METADATA_READY, ready.phase());
+                  assertTableRetryDoesNotOpenTarget(
+                      context, registryConfiguration, registry, tables, BootstrapRegistryPhase.METADATA_READY);
                   assertEquals(initialized.operationId(), ready.operationId());
                   assertEquals(initialized.clusterId(), ready.clusterId());
                   assertEquals(authContext.authControlBindingFingerprint(),
@@ -558,6 +562,8 @@ class M3BootstrapMetadataIT {
                           registry,
                           authContext);
                   assertEquals(BootstrapRegistryPhase.ACTIVE, activated.phase());
+                  assertTableRetryDoesNotOpenTarget(
+                      context, registryConfiguration, registry, tables, BootstrapRegistryPhase.ACTIVE);
                   assertEquals(initialized.clusterId(), activated.clusterId());
                   BootstrapRegistryRecord persistedActive =
                       registry.read(claimed.key()).orElseThrow();
@@ -805,6 +811,24 @@ class M3BootstrapMetadataIT {
           assertEquals(context.source().hbaseProfile().id(), profile.id());
           return ConnectionFactory.createAsyncConnection(backend, targetDdlUser);
         });
+  }
+
+  private static void assertTableRetryDoesNotOpenTarget(
+      PlanContext context,
+      BootstrapRegistryConfiguration configuration,
+      HBaseBootstrapRegistryStore registry,
+      M3TableGroupInitializer.BootstrapTablesResult original,
+      BootstrapRegistryPhase phase) throws Exception {
+    var retried = M3TableGroupInitializer.bootstrapTables(
+        context.physicalPlan(), context.pins(), context.input(), context.plan().digest(),
+        configuration, registry,
+        (credentialReference, profile) -> {
+          throw new AssertionError("an advanced bootstrap must not open the target DDL connection");
+        });
+    assertEquals(original.tables(), retried.tables());
+    assertEquals(original.operationId(), retried.operationId());
+    assertEquals(original.planDigest(), retried.planDigest());
+    assertEquals(phase, retried.phase());
   }
 
   private static void provisionRegistryTable(

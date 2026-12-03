@@ -757,7 +757,7 @@ class BootstrapRegistryIT {
         createRegisteredBootstrapTables(setup, setup.context());
     assertEquals(created.operationId(), resumed.operationId());
     assertEquals(BootstrapRegistryPhase.TABLES_CREATED, resumed.phase());
-    assertEquals(2, setup.targetDdlConnectionOpens().get());
+    assertEquals(1, setup.targetDdlConnectionOpens().get());
   }
 
   private void assertDifferentPlanIsRejectedBeforeTargetDdl(
@@ -768,7 +768,7 @@ class BootstrapRegistryIT {
         HBaseBootstrapRegistryStore.RegistryException.class,
         () -> createRegisteredBootstrapTables(setup, changedPlan));
     assertEquals(
-        2,
+        1,
         setup.targetDdlConnectionOpens().get(),
         "a conflicting plan must fail before target DDL access");
     assertEquals(
