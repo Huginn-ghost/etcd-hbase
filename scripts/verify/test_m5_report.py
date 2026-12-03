@@ -970,6 +970,27 @@ class M5J53ReportTest(unittest.TestCase):
         self.assertIn("resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot", failsafe)
         self.assertIn("resumesV4RootFromEveryDurableImportStage", failsafe)
         self.assertIn("rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress", failsafe)
+        rebuild_selector = next(selector for selector in failsafe.split(",")
+                                if selector.startswith("J53GenerationRebuildIT#"))
+        selected_methods = set(rebuild_selector.split("#", 1)[1].split("+"))
+        self.assertTrue({
+            "resumesV5RootFromEveryDurableImportStage",
+            "v6ProvesButDoesNotCopyActiveMarker",
+            "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain",
+        }.issubset(selected_methods))
+
+    def test_j53_rejects_each_missing_new_restore_format_method(self) -> None:
+        for missing in (
+                "resumesV5RootFromEveryDurableImportStage",
+                "v6ProvesButDoesNotCopyActiveMarker",
+                "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain"):
+            task = json.loads(json.dumps(self.task))
+            suite = next(test for test in task["tests"]
+                         if test["class"] == "io.etcdhbase.admin.J53GenerationRebuildIT")
+            suite["methods"].remove(missing)
+            with self.subTest(missing=missing), self.assertRaisesRegex(
+                    m5_report.ReportError, "required test methods are missing"):
+                m5_report._validate_task(task, self.path, self.repo)
 
     def test_j53_requires_the_real_admin_maven_profile(self) -> None:
         task = json.loads(json.dumps(self.task))

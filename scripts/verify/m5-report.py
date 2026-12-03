@@ -890,6 +890,9 @@ J53_REQUIRED_TESTS = {
         "resumesAfterSecondSystemPageCasFailureWithExactRowsAndNoEarlyRoot",
         "resumesV4RootFromEveryDurableImportStage",
         "rejectsNewSystemDomainDuringV4ResumeWithoutChangingRootOrProgress",
+        "resumesV5RootFromEveryDurableImportStage",
+        "v6ProvesButDoesNotCopyActiveMarker",
+        "v5ResumePreservesRootAndRejectsActiveOutsideHistoricalDomain",
     },
     ("admin", "surefire", "io.etcdhbase.admin.HBaseGenerationRebuildImporterTest"): {
         "descriptorDigestChangesWhenAColumnFamilyDescriptorChanges",
