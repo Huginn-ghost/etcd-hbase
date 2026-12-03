@@ -24,15 +24,7 @@ public enum BootstrapRegistryDecision {
         || !stored.registryTableContract().equals(requested.registryTableContract())) {
       return CONFLICT;
     }
-    boolean supportedStoredPhase =
-        (stored.recordVersion() == BootstrapRegistryRecord.INITIAL_RECORD_VERSION
-                && (stored.phase() == BootstrapRegistryPhase.NEW
-                    || stored.phase() == BootstrapRegistryPhase.TABLES_CREATED))
-            || (stored.recordVersion() == BootstrapRegistryRecord.CURRENT_RECORD_VERSION
-                && stored.phase() == BootstrapRegistryPhase.ACTIVE)
-            || (stored.recordVersion() == BootstrapRegistryRecord.METADATA_READY_RECORD_VERSION
-                && stored.phase() == BootstrapRegistryPhase.METADATA_READY);
-    return supportedStoredPhase && stored.plan().equals(requested.plan())
+    return stored.plan().equals(requested.plan())
         ? REUSE_EXISTING
         : CONFLICT;
   }
