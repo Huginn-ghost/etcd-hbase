@@ -31,6 +31,13 @@ import java.util.function.LongFunction;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
+  @FunctionalInterface
+  interface StartupObserver {
+    void authenticationReady(String tableGroup, RuntimeLifecycle.Snapshot snapshot);
+  }
+
+  private static final StartupObserver NO_STARTUP_OBSERVER = (group, snapshot) -> {};
+
   private final List<Bootstrap> listeners;
   private final M3RuntimeGroups groups;
   private final int shutdownTimeoutMs;
@@ -52,19 +59,28 @@ public final class RuntimeServer implements AutoCloseable {
   /** Activates the configured local-development groups only after recovery and resource checks. */
   public static RuntimeServer startM3(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation) throws IOException {
-    return startM3Internal(configuration, activation, Optional.empty());
+    return startM3Internal(configuration, activation, Optional.empty(), NO_STARTUP_OBSERVER);
   }
 
   static RuntimeServer startM3WithLeaseTimeSource(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, LongFunction<LeaseTimeSource> leaseTimeSourceFactory)
       throws IOException {
     return startM3Internal(configuration, activation,
-        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")));
+        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")),
+        NO_STARTUP_OBSERVER);
+  }
+
+  /** Package-private startup boundary used by process tests to hold authenticated recovery. */
+  static RuntimeServer startM3WithStartupObserver(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, StartupObserver startupObserver) throws IOException {
+    return startM3Internal(configuration, activation, Optional.empty(),
+        Objects.requireNonNull(startupObserver, "startupObserver"));
   }
 
   private static RuntimeServer startM3Internal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
-      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory) throws IOException {
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      StartupObserver startupObserver) throws IOException {
     RuntimeConfigurationValidator.validate(configuration, 1);
     requireRuntimeActivation(configuration, true);
     Set<String> tableGroups = configuration.listeners().stream()
@@ -99,6 +115,7 @@ public final class RuntimeServer implements AutoCloseable {
           }
           lifecycle.authenticationReady(group);
           lifecycle.beginRecovery();
+          startupObserver.authenticationReady(group, lifecycle.snapshot());
           lifecycle.monitorGroupHealth(group, healthSource);
           lifecycle.refreshGroupHealth(group);
         }
