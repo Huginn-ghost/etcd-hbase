@@ -27,9 +27,7 @@ public record BootstrapRegistryRecord(
     if (!OPERATION_ID_FORMAT.matcher(operationId).matches()) {
       throw new IllegalArgumentException("bootstrap operation identifier format is invalid");
     }
-    if (phase != BootstrapRegistryPhase.NEW) {
-      throw new IllegalArgumentException("J55.1b1 supports only the NEW registry phase");
-    }
+    Objects.requireNonNull(phase, "phase");
     if (!BootstrapRegistryTableContract.required().equals(registryTableContract)) {
       throw new IllegalArgumentException("bootstrap registry table contract is invalid");
     }
@@ -62,6 +60,23 @@ public record BootstrapRegistryRecord(
 
   public BootstrapRegistryKey key() {
     return BootstrapRegistryKey.forTarget(targetBinding);
+  }
+
+  /** Returns the next supported phase without changing the operation's immutable identity. */
+  public BootstrapRegistryRecord markTablesCreated() {
+    if (phase == BootstrapRegistryPhase.TABLES_CREATED) {
+      return this;
+    }
+    if (phase != BootstrapRegistryPhase.NEW) {
+      throw new IllegalStateException("bootstrap registry phase cannot advance to TABLES_CREATED");
+    }
+    return new BootstrapRegistryRecord(
+        recordVersion,
+        targetBinding,
+        plan,
+        operationId,
+        BootstrapRegistryPhase.TABLES_CREATED,
+        registryTableContract);
   }
 
   @Override

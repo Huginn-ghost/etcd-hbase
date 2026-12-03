@@ -1,5 +1,6 @@
 package io.etcdhbase.admin;
 
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.config.InitializationConfiguration.ColumnFamilySchema;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import java.nio.ByteBuffer;
@@ -71,9 +72,34 @@ record PlannedHBaseTable(TableDescriptor descriptor, byte[][] splitKeys) {
     return new PlannedHBaseTable(descriptor.build(), splits);
   }
 
+  static PlannedHBaseTable fromBootstrap(
+      TableGroupInitializationPlan plan,
+      TableSchemaCandidate table,
+      String clusterId,
+      BootstrapRegistryRecord operation) {
+    PlannedHBaseTable base = from(plan, table, clusterId);
+    var descriptor =
+        TableDescriptorBuilder.newBuilder(base.descriptor())
+            .setValue(
+                BootstrapDescriptorAttributes.FORMAT_VERSION,
+                BootstrapDescriptorAttributes.CURRENT_FORMAT_VERSION)
+            .setValue(
+                BootstrapDescriptorAttributes.TARGET_PROFILE_ID,
+                operation.targetBinding().targetProfileId())
+            .setValue(
+                BootstrapDescriptorAttributes.GENERATION,
+                Long.toString(operation.targetBinding().generation()))
+            .setValue(BootstrapDescriptorAttributes.PLAN_DIGEST, operation.plan().digest())
+            .setValue(BootstrapDescriptorAttributes.OPERATION_ID, operation.operationId());
+    return new PlannedHBaseTable(descriptor.build(), base.splitKeys());
+  }
+
   boolean matches(TableDescriptor actual) {
     if (!descriptor.getTableName().equals(actual.getTableName())
-        || descriptor.getColumnFamilyCount() != actual.getColumnFamilyCount()) {
+        || descriptor.getColumnFamilyCount() != actual.getColumnFamilyCount()
+        || descriptor.getDurability() != actual.getDurability()
+        || descriptor.getRegionReplication() != actual.getRegionReplication()
+        || !managedValues(descriptor).equals(managedValues(actual))) {
       return false;
     }
     // HBase can add server-owned defaults. Every explicitly planned value must still agree.
@@ -93,6 +119,12 @@ record PlannedHBaseTable(TableDescriptor descriptor, byte[][] splitKeys) {
       }
     }
     return true;
+  }
+
+  private static Map<Bytes, Bytes> managedValues(TableDescriptor value) {
+    return value.getValues().entrySet().stream()
+        .filter(entry -> Bytes.toString(entry.getKey().copyBytes()).startsWith("etcdhbase."))
+        .collect(java.util.stream.Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
   }
 
   boolean matchesInitialRegions(List<RegionInfo> regions) {

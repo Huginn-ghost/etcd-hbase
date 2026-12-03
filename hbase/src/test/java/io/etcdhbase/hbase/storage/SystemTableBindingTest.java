@@ -2,12 +2,19 @@ package io.etcdhbase.hbase.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import io.etcdhbase.spi.salt.SaltProfile;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.OptionalInt;
+import java.util.Set;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptorBuilder;
@@ -74,6 +81,116 @@ class SystemTableBindingTest {
   }
 
   @Test
+  void schemaCapabilityUpdatesPreserveDeclarationsAndProducerVersionBounds() {
+    TableDescriptor legacy = descriptor(
+        TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
+        Durability.SYNC_WAL, HConstants.FOREVER, 1);
+    List<SchemaCapability> initialCapabilities =
+        new ArrayList<>(recordCapabilities(REQUIRED_CATEGORIES, 2, OptionalInt.empty()));
+    SchemaCapability existingExtension =
+        new SchemaCapability("system.auth-control.base", 7, OptionalInt.empty());
+    initialCapabilities.add(existingExtension);
+    TableDescriptor manifestDescriptor = withManifest(legacy, initialCapabilities);
+
+    SchemaCapability newRecordCapability =
+        new SchemaCapability("system.record.FUTURE_RECORD", 3, OptionalInt.of(5));
+    SchemaCapability newExtension =
+        new SchemaCapability("system.auth-control.session", 6, OptionalInt.of(8));
+    TableDescriptor upgraded =
+        BINDING.withSchemaCapabilities(
+            manifestDescriptor, List.of(newRecordCapability, newExtension));
+
+    assertManifestMatchesCategories(upgraded);
+    assertTrue(upgraded.getValue("etcdhbase.m0.record-categories").contains("FUTURE_RECORD"));
+    List<SchemaCapability> declarations =
+        SchemaCapabilityManifest.parse(
+                upgraded.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE))
+            .capabilities();
+    assertTrue(declarations.contains(existingExtension));
+    assertTrue(declarations.contains(newRecordCapability));
+    assertTrue(declarations.contains(newExtension));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            BINDING.withSchemaCapabilities(
+                upgraded,
+                List.of(new SchemaCapability("system.record.FUTURE_RECORD", 4, OptionalInt.of(5)))));
+  }
+
+  @Test
+  void existingCapabilityProducersSynchronizeManifestAndLegacyUpgradesRemainManifestFree() {
+    String initialCategories = REQUIRED_CATEGORIES + ",RESULT";
+    TableDescriptor initial =
+        descriptor(
+            TABLE,
+            FAMILY,
+            TABLE_GROUP,
+            SALT_PROFILE,
+            initialCategories,
+            Durability.SYNC_WAL,
+            HConstants.FOREVER,
+            1);
+    TableDescriptor withManifest =
+        withManifest(initial, recordCapabilities(initialCategories, 1, OptionalInt.of(1)));
+
+    TableDescriptor withAuxiliary = BINDING.withAuxiliaryCapability(withManifest);
+    assertManifestMatchesCategories(withAuxiliary);
+    TableDescriptor withLeaseBindings = BINDING.withLeaseBindingCapability(withAuxiliary);
+    TableDescriptor withExpiry =
+        BINDING.withLeaseExpiryCheckpointCapability(withLeaseBindings);
+    assertManifestMatchesCategories(withExpiry);
+    TableDescriptor withEventIndex = BINDING.withEventRevisionIndexCapability(withExpiry);
+    assertManifestMatchesCategories(withEventIndex);
+    TableDescriptor withCompaction = BINDING.withCompactionCapability(withEventIndex);
+    assertManifestMatchesCategories(withCompaction);
+    TableDescriptor withMaintenanceAlarm =
+        BINDING.withMaintenanceAlarmCapability(withCompaction);
+    assertManifestMatchesCategories(withMaintenanceAlarm);
+
+    TableDescriptor legacyUpgrade = BINDING.withMaintenanceAlarmCapability(initial);
+    assertNull(legacyUpgrade.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    assertTrue(BINDING.supportsMaintenanceAlarms(legacyUpgrade));
+  }
+
+  @Test
+  void rejectsMalformedOrContradictoryCapabilityManifests() {
+    TableDescriptor base =
+        descriptor(
+            TABLE,
+            FAMILY,
+            TABLE_GROUP,
+            SALT_PROFILE,
+            REQUIRED_CATEGORIES,
+            Durability.SYNC_WAL,
+            HConstants.FOREVER,
+            1);
+    TableDescriptor malformed =
+        TableDescriptorBuilder.newBuilder(base)
+            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, "{invalid")
+            .build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BINDING.withMaintenanceAlarmCapability(malformed));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BINDING.withSchemaCapabilities(
+                malformed,
+                List.of(
+                    new SchemaCapability(
+                        "system.record.MAINTENANCE_ALARM", 1, OptionalInt.of(1)))));
+
+    List<SchemaCapability> incomplete =
+        recordCapabilities(REQUIRED_CATEGORIES, 1, OptionalInt.of(1)).stream()
+            .filter(capability -> !capability.id().equals("system.record.DECISION"))
+            .toList();
+    TableDescriptor contradictory = withManifest(base, incomplete);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BINDING.withMaintenanceAlarmCapability(contradictory));
+  }
+
+  @Test
   void compactRecordsRequireExplicitDescriptorCapability() {
     var legacy = descriptor(TABLE, FAMILY, TABLE_GROUP, SALT_PROFILE, REQUIRED_CATEGORIES,
         Durability.SYNC_WAL, HConstants.FOREVER, 1);
@@ -134,6 +251,17 @@ class SystemTableBindingTest {
     assertFalse(BINDING.supportsDeploymentBindings(unknownFormat));
     assertThrows(IllegalStateException.class,
         () -> BINDING.withDeploymentBindingCapability(unknownFormat));
+
+    var manifestLegacy =
+        withManifest(legacy, recordCapabilities(REQUIRED_CATEGORIES, 1, OptionalInt.of(1)));
+    var manifestEnabled = BINDING.withDeploymentBindingCapability(manifestLegacy);
+    assertTrue(BINDING.supportsDeploymentBindings(manifestEnabled));
+    assertManifestMatchesCategories(manifestEnabled);
+    assertEquals(manifestEnabled, BINDING.withDeploymentBindingCapability(manifestEnabled));
+
+    var manifestFreeUpgrade = BINDING.withDeploymentBindingCapability(legacy);
+    assertNull(manifestFreeUpgrade.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
+    assertTrue(BINDING.supportsDeploymentBindings(manifestFreeUpgrade));
   }
 
   @Test
@@ -226,5 +354,39 @@ class SystemTableBindingTest {
         .setValue("etcdhbase.m0.salt-width-bytes",
             Integer.toString(SALT.profile().saltWidthBytes()))
         .setValue("etcdhbase.m0.record-categories", categories).build();
+  }
+
+  private static List<SchemaCapability> recordCapabilities(
+      String categories, int readerVersion, OptionalInt writerVersion) {
+    return Arrays.stream(categories.split(",", -1))
+        .map(
+            category ->
+                new SchemaCapability(
+                    "system.record." + category, readerVersion, writerVersion))
+        .toList();
+  }
+
+  private static TableDescriptor withManifest(
+      TableDescriptor descriptor, List<SchemaCapability> capabilities) {
+    return TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue(
+            SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE,
+            SchemaCapabilityManifest.of(capabilities).encode())
+        .build();
+  }
+
+  private static void assertManifestMatchesCategories(TableDescriptor descriptor) {
+    Set<String> descriptorCategories =
+        Set.copyOf(Arrays.asList(descriptor.getValue("etcdhbase.m0.record-categories").split(",")));
+    Set<String> manifestCategories =
+        SchemaCapabilityManifest.parse(
+                descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE))
+            .capabilities()
+            .stream()
+            .map(SchemaCapability::id)
+            .filter(id -> id.startsWith("system.record."))
+            .map(id -> id.substring("system.record.".length()))
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    assertEquals(descriptorCategories, manifestCategories);
   }
 }

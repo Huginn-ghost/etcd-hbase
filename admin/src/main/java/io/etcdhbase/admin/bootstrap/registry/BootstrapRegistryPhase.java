@@ -1,6 +1,7 @@
 package io.etcdhbase.admin.bootstrap.registry;
 
-/** Only the initial durable-registration phase is represented by J55.1b1. */
+/** Monotone phases persisted by the J55 bootstrap operation. */
 public enum BootstrapRegistryPhase {
-  NEW
+  NEW,
+  TABLES_CREATED
 }

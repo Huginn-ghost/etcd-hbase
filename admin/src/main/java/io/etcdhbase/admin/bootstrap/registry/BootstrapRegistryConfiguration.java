@@ -34,6 +34,16 @@ public record BootstrapRegistryConfiguration(
     }
   }
 
+  /** Bootstrap administrators must not reuse the runtime data identity's credential reference. */
+  public void requireSeparateFromRuntimeDataIdentity(String runtimeCredentialReference) {
+    if (runtimeCredentialReference != null
+        && (runtimeCredentialReference.equals(registryWriterCredentialReference)
+            || runtimeCredentialReference.equals(targetTableDdlCredentialReference))) {
+      throw new IllegalArgumentException(
+          "bootstrap administrator credentials must be separate from the runtime data identity");
+    }
+  }
+
   @Override
   public String toString() {
     return "BootstrapRegistryConfiguration[registryProfileId="

@@ -24,7 +24,7 @@ import org.apache.hadoop.hbase.security.access.TablePermission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
 import org.apache.hadoop.hbase.util.Bytes;
 
-/** Persistent J55.1b2 claims against an externally provisioned HBase registry table. */
+/** Persistent bootstrap operations in an externally provisioned HBase registry table. */
 public final class HBaseBootstrapRegistryStore {
   private static final byte[] FAMILY =
       Bytes.toBytes(BootstrapRegistryTableContract.REQUIRED_FAMILY);
@@ -33,11 +33,19 @@ public final class HBaseBootstrapRegistryStore {
 
   private final TableName tableName;
   private final TableProvider tableProvider;
+  private final BootstrapRegistryConfiguration configuration;
+  private final BootstrapTargetBinding targetBinding;
   private final BootstrapRegistryRecordCodec codec = new BootstrapRegistryRecordCodec();
 
-  private HBaseBootstrapRegistryStore(TableName tableName, TableProvider tableProvider) {
+  private HBaseBootstrapRegistryStore(
+      TableName tableName,
+      TableProvider tableProvider,
+      BootstrapRegistryConfiguration configuration,
+      BootstrapTargetBinding targetBinding) {
     this.tableName = tableName;
     this.tableProvider = tableProvider;
+    this.configuration = configuration;
+    this.targetBinding = targetBinding;
   }
 
   /**
@@ -76,7 +84,7 @@ public final class HBaseBootstrapRegistryStore {
     TableName tableName = TableName.valueOf(configuration.registryTableName());
     requireExistingDescriptor(descriptorReader, tableName);
     requireRegistryWriterPermissions(descriptorReader, registryWriterConnection, tableName);
-    return new HBaseBootstrapRegistryStore(tableName, tableProvider);
+    return new HBaseBootstrapRegistryStore(tableName, tableProvider, configuration, target);
   }
 
   /**
@@ -86,6 +94,10 @@ public final class HBaseBootstrapRegistryStore {
    */
   public Claim claim(BootstrapRegistryRecord requested) throws IOException {
     Objects.requireNonNull(requested, "requested");
+    if (requested.phase() != BootstrapRegistryPhase.NEW) {
+      throw new IllegalArgumentException("a bootstrap registry claim must start in NEW");
+    }
+    requireBoundTo(requested.targetBinding());
     BootstrapRegistryKey key = requested.key();
     byte[] row = key.rowKeyBytes();
     byte[] encoded = codec.encode(requested);
@@ -112,8 +124,78 @@ public final class HBaseBootstrapRegistryStore {
   /** Reads one registry row with HBase's strong consistency guarantee. */
   public Optional<BootstrapRegistryRecord> read(BootstrapRegistryKey key) throws IOException {
     Objects.requireNonNull(key, "key");
+    if (!BootstrapRegistryKey.forTarget(targetBinding).equals(key)) {
+      throw new IllegalArgumentException("bootstrap registry key is outside the bound target");
+    }
     try (Table table = tableProvider.open(tableName)) {
       return readRecord(table, key);
+    }
+  }
+
+  /**
+   * Advances the exact claimed operation to TABLES_CREATED with a cell-value compare-and-set.
+   * An ambiguous acknowledgement is accepted only after a strong read of the same row returns
+   * the exact next record.
+   */
+  public BootstrapRegistryRecord markTablesCreated(BootstrapRegistryRecord expected)
+      throws IOException {
+    Objects.requireNonNull(expected, "expected");
+    requireBoundTo(expected.targetBinding());
+    BootstrapRegistryKey key = expected.key();
+    byte[] row = key.rowKeyBytes();
+    byte[] expectedBytes = codec.encode(expected);
+    BootstrapRegistryRecord advanced = expected.markTablesCreated();
+    byte[] advancedBytes = codec.encode(advanced);
+
+    try (Table table = tableProvider.open(tableName)) {
+      if (expected.phase() == BootstrapRegistryPhase.TABLES_CREATED) {
+        return resolvePhaseTransition(
+            table, key, expected, advanced, expectedBytes, advancedBytes, null);
+      }
+      if (expected.phase() != BootstrapRegistryPhase.NEW) {
+        throw new IllegalArgumentException("only a NEW bootstrap operation can create tables");
+      }
+
+      Put put =
+          new Put(row)
+              .addColumn(FAMILY, QUALIFIER, advancedBytes)
+              .setDurability(Durability.SYNC_WAL);
+      CheckAndMutate compareAndSet =
+          CheckAndMutate.newBuilder(row).ifEquals(FAMILY, QUALIFIER, expectedBytes).build(put);
+      try {
+        if (table.checkAndMutate(compareAndSet).isSuccess()) {
+          return advanced;
+        }
+      } catch (IOException unknownMutationResult) {
+        return resolvePhaseTransition(
+            table,
+            key,
+            expected,
+            advanced,
+            expectedBytes,
+            advancedBytes,
+            unknownMutationResult);
+      }
+      return resolvePhaseTransition(
+          table, key, expected, advanced, expectedBytes, advancedBytes, null);
+    }
+  }
+
+  /** Verifies that the writer was opened for this exact registry and target binding. */
+  public void requireBoundTo(
+      BootstrapRegistryConfiguration requestedConfiguration,
+      BootstrapTargetBinding requestedTarget) {
+    Objects.requireNonNull(requestedConfiguration, "requestedConfiguration");
+    Objects.requireNonNull(requestedTarget, "requestedTarget");
+    if (!configuration.equals(requestedConfiguration) || !targetBinding.equals(requestedTarget)) {
+      throw new IllegalArgumentException(
+          "bootstrap registry writer is not bound to the requested configuration and target");
+    }
+  }
+
+  private void requireBoundTo(BootstrapTargetBinding requestedTarget) {
+    if (!targetBinding.equals(requestedTarget)) {
+      throw new IllegalArgumentException("bootstrap registry target does not match its binding");
     }
   }
 
@@ -126,15 +208,24 @@ public final class HBaseBootstrapRegistryStore {
     }
 
     TableDescriptor descriptor = descriptorReader.getDescriptor(tableName);
-    var family = descriptor.getColumnFamily(FAMILY);
-    if (descriptor.getDurability() != Durability.SYNC_WAL
-        || descriptor.getColumnFamilyCount() != 1
-        || family == null
-        || family.getMaxVersions() != BootstrapRegistryTableContract.REQUIRED_MAX_VERSIONS
-        || family.getTimeToLive() != HConstants.FOREVER) {
+    if (!DescriptorContract.matches(descriptor)) {
       throw new RegistryException(
           RegistryException.Reason.DESCRIPTOR_MISMATCH,
           "pre-provisioned bootstrap registry table descriptor is incompatible");
+    }
+  }
+
+  /** Shared descriptor validation for the registry writer and read-only admission reader. */
+  static final class DescriptorContract {
+    private DescriptorContract() {}
+
+    static boolean matches(TableDescriptor descriptor) {
+      var family = descriptor.getColumnFamily(FAMILY);
+      return descriptor.getDurability() == Durability.SYNC_WAL
+          && descriptor.getColumnFamilyCount() == 1
+          && family != null
+          && family.getMaxVersions() == BootstrapRegistryTableContract.REQUIRED_MAX_VERSIONS
+          && family.getTimeToLive() == HConstants.FOREVER;
     }
   }
 
@@ -311,7 +402,8 @@ public final class HBaseBootstrapRegistryStore {
         BootstrapRegistryDecision.classify(existing, requested)
                 == BootstrapRegistryDecision.REUSE_EXISTING
             && (unknownMutationResult == null
-                || Arrays.equals(codec.encode(stored), expectedBytes));
+                || Arrays.equals(codec.encode(stored), expectedBytes)
+                || isExactAdvancedClaimOutcome(stored, requested));
     if (!compatibleReuse) {
       RegistryException conflict =
           new RegistryException(
@@ -321,6 +413,59 @@ public final class HBaseBootstrapRegistryStore {
       throw conflict;
     }
     return new Claim(BootstrapRegistryDecision.REUSE_EXISTING, stored);
+  }
+
+  private boolean isExactAdvancedClaimOutcome(
+      BootstrapRegistryRecord stored, BootstrapRegistryRecord requested) {
+    return requested.phase() == BootstrapRegistryPhase.NEW
+        && stored.phase() == BootstrapRegistryPhase.TABLES_CREATED
+        && stored.operationId().equals(requested.operationId());
+  }
+
+  private BootstrapRegistryRecord resolvePhaseTransition(
+      Table table,
+      BootstrapRegistryKey key,
+      BootstrapRegistryRecord expected,
+      BootstrapRegistryRecord advanced,
+      byte[] expectedBytes,
+      byte[] advancedBytes,
+      IOException unknownMutationResult)
+      throws IOException {
+    Optional<BootstrapRegistryRecord> existing;
+    try {
+      existing = readRecord(table, key);
+    } catch (RegistryException invalidStoredRecord) {
+      addSuppressed(invalidStoredRecord, unknownMutationResult);
+      throw invalidStoredRecord;
+    } catch (IOException readFailure) {
+      if (unknownMutationResult == null) {
+        throw readFailure;
+      }
+      addSuppressed(unknownMutationResult, readFailure);
+      throw unknownMutationResult;
+    }
+
+    if (existing.isPresent()) {
+      byte[] observedBytes = codec.encode(existing.orElseThrow());
+      if (Arrays.equals(observedBytes, advancedBytes)) {
+        return advanced;
+      }
+      if (unknownMutationResult != null && !Arrays.equals(observedBytes, expectedBytes)) {
+        RegistryException conflict =
+            new RegistryException(
+                RegistryException.Reason.CONFLICT,
+                "bootstrap registry phase does not match the attempted operation");
+        addSuppressed(conflict, unknownMutationResult);
+        throw conflict;
+      }
+    }
+
+    if (unknownMutationResult != null) {
+      throw unknownMutationResult;
+    }
+    throw new RegistryException(
+        RegistryException.Reason.CONFLICT,
+        "bootstrap registry phase was not advanced for the expected operation");
   }
 
   private Optional<BootstrapRegistryRecord> readRecord(Table table, BootstrapRegistryKey key)

@@ -2,6 +2,8 @@ package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.schema.SchemaCapability;
+import io.etcdhbase.core.schema.SchemaCapabilityManifest;
 import io.etcdhbase.hbase.codec.SystemRecordKeyCodec;
 import io.etcdhbase.spi.salt.SaltProfile;
 import io.etcdhbase.spi.salt.SaltStrategy;
@@ -12,9 +14,15 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.Set;
-import java.util.Objects;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.OptionalInt;
+import java.util.Set;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Durability;
@@ -24,6 +32,9 @@ import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 /** Validated binding to the pre-provisioned system table; it never creates or adopts a table. */
 public final class SystemTableBinding {
   static final byte[] GC_FENCE_FAMILY = {'g', 'c'};
+  private static final String RECORD_CATEGORIES = "etcdhbase.m0.record-categories";
+  private static final String SYSTEM_RECORD_CAPABILITY_PREFIX = "system.record.";
+  private static final int SYSTEM_RECORD_CAPABILITY_VERSION = 1;
   private static final String GC_FENCE_FORMAT = "etcdhbase.m5.gc-fence-format";
   private static final String GC_FENCE_FORMAT_VALUE = "1";
   private static final String AUXILIARY_FORMAT_VALUE = "1";
@@ -107,7 +118,7 @@ public final class SystemTableBinding {
             descriptor.getValue("etcdhbase.m0.salt-bucket-count"))
         || !Integer.toString(saltProfile.saltWidthBytes()).equals(
             descriptor.getValue("etcdhbase.m0.salt-width-bytes"))
-        || !containsRequiredCategories(descriptor.getValue("etcdhbase.m0.record-categories"))) {
+        || !containsRequiredCategories(descriptor.getValue(RECORD_CATEGORIES))) {
       throw new IllegalArgumentException("table does not match its M2 system binding");
     }
     var columnFamily = descriptor.getColumnFamily(family);
@@ -115,6 +126,56 @@ public final class SystemTableBinding {
       throw new IllegalArgumentException(
           "system records require a non-expiring single-version column family");
     }
+  }
+
+  /**
+   * Adds producer-owned schema declarations and matching record categories to a descriptor.
+   * Existing declarations are retained; redefining an identifier with different version bounds
+   * is rejected. To initialize a manifest on an older descriptor, provide declarations for every
+   * existing record category. Callers upgrading a manifest-free legacy table retain that legacy
+   * descriptor behavior through the existing capability methods.
+   */
+  public TableDescriptor withSchemaCapabilities(
+      TableDescriptor descriptor, Collection<SchemaCapability> capabilities) {
+    validateCapabilityUpdate(descriptor);
+    List<SchemaCapability> additions =
+        List.copyOf(Objects.requireNonNull(capabilities, "capabilities"));
+    if (additions.isEmpty()) return descriptor;
+
+    Map<String, SchemaCapability> mergedById = new LinkedHashMap<>();
+    String encodedManifest = descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE);
+    if (encodedManifest != null) {
+      for (SchemaCapability existing :
+          SchemaCapabilityManifest.parse(encodedManifest).capabilities()) {
+        mergedById.put(existing.id(), existing);
+      }
+    }
+
+    Set<String> additionIds = new HashSet<>();
+    Set<String> recordCategories = readRecordCategories(descriptor.getValue(RECORD_CATEGORIES));
+    for (SchemaCapability addition : additions) {
+      if (!additionIds.add(addition.id())) {
+        throw new IllegalArgumentException(
+            "schema capability updates contain duplicate identifiers");
+      }
+      SchemaCapability existing = mergedById.putIfAbsent(addition.id(), addition);
+      if (existing != null && !existing.equals(addition)) {
+        throw new IllegalStateException(
+            "schema capability declaration conflicts with the existing manifest");
+      }
+      String category = recordCategory(addition.id());
+      if (category != null) recordCategories.add(category);
+    }
+
+    String encodedCategories = String.join(",", recordCategories);
+    String mergedManifest = SchemaCapabilityManifest.of(mergedById.values()).encode();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(descriptor)
+            .setValue(RECORD_CATEGORIES, encodedCategories)
+            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, mergedManifest)
+            .build();
+    validateCapabilityUpdate(upgraded);
+    return upgraded;
   }
 
   private boolean hasValidFamilies(TableDescriptor descriptor) {
@@ -134,7 +195,7 @@ public final class SystemTableBinding {
 
   /** Builds an explicit provisioning descriptor; this method never alters an existing table. */
   public TableDescriptor withGcFencingCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (!supportsCompaction(descriptor)) throw new IllegalStateException("GC fencing requires Compact capability");
     if (supportsGcFencing(descriptor)) return descriptor;
     if (Arrays.equals(family, GC_FENCE_FAMILY)) throw new IllegalStateException("payload family conflicts with GC family");
@@ -202,20 +263,18 @@ public final class SystemTableBinding {
 
   /** Declares type 36 without changing existing rows or family policy. */
   public TableDescriptor withDeploymentBindingCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsDeploymentBindings(descriptor)) return descriptor;
     String format = descriptor.getValue(DEPLOYMENT_BINDING_FORMAT_KEY);
     if (format != null && !DEPLOYMENT_BINDING_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException(
           "system table declares an unsupported deployment binding format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(DEPLOYMENT_BINDING_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue(DEPLOYMENT_BINDING_FORMAT_KEY, DEPLOYMENT_BINDING_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, DEPLOYMENT_BINDING_RECORD_CATEGORIES))
+            .setValue(DEPLOYMENT_BINDING_FORMAT_KEY, DEPLOYMENT_BINDING_FORMAT_VALUE)
+            .build();
     if (!supportsDeploymentBindings(upgraded)) {
       throw new IllegalStateException(
           "deployment binding descriptor capability could not be constructed");
@@ -225,20 +284,18 @@ public final class SystemTableBinding {
 
   /** Adds the J54.5a category and format without changing data rows or family policy. */
   public TableDescriptor withMaintenanceAlarmCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsMaintenanceAlarms(descriptor)) return descriptor;
     String format = descriptor.getValue(MAINTENANCE_ALARM_FORMAT_KEY);
     if (format != null && !MAINTENANCE_ALARM_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException(
           "system table declares an unsupported maintenance alarm format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(MAINTENANCE_ALARM_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue(MAINTENANCE_ALARM_FORMAT_KEY, MAINTENANCE_ALARM_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, MAINTENANCE_ALARM_RECORD_CATEGORIES))
+            .setValue(MAINTENANCE_ALARM_FORMAT_KEY, MAINTENANCE_ALARM_FORMAT_VALUE)
+            .build();
     if (!supportsMaintenanceAlarms(upgraded)) {
       throw new IllegalStateException(
           "maintenance alarm descriptor capability could not be constructed");
@@ -248,7 +305,7 @@ public final class SystemTableBinding {
 
   /** Declares event-index storage independently from Lease expiry support. */
   public TableDescriptor withEventRevisionIndexCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsEventRevisionIndex(descriptor)) return descriptor;
     if (!supportsLeaseExpiryCheckpoints(descriptor)) {
       throw new IllegalStateException("event indexes require Lease expiry checkpoint capability");
@@ -257,13 +314,11 @@ public final class SystemTableBinding {
     if (format != null && !EVENT_INDEX_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException("system table declares an unsupported event index format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(EVENT_INDEX_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue("etcdhbase.m4.event-index-format", EVENT_INDEX_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, EVENT_INDEX_RECORD_CATEGORIES))
+            .setValue("etcdhbase.m4.event-index-format", EVENT_INDEX_FORMAT_VALUE)
+            .build();
     if (!supportsEventRevisionIndex(upgraded)) {
       throw new IllegalStateException("event index descriptor capability could not be constructed");
     }
@@ -280,16 +335,13 @@ public final class SystemTableBinding {
 
   /** Declares storage support; activation and RPC assembly remain separate responsibilities. */
   public TableDescriptor withCompactionCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     String format = descriptor.getValue("etcdhbase.m5.compaction-format");
     if (format != null && !"1".equals(format)) {
       throw new IllegalStateException("system table declares an unsupported Compact format");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.add("COMPACTION");
-    return TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
+    return TableDescriptorBuilder.newBuilder(
+        addRecordCategoryCapabilities(descriptor, Set.of("COMPACTION")))
         .setValue("etcdhbase.m5.compaction-format", "1").build();
   }
 
@@ -299,21 +351,21 @@ public final class SystemTableBinding {
     if (!supportsResults(descriptor)) {
       throw new IllegalStateException("M4 auxiliary records require the M3 result capability");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
+    Set<String> categories = readRecordCategories(descriptor.getValue(RECORD_CATEGORIES));
     categories.addAll(AUXILIARY_RECORD_CATEGORIES);
     return String.join(",", categories);
   }
 
   /** Adds the M4 record capability without changing the table's rows or family policy. */
   public TableDescriptor withAuxiliaryCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsAuxiliary(descriptor)) return descriptor;
     requireKnownAuxiliaryFormat(descriptor);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", auxiliaryRecordCategories(descriptor))
-        .setValue("etcdhbase.m4.auxiliary-format", AUXILIARY_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, AUXILIARY_RECORD_CATEGORIES))
+            .setValue("etcdhbase.m4.auxiliary-format", AUXILIARY_FORMAT_VALUE)
+            .build();
     if (!supportsAuxiliary(upgraded)) {
       throw new IllegalStateException("M4 auxiliary descriptor capability could not be constructed");
     }
@@ -322,7 +374,7 @@ public final class SystemTableBinding {
 
   /** Adds the J41 binding capability without changing table rows or family policy. */
   public TableDescriptor withLeaseBindingCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsLeaseBindings(descriptor)) return descriptor;
     requireKnownAuxiliaryFormat(descriptor);
     if (!supportsAuxiliary(descriptor)) {
@@ -339,19 +391,17 @@ public final class SystemTableBinding {
 
   /** Adds the J43 checkpoint record category and format without changing table rows or family policy. */
   public TableDescriptor withLeaseExpiryCheckpointCapability(TableDescriptor descriptor) {
-    validate(descriptor);
+    validateCapabilityUpdate(descriptor);
     if (supportsLeaseExpiryCheckpoints(descriptor)) return descriptor;
     requireKnownAuxiliaryFormat(descriptor);
     if (!supportsLeaseBindings(descriptor)) {
       throw new IllegalStateException("J43 expiry checkpoints require J41 Lease binding capability");
     }
-    var categories = new LinkedHashSet<>(Arrays.asList(
-        descriptor.getValue("etcdhbase.m0.record-categories").split(",", -1)));
-    categories.addAll(LEASE_EXPIRY_RECORD_CATEGORIES);
-    TableDescriptor upgraded = TableDescriptorBuilder.newBuilder(descriptor)
-        .setValue("etcdhbase.m0.record-categories", String.join(",", categories))
-        .setValue("etcdhbase.m4.auxiliary-format", LEASE_EXPIRY_FORMAT_VALUE)
-        .build();
+    TableDescriptor upgraded =
+        TableDescriptorBuilder.newBuilder(
+                addRecordCategoryCapabilities(descriptor, LEASE_EXPIRY_RECORD_CATEGORIES))
+            .setValue("etcdhbase.m4.auxiliary-format", LEASE_EXPIRY_FORMAT_VALUE)
+            .build();
     if (!supportsLeaseExpiryCheckpoints(upgraded)) {
       throw new IllegalStateException("J43 expiry descriptor capability could not be constructed");
     }
@@ -365,6 +415,78 @@ public final class SystemTableBinding {
         && !LEASE_EXPIRY_FORMAT_VALUE.equals(format)) {
       throw new IllegalStateException("system table declares an unsupported M4 format");
     }
+  }
+
+  private TableDescriptor addRecordCategoryCapabilities(
+      TableDescriptor descriptor, Collection<String> categories) {
+    if (descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE) == null) {
+      Set<String> recordCategories = readRecordCategories(descriptor.getValue(RECORD_CATEGORIES));
+      recordCategories.addAll(categories);
+      TableDescriptor upgraded =
+          TableDescriptorBuilder.newBuilder(descriptor)
+              .setValue(RECORD_CATEGORIES, String.join(",", recordCategories))
+              .build();
+      validate(upgraded);
+      return upgraded;
+    }
+
+    List<SchemaCapability> capabilities =
+        categories.stream().map(SystemTableBinding::recordCapability).toList();
+    return withSchemaCapabilities(descriptor, capabilities);
+  }
+
+  private static SchemaCapability recordCapability(String category) {
+    return new SchemaCapability(
+        SYSTEM_RECORD_CAPABILITY_PREFIX + category,
+        SYSTEM_RECORD_CAPABILITY_VERSION,
+        OptionalInt.of(SYSTEM_RECORD_CAPABILITY_VERSION));
+  }
+
+  private static String recordCategory(String capabilityId) {
+    if (!capabilityId.startsWith(SYSTEM_RECORD_CAPABILITY_PREFIX)) return null;
+    String category = capabilityId.substring(SYSTEM_RECORD_CAPABILITY_PREFIX.length());
+    if (category.isBlank()) {
+      throw new IllegalArgumentException("record capability identifier has no category");
+    }
+    return category;
+  }
+
+  private static Set<String> readRecordCategories(String encodedCategories) {
+    if (encodedCategories == null || encodedCategories.isBlank()) {
+      throw new IllegalArgumentException("system table record categories are missing");
+    }
+    Set<String> categories = new LinkedHashSet<>();
+    for (String category : encodedCategories.split(",", -1)) {
+      if (category.isBlank() || !categories.add(category)) {
+        throw new IllegalArgumentException("system table record categories are invalid");
+      }
+    }
+    return categories;
+  }
+
+  private static void validateSchemaCapabilityManifest(TableDescriptor descriptor) {
+    String encodedManifest = descriptor.getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE);
+    if (encodedManifest == null) return;
+
+    Set<String> manifestRecordCategories = new HashSet<>();
+    for (SchemaCapability capability :
+        SchemaCapabilityManifest.parse(encodedManifest).capabilities()) {
+      String category = recordCategory(capability.id());
+      if (category != null && !manifestRecordCategories.add(category)) {
+        throw new IllegalArgumentException(
+            "schema capability manifest has duplicate record categories");
+      }
+    }
+    if (!manifestRecordCategories.equals(
+        readRecordCategories(descriptor.getValue(RECORD_CATEGORIES)))) {
+      throw new IllegalArgumentException(
+          "schema capability manifest does not match the system table record categories");
+    }
+  }
+
+  private void validateCapabilityUpdate(TableDescriptor descriptor) {
+    validate(descriptor);
+    validateSchemaCapabilityManifest(descriptor);
   }
 
   private static boolean containsRequiredCategories(String categories) {
