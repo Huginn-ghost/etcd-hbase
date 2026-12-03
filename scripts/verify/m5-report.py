@@ -1375,7 +1375,11 @@ def _source_snapshot(repo: Path) -> dict[str, object]:
     source_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     snapshot["source_sha256"] = source_hash
     base = None
-    for reference in ("upstream/main", "origin/main", "refs/remotes/upstream/main"):
+    remotes = set(_git(repo, "remote").splitlines())
+    for remote in ("upstream", "origin"):
+        if remote not in remotes:
+            continue
+        reference = f"refs/remotes/{remote}/main"
         result = subprocess.run(["git", "-C", str(repo), "merge-base", "HEAD", reference],
                                 check=False, capture_output=True, text=True)
         if result.returncode == 0:

@@ -130,6 +130,7 @@ elif [[ "$task" == J54 ]]; then
   run_logged etcdctl-version etcdctl-version.log etcdctl-version.stderr \
     python3 -c 'import subprocess, sys; out = subprocess.check_output([sys.argv[1], "version"], text=True); print(out, end=""); sys.exit(0 if "etcdctl version: 3.5.23" in out.splitlines() else 1)' "$artifact_root/bin/etcdctl"
   run_logged maven-verify maven.log maven.stderr \
+    env "ETCDCTL_BIN=$artifact_root/bin/etcdctl" \
     scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j54-public \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false \

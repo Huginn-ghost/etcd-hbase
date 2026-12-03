@@ -600,8 +600,23 @@ class M5J52ReportTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "fixture"],
                            check=True, capture_output=True)
+            first = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                   check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/upstream/main", first],
+                           check=True, capture_output=True)
+            (repo / "second").write_text("second\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "second"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "second"],
+                           check=True, capture_output=True)
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://example.invalid/repo"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", head],
+                           check=True, capture_output=True)
             workflow.write_text("after\n", encoding="utf-8")
             snapshot = m5_report._source_snapshot(repo)
+            self.assertEqual(head, snapshot["base_sha"])
             self.assertFalse(snapshot["working_tree_clean"])
             self.assertEqual([{"path": ".github/workflows/m5.yml",
                                "sha256": hashlib.sha256(workflow.read_bytes()).hexdigest()}],
