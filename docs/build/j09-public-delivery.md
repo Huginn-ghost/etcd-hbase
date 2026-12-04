@@ -62,6 +62,8 @@ scripts/verify/m5.sh --scope public --task J56 --artifact-root .artifacts/m5/j56
 
 Maven 构建执行两次锁定的 `clean install` 并比较 JAR 摘要；该入口传入 `-DskipTests=true`、`-DskipITs=true` 和 `-Dj03.skipWire=true`。`m0-public` 会把 `j03.skipWire` 设为 `false`，而 server 的 Failsafe 配置通过这个属性控制集成测试，所以 artifact-only 构建需要显式覆盖它。门禁还会检查每轮 Maven 日志没有测试执行汇总、Surefire/Failsafe 报告目录没有文件，满足这些条件后才记录 `test_execution=not-run`。这只表示没有执行 Maven 测试，不代表测试通过。随后从已安装 JAR 生成 classpath，启动打包运行时并验证有界退出，再构建和启动镜像。
 
+构建和 staging 共用 J09 的工作树互斥锁，锁被占用时检查直接失败；两步使用该工作树的专属 Maven 仓库，避免不同工作树的 SNAPSHOT 相互覆盖。
+
 J56 镜像检查会挂载只用于验证的合成凭据、证书和密钥占位文件，并从容器配置核对该 bind mount 为只读；这些文件不是有效凭据或证书。它还检查非 root 用户、只读根目录、`/tmp` tmpfs、内存和 PID 上限、禁网、无镜像声明卷及无应用持久挂载。它不执行 TLS 握手，也不验证 Kubernetes Secret/PVC 清单或集群行为；这些结果分别标为未运行，J56.1a 包门禁通过不代表 J56 生命周期或阶段验收通过。
 
 ## 3 许可、发布与验收

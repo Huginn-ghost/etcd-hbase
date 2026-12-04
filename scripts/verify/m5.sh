@@ -112,12 +112,16 @@ run_logged registry-check registry-check.log registry-check.stderr \
 run_logged report-tests report-tests.log report-tests.stderr \
   python3 scripts/verify/test_m5_report.py
 if [[ "$task" == J56 ]]; then
-  run_logged package-build package-build.log package-build.stderr \
-    python3 scripts/verify/maven-reproducible-build.py --phase install --artifact-only \
-      --output "$artifact_root/reproducible"
-  run_logged package-stage package-stage.log package-stage.stderr \
-    python3 scripts/verify/package-runtime.py --verification "$artifact_root/reproducible/summary.json" \
-      --output "$artifact_root/runtime"
+  export artifact_root run_file
+  export -f run_logged
+  python3 scripts/verify/j09-locked.py bash -e -c '
+    run_logged package-build package-build.log package-build.stderr \
+      python3 scripts/verify/maven-reproducible-build.py --phase install --artifact-only \
+        --output "$artifact_root/reproducible"
+    run_logged package-stage package-stage.log package-stage.stderr \
+      python3 scripts/verify/package-runtime.py --verification "$artifact_root/reproducible/summary.json" \
+        --output "$artifact_root/runtime"
+  '
   run_logged packaged-runtime packaged-runtime.log packaged-runtime.stderr \
     python3 scripts/verify/packaged-runtime.py --runtime "$artifact_root/runtime" \
       --output "$artifact_root/packaged-runtime"

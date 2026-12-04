@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from unittest import mock
 import xml.etree.ElementTree as ET
+from test_j56_isolation import J56IsolationTest
 
 
 SCRIPT = Path(__file__).with_name("m5-report.py")
