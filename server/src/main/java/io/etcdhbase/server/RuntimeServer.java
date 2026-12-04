@@ -183,6 +183,12 @@ public final class RuntimeServer implements AutoCloseable {
         catch (Exception cleanup) {
           if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
           if (cleanup != failure) failure.addSuppressed(cleanup);
+          if (cleanup instanceof java.util.concurrent.TimeoutException) {
+            try { groups.stopOwnerRenewalsAfterShutdownDeadline(); }
+            catch (RuntimeException | Error stopFailure) {
+              if (stopFailure != failure) failure.addSuppressed(stopFailure);
+            }
+          }
         }
       }
       throw failure;
@@ -318,6 +324,8 @@ public final class RuntimeServer implements AutoCloseable {
             "table-group resources did not drain before the shared shutdown deadline; "
                 + "asynchronous cleanup still owns undrained resources",
             timeout));
+        try { groups.stopOwnerRenewalsAfterShutdownDeadline(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
       } catch (Exception | Error cleanup) {
         if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
         failure = appendFailure(failure, cleanup);

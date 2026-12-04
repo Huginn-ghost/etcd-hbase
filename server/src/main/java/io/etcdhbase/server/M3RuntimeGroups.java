@@ -877,6 +877,16 @@ final class M3RuntimeGroups implements AutoCloseable {
     throwCleanupFailure("background task shutdown failed", failure);
   }
 
+  /** Stops durable owner lease renewals once the process-wide shutdown budget expires. */
+  void stopOwnerRenewalsAfterShutdownDeadline() {
+    Throwable failure = null;
+    for (ManagedGroup group : groups.values()) {
+      try { group.runtime().stopOwnerRenewalsAfterShutdownDeadline(); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    throwCleanupFailure("owner lease shutdown after deadline failed", failure);
+  }
+
   /** Revokes configured member ads while their storage and identity providers remain available. */
   void withdrawMemberAdvertisements(int timeoutMs) {
     if (timeoutMs < 1) throw new IllegalArgumentException("member withdrawal timeout must be positive");

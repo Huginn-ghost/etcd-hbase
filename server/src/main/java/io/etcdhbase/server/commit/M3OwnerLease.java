@@ -352,6 +352,9 @@ final class M3OwnerLease implements AutoCloseable {
 
   @Override public void close() { stop(false); }
 
+  /** Stops renewing after the shutdown budget expires, leaving the durable owner row to expire. */
+  void stopForShutdownDeadline() { stop(false); }
+
   private void heartbeat() {
     RequestScope scope;
     long previousDeadline;
