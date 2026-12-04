@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.lease.LeaseCostAdmission;
+import io.etcdhbase.core.membership.DeploymentBinding;
+import java.net.URI;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
@@ -43,7 +45,9 @@ public record M3RuntimeConfiguration(
     @JsonProperty(required = false) String ownerInstanceId,
     @JsonProperty(required = false) OwnerForwardingSettings ownerForwarding,
     @JsonProperty(value = "activation_profile", required = false) ActivationProfile activationProfile,
-    @JsonProperty(value = "result_window_retention_ms", required = false) long resultWindowRetentionMs) {
+    @JsonProperty(value = "result_window_retention_ms", required = false) long resultWindowRetentionMs,
+    @JsonProperty(value = "member_advertisements", required = false)
+    List<MemberAdvertisement> memberAdvertisements) {
   private static final long MIN_MEMORY = 256L << 20;
   private static final long MAX_MEMORY = 1L << 40;
 
@@ -97,6 +101,37 @@ public record M3RuntimeConfiguration(
     }
   }
 
+  /** Explicit per-process advertisement identity, separate from the etcd member ID. */
+  public record MemberAdvertisement(String tableGroupId, String memberId, long incarnation,
+      String instanceId, List<String> clientUrls, List<String> permissions, long bindingTtlMillis) {
+    public MemberAdvertisement {
+      if (tableGroupId == null || !tableGroupId.matches("[A-Za-z][A-Za-z0-9._-]{0,63}")
+          || memberId == null || !memberId.matches("[1-9][0-9]{0,19}")
+          || incarnation < 1 || instanceId == null
+          || !instanceId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+        throw new IllegalArgumentException("invalid trusted member advertisement identity");
+      }
+      try {
+        if (Long.parseUnsignedLong(memberId) == 0) throw new NumberFormatException();
+      } catch (NumberFormatException invalidMemberId) {
+        throw new IllegalArgumentException("invalid trusted member advertisement identity");
+      }
+      clientUrls = List.copyOf(Objects.requireNonNull(clientUrls, "clientUrls"));
+      DeploymentBinding.immutableClientUrls(clientUrls.stream().map(URI::create).toList());
+      permissions = List.copyOf(Objects.requireNonNull(permissions, "permissions"));
+      if (permissions.isEmpty() || permissions.size() > 32
+          || new HashSet<>(permissions).size() != permissions.size()
+          || permissions.stream().anyMatch(
+          value -> value == null || value.isBlank() || value.length() > 128
+              || value.codePoints().anyMatch(Character::isISOControl))
+          || bindingTtlMillis < 1_000 || bindingTtlMillis > Duration.ofDays(30).toMillis()) {
+        throw new IllegalArgumentException("member advertisement settings are outside their bounds");
+      }
+    }
+
+    public long memberIdBits() { return Long.parseUnsignedLong(memberId); }
+  }
+
   /** Explicit clock-rate bound required for Lease activation. */
   public M3RuntimeConfiguration(String memberId, int ownerLeaseMs, int heartbeatMs,
       int startupTimeoutMs, int shutdownTimeoutMs, long memoryBytes, int maxEtcdRequestBytes,
@@ -108,7 +143,7 @@ public record M3RuntimeConfiguration(
         maxEtcdRequestBytes, pinShards, pinSlotsPerShard, pinLeaseMs, readCacheEnabled,
         m4LeaseApiEnabled, leaseMinTtlSeconds, leaseClockUncertaintyMs, leaseClockMaxDriftPpm,
         leaseMaximumBindings, leaseMaximumKeyBytes, leaseMaximumRevokeCostBytes, null, null,
-        ActivationProfile.PRODUCTION, Duration.ofMinutes(30).toMillis());
+        ActivationProfile.PRODUCTION, Duration.ofMinutes(30).toMillis(), List.of());
   }
 
   /** Preserve the full constructor while keeping its activation profile fail-closed. */
@@ -123,7 +158,23 @@ public record M3RuntimeConfiguration(
         maxEtcdRequestBytes, pinShards, pinSlotsPerShard, pinLeaseMs, readCacheEnabled,
         m4LeaseApiEnabled, leaseMinTtlSeconds, leaseClockUncertaintyMs, leaseClockMaxDriftPpm,
         leaseMaximumBindings, leaseMaximumKeyBytes, leaseMaximumRevokeCostBytes, ownerInstanceId,
-        ownerForwarding, ActivationProfile.PRODUCTION, Duration.ofMinutes(30).toMillis());
+        ownerForwarding, ActivationProfile.PRODUCTION, Duration.ofMinutes(30).toMillis(), List.of());
+  }
+
+  /** Preserve the existing constructor while adding optional member advertisements. */
+  public M3RuntimeConfiguration(String memberId, int ownerLeaseMs, int heartbeatMs,
+      int startupTimeoutMs, int shutdownTimeoutMs, long memoryBytes, int maxEtcdRequestBytes,
+      int pinShards, int pinSlotsPerShard, int pinLeaseMs, boolean readCacheEnabled,
+      boolean m4LeaseApiEnabled, long leaseMinTtlSeconds, long leaseClockUncertaintyMs,
+      int leaseClockMaxDriftPpm, int leaseMaximumBindings, long leaseMaximumKeyBytes,
+      long leaseMaximumRevokeCostBytes, String ownerInstanceId,
+      OwnerForwardingSettings ownerForwarding, ActivationProfile activationProfile,
+      long resultWindowRetentionMs) {
+    this(memberId, ownerLeaseMs, heartbeatMs, startupTimeoutMs, shutdownTimeoutMs, memoryBytes,
+        maxEtcdRequestBytes, pinShards, pinSlotsPerShard, pinLeaseMs, readCacheEnabled,
+        m4LeaseApiEnabled, leaseMinTtlSeconds, leaseClockUncertaintyMs, leaseClockMaxDriftPpm,
+        leaseMaximumBindings, leaseMaximumKeyBytes, leaseMaximumRevokeCostBytes, ownerInstanceId,
+        ownerForwarding, activationProfile, resultWindowRetentionMs, List.of());
   }
 
   /** Existing callers retain the disabled-cache behavior. */
@@ -166,6 +217,17 @@ public record M3RuntimeConfiguration(
   }
 
   public M3RuntimeConfiguration {
+    memberAdvertisements = memberAdvertisements == null ? List.of() : List.copyOf(memberAdvertisements);
+    if (memberAdvertisements.size() > 32) {
+      throw new IllegalArgumentException("member advertisements exceed their runtime limit");
+    }
+    var advertisedGroups = new HashSet<String>();
+    for (MemberAdvertisement advertisement : memberAdvertisements) {
+      Objects.requireNonNull(advertisement, "member advertisement");
+      if (!advertisedGroups.add(advertisement.tableGroupId())) {
+        throw new IllegalArgumentException("member advertisements must be unique per table group");
+      }
+    }
     if (resultWindowRetentionMs < 1 || resultWindowRetentionMs > Duration.ofDays(30).toMillis()) {
       throw new IllegalArgumentException("invalid result window retention duration");
     }

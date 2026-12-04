@@ -1,6 +1,7 @@
 package io.etcdhbase.grpc;
 
 import com.google.protobuf.MessageLite;
+import etcdserverpb.Rpc;
 import io.etcdhbase.core.request.RequestScope;
 import io.grpc.Context;
 import io.grpc.Contexts;
@@ -12,6 +13,7 @@ import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -19,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class RequestLifecycle<RequestT, ResponseT> {
   private final Context.CancellableContext context;
   private final RequestScope scope;
+  private final String fullMethodName;
   private final String traceId = UUID.randomUUID().toString();
   private final long startedNanos = System.nanoTime();
   private final RequestCompletionRecorder.MethodClass methodClass;
@@ -32,10 +35,12 @@ final class RequestLifecycle<RequestT, ResponseT> {
   RequestLifecycle(
       ServerCall<RequestT, ResponseT> call,
       Context.CancellableContext context,
+      String fullMethodName,
       RequestCompletionRecorder.MethodClass methodClass,
       int maxRequestBytes,
       RequestScopeInterceptor owner) {
     this.context = context;
+    this.fullMethodName = fullMethodName;
     this.owner = owner;
     this.methodClass = methodClass;
     this.maxRequestBytes = maxRequestBytes;
@@ -82,6 +87,11 @@ final class RequestLifecycle<RequestT, ResponseT> {
     return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
       @Override
       public void onMessage(RequestT message) {
+        if (!owner.acceptsInboundMessages() && !isWatchCancel(message)) {
+          observedCall.close(
+              Status.UNAVAILABLE.withDescription("runtime is draining"), new Metadata());
+          return;
+        }
         if (message instanceof MessageLite wire && wire.getSerializedSize() > maxRequestBytes) {
           observedCall.close(
               Status.RESOURCE_EXHAUSTED.withDescription("request byte budget exceeded"),
@@ -137,21 +147,37 @@ final class RequestLifecycle<RequestT, ResponseT> {
     };
   }
 
+  private boolean isWatchCancel(RequestT message) {
+    return "etcdserverpb.Watch/Watch".equals(fullMethodName)
+        && message instanceof Rpc.WatchRequest watchRequest
+        && watchRequest.getRequestUnionCase()
+            == Rpc.WatchRequest.RequestUnionCase.CANCEL_REQUEST;
+  }
+
   void fail(RuntimeException failure) {
     observedCall.close(
         io.etcdhbase.grpc.protocol.ErrorProjection.project(failure).getStatus(), new Metadata());
+  }
+
+  void reject(Status status) {
+    observedCall.close(status, new Metadata());
+  }
+
+  void cancelForDrain() {
+    context.cancel(null);
   }
 
   void finish(Status status) {
     if (!finished.compareAndSet(false, true)) return;
     context.removeListener(cancellation);
     var contextClosed = new java.util.concurrent.CompletableFuture<Void>();
-    scope
-        .cleanupCompletion()
-        .runAfterBoth(
-            contextClosed,
-            () -> {
-              owner.release();
+    CompletableFuture.allOf(
+            scope.cleanupCompletion().toCompletableFuture(),
+            scope.physicalProducersCompletion().toCompletableFuture(),
+            contextClosed)
+        .whenComplete(
+            (ignored, drainFailure) -> {
+              owner.release(this);
               owner.record(
                   methodClass,
                   classifyOutcome(status),

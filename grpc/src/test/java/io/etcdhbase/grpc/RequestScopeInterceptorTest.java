@@ -3,6 +3,7 @@ package io.etcdhbase.grpc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -10,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import etcdserverpb.Rpc;
+import io.etcdhbase.core.request.RequestScope;
 import io.grpc.Context;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
@@ -20,6 +22,7 @@ import io.grpc.protobuf.ProtoUtils;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -47,6 +50,148 @@ class RequestScopeInterceptorTest {
       interceptor.close();
       assertEquals(0, interceptor.activeRequests());
     } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void drainStopsNewCallsAndCancelsExistingStreamScopes() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 2,
+        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP);
+    try {
+      var activeCall = newKeepAliveCall();
+      var activeStatus = new AtomicReference<Status>();
+      var activeTerminated = new CountDownLatch(1);
+      observeClose(activeCall, activeStatus, activeTerminated);
+      interceptor.interceptCall(activeCall, new Metadata(),
+          (ignoredCall, ignoredHeaders) -> new ServerCall.Listener<>() {});
+
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+
+      assertTrue(activeTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.CANCELLED, activeStatus.get().getCode());
+
+      var newCall = newCall(MethodDescriptor.MethodType.UNARY);
+      var newStatus = new AtomicReference<Status>();
+      var newTerminated = new CountDownLatch(1);
+      observeClose(newCall, newStatus, newTerminated);
+      interceptor.interceptCall(newCall, new Metadata(), emptyHandler());
+      assertTrue(newTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, newStatus.get().getCode());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void drainRejectsKeepAliveChildrenButAllowsWatchCancellation() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 2,
+        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP);
+    var keepAliveCall = newKeepAliveCall();
+    var keepAliveStatus = new AtomicReference<Status>();
+    var keepAliveTerminated = new CountDownLatch(1);
+    var keepAliveMessages = new AtomicInteger();
+    observeClose(keepAliveCall, keepAliveStatus, keepAliveTerminated);
+    ServerCall.Listener<Rpc.LeaseKeepAliveRequest> keepAliveListener =
+        interceptor.interceptCall(keepAliveCall, new Metadata(),
+            (ignoredCall, ignoredHeaders) -> new ServerCall.Listener<>() {
+              @Override public void onMessage(Rpc.LeaseKeepAliveRequest request) {
+                keepAliveMessages.incrementAndGet();
+              }
+            });
+
+    var watchCall = newWatchCall();
+    var watchStatus = new AtomicReference<Status>();
+    var watchTerminated = new CountDownLatch(1);
+    var watchMessages = new AtomicInteger();
+    observeClose(watchCall, watchStatus, watchTerminated);
+    ServerCall.Listener<Rpc.WatchRequest> watchListener =
+        interceptor.interceptCall(watchCall, new Metadata(),
+            (ignoredCall, ignoredHeaders) -> new ServerCall.Listener<>() {
+              @Override public void onMessage(Rpc.WatchRequest request) {
+                watchMessages.incrementAndGet();
+              }
+            });
+
+    try {
+      interceptor.stopAcceptingRequests();
+
+      keepAliveListener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(7).build());
+      watchListener.onMessage(Rpc.WatchRequest.newBuilder()
+          .setCancelRequest(Rpc.WatchCancelRequest.newBuilder().setWatchId(9)).build());
+      watchListener.onMessage(Rpc.WatchRequest.newBuilder()
+          .setCreateRequest(Rpc.WatchCreateRequest.getDefaultInstance()).build());
+
+      assertTrue(keepAliveTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, keepAliveStatus.get().getCode());
+      assertEquals(0, keepAliveMessages.get());
+      assertTrue(watchTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, watchStatus.get().getCode());
+      assertEquals(1, watchMessages.get(), "only Watch cancel may pass the drain gate");
+
+      interceptor.cancelInFlightRequests();
+      interceptor.drained().toCompletableFuture().get(1, TimeUnit.SECONDS);
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void drainKeepsRequestAdmittedUntilItsPhysicalProducerStops() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP);
+    var physicalProducer = new CompletableFuture<Void>();
+    try {
+      var activeCall = newKeepAliveCall();
+      var activeStatus = new AtomicReference<Status>();
+      var activeTerminated = new CountDownLatch(1);
+      var activeScope = new AtomicReference<RequestScope>();
+      observeClose(activeCall, activeStatus, activeTerminated);
+      interceptor.interceptCall(activeCall, new Metadata(), (ignoredCall, ignoredHeaders) -> {
+        activeScope.set(RequestScopeInterceptor.currentScope());
+        return new ServerCall.Listener<>() {};
+      });
+      activeScope.get().trackPhysicalProducer(physicalProducer);
+
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+
+      assertTrue(activeTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.CANCELLED, activeStatus.get().getCode());
+      assertEquals(1, interceptor.activeRequests(),
+          "the request permit must cover its still-running backend producer");
+      assertFalse(interceptor.drained().toCompletableFuture().isDone());
+
+      var newCall = newCall(MethodDescriptor.MethodType.UNARY);
+      var newStatus = new AtomicReference<Status>();
+      var newTerminated = new CountDownLatch(1);
+      observeClose(newCall, newStatus, newTerminated);
+      interceptor.interceptCall(newCall, new Metadata(), emptyHandler());
+      assertTrue(newTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, newStatus.get().getCode());
+
+      assertThrows(IllegalStateException.class,
+          () -> interceptor.closeUntil(System.nanoTime() - 1));
+      assertEquals(1, interceptor.activeRequests(),
+          "deadline expiry must not release a permit while its physical producer is active");
+      assertFalse(interceptor.drained().toCompletableFuture().isDone());
+
+      physicalProducer.complete(null);
+      interceptor.drained().toCompletableFuture().get(1, TimeUnit.SECONDS);
+      interceptor.closeUntil(System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      physicalProducer.complete(null);
       interceptor.close();
       scheduler.shutdownNow();
       assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
@@ -268,6 +413,22 @@ class RequestScopeInterceptorTest {
         .setFullMethodName("etcdserverpb.Lease/LeaseKeepAlive")
         .setRequestMarshaller(ProtoUtils.marshaller(Rpc.LeaseKeepAliveRequest.getDefaultInstance()))
         .setResponseMarshaller(ProtoUtils.marshaller(Rpc.LeaseKeepAliveResponse.getDefaultInstance()))
+        .build();
+  }
+
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static ServerCall<Rpc.WatchRequest, Rpc.WatchResponse> newWatchCall() {
+    var call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(watchMethodDescriptor());
+    return call;
+  }
+
+  private static MethodDescriptor<Rpc.WatchRequest, Rpc.WatchResponse> watchMethodDescriptor() {
+    return MethodDescriptor.<Rpc.WatchRequest, Rpc.WatchResponse>newBuilder()
+        .setType(MethodDescriptor.MethodType.BIDI_STREAMING)
+        .setFullMethodName("etcdserverpb.Watch/Watch")
+        .setRequestMarshaller(ProtoUtils.marshaller(Rpc.WatchRequest.getDefaultInstance()))
+        .setResponseMarshaller(ProtoUtils.marshaller(Rpc.WatchResponse.getDefaultInstance()))
         .build();
   }
 

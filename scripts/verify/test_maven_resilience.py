@@ -47,8 +47,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(16, result["maven_consumer_workflows"])
-        self.assertEqual(36, result["maven_validation_jobs"])
-        self.assertEqual(38, result["locked_jdk_archive_jobs"])
+        self.assertEqual(37, result["maven_validation_jobs"])
+        self.assertEqual(39, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -82,6 +82,41 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("--task J56.2", job)
         self.assertIn('--j56-package-root ".artifacts/m5/j56-package"', job)
         self.assertIn("      - j56_2\n", jobs["summary"])
+
+    def test_m5_j56_3_waits_for_j56_2_and_uses_the_same_run_j56_package(self):
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text()
+        jobs = POLICY.workflow_job_blocks(workflow)
+        job = jobs["j56_3"]
+        lock = json.loads((ROOT / "build/ci-action-lock.json").read_text())
+        download_pin = lock["actions"]["actions/download-artifact"]
+        self.assertIn("    needs:\n      - j56\n      - j56_2\n", job)
+        self.assertIn(f"uses: actions/download-artifact@{download_pin}", job)
+        self.assertIn("name: m5-j56-${{ github.run_id }}-${{ github.run_attempt }}", job)
+        self.assertIn("--task J56.3", job)
+        self.assertIn(
+            '--j56-package-root ".artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}"',
+            job,
+        )
+        self.assertIn("      - j56_3\n", jobs["summary"])
+
+    def test_m5_j56_3_rejects_a_missing_predecessor_or_success_gate(self):
+        workflow = ROOT / ".github/workflows/m5.yml"
+        content = workflow.read_text()
+        job_start = content.index("  j56_3:\n")
+        summary_start = content.index("  summary:\n", job_start)
+        job = content[job_start:summary_start]
+        damaged_job = job.replace("      - j56_2\n", "", 1)
+        damaged_condition = job.replace(" && needs.j56_2.result == 'success'", "", 1)
+        for damage_name, damaged in (
+            ("missing predecessor", damaged_job),
+            ("missing success condition", damaged_condition),
+        ):
+            self.assertNotEqual(job, damaged)
+            with self.subTest(damage=damage_name), self.assertRaises(ValueError):
+                POLICY.maven_cache_policy(
+                    Path(".github/workflows/m5.yml"),
+                    content[:job_start] + damaged + content[summary_start:],
+                )
 
     def test_consumer_rejects_incomplete_keys_and_failed_preparation_bypass(self):
         workflow = ROOT / ".github/workflows/m3.yml"

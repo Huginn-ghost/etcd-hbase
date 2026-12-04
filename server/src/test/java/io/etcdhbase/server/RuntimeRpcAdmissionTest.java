@@ -212,6 +212,29 @@ class RuntimeRpcAdmissionTest {
   }
 
   @Test
+  void withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow() {
+    var lifecycle = new RuntimeLifecycle(Set.of("a"));
+    lifecycle.authenticationReady("a");
+    lifecycle.beginRecovery();
+    lifecycle.reportGroupReady("a");
+    assertTrue(lifecycle.snapshot().allDataReady());
+
+    lifecycle.beginDraining();
+    assertFalse(lifecycle.snapshot().allDataReady());
+    assertEquals(RuntimeLifecycle.Readiness.DRAINING,
+        lifecycle.snapshot().readiness("a", READ));
+    assertAllowed(lifecycle, "a", "etcdserverpb.KV/Range");
+    assertAllowed(lifecycle, "a", "etcdserverpb.Watch/Watch");
+    assertAllowed(lifecycle, "a", "etcdserverpb.Lease/LeaseKeepAlive");
+
+    lifecycle.stopAcceptingRequests();
+    assertUnavailable(lifecycle, "a", "etcdserverpb.KV/Range");
+    assertUnavailable(lifecycle, "a", "etcdserverpb.Watch/Watch");
+    assertUnavailable(lifecycle, "a", "etcdserverpb.Lease/LeaseKeepAlive");
+    assertUnavailable(lifecycle, "a", "etcdserverpb.Auth/Authenticate");
+  }
+
+  @Test
   void healthRecoveryClearsItsIssueAndPublishesNewlyReadyCapabilities() {
     var polling = new ManualHealthPolling();
     var lifecycle = new RuntimeLifecycle(Set.of("a"), polling);

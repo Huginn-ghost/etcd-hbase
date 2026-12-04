@@ -646,7 +646,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)
@@ -730,6 +730,47 @@ class J56_2RegistryTest(unittest.TestCase):
                 pom.write_text(original[:start] + damaged + original[end:], encoding="utf-8")
                 with self.assertRaises(m5_report.ReportError):
                     m5_report._validate_maven_profile(repo, "server", "m5-j56.2-public")
+
+
+class J56_3RegistryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = Path(__file__).parents[2]
+        self.path = self.repo / "testkit/cases/m5/J56.3.json"
+        self.task = json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_registry_and_selectors_bind_drain_coverage_to_the_j56_2_profile(self) -> None:
+        registered = m5_report._validate_registry()
+        self.assertIn("J56.3", registered)
+        surefire, failsafe = m5_report._maven_selectors(registered["J56.3"])
+        self.assertIn("RuntimeShutdownBudgetTest", surefire.split(","))
+        self.assertIn("RequestScopeInterceptorTest", surefire.split(","))
+        self.assertEqual(
+            "M5AuthenticateGatewayProcessIT#sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement",
+            failsafe,
+        )
+        self.assertEqual([{"module": "server", "id": "m5-j56.2-public"}],
+                         registered["J56.3"]["maven_profiles"])
+
+    def test_j56_3_rejects_missing_scenarios_methods_or_profile_binding(self) -> None:
+        m5_report._validate_task(self.task, self.path, self.repo)
+        for scenario in self.task["scenarios"]:
+            task = json.loads(json.dumps(self.task))
+            task["scenarios"].remove(scenario)
+            with self.subTest(scenario=scenario), self.assertRaises(m5_report.ReportError):
+                m5_report._validate_task(task, self.path, self.repo)
+        for (module, _kind, class_name), methods in m5_report.J56_3_REQUIRED_TESTS.items():
+            for method in methods:
+                task = json.loads(json.dumps(self.task))
+                suite = next(test for test in task["tests"]
+                             if test["module"] == module and test["class"] == class_name)
+                suite["methods"].remove(method)
+                with self.subTest(class_name=class_name, method=method), \
+                     self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_task(task, self.path, self.repo)
+        task = json.loads(json.dumps(self.task))
+        task["maven_profiles"] = [{"module": "server", "id": "m5-j56.3-public"}]
+        with self.assertRaisesRegex(m5_report.ReportError, "reuse the isolated J56.2"):
+            m5_report._validate_task(task, self.path, self.repo)
 
 
 class M5J56PackageReportTest(unittest.TestCase):
@@ -895,6 +936,62 @@ class M5J56PackageReportTest(unittest.TestCase):
         self.assertEqual(self.tree, evidence["source_tree"])
         self.assertEqual("runtime", evidence["runtime_directory"])
         self.assertEqual(sorted(m5_report.MODULES), evidence["project_modules"])
+
+    def test_j56_3_binds_the_same_candidate_package_report_and_runtime_manifest(self):
+        source = self._complete_package_report()
+        current = Path(self.temporary.name) / "j56.3"
+        current.mkdir()
+        j56_3_run = {
+            "schema": m5_report.RUN_SCHEMA,
+            "task": "J56.3",
+            "scope": "public",
+            "status": "running",
+            "source": source,
+        }
+        (current / "run.json").write_text(json.dumps(j56_3_run), encoding="utf-8")
+        with mock.patch.object(m5_report, "validate_j09_runtime",
+                               return_value={"project_jars": 7, "runtime_jars": 111,
+                                             "grpc_code": "Unimplemented", "shutdown_exit_code": 0}):
+            m5_report.bind_j56_package(self.repo, "J56.3", current, self.artifact_root)
+            run = json.loads((current / "run.json").read_text(encoding="utf-8"))
+            m5_report._verify_j56_package_input(self.repo, run, self.artifact_root, "J56.3")
+        evidence = run["package_input"]
+        self.assertEqual(m5_report.J56_3_PACKAGE_INPUT_SCHEMA, evidence["schema"])
+        self.assertEqual(self.head, evidence["source_head"])
+        self.assertEqual(self.tree, evidence["source_tree"])
+        self.assertEqual("runtime", evidence["runtime_directory"])
+
+    def test_j56_3_finalizer_requires_package_binding_and_source_command(self):
+        run_file = Path(self.temporary.name) / "j56.3-run.json"
+        run = {
+            "schema": m5_report.RUN_SCHEMA,
+            "task": "J56.3",
+            "scope": "public",
+            "status": "running",
+            "commands": [{"name": name, "exit_code": 0}
+                         for name in sorted(m5_report.COMMANDS)],
+            "reports": [{"class": "registered-test"}],
+            "test_counts": {
+                "suites": 1, "tests": 1, "failures": 0, "errors": 0, "skipped": 0,
+            },
+        }
+        run_file.write_text(json.dumps(run), encoding="utf-8")
+        with self.assertRaisesRegex(m5_report.ReportError, "missing command or test report"):
+            m5_report.finalize_run(run_file, 0)
+        self.assertEqual("failed", json.loads(run_file.read_text(encoding="utf-8"))["status"])
+
+        run["status"] = "running"
+        run["commands"].append({"name": "j56-package-source", "exit_code": 0})
+        run_file.write_text(json.dumps(run), encoding="utf-8")
+        with self.assertRaisesRegex(m5_report.ReportError, "missing command or test report"):
+            m5_report.finalize_run(run_file, 0)
+        self.assertEqual("failed", json.loads(run_file.read_text(encoding="utf-8"))["status"])
+
+        run["status"] = "running"
+        run["package_input"] = {}
+        run_file.write_text(json.dumps(run), encoding="utf-8")
+        m5_report.finalize_run(run_file, 0)
+        self.assertEqual("passed", json.loads(run_file.read_text(encoding="utf-8"))["status"])
 
     def test_j56_2_package_binding_rejects_different_head_or_runtime_manifest(self):
         source = self._complete_package_report()

@@ -39,6 +39,7 @@ final class M3OwnerLease implements AutoCloseable {
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
   private boolean ready = true;
   private boolean stopping;
+  private boolean claimsStopped;
   private boolean stopCallbackFinished;
   private boolean fenceTransition;
   private RequestScope inFlight;
@@ -173,6 +174,17 @@ final class M3OwnerLease implements AutoCloseable {
       return ready && !stopping && !fenceTransition
           && (standbyEnabled || clock.millis() < verifiedDeadlineMillis);
     }
+  }
+
+  /** Stops a standby from claiming ownership while allowing an active owner to renew. */
+  void stopNewClaims() {
+    boolean stopFollower = false;
+    synchronized (lock) {
+      if (stopping) return;
+      claimsStopped = true;
+      stopFollower = token == null;
+    }
+    if (stopFollower) stop(false);
   }
 
   /**
@@ -345,6 +357,7 @@ final class M3OwnerLease implements AutoCloseable {
     long previousDeadline;
     boolean expired;
     boolean attemptClaim;
+    boolean stopFollower = false;
     CommitOwnerService activeOwners;
     RecoveryManager activeRecovery;
     CommitOwnerService.OwnerToken activeToken;
@@ -362,14 +375,23 @@ final class M3OwnerLease implements AutoCloseable {
         attemptClaim = false;
       } else {
         if (expired) clearOwnerLocked();
-        scope = RequestScope.withTimeout(Duration.ofMillis(heartbeatTimeoutMillis));
-        inFlight = scope;
-        completion = new CompletableFuture<>();
-        heartbeatCompletion = completion;
-        activeOwners = owners;
-        activeRecovery = recovery;
         activeToken = token;
-        attemptClaim = activeToken == null;
+        stopFollower = activeToken == null && claimsStopped;
+        if (stopFollower) {
+          scope = null;
+          completion = null;
+          activeOwners = null;
+          activeRecovery = null;
+          attemptClaim = false;
+        } else {
+          scope = RequestScope.withTimeout(Duration.ofMillis(heartbeatTimeoutMillis));
+          inFlight = scope;
+          completion = new CompletableFuture<>();
+          heartbeatCompletion = completion;
+          activeOwners = owners;
+          activeRecovery = recovery;
+          attemptClaim = activeToken == null;
+        }
       }
     }
     if (expired && !standbyEnabled) {
@@ -377,6 +399,10 @@ final class M3OwnerLease implements AutoCloseable {
       return;
     }
     if (expired) notifyOwnerLost(LossReason.LEASE_EXPIRED_BEFORE_RENEWAL);
+    if (stopFollower) {
+      stop(false);
+      return;
+    }
     if (attemptClaim) {
       attemptClaim(activeRecovery, activeOwners, scope, completion);
       return;
@@ -512,11 +538,16 @@ final class M3OwnerLease implements AutoCloseable {
 
   private void loseOwnership(CommitOwnerService.OwnerToken lostToken, LossReason reason) {
     boolean lost;
+    boolean stopAfterLoss;
     synchronized (lock) {
       lost = !stopping && lostToken != null && lostToken.equals(token);
       if (lost) clearOwnerLocked();
+      stopAfterLoss = lost && claimsStopped;
     }
-    if (lost) notifyOwnerLost(reason);
+    if (lost) {
+      notifyOwnerLost(reason);
+      if (stopAfterLoss) stop(false);
+    }
   }
 
   private void clearOwnerLocked() {

@@ -21,14 +21,26 @@ final class RuntimeRpcAdmission {
     if (slash < 1 || slash == fullMethodName.length() - 1) {
       return Optional.empty();
     }
+    RuntimeLifecycle.GroupSnapshot snapshot = lifecycle.groupSnapshot(tableGroup);
+    if (snapshot.phase() == RuntimeLifecycle.Phase.DRAINING) {
+      if (!lifecycle.acceptsRequestsDuringDrain()) {
+        return unavailable("runtime is draining");
+      }
+      if (fullMethodName.startsWith(AUTH_PREFIX)) {
+        return snapshot.authReachable() ? Optional.empty()
+            : unavailable("authentication endpoint is not ready");
+      }
+      Capability drainingCapability = capability(fullMethodName);
+      if (drainingCapability == null) return Optional.empty();
+      return snapshot.capabilityReady(drainingCapability) ? Optional.empty()
+          : unavailable("table-group data path is not ready");
+    }
     if (fullMethodName.startsWith(AUTH_PREFIX)) {
-      RuntimeLifecycle.GroupSnapshot snapshot = lifecycle.groupSnapshot(tableGroup);
       return snapshot.authReachable() ? Optional.empty()
           : unavailable("authentication endpoint is not ready");
     }
     Capability capability = capability(fullMethodName);
     if (capability == null) return Optional.empty();
-    RuntimeLifecycle.GroupSnapshot snapshot = lifecycle.groupSnapshot(tableGroup);
     Readiness readiness = snapshot.readiness(capability);
     if (readiness != Readiness.READY) {
       return unavailable("table-group data path is not ready (" + readiness + ")");

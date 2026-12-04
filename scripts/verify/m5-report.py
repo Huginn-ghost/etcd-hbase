@@ -22,7 +22,7 @@ from m0_evidence import validate_runtime as validate_j09_runtime
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "testkit/cases/m5"
-KNOWN_TASKS = {f"J{number}" for number in range(50, 60)} | {"J56.2"}
+KNOWN_TASKS = {f"J{number}" for number in range(50, 60)} | {"J56.2", "J56.3"}
 TASK_SCHEMA = "etcd-hbase-m5-task/v1"
 RUN_SCHEMA = "etcd-hbase-m5-run/v1"
 PROTOCOL = "etcd-v3.5.23"
@@ -37,7 +37,8 @@ J56_PACKAGE_COMMANDS = {
     "registry-check", "report-tests", "package-build", "package-stage",
     "packaged-runtime", "runtime-image", "report-verify",
 }
-J56_2_PACKAGE_COMMANDS = {"j56-package-source"}
+J56_RUNTIME_PACKAGE_TASKS = {"J56.2", "J56.3"}
+J56_RUNTIME_PACKAGE_COMMANDS = {"j56-package-source"}
 MODULES = {"protocol", "spi", "core", "hbase", "grpc", "admin", "server"}
 TEST_KINDS = {"surefire", "failsafe"}
 J56_PACKAGE_CONTRACT = {
@@ -69,6 +70,36 @@ J56_2_REQUIRED_TESTS = {
         {"authenticatesDuringRecoveryAndGatesDataUntilReady"},
 }
 J56_2_PACKAGE_INPUT_SCHEMA = "etcd-hbase-m5-j56.2-package-input/v1"
+J56_3_PACKAGE_INPUT_SCHEMA = "etcd-hbase-m5-j56.3-package-input/v1"
+J56_3_SCENARIOS = {
+    "readiness-and-member-advertisement-withdraw-before-admission-closes",
+    "shared-shutdown-deadline-bounds-member-revocation-and-cleanup",
+    "keepalive-children-and-watch-creates-stop-after-propagation-window",
+    "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
+    "same-candidate-j56-package-sigterm-completes-production-shutdown-hook",
+}
+J56_3_REQUIRED_TESTS = {
+    ("server", "surefire", "io.etcdhbase.server.RuntimeShutdownBudgetTest"):
+        {"allShutdownPhasesAndOperationScopesUseTheSameAbsoluteDeadline",
+         "expiredDeadlineCannotGiveAWaiterANewBudget"},
+    ("server", "surefire", "io.etcdhbase.server.RuntimeRpcAdmissionTest"):
+        {"withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow"},
+    ("server", "surefire", "io.etcdhbase.server.M3RuntimeGroupsTest"):
+        {"memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
+         "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"},
+    ("server", "surefire", "io.etcdhbase.server.RuntimeServerTest"):
+        {"startsMultipleLoopbackAliasesAndClosesIdempotently"},
+    ("server", "surefire", "io.etcdhbase.server.commit.BoundedPublicationHandoffTest"):
+        {"closeWaitsForAcceptedWorkAndActualServiceCleanup",
+         "closedRequestCancelsBeforeTransferWithoutStartingServiceWork",
+         "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"},
+    ("grpc", "surefire", "io.etcdhbase.grpc.RequestScopeInterceptorTest"):
+        {"drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
+         "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",
+         "drainStopsNewCallsAndCancelsExistingStreamScopes"},
+    ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
+        {"sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"},
+}
 J50_SCENARIOS = {
     "opaque-token-and-encrypted-credential-envelope",
     "actual-user-authentication-and-permission-check",
@@ -366,6 +397,12 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
     if task_id == "J56":
         _validate_j56(task)
         return
+    if task_id == "J56.3":
+        if (task.get("maven_reactor") != "server"
+                or task.get("execution_profile") != "m5-j56.3-public"):
+            raise ReportError("J56.3 task metadata is invalid")
+        _validate_j56_3(task, repo)
+        return
     if task.get("maven_reactor") != "server":
         raise ReportError(f"task metadata is invalid in {path.name}")
     profile = task.get("execution_profile")
@@ -413,6 +450,26 @@ def _validate_j56_2(task: dict[str, object], repo: Path) -> None:
     found = _validate_suites(task, repo, "J56.2", J56_2_REQUIRED_TESTS, {"server"})
     if ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT") not in found:
         raise ReportError("J56.2 must execute the real packaged-process readiness integration test")
+
+
+def _validate_j56_3(task: dict[str, object], repo: Path) -> None:
+    if task.get("backend_adapters") != ["kerberos-password"]:
+        raise ReportError("J56.3 must use the real Kerberos password authentication adapter")
+    if task.get("layouts") != ["auth-control", "secure-hbase-data"]:
+        raise ReportError("J56.3 must cover the real auth-control and secure HBase data layouts")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J56_3_SCENARIOS):
+        raise ReportError("J56.3 drain and SIGTERM scenarios are incomplete or unknown")
+    # Reuse the already locked Failsafe profile and included process suite; do not edit server/pom.xml.
+    profiles = [{"module": "server", "id": "m5-j56.2-public"}]
+    if task.get("maven_profiles") != profiles:
+        raise ReportError("J56.3 must reuse the isolated J56.2 server execution profile")
+    for entry in profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    found = _validate_suites(task, repo, "J56.3", J56_3_REQUIRED_TESTS, {"grpc", "server"})
+    if ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT") not in found:
+        raise ReportError("J56.3 must execute the real packaged-process SIGTERM test")
 
 
 def _validate_j50(task: dict[str, object], path: Path, repo: Path) -> None:
@@ -1584,7 +1641,7 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id in {"J52", "J53", "J54", "J55", "J56.2"}:
+    if task_id in ({"J52", "J53", "J54", "J55"} | J56_RUNTIME_PACKAGE_TASKS):
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")
@@ -1666,6 +1723,12 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "automatic member-directory advertisement and withdrawal under the J54 contract",
             "Kubernetes probes, rolling behavior, and target-environment acceptance",
         ]
+    if task_id == "J56.3":
+        run["unverified"] = [
+            "J56.3b forced termination and new-owner takeover from persisted decisions",
+            "J56.3c complete resource release, late resource cleanup, and provider retirement",
+            "Kubernetes shutdown, rolling behavior, and target-environment acceptance",
+        ]
     _write_json(artifact_root / "run.json", run)
 
 
@@ -1677,8 +1740,8 @@ def record_command(run_file: Path, name: str, exit_code: int,
     task_id = _legal_task(run.get("task"))
     allowed_commands = (J56_PACKAGE_COMMANDS if task_id == "J56"
                         else COMMANDS | {"native-oracle", "etcdctl-install", "etcdctl-version"})
-    if task_id == "J56.2":
-        allowed_commands |= J56_2_PACKAGE_COMMANDS
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        allowed_commands |= J56_RUNTIME_PACKAGE_COMMANDS
     if name not in allowed_commands:
         raise ReportError(f"unknown M5 verification command: {name}")
     commands = run.get("commands")
@@ -1905,9 +1968,12 @@ def _verify_j56_package(repo: Path, task: dict[str, object], run: dict[str, obje
 
 
 def _j56_package_input_evidence(repo: Path, package_root: Path,
-                                candidate_source: dict[str, object]) -> dict[str, object]:
+                                candidate_source: dict[str, object],
+                                consumer_task: str = "J56.2") -> dict[str, object]:
+    if consumer_task not in J56_RUNTIME_PACKAGE_TASKS:
+        raise ReportError("J56 package input is only valid for J56.2 and J56.3")
     if package_root.is_symlink() or not package_root.is_dir():
-        raise ReportError("J56.2 J56 package artifact root is missing or unsafe")
+        raise ReportError(f"{consumer_task} J56 package artifact root is missing or unsafe")
     for directory in ("reproducible", "runtime", "packaged-runtime", "runtime-image"):
         _reject_artifact_symlinks(package_root / directory)
     package_run_path = package_root / "run.json"
@@ -1919,7 +1985,7 @@ def _j56_package_input_evidence(repo: Path, package_root: Path,
             or not isinstance(package_source, dict)
             or package_source.get("working_tree_clean") is not True
             or package_source.get("changed_files") != []):
-        raise ReportError("J56.2 requires a successful package-only J56 report from a clean candidate")
+        raise ReportError(f"{consumer_task} requires a successful package-only J56 report from a clean candidate")
     head = package_source.get("head")
     tree = package_source.get("tree")
     if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
@@ -1927,14 +1993,14 @@ def _j56_package_input_evidence(repo: Path, package_root: Path,
             or head != candidate_source.get("head") or tree != candidate_source.get("tree")
             or candidate_source.get("working_tree_clean") is not True
             or candidate_source.get("changed_files") != []):
-        raise ReportError("J56.1 package commit and tree must match the J56.2 candidate")
+        raise ReportError(f"J56.1 package commit and tree must match the {consumer_task} candidate")
     registry_path = repo / "testkit/cases/m5/J56.json"
     registry_sha256 = hashlib.sha256(registry_path.read_bytes()).hexdigest()
     if package_run.get("registry_sha256") != registry_sha256:
-        raise ReportError("J56.1 package report does not use the current package-only registry")
+        raise ReportError(f"J56.1 package report does not use the current package-only registry for {consumer_task}")
     run_id = package_run.get("run_id")
     if not isinstance(run_id, str) or not run_id:
-        raise ReportError("J56.1 package report has no run identity")
+        raise ReportError(f"J56.1 package report has no run identity for {consumer_task}")
 
     recorded_evidence = package_run.get("package_evidence")
     verified_run = copy.deepcopy(package_run)
@@ -1942,24 +2008,25 @@ def _j56_package_input_evidence(repo: Path, package_root: Path,
                         verified_run, package_root)
     verified_evidence = verified_run.get("package_evidence")
     if not isinstance(recorded_evidence, dict) or not isinstance(verified_evidence, dict):
-        raise ReportError("J56.1 package report has no validated package evidence")
+        raise ReportError(f"J56.1 package report has no validated package evidence for {consumer_task}")
     if (set(recorded_evidence) != set(verified_evidence)
             or any(recorded_evidence.get(key) != value for key, value in verified_evidence.items()
                    if key != "verified_at")):
-        raise ReportError("J56.1 package report contradicts its downloaded artifacts")
+        raise ReportError(f"J56.1 package report contradicts its downloaded artifacts for {consumer_task}")
 
     runtime_manifest_path = package_root / "runtime/runtime-dependencies.json"
     runtime_manifest = _read_json(runtime_manifest_path)
     if (runtime_manifest.get("source_checkout") != head
             or runtime_manifest.get("source_tree") != tree):
-        raise ReportError("J56.1 runtime manifest does not match the J56.2 candidate")
+        raise ReportError(f"J56.1 runtime manifest does not match the {consumer_task} candidate")
     project_modules = runtime_manifest.get("project_modules")
     if (not isinstance(project_modules, list)
             or set(project_modules) != MODULES or len(project_modules) != len(MODULES)):
-        raise ReportError("J56.1 runtime project module inventory is incomplete")
+        raise ReportError(f"J56.1 runtime project module inventory is incomplete for {consumer_task}")
 
     return {
-        "schema": J56_2_PACKAGE_INPUT_SCHEMA,
+        "schema": (J56_2_PACKAGE_INPUT_SCHEMA if consumer_task == "J56.2"
+                   else J56_3_PACKAGE_INPUT_SCHEMA),
         "task": "J56",
         "run_id": run_id,
         "source_head": head,
@@ -1975,33 +2042,39 @@ def _j56_package_input_evidence(repo: Path, package_root: Path,
 
 def bind_j56_package(repo: Path, task_id: str, artifact_root: Path,
                      package_root: Path) -> None:
-    if task_id != "J56.2":
-        raise ReportError("J56 package source binding is only valid for J56.2")
+    if task_id not in J56_RUNTIME_PACKAGE_TASKS:
+        raise ReportError("J56 package source binding is only valid for J56.2 and J56.3")
     run_file = artifact_root / "run.json"
     run = _read_json(run_file)
     if (run.get("schema") != RUN_SCHEMA or run.get("task") != task_id
             or run.get("scope") != "public" or run.get("status") != "running"):
-        raise ReportError("J56 package source cannot bind to a non-running J56.2 report")
+        raise ReportError(f"J56 package source cannot bind to a non-running {task_id} report")
     candidate_source = run.get("source")
     if not isinstance(candidate_source, dict):
-        raise ReportError("J56.2 report has no source snapshot")
-    run["package_input"] = _j56_package_input_evidence(repo, package_root, candidate_source)
+        raise ReportError(f"{task_id} report has no source snapshot")
+    run["package_input"] = _j56_package_input_evidence(
+        repo, package_root, candidate_source, task_id)
     _write_json(run_file, run)
+
+
+def _verify_j56_package_input(repo: Path, run: dict[str, object],
+                              package_root: Path | None, consumer_task: str) -> None:
+    if package_root is None:
+        raise ReportError(f"{consumer_task} report verification requires the downloaded J56 package root")
+    source = run.get("source")
+    if not isinstance(source, dict):
+        raise ReportError(f"{consumer_task} report has no source snapshot")
+    expected = _j56_package_input_evidence(repo, package_root, source, consumer_task)
+    recorded = run.get("package_input")
+    if not isinstance(recorded, dict) or set(recorded) != set(expected):
+        raise ReportError(f"{consumer_task} report is missing its J56 package source binding")
+    if any(recorded.get(key) != value for key, value in expected.items() if key != "verified_at"):
+        raise ReportError(f"{consumer_task} package source binding differs from the downloaded artifact")
 
 
 def _verify_j56_2_package_input(repo: Path, run: dict[str, object],
                                 package_root: Path | None) -> None:
-    if package_root is None:
-        raise ReportError("J56.2 report verification requires the downloaded J56 package root")
-    source = run.get("source")
-    if not isinstance(source, dict):
-        raise ReportError("J56.2 report has no source snapshot")
-    expected = _j56_package_input_evidence(repo, package_root, source)
-    recorded = run.get("package_input")
-    if not isinstance(recorded, dict) or set(recorded) != set(expected):
-        raise ReportError("J56.2 report is missing its J56 package source binding")
-    if any(recorded.get(key) != value for key, value in expected.items() if key != "verified_at"):
-        raise ReportError("J56.2 package source binding differs from the downloaded artifact")
+    _verify_j56_package_input(repo, run, package_root, "J56.2")
 
 
 def verify_reports(repo: Path, task_id: str, artifact_root: Path,
@@ -2016,8 +2089,8 @@ def verify_reports(repo: Path, task_id: str, artifact_root: Path,
         _verify_j56_package(repo, task, run, artifact_root)
         _write_json(run_file, run)
         return
-    if task_id == "J56.2":
-        _verify_j56_2_package_input(repo, run, package_root)
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        _verify_j56_package_input(repo, run, package_root, task_id)
     commands = run.get("commands")
     if not isinstance(commands, list):
         raise ReportError("M5 run has no verification command records")
@@ -2108,8 +2181,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
     required_commands = COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set())
     if run.get("task") == "J54":
         required_commands |= {"etcdctl-install", "etcdctl-version"}
-    if task_id == "J56.2":
-        required_commands |= J56_2_PACKAGE_COMMANDS
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        required_commands |= J56_RUNTIME_PACKAGE_COMMANDS
     missing = sorted(required_commands - present)
     counts = run.get("test_counts")
     report_counts_valid = (
@@ -2125,7 +2198,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
     succeeded = (
         exit_code == 0 and not failed and not missing and bool(run.get("reports"))
         and report_counts_valid
-        and (task_id != "J56.2" or isinstance(run.get("package_input"), dict))
+        and (task_id not in J56_RUNTIME_PACKAGE_TASKS
+             or isinstance(run.get("package_input"), dict))
     )
     run["status"] = "passed" if succeeded else "failed"
     run["process_exit_code"] = exit_code

@@ -32,8 +32,8 @@ CI_WORKFLOW_CALL_ORDER = (
     "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
-MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 8})
-MAVEN_VALIDATION_JOB_COUNT = 36
+MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 9})
+MAVEN_VALIDATION_JOB_COUNT = 37
 
 # Keep CI Action pins outside the Maven dependency lock so they do not invalidate its cache key.
 
@@ -134,7 +134,7 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     required = {
         "m3.yml": ["j28-history", "j30", "j31", "j32", "j33", "j34", "j35"],
         "m4.yml": ["j40", "j41", "j42", "j43", "j44", "j45", "j46", "j47"],
-        "m5.yml": ["j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2"],
+        "m5.yml": ["j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2", "j56_3"],
     }
     if workflow.name not in required:
         return
@@ -183,6 +183,18 @@ def maven_cache_policy(workflow, content):
 
     dollar = chr(36)
     validation_job_ids = []
+    m5_dependencies = {
+        "j56_2": (
+            ("j56",),
+            "    if: " + dollar + "{{ !cancelled() && success() && needs.j56.result == 'success' }}\n",
+        ),
+        "j56_3": (
+            ("j56", "j56_2"),
+            "    if: " + dollar
+            + "{{ !cancelled() && success() && needs.j56.result == 'success' "
+            + "&& needs.j56_2.result == 'success' }}\n",
+        ),
+    }
     for job_id, block in cache_jobs:
         match = re.search(
             r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
@@ -192,13 +204,14 @@ def maven_cache_policy(workflow, content):
         if not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS:
             raise ValueError("Maven cache producer and consumers must use the same complete input key")
         validation_job_ids.append(job_id)
-        package_dependency = (
-            group == "m5" and job_id == "j56_2"
-            and "    needs:\n      - j56\n" in block
-        )
-        expected_if = (
-            "    if: " + dollar + "{{ !cancelled() && success() && needs.j56.result == 'success' }}\n"
-            if package_dependency else "    if: " + dollar + "{{ !cancelled() }}\n"
+        dependency = m5_dependencies.get(job_id) if group == "m5" else None
+        expected_if = dependency[1] if dependency else "    if: " + dollar + "{{ !cancelled() }}\n"
+        needs_match = re.search(
+            r"^    needs:\n((?:      - [^\n]+\n)+)", block, re.MULTILINE)
+        has_needs = re.search(r"^    needs:", block, re.MULTILINE) is not None
+        actual_needs = (
+            tuple(re.findall(r"^      - ([^\n]+)$", needs_match[1], re.MULTILINE))
+            if needs_match else None
         )
         required = (
             expected_if,
@@ -207,8 +220,11 @@ def maven_cache_policy(workflow, content):
             "          cache-read-only: true\n",
         )
         if (any(item not in block for item in required)
-                or ("    needs:" in block and not package_dependency)):
-            raise ValueError("Maven test jobs must run in parallel, require preparation, and read the cache only")
+                or (dependency is None and has_needs)
+                or (dependency is not None and actual_needs != dependency[0])):
+            raise ValueError(
+                "Maven test jobs must use the declared dependency chain, require preparation, "
+                "and read the cache only")
         gate = block.find('run: test "$PREPARATION_RESULT" = success')
         checkout = block.find("uses: actions/checkout@")
         if gate < 0 or (checkout >= 0 and gate > checkout):
