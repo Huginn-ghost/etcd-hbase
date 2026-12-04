@@ -131,13 +131,7 @@ final class RuntimeLifecycle {
       Objects.requireNonNull(capability, "capability");
       Map<Capability, Set<Readiness>> facts = groups.get(group);
       if (facts == null) return Readiness.UNKNOWN_GROUP;
-      Set<Readiness> reasons = RuntimeLifecycle.readinessReasons(
-          phase, authReadyGroups.contains(group), facts, capability);
-      if (reasons.isEmpty()) return Readiness.READY;
-      for (Readiness candidate : READINESS_PRIORITY) {
-        if (reasons.contains(candidate)) return candidate;
-      }
-      throw new IllegalStateException("readiness has no reported reason");
+      return RuntimeLifecycle.readiness(phase, authReadyGroups.contains(group), facts, capability);
     }
 
     Set<Readiness> readinessReasons(String group, Capability capability) {

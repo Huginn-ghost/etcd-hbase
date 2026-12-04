@@ -709,9 +709,8 @@ class J56_2RegistryTest(unittest.TestCase):
                 task = json.loads(json.dumps(self.task))
                 suite = next(test for test in task["tests"] if test["class"] == class_name)
                 suite["methods"].remove(method)
-                with self.subTest(class_name=class_name, method=method):
-                    with self.assertRaises(m5_report.ReportError):
-                        m5_report._validate_task(task, self.path, self.repo)
+                with self.subTest(class_name=class_name, method=method), self.assertRaises(m5_report.ReportError):
+                    m5_report._validate_task(task, self.path, self.repo)
 
     def test_j56_2_profile_rejects_missing_process_suite_or_shared_kdc_fork(self) -> None:
         original_repo = Path(__file__).parents[2]

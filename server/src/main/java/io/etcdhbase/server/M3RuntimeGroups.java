@@ -261,15 +261,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         runtime = startRuntime(plan, configuration, activation, budgets, scans,
             identity.connections(), identity.identity(), startup, leaseTimeSourceFactory,
             ownerForwarding, leaseTimers, identity.sessionFactory(), identity.authControlFingerprint(),
-            metrics, ready -> {
-              resources.startRecovery(activation.startupTimeoutMs());
-              awaitAuthRecovery(resources, activation.startupTimeoutMs());
-              startupListener.servicesReady(plan.source().tableGroupId(), ready, () -> {
-                boolean authenticationReady = resources.recoveryReady();
-                return new RuntimeLifecycle.RuntimeHealth(authenticationReady,
-                    authenticationReady && ready.isDataPathReady());
-              });
-            });
+            metrics, ready -> notifyServicesReady(plan, activation, resources, startupListener, ready));
       } catch (M3TableGroupRuntime.StartupException failure) {
         providerCloseDeferred = true;
         resources.stopRecovery();
@@ -294,16 +286,35 @@ final class M3RuntimeGroups implements AutoCloseable {
     } catch (Exception | Error failure) {
       if (!providerCloseDeferred) {
         resources.stopRecovery();
-        try {
-          resources.recoveryDrained().get(activation.shutdownTimeoutMs(), TimeUnit.MILLISECONDS);
-        } catch (Exception cleanup) {
-          if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
-          if (cleanup != failure) failure.addSuppressed(cleanup);
-        }
+        awaitRecoveryDrain(resources, activation.shutdownTimeoutMs(), failure);
         closeResources(resources, failure);
       }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
       throw failure;
+    }
+  }
+
+  private static void notifyServicesReady(M3TableGroupPlan plan, M3RuntimeConfiguration activation,
+      GroupResources resources, StartupListener listener, M3TableGroupRuntime runtime) {
+    resources.startRecovery(activation.startupTimeoutMs());
+    awaitAuthRecovery(resources, activation.startupTimeoutMs());
+    listener.servicesReady(plan.source().tableGroupId(), runtime,
+        () -> runtimeHealth(resources, runtime));
+  }
+
+  private static RuntimeLifecycle.RuntimeHealth runtimeHealth(
+      GroupResources resources, M3TableGroupRuntime runtime) {
+    boolean authenticationReady = resources.recoveryReady();
+    return new RuntimeLifecycle.RuntimeHealth(authenticationReady,
+        authenticationReady && runtime.isDataPathReady());
+  }
+
+  private static void awaitRecoveryDrain(GroupResources resources, int timeoutMs, Throwable failure) {
+    try {
+      resources.recoveryDrained().get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (Exception cleanup) {
+      if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+      if (cleanup != failure) failure.addSuppressed(cleanup);
     }
   }
 

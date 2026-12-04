@@ -85,35 +85,7 @@ class BootstrapTest {
 
         lifecycle.authenticationReady("group");
         lifecycle.beginRecovery();
-        var maintenance = new MaintenanceService(null,
-            (token, scope) -> CompletableFuture.completedFuture(
-                new MaintenanceService.MaintenanceRequestAccess() {
-                  @Override
-                  public CompletableFuture<Void> revalidate(
-                      io.etcdhbase.core.request.RequestScope requestScope) {
-                    return CompletableFuture.completedFuture(null);
-                  }
-
-                  @Override
-                  public void releaseAfterPhysicalDrain(
-                      io.etcdhbase.core.request.RequestScope requestScope) {}
-                }), null, scope -> CompletableFuture.completedFuture(
-                    Rpc.StatusResponse.getDefaultInstance()));
-        bootstrap.replaceRuntimeServices(new KvService(
-                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
-                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
-                (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
-                (request, observer) -> {
-                  observer.onNext(Rpc.RangeResponse.getDefaultInstance());
-                  observer.onCompleted();
-            }), new LeaseService(), new WatchService(),
-            new AuthService((request, observer) -> {
-              observer.onNext(Rpc.AuthenticateResponse.newBuilder().setToken("opaque-token").build());
-              observer.onCompleted();
-            }), new ClusterService((request, observer) -> {
-              observer.onNext(Rpc.MemberListResponse.getDefaultInstance());
-              observer.onCompleted();
-            }), maintenance);
+        installReadyServices(bootstrap);
 
         assertEquals("opaque-token", auth.authenticate(authenticate).getToken());
         assertEquals(Status.Code.UNAVAILABLE,
@@ -134,6 +106,44 @@ class BootstrapTest {
         assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));
       }
     }
+  }
+
+  private static void installReadyServices(Bootstrap bootstrap) {
+    var kv = new KvService(
+        (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+        (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+        (request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()),
+        (request, observer) -> {
+          observer.onNext(Rpc.RangeResponse.getDefaultInstance());
+          observer.onCompleted();
+        });
+    var auth = new AuthService((request, observer) -> {
+      observer.onNext(Rpc.AuthenticateResponse.newBuilder().setToken("opaque-token").build());
+      observer.onCompleted();
+    });
+    var cluster = new ClusterService((request, observer) -> {
+      observer.onNext(Rpc.MemberListResponse.getDefaultInstance());
+      observer.onCompleted();
+    });
+    bootstrap.replaceRuntimeServices(kv, new LeaseService(), new WatchService(), auth, cluster,
+        readyMaintenanceService());
+  }
+
+  private static MaintenanceService readyMaintenanceService() {
+    return new MaintenanceService(null,
+        (token, scope) -> CompletableFuture.completedFuture(
+            new MaintenanceService.MaintenanceRequestAccess() {
+              @Override
+              public CompletableFuture<Void> revalidate(
+                  io.etcdhbase.core.request.RequestScope requestScope) {
+                return CompletableFuture.completedFuture(null);
+              }
+
+              @Override
+              public void releaseAfterPhysicalDrain(
+                  io.etcdhbase.core.request.RequestScope requestScope) {}
+            }), null, scope -> CompletableFuture.completedFuture(
+                Rpc.StatusResponse.getDefaultInstance()));
   }
 
   @Test
