@@ -1854,9 +1854,10 @@ def _verify_j56_package(repo: Path, task: dict[str, object], run: dict[str, obje
     commands = run.get("commands")
     if not isinstance(commands, list) or any(not isinstance(entry, dict) for entry in commands):
         raise ReportError("J56 package run has no command ledger")
-    before_report = J56_PACKAGE_COMMANDS - {"report-verify"}
+    expected_commands = (J56_PACKAGE_COMMANDS if run.get("status") == "passed"
+                         else J56_PACKAGE_COMMANDS - {"report-verify"})
     names = [entry.get("name") for entry in commands]
-    if set(names) != before_report or len(names) != len(before_report):
+    if set(names) != expected_commands or len(names) != len(expected_commands):
         raise ReportError("J56 package run command ledger is incomplete or duplicated")
     image_commands = [entry for entry in commands if entry.get("name") == "runtime-image"]
     if len(image_commands) != 1:

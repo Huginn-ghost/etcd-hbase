@@ -1232,7 +1232,13 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         && tailer != null && !tailer.isClosed();
   }
 
-  public boolean isReady() { return runtimeReady(resources.isReady(), leaseTime); }
+  /** Recovery and owner readiness, independent of the Lease clock health projection. */
+  public boolean isDataPathReady() { return resources.isReady(); }
+  public boolean isReady() {
+    LeaseExpiryWorker expiry = resources.expiryWorker;
+    return runtimeReady(isDataPathReady(), leaseTime)
+        && (expiry == null || expiry.isReady());
+  }
   public CompletableFuture<Void> drained() { return resources.drained.copy(); }
   @Override public void close() { resources.close(); }
 
@@ -1551,7 +1557,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       LeaseExpiryWorker expiry = expiryWorker;
       if (!leaseEnabled) return true;
       EventHistoryWorker history = eventHistoryWorker;
-      return expiry != null && expiry.isReady()
+      return expiry != null && expiry.isDataPathReady()
           && eventHistoryReady(eventPins != null, history, eventTailer);
     }
 

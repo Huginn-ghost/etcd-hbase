@@ -252,11 +252,13 @@ class LeaseExpiryWorkerTest {
         initialReadiness.join();
         assertTrue(worker.isReady(),
             "a valid checkpoint read establishes readiness for this owner epoch");
+        assertTrue(worker.isDataPathReady());
 
         CompletionException failure = assertThrows(CompletionException.class,
             () -> worker.inspectCheckpoint(token, observation, scope, account).join());
         assertTrue(failure.getCause() instanceof IllegalStateException);
         assertFalse(worker.isReady(), "an asynchronous checkpoint read failure must revoke readiness");
+        assertFalse(worker.isDataPathReady(), "checkpoint read failure must revoke data admission");
         assertEquals(0, budgets.snapshot().operations());
         assertEquals(0, budgets.snapshot().scanners());
         assertEquals(0, budgets.snapshot().cleanup());
@@ -307,6 +309,7 @@ class LeaseExpiryWorkerTest {
       assertTrue(worker.isReady(), "a pending commit must not discard the current owner's proof");
       worker.inspectCheckpoint(token, observation, scope, account).join();
       assertFalse(worker.isReady(), "an owner epoch mismatch must invalidate the proof");
+      assertFalse(worker.isDataPathReady(), "an owner epoch mismatch must revoke data admission");
       verify(records, never()).latestAtOrBefore(any(), any(), anyLong(), any());
     } finally {
       worker.stop();

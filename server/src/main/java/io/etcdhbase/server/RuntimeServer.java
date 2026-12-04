@@ -215,7 +215,8 @@ public final class RuntimeServer implements AutoCloseable {
 
   /** Current data readiness is projected from the same lifecycle owner used by RPC admission. */
   public boolean dataReady() {
-    return lifecycle != null && lifecycle.snapshot().allDataReady();
+    return lifecycle != null && lifecycle.snapshot().allDataReady()
+        && groups != null && groups.isReady();
   }
 
   M3TableGroupRuntime tableGroupRuntime(String tableGroupId) {

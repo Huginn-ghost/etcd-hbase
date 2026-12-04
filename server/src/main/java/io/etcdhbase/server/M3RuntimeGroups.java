@@ -267,7 +267,7 @@ final class M3RuntimeGroups implements AutoCloseable {
               startupListener.servicesReady(plan.source().tableGroupId(), ready, () -> {
                 boolean authenticationReady = resources.recoveryReady();
                 return new RuntimeLifecycle.RuntimeHealth(authenticationReady,
-                    authenticationReady && ready.isReady());
+                    authenticationReady && ready.isDataPathReady());
               });
             });
       } catch (M3TableGroupRuntime.StartupException failure) {

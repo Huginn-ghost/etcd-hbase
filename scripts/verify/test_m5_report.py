@@ -851,7 +851,10 @@ class M5J56PackageReportTest(unittest.TestCase):
             "project_modules": sorted(m5_report.MODULES),
             "classpath_order": [],
         })
+        self.run["status"] = "running"
         self._verify()
+        self.run["commands"].append({"name": "report-verify", "exit_code": 0})
+        self.run["status"] = "passed"
         self._write("run.json", self.run)
         return self.run["source"]
 
