@@ -14,6 +14,34 @@ import org.junit.jupiter.api.Test;
 
 class M3RuntimeGroupsTest {
   @Test
+  void failedStartupWaitsForRequestAndRecoveryPhysicalDrainBeforeClosingResources() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var started = new CountDownLatch(1);
+    var recoveryLogical = new CompletableFuture<Void>();
+    var recoveryPhysical = new CompletableFuture<Void>();
+    resources.configureRecovery(scope -> {
+      scope.trackPhysicalProducer(recoveryPhysical);
+      started.countDown();
+      return recoveryLogical;
+    });
+    resources.startRecovery(5_000);
+    assertTrue(started.await(2, TimeUnit.SECONDS));
+    resources.stopRecovery();
+    var startupCleanup = new CompletableFuture<Void>();
+    var requestDrain = new CompletableFuture<Void>();
+    var cleanup = M3RuntimeGroups.closeAfter(startupCleanup, resources, requestDrain);
+    startupCleanup.complete(null);
+    recoveryLogical.complete(null);
+    recoveryPhysical.complete(null);
+    resources.recoveryDrained().get(2, TimeUnit.SECONDS);
+    assertFalse(cleanup.isDone());
+    requestDrain.complete(null);
+    cleanup.get(2, TimeUnit.SECONDS);
+    assertThrows(IllegalStateException.class,
+        () -> resources.configureAuthSessionService(null));
+  }
+
+  @Test
   void secureGroupWaitsForRecoveryAndDrainsItsProducerBeforeClosing() throws Exception {
     var resources = new M3RuntimeGroups.GroupResources();
     var started = new CountDownLatch(1);

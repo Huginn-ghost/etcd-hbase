@@ -121,7 +121,14 @@ public final class LeaseExpiryWorker {
   /** A clock failure closes readiness because TTL promises and safe expiry depend on this source. */
   public boolean isReady() {
     synchronized (lock) {
-      if (!running || !clockHealthy.get()) return false;
+      return clockHealthy.get() && isDataPathReady();
+    }
+  }
+
+  /** Clock-independent operations still require the current owner's verified checkpoint. */
+  boolean isDataPathReady() {
+    synchronized (lock) {
+      if (!running) return false;
       Optional<CommitOwnerService.OwnerToken> token = owner.currentToken();
       return token.isEmpty() || (checkpointHealthy.get()
           && checkpointOwnerEpoch.get() == token.orElseThrow().epoch());
@@ -181,14 +188,14 @@ public final class LeaseExpiryWorker {
       observation = observeClock();
     } catch (RuntimeException failure) {
       clockHealthy.set(false);
-      markCheckpointUnhealthy();
+      // The last checkpoint proof remains valid for the same owner epoch; only time is unavailable.
       metrics.recordLeaseExpiryRetry();
       finishCycle(IDLE_POLL_MILLIS, null, null);
       return;
     }
     if (!observation.healthy()) {
       clockHealthy.set(false);
-      markCheckpointUnhealthy();
+      // The last checkpoint proof remains valid for the same owner epoch; only time is unavailable.
       metrics.recordLeaseExpiryRetry();
       finishCycle(IDLE_POLL_MILLIS, null, null);
       return;

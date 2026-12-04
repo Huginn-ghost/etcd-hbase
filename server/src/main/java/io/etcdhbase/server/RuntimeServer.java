@@ -2,6 +2,12 @@ package io.etcdhbase.server;
 
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.core.lease.LeaseTimeSource;
+import io.etcdhbase.grpc.service.AuthService;
+import io.etcdhbase.grpc.service.ClusterService;
+import io.etcdhbase.grpc.service.KvService;
+import io.etcdhbase.grpc.service.LeaseService;
+import io.etcdhbase.grpc.service.MaintenanceService;
+import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfiguration;
@@ -13,75 +19,160 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongFunction;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
+  @FunctionalInterface
+  interface StartupObserver {
+    void authenticationReady(String tableGroup, RuntimeLifecycle.Snapshot snapshot);
+  }
+
+  private static final StartupObserver NO_STARTUP_OBSERVER = (group, snapshot) -> {};
+
   private final List<Bootstrap> listeners;
   private final M3RuntimeGroups groups;
   private final int shutdownTimeoutMs;
+  private final RuntimeLifecycle lifecycle;
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private RuntimeServer(List<Bootstrap> listeners) {
-    this(listeners, null, 0);
+    this(listeners, null, 0, null);
   }
 
-  private RuntimeServer(List<Bootstrap> listeners, M3RuntimeGroups groups, int shutdownTimeoutMs) {
+  private RuntimeServer(List<Bootstrap> listeners, M3RuntimeGroups groups, int shutdownTimeoutMs,
+      RuntimeLifecycle lifecycle) {
     this.listeners = List.copyOf(listeners);
     this.groups = groups;
     this.shutdownTimeoutMs = shutdownTimeoutMs;
+    this.lifecycle = lifecycle;
   }
 
   /** Activates the configured local-development groups only after recovery and resource checks. */
   public static RuntimeServer startM3(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation) throws IOException {
-    return startM3Internal(configuration, activation, Optional.empty());
+    return startM3Internal(configuration, activation, Optional.empty(), NO_STARTUP_OBSERVER);
   }
 
   static RuntimeServer startM3WithLeaseTimeSource(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, LongFunction<LeaseTimeSource> leaseTimeSourceFactory)
       throws IOException {
     return startM3Internal(configuration, activation,
-        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")));
+        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")),
+        NO_STARTUP_OBSERVER);
+  }
+
+  /** Package-private startup boundary used by process tests to hold authenticated recovery. */
+  static RuntimeServer startM3WithStartupObserver(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, StartupObserver startupObserver) throws IOException {
+    return startM3Internal(configuration, activation, Optional.empty(),
+        Objects.requireNonNull(startupObserver, "startupObserver"));
   }
 
   private static RuntimeServer startM3Internal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
-      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory) throws IOException {
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      StartupObserver startupObserver) throws IOException {
     RuntimeConfigurationValidator.validate(configuration, 1);
     requireRuntimeActivation(configuration, true);
-    var groups = leaseTimeSourceFactory.isPresent()
-        ? M3RuntimeGroups.openWithLeaseTimeSource(
-            configuration, activation, leaseTimeSourceFactory.orElseThrow())
-        : M3RuntimeGroups.open(configuration, activation);
+    Set<String> tableGroups = configuration.listeners().stream()
+        .map(RuntimeConfiguration.Listener::tableGroupId)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    RuntimeLifecycle lifecycle = new RuntimeLifecycle(tableGroups);
+    Map<String, RequestMetrics> metricsByGroup = new LinkedHashMap<>();
     List<Bootstrap> opened = new ArrayList<>();
+    M3RuntimeGroups groups = null;
     try {
-      for (var listener : configuration.listeners()) {
-        opened.add(Bootstrap.startConfigured(listener, configuration.resources(),
-            groups.service(listener.tableGroupId()), groups.leaseService(listener.tableGroupId()),
-            groups.watchService(listener.tableGroupId()), groups.authService(listener.tableGroupId()),
-            groups.clusterService(listener.tableGroupId()),
-            groups.maintenanceService(listener.tableGroupId()),
-            groups.metrics(listener.tableGroupId())));
+      bindStartupListeners(configuration, lifecycle, metricsByGroup, opened);
+      M3RuntimeGroups.StartupListener startupListener =
+          startupListener(opened, lifecycle, startupObserver);
+
+      groups = M3RuntimeGroups.openForRuntimeServer(configuration, activation, leaseTimeSourceFactory,
+          metricsByGroup, startupListener);
+      if (!groups.isReady() || !lifecycle.snapshot().allDataReady()) {
+        throw new IllegalStateException("M3 table group lost readiness during startup");
       }
-      if (!groups.isReady()) throw new IllegalStateException("M3 table group lost readiness during startup");
-      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs());
+      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
     } catch (IOException | RuntimeException | Error failure) {
-      try { closeAll(opened); }
-      catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-      try { groups.closeAfterRequests(requestsDrained(opened)); }
-      catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-      try { groups.drained().get(activation.shutdownTimeoutMs(), TimeUnit.MILLISECONDS); }
-      catch (Exception cleanup) {
-        if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
-        if (cleanup != failure) failure.addSuppressed(cleanup);
-      }
+      cleanupFailedStartup(lifecycle, opened, groups, activation.shutdownTimeoutMs(), failure);
       throw failure;
+    }
+  }
+
+  private static void bindStartupListeners(RuntimeConfiguration configuration, RuntimeLifecycle lifecycle,
+      Map<String, RequestMetrics> metricsByGroup, List<Bootstrap> opened) throws IOException {
+    for (var listener : configuration.listeners()) {
+      RequestMetrics metrics = metricsByGroup.computeIfAbsent(
+          listener.tableGroupId(), ignored -> new RequestMetrics());
+      opened.add(Bootstrap.startConfigured(listener, configuration.resources(),
+          new KvService(), new LeaseService(), new WatchService(), new AuthService(),
+          new ClusterService(), new MaintenanceService(), metrics, lifecycle));
+    }
+  }
+
+  static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
+      RuntimeLifecycle lifecycle, StartupObserver observer) {
+    return new M3RuntimeGroups.StartupListener() {
+      @Override
+      public void servicesReady(String group, M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) {
+        installGroupServices(opened, group, runtime);
+        lifecycle.authenticationReady(group);
+        lifecycle.beginRecovery();
+        observer.authenticationReady(group, lifecycle.snapshot());
+        lifecycle.monitorGroupHealth(group, healthSource);
+        lifecycle.refreshGroupHealth(group);
+      }
+
+      @Override
+      public void groupReady(String group, M3TableGroupRuntime runtime) {
+        lifecycle.refreshGroupHealth(group);
+      }
+
+      @Override
+      public java.util.concurrent.CompletionStage<Void> startupFailed(Throwable failure) {
+        lifecycle.beginDraining();
+        try { closeAll(opened); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        return requestsDrained(opened);
+      }
+    };
+  }
+
+  private static void installGroupServices(List<Bootstrap> opened, String group,
+      M3TableGroupRuntime runtime) {
+    List<Bootstrap> listeners = opened.stream()
+        .filter(listener -> listener.boundListener().tableGroupId().equals(group)).toList();
+    if (listeners.isEmpty()) throw new IllegalStateException("table group has no bound listener: " + group);
+    for (Bootstrap listener : listeners) {
+      listener.replaceRuntimeServices(runtime.kvService(), runtime.leaseService(),
+          runtime.watchService(), runtime.authService(), runtime.clusterService(),
+          runtime.maintenanceService());
+    }
+  }
+
+  private static void cleanupFailedStartup(RuntimeLifecycle lifecycle, List<Bootstrap> opened,
+      M3RuntimeGroups groups, int shutdownTimeoutMs, Throwable failure) {
+    lifecycle.beginDraining();
+    try { closeAll(opened); }
+    catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+    if (groups == null) return;
+    try { groups.closeAfterRequests(requestsDrained(opened)); }
+    catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+    try { groups.drained().get(shutdownTimeoutMs, TimeUnit.MILLISECONDS); }
+    catch (Exception cleanup) {
+      if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+      if (cleanup != failure) failure.addSuppressed(cleanup);
     }
   }
 
@@ -137,8 +228,16 @@ public final class RuntimeServer implements AutoCloseable {
     return listeners.stream().map(Bootstrap::metrics).toList();
   }
 
-  /** Current local activation state; a bound protocol skeleton alone is never data-ready. */
-  public boolean dataReady() { return !closed.get() && groups != null && groups.isReady(); }
+  /** Liveness is independent of table-group readiness and remains true while draining. */
+  public boolean live() {
+    return lifecycle == null ? !closed.get() : lifecycle.live();
+  }
+
+  /** Current data readiness is projected from the same lifecycle owner used by RPC admission. */
+  public boolean dataReady() {
+    return lifecycle != null && lifecycle.snapshot().allDataReady()
+        && groups != null && groups.isReady();
+  }
 
   M3TableGroupRuntime tableGroupRuntime(String tableGroupId) {
     if (groups == null) throw new IllegalStateException("M3 runtime is not active");
@@ -152,6 +251,7 @@ public final class RuntimeServer implements AutoCloseable {
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
+    if (lifecycle != null) lifecycle.beginDraining();
     Throwable failure = null;
     try { closeAll(listeners); }
     catch (RuntimeException | Error cleanup) { failure = cleanup; }
@@ -165,6 +265,7 @@ public final class RuntimeServer implements AutoCloseable {
         else if (failure != cleanup) failure.addSuppressed(cleanup);
       }
     }
+    if (lifecycle != null && failure == null) lifecycle.stopped();
     if (failure instanceof Error fatal) throw fatal;
     if (failure instanceof RuntimeException problem) throw problem;
     if (failure != null) throw new IllegalStateException("runtime cleanup did not complete", failure);

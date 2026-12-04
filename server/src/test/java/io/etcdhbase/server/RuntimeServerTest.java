@@ -3,6 +3,7 @@ package io.etcdhbase.server;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -33,11 +34,14 @@ class RuntimeServerTest {
             .put("id", "second")
             .put("bind_host", "LOCALHOST."));
     var server = RuntimeServer.start(load(tree));
+    assertTrue(server.live());
     assertFalse(server.dataReady());
     var bound = server.boundListeners();
     assertEquals(2, bound.size());
     server.close();
     server.close();
+    assertFalse(server.live());
+    assertFalse(server.dataReady());
     for (var listener : bound) {
       try (var rebound = new ServerSocket()) {
         rebound.bind(new InetSocketAddress(listener.bindHost(), listener.port()));

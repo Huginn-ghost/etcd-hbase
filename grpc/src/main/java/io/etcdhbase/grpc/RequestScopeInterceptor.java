@@ -17,6 +17,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * Enforces bounded admission and propagates client/server deadlines into request-owned resources.
@@ -35,6 +36,7 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
   private final Duration timeout;
   private final int maxRequestBytes;
   private final RequestCompletionRecorder recorder;
+  private final Function<String, Optional<Status>> runtimeAdmission;
   private final AtomicLong observationFailures = new AtomicLong();
 
   public RequestScopeInterceptor(
@@ -43,9 +45,21 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
       Duration timeout,
       int maxRequestBytes,
       RequestCompletionRecorder recorder) {
+    this(scheduler, maxConcurrentRequests, timeout, maxRequestBytes, recorder,
+        ignored -> Optional.empty());
+  }
+
+  public RequestScopeInterceptor(
+      ScheduledExecutorService scheduler,
+      int maxConcurrentRequests,
+      Duration timeout,
+      int maxRequestBytes,
+      RequestCompletionRecorder recorder,
+      Function<String, Optional<Status>> admission) {
     this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
     this.timeout = Objects.requireNonNull(timeout, "timeout");
     this.recorder = Objects.requireNonNull(recorder, "recorder");
+    this.runtimeAdmission = Objects.requireNonNull(admission, "admission");
     if (maxConcurrentRequests < 1
         || maxRequestBytes < 1
         || timeout.isNegative()
@@ -96,6 +110,18 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
       ServerCall<RequestT, ResponseT> call,
       Metadata headers,
       ServerCallHandler<RequestT, ResponseT> next) {
+    Optional<Status> rejected;
+    try {
+      rejected = Objects.requireNonNull(
+          runtimeAdmission.apply(call.getMethodDescriptor().getFullMethodName()), "admission result");
+    } catch (RuntimeException failure) {
+      observationFailures.incrementAndGet();
+      rejected = Optional.of(Status.UNAVAILABLE.withDescription("runtime admission is unavailable"));
+    }
+    if (rejected.isPresent()) {
+      call.close(rejected.orElseThrow(), new Metadata());
+      return new ServerCall.Listener<>() {};
+    }
     var methodClass =
         RequestLifecycle.classifyMethod(call.getMethodDescriptor().getFullMethodName());
     if (!acquire()) {

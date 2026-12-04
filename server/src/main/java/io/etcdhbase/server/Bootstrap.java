@@ -40,6 +40,7 @@ public final class Bootstrap implements AutoCloseable {
   private final RequestScopeInterceptor requests;
   private final RequestMetrics metrics;
   private final BoundListener boundListener;
+  private final ReloadableHandlerRegistry handlerRegistry;
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private Bootstrap(
@@ -48,12 +49,14 @@ public final class Bootstrap implements AutoCloseable {
       String tableGroup,
       java.util.concurrent.ScheduledThreadPoolExecutor deadlines,
       RequestScopeInterceptor requests,
-      RequestMetrics metrics) {
+      RequestMetrics metrics,
+      ReloadableHandlerRegistry handlerRegistry) {
     this.server = server;
     this.boundListener = new BoundListener(host, server.getPort(), tableGroup);
     this.deadlines = deadlines;
     this.requests = requests;
     this.metrics = metrics;
+    this.handlerRegistry = handlerRegistry;
   }
 
   public static Bootstrap start(ListenerBinding binding) throws IOException {
@@ -65,7 +68,7 @@ public final class Bootstrap implements AutoCloseable {
         new RuntimeConfiguration.ResourceBudgets(65536, 64, 5000, 1048576, 2097152, 16, 0),
         null,
         new KvService(), new LeaseService(), new WatchService(), new AuthService(),
-        new ClusterService(), new MaintenanceService(), new RequestMetrics());
+        new ClusterService(), new MaintenanceService(), new RequestMetrics(), null);
   }
 
   static Bootstrap startConfigured(
@@ -116,16 +119,27 @@ public final class Bootstrap implements AutoCloseable {
       KvService kv, LeaseService lease, WatchService watch, AuthService auth,
       ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics)
       throws IOException {
+    return startConfigured(binding, resources, kv, lease, watch, auth, cluster, maintenance,
+        metrics, null);
+  }
+
+  /** Binds the listener with lifecycle-gated handlers that may be replaced during startup. */
+  static Bootstrap startConfigured(
+      RuntimeConfiguration.Listener binding, RuntimeConfiguration.ResourceBudgets resources,
+      KvService kv, LeaseService lease, WatchService watch, AuthService auth,
+      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics,
+      RuntimeLifecycle lifecycle) throws IOException {
     String host = ListenerAddress.parse(binding.bindHost()).connectionName();
     if (host.equals("localhost")) host = "127.0.0.1";
     return start(host, binding.port(), binding.tableGroupId(), resources, binding.tls(),
-        kv, lease, watch, auth, cluster, maintenance, metrics);
+        kv, lease, watch, auth, cluster, maintenance, metrics, lifecycle);
   }
 
   private static Bootstrap start(
       String host, int port, String tableGroup, RuntimeConfiguration.ResourceBudgets resources,
       RuntimeConfiguration.Tls tls, KvService kv, LeaseService lease, WatchService watch, AuthService auth,
-      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics) throws IOException {
+      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics,
+      RuntimeLifecycle lifecycle) throws IOException {
     Objects.requireNonNull(kv, "kv");
     Objects.requireNonNull(lease, "lease");
     Objects.requireNonNull(watch, "watch");
@@ -145,21 +159,20 @@ public final class Bootstrap implements AutoCloseable {
             resources.maxConcurrentRequests(),
             Duration.ofMillis(resources.requestDeadlineMs()),
             resources.maxRequestBytes(),
-            metrics);
+            metrics,
+            lifecycle == null ? ignored -> java.util.Optional.empty()
+                : method -> RuntimeRpcAdmission.rejection(lifecycle, tableGroup, method));
+    var handlerRegistry = new ReloadableHandlerRegistry();
+    handlerRegistry.install(kv, watch, lease, auth, cluster, maintenance);
     NettyServerBuilder builder = NettyServerBuilder.forAddress(new InetSocketAddress(host, port))
         .maxInboundMessageSize(resources.maxRpcBytes())
-        .intercept(requests);
+        .intercept(requests)
+        .fallbackHandlerRegistry(handlerRegistry);
     if (tlsContext != null) builder.sslContext(tlsContext);
-    Server server = builder.addService(kv)
-        .addService(watch)
-        .addService(lease)
-        .addService(auth)
-        .addService(cluster)
-        .addService(maintenance)
-        .build();
+    Server server = builder.build();
     try {
       server.start();
-      return new Bootstrap(server, host, tableGroup, deadlines, requests, metrics);
+      return new Bootstrap(server, host, tableGroup, deadlines, requests, metrics, handlerRegistry);
     } catch (IOException | RuntimeException | Error failure) {
       server.shutdownNow();
       deadlines.shutdownNow();
@@ -194,6 +207,12 @@ public final class Bootstrap implements AutoCloseable {
 
   public BoundListener boundListener() {
     return boundListener;
+  }
+
+  void replaceRuntimeServices(KvService kv, LeaseService lease, WatchService watch,
+      AuthService auth, ClusterService cluster, MaintenanceService maintenance) {
+    if (closed.get()) return;
+    handlerRegistry.install(kv, watch, lease, auth, cluster, maintenance);
   }
 
   public void awaitTermination() throws InterruptedException {
