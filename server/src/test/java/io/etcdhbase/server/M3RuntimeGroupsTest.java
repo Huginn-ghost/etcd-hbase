@@ -183,6 +183,7 @@ class M3RuntimeGroupsTest {
     });
     runtime.completeExceptionally(runtimeFailure);
     scans.completeExceptionally(scanFailure);
+    assertEquals(0, closed.get(), "group resources must wait for public requests to drain");
     requests.complete(null);
 
     CompletionException reported = assertThrows(CompletionException.class, completion::join);

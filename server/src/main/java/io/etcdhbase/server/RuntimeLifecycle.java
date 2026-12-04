@@ -449,10 +449,20 @@ final class RuntimeLifecycle {
   }
 
   synchronized void beginDraining() {
+    beginDraining(true);
+  }
+
+  synchronized void beginDrainingAndStopAcceptingRequests() {
+    beginDraining(false);
+  }
+
+  private void beginDraining(boolean acceptRequests) {
     long previousRevision = revision;
     if (phase != Phase.DRAINING && phase != Phase.STOPPED) {
       transitionInternal(revision, Phase.DRAINING);
-      acceptingRequests = true;
+      acceptingRequests = acceptRequests;
+    } else if (!acceptRequests) {
+      acceptingRequests = false;
     }
     if (revision != previousRevision) publishSnapshot();
     stopHealthPolling();
