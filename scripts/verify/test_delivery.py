@@ -130,9 +130,9 @@ class DeliveryTest(unittest.TestCase):
             with self.subTest(missing=missing):
                 artifact_root = self.root / ("missing-" + missing.removeprefix("-D").replace("=", "-"))
                 invalid_command = [argument for argument in command if argument != missing]
-                with mock.patch.object(repro, "run_logged") as build:
-                    with self.assertRaisesRegex(ValueError, "must skip Surefire and Failsafe"):
-                        repro.build_once(artifact_root, 1, invalid_command, {"checkout": "fixture"}, artifact_only=True)
+                with mock.patch.object(repro, "run_logged") as build, \
+                        self.assertRaisesRegex(ValueError, "must skip Surefire and Failsafe"):
+                    repro.build_once(artifact_root, 1, invalid_command, {"checkout": "fixture"}, artifact_only=True)
                 build.assert_not_called()
                 self.assertFalse(artifact_root.exists())
 
@@ -160,9 +160,9 @@ class DeliveryTest(unittest.TestCase):
                 with mock.patch.object(repro, "ROOT", root), \
                         mock.patch.object(repro, "run_logged", side_effect=build_with_test_evidence), \
                         mock.patch.object(repro, "require_unchanged_source"), \
-                        mock.patch.object(repro, "packaged_jars", return_value={"server.jar": "a" * 64}):
-                    with self.assertRaisesRegex(ValueError, "executed tests or produced test reports"):
-                        repro.build_once(artifact_root, 1, command, {"checkout": "fixture"}, artifact_only=True)
+                        mock.patch.object(repro, "packaged_jars", return_value={"server.jar": "a" * 64}), \
+                        self.assertRaisesRegex(ValueError, "executed tests or produced test reports"):
+                    repro.build_once(artifact_root, 1, command, {"checkout": "fixture"}, artifact_only=True)
 
     def jar(self, directory, name):
         directory.mkdir(parents=True, exist_ok=True)

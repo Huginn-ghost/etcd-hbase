@@ -118,7 +118,7 @@ def _create_container(docker, image, probe_directory, token, secret_directory=No
     return container
 
 
-def _validate_j56_container_contract(user, host_config, declared_volumes, mounts):
+def _validate_j56_user_and_host(user, host_config):
     if user != "65532:65532":
         raise ValueError("J56 runtime image must use the configured non-root user")
     if not isinstance(host_config, dict):
@@ -131,6 +131,9 @@ def _validate_j56_container_contract(user, host_config, declared_volumes, mounts
         raise ValueError("J56 runtime container must have networking disabled")
     if host_config.get("CapDrop") != ["ALL"]:
         raise ValueError("J56 runtime container must drop all Linux capabilities")
+
+
+def _validate_j56_security_options(host_config):
     security_options = host_config.get("SecurityOpt")
     if (not isinstance(security_options, list)
             or any(not isinstance(option, str) for option in security_options)):
@@ -144,6 +147,8 @@ def _validate_j56_container_contract(user, host_config, declared_volumes, mounts
                 "no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"}):
         raise ValueError("J56 runtime container must enable no-new-privileges")
 
+
+def _validate_j56_tmpfs(host_config):
     tmpfs = host_config.get("Tmpfs")
     options = tmpfs.get("/tmp") if isinstance(tmpfs, dict) else None
     if not isinstance(options, str):
@@ -151,7 +156,10 @@ def _validate_j56_container_contract(user, host_config, declared_volumes, mounts
     tmpfs_options = {item.strip() for item in options.split(",")}
     if not {"rw", "exec", "nosuid"}.issubset(tmpfs_options) or not ("size=64m" in tmpfs_options or "size=67108864" in tmpfs_options):
         raise ValueError("J56 /tmp tmpfs options differ from the bounded runtime contract")
+    return tmpfs_options
 
+
+def _index_j56_mounts(declared_volumes, mounts):
     if declared_volumes not in (None, {}):
         raise ValueError("J56 runtime image declares application volumes")
     if not isinstance(mounts, list):
@@ -164,6 +172,11 @@ def _validate_j56_container_contract(user, host_config, declared_volumes, mounts
         if destination in by_destination:
             raise ValueError("J56 runtime container has duplicate mount destinations")
         by_destination[destination] = mount
+    return by_destination
+
+
+def _validate_j56_mounts(declared_volumes, mounts):
+    by_destination = _index_j56_mounts(declared_volumes, mounts)
     expected = {"/verify", J56_SECRET_DESTINATION}
     for destination in expected:
         mount = by_destination.get(destination)
@@ -175,6 +188,13 @@ def _validate_j56_container_contract(user, host_config, declared_volumes, mounts
                 raise ValueError("J56 /tmp must be the configured ephemeral tmpfs")
         elif destination not in expected:
             raise ValueError("J56 runtime container has an unexpected persistent or writable mount")
+
+
+def _validate_j56_container_contract(user, host_config, declared_volumes, mounts):
+    _validate_j56_user_and_host(user, host_config)
+    _validate_j56_security_options(host_config)
+    tmpfs_options = _validate_j56_tmpfs(host_config)
+    _validate_j56_mounts(declared_volumes, mounts)
     return {
         "read_only_root": True,
         "memory_bytes": 512 * 1024 * 1024,
