@@ -116,6 +116,74 @@ class EventHistoryWorkerTest {
   }
 
   @Test
+  void currentCycleReadinessWaitsThroughFailureUntilRecovery() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attempts = new AtomicInteger();
+    var secondStarted = new CountDownLatch(1);
+    var thirdStarted = new CountDownLatch(1);
+    var second = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var third = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(OWNER), (owner, scope) -> {
+      return switch (attempts.incrementAndGet()) {
+        case 1 -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+        case 2 -> { secondStarted.countDown(); yield second; }
+        default -> { thirdStarted.countDown(); yield third; }
+      };
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+      assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+      var ready = worker.readinessAfterCurrentCycle();
+      var cancelledCopy = worker.readinessAfterCurrentCycle();
+      assertTrue(cancelledCopy.cancel(false));
+      assertFalse(ready.isDone());
+      second.completeExceptionally(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      assertTrue(thirdStarted.await(5, TimeUnit.SECONDS));
+      assertFalse(worker.isReady());
+      assertFalse(ready.isDone());
+      third.complete(new EventHistoryWorker.CycleResult(false, false));
+      ready.get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+    } finally {
+      second.completeExceptionally(new IllegalStateException("test stopped"));
+      third.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void stoppingWorkerFailsCurrentCycleReadinessEvenIfCycleCompletesLate() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var started = new CountDownLatch(1);
+    var cycle = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(OWNER), (owner, scope) -> {
+      started.countDown();
+      return cycle;
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      var ready = worker.readinessAfterCurrentCycle();
+      worker.stop();
+      assertTrue(ready.isCompletedExceptionally());
+      cycle.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.drained().get(5, TimeUnit.SECONDS);
+      assertFalse(worker.isReady());
+      assertTrue(ready.isCompletedExceptionally());
+    } finally {
+      cycle.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void stopCancelsActiveCycleAndWaitsForLaneCleanup() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     var lane = new SerialMutationQueue(0, 1024, 1, 1024, Duration.ofSeconds(5));

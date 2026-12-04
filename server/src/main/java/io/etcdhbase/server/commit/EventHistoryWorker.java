@@ -39,6 +39,7 @@ final class EventHistoryWorker {
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
   private final CompletableFuture<Void> complete = new CompletableFuture<>();
   private final CompletableFuture<Void> initiallyReady = new CompletableFuture<>();
+  private CompletableFuture<Void> nextSuccessfulCycle = new CompletableFuture<>();
   private final AtomicBoolean drainStarted = new AtomicBoolean();
   private ScheduledFuture<?> scheduled;
   private RequestScope service;
@@ -79,6 +80,13 @@ final class EventHistoryWorker {
   CompletableFuture<Void> completion() { return complete.copy(); }
   CompletableFuture<Void> initialReadiness() { return initiallyReady.copy(); }
 
+  CompletableFuture<Void> readinessAfterCurrentCycle() {
+    synchronized (lock) {
+      if (running && !outstanding && isReady()) return CompletableFuture.completedFuture(null);
+      return nextSuccessfulCycle.copy();
+    }
+  }
+
   boolean isReady() {
     synchronized (lock) {
       return started && running && initiallyReady.isDone() && !initiallyReady.isCompletedExceptionally()
@@ -89,6 +97,7 @@ final class EventHistoryWorker {
   void stop() {
     RequestScope cancel;
     boolean idle;
+    CompletableFuture<Void> waitingForCycle;
     synchronized (lock) {
       if (!running && started) return;
       started = true;
@@ -98,10 +107,12 @@ final class EventHistoryWorker {
       scheduled = null;
       cancel = service;
       idle = !outstanding;
+      waitingForCycle = nextSuccessfulCycle;
     }
     complete.completeExceptionally(new CancellationException("event history worker stopped"));
     initiallyReady.completeExceptionally(
         new CancellationException("event history worker stopped before becoming ready"));
+    waitingForCycle.completeExceptionally(new CancellationException("event history worker stopped"));
     cycles.shutdown();
     if (cancel != null) cancel.cancelAsync(CLEANUP);
     if (idle) drainAfterExecutorStops();
@@ -119,6 +130,7 @@ final class EventHistoryWorker {
       metrics.recordEventHistoryFailure(BackendFailure.Category.UNAVAILABLE);
       complete.completeExceptionally(failure);
       initiallyReady.completeExceptionally(failure);
+      nextSuccessfulCycle.completeExceptionally(failure);
       cycles.shutdown();
       drainAfterExecutorStops();
     }
@@ -200,6 +212,7 @@ final class EventHistoryWorker {
   private void finish(RequestScope request, CycleResult result, Throwable failure, Throwable drainFailure) {
     boolean stopped = false;
     boolean finished = false;
+    CompletableFuture<Void> successfulCycle = null;
     synchronized (lock) {
       if (service != request || !outstanding) return;
       service = null;
@@ -218,14 +231,19 @@ final class EventHistoryWorker {
         lastFailure = Optional.empty();
         state = State.COMPLETE;
         initiallyReady.complete(null);
+        successfulCycle = nextSuccessfulCycle;
+        nextSuccessfulCycle = new CompletableFuture<>();
         finished = true;
       } else {
         lastFailure = Optional.empty();
         state = State.WAITING;
         initiallyReady.complete(null);
+        successfulCycle = nextSuccessfulCycle;
+        nextSuccessfulCycle = new CompletableFuture<>();
         schedule(result.progressed() ? PROGRESS_DELAY_MILLIS : IDLE_DELAY_MILLIS);
       }
     }
+    if (successfulCycle != null) successfulCycle.complete(null);
     if (stopped) drainAfterExecutorStops();
     if (finished) complete.complete(null);
   }
