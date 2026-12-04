@@ -61,6 +61,10 @@ J56_2_SCENARIOS = {
 J56_2_REQUIRED_TESTS = {
     ("server", "surefire", "io.etcdhbase.server.RuntimeLifecycleTest"):
         {"projectsIndependentGroupCapabilitiesOnlyAfterRecovery"},
+    ("server", "surefire", "io.etcdhbase.server.BootstrapTest"):
+        {"failedStartupDrainsAuthenticatedRequestBeforeClosingGroupResources"},
+    ("server", "surefire", "io.etcdhbase.server.M3RuntimeGroupsTest"):
+        {"failedStartupWaitsForRequestAndRecoveryPhysicalDrainBeforeClosingResources"},
     ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
         {"authenticatesDuringRecoveryAndGatesDataUntilReady"},
 }

@@ -118,7 +118,27 @@ final class M3RuntimeGroups implements AutoCloseable {
     void servicesReady(String group, M3TableGroupRuntime runtime,
         RuntimeLifecycle.RuntimeHealthSource healthSource);
     void groupReady(String group, M3TableGroupRuntime runtime);
-    default void startupFailed() {}
+    default CompletionStage<Void> startupFailed(Throwable failure) {
+      return CompletableFuture.completedFuture(null);
+    }
+  }
+
+  private static final class StartupRollback {
+    private final StartupListener listener;
+    private CompletionStage<Void> requests;
+
+    StartupRollback(StartupListener listener) { this.listener = listener; }
+
+    CompletionStage<Void> begin(Throwable failure) {
+      if (requests == null) {
+        try { requests = Objects.requireNonNull(listener.startupFailed(failure)); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+          requests = new CompletableFuture<>();
+        }
+      }
+      return requests;
+    }
   }
 
   private M3RuntimeGroups(Map<String, ManagedGroup> groups, ScanScheduler scans,
@@ -166,6 +186,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         ? leaseTimers() : null;
     Map<String, ManagedGroup> opened = new LinkedHashMap<>();
     OwnerForwardingRuntime ownerForwarding = null;
+    var startupRollback = new StartupRollback(startupListener);
     try {
       if (activation.ownerForwarding() != null) {
         ownerForwarding = new OwnerForwardingRuntime(activation.ownerInstanceId(),
@@ -180,14 +201,15 @@ final class M3RuntimeGroups implements AutoCloseable {
         if (metrics == null) metrics = new RequestMetrics();
         ManagedGroup managed = openGroup(plan, configuration, activation, budgets, scans,
             leaseTimeSourceFactory, ownerForwarding, leaseTimers,
-            metrics, startupListener);
+            metrics, startupListener, startupRollback);
         try {
           opened.put(group, managed);
         } catch (RuntimeException | Error failure) {
+          var requestsDrained = startupRollback.begin(failure);
           managed.resources().stopRecovery();
           try { managed.runtime().close(); }
           catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-          awaitCleanup(closeAfter(managed.runtime().drained(), managed.resources()),
+          awaitCleanup(closeAfter(managed.runtime().drained(), managed.resources(), requestsDrained),
               activation.shutdownTimeoutMs(), failure);
           throw failure;
         }
@@ -206,12 +228,9 @@ final class M3RuntimeGroups implements AutoCloseable {
       }
       return new M3RuntimeGroups(opened, scans, ownerForwarding, leaseTimers);
     } catch (Exception | Error failure) {
-      try { startupListener.startupFailed(); }
-      catch (RuntimeException | Error cleanup) {
-        if (cleanup != failure) failure.addSuppressed(cleanup);
-      }
+      var requestsDrained = startupRollback.begin(failure);
       var rollback = new M3RuntimeGroups(opened, scans, ownerForwarding, leaseTimers);
-      try { rollback.close(); }
+      try { rollback.closeAfterRequests(requestsDrained); }
       catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
       awaitCleanup(rollback.drained, activation.shutdownTimeoutMs(), failure);
       if (failure instanceof Error fatal) throw fatal;
@@ -250,7 +269,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       M3RuntimeConfiguration activation, BudgetManager budgets, ScanScheduler scans,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
-      RequestMetrics metrics, StartupListener startupListener) throws Exception {
+      RequestMetrics metrics, StartupListener startupListener, StartupRollback startupRollback) throws Exception {
     var resources = new GroupResources();
     boolean providerCloseDeferred = false;
     try {
@@ -265,11 +284,13 @@ final class M3RuntimeGroups implements AutoCloseable {
       } catch (M3TableGroupRuntime.StartupException failure) {
         providerCloseDeferred = true;
         resources.stopRecovery();
-        awaitCleanup(closeAfter(failure.cleanup(), resources), activation.shutdownTimeoutMs(), failure);
+        awaitCleanup(closeAfter(failure.cleanup(), resources, startupRollback.begin(failure)),
+            activation.shutdownTimeoutMs(), failure);
         throw failure;
       } catch (Error fatal) {
         resources.stopRecovery();
-        providerCloseDeferred = awaitFatalStartupCleanup(fatal, resources, activation.shutdownTimeoutMs());
+        providerCloseDeferred = awaitFatalStartupCleanup(fatal, resources,
+            startupRollback.begin(fatal), activation.shutdownTimeoutMs());
         throw fatal;
       }
       try {
@@ -280,14 +301,15 @@ final class M3RuntimeGroups implements AutoCloseable {
       } catch (RuntimeException | Error failure) {
         providerCloseDeferred = true;
         resources.stopRecovery();
-        closeRuntimeAfterDrain(runtime, resources, activation.shutdownTimeoutMs(), failure);
+        closeRuntimeAfterDrain(runtime, resources, startupRollback.begin(failure),
+            activation.shutdownTimeoutMs(), failure);
         throw failure;
       }
     } catch (Exception | Error failure) {
       if (!providerCloseDeferred) {
         resources.stopRecovery();
-        awaitRecoveryDrain(resources, activation.shutdownTimeoutMs(), failure);
-        closeResources(resources, failure);
+        awaitCleanup(closeAfter(CompletableFuture.completedFuture(null), resources,
+            startupRollback.begin(failure)), activation.shutdownTimeoutMs(), failure);
       }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
       throw failure;
@@ -307,15 +329,6 @@ final class M3RuntimeGroups implements AutoCloseable {
     boolean authenticationReady = resources.recoveryReady();
     return new RuntimeLifecycle.RuntimeHealth(authenticationReady,
         authenticationReady && runtime.isDataPathReady());
-  }
-
-  private static void awaitRecoveryDrain(GroupResources resources, int timeoutMs, Throwable failure) {
-    try {
-      resources.recoveryDrained().get(timeoutMs, TimeUnit.MILLISECONDS);
-    } catch (Exception cleanup) {
-      if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
-      if (cleanup != failure) failure.addSuppressed(cleanup);
-    }
   }
 
   private static void awaitAuthRecovery(GroupResources resources, int timeoutMs) {
@@ -669,10 +682,10 @@ final class M3RuntimeGroups implements AutoCloseable {
   }
 
   private static boolean awaitFatalStartupCleanup(Error fatal, GroupResources resources,
-      int timeoutMs) {
+      CompletionStage<Void> requestsDrained, int timeoutMs) {
     for (Throwable suppressed : fatal.getSuppressed()) {
       if (suppressed instanceof M3TableGroupRuntime.StartupCleanup cleanup) {
-        awaitCleanup(closeAfter(cleanup.cleanup(), resources), timeoutMs, fatal);
+        awaitCleanup(closeAfter(cleanup.cleanup(), resources, requestsDrained), timeoutMs, fatal);
         return true;
       }
     }
@@ -680,16 +693,11 @@ final class M3RuntimeGroups implements AutoCloseable {
   }
 
   private static void closeRuntimeAfterDrain(M3TableGroupRuntime runtime,
-      GroupResources resources, int timeoutMs, Throwable failure) {
+      GroupResources resources, CompletionStage<Void> requestsDrained, int timeoutMs, Throwable failure) {
     resources.stopRecovery();
     try { runtime.close(); }
     catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-    awaitCleanup(closeAfter(runtime.drained(), resources), timeoutMs, failure);
-  }
-
-  private static void closeResources(GroupResources resources, Throwable failure) {
-    try { resources.close(); }
-    catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+    awaitCleanup(closeAfter(runtime.drained(), resources, requestsDrained), timeoutMs, failure);
   }
 
   KvService service(String group) {
@@ -803,9 +811,10 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
-  private static CompletableFuture<Void> closeAfter(CompletionStage<Void> completion,
-      GroupResources resources) {
-    return CompletableFuture.allOf(completion.toCompletableFuture(), resources.recoveryDrained())
+  static CompletableFuture<Void> closeAfter(CompletionStage<Void> completion,
+      GroupResources resources, CompletionStage<Void> requestsDrained) {
+    return CompletableFuture.allOf(completion.toCompletableFuture(), resources.recoveryDrained(),
+        requestsDrained.toCompletableFuture())
         .thenRunAsync(resources::close, CLEANUP);
   }
 

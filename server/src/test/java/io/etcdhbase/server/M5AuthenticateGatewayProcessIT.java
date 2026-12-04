@@ -1202,9 +1202,11 @@ class M5AuthenticateGatewayProcessIT {
         activation.toString(), hbaseSite.toString(), krb5Configuration.toString()));
     if (publicTestLease) command.add("PUBLIC_TEST");
     if (holdAtAuthenticationReady) command.add("HOLD_AUTH_READY");
-    var process = new ProcessBuilder(command)
+    var builder = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
-        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        .redirectErrorStream(true).redirectOutput(log.toFile());
+    builder.environment().remove("J56_TEST_RUNTIME_DIR");
+    var process = builder.start();
     ProcessNode node = new ProcessNode(process, log, expectedPort, holdAtAuthenticationReady);
     try {
       if (holdAtAuthenticationReady) node.awaitAuthenticationReady();
@@ -1217,9 +1219,9 @@ class M5AuthenticateGatewayProcessIT {
   }
 
   private Path j56PackageRuntimeDirectory() {
-    String configured = System.getenv("ETCD_HBASE_J56_RUNTIME_DIR");
+    String configured = System.getenv("J56_TEST_RUNTIME_DIR");
     if (configured == null || configured.isBlank()) {
-      throw new IllegalStateException("ETCD_HBASE_J56_RUNTIME_DIR must name the J56.1 runtime package");
+      throw new IllegalStateException("J56_TEST_RUNTIME_DIR must name the J56.1 runtime package");
     }
     return Path.of(configured);
   }
@@ -1249,6 +1251,8 @@ class M5AuthenticateGatewayProcessIT {
 
     Path processClasses = Path.of(M5AuthenticateGatewayRuntimeProcess.class
         .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+    Path hbaseFixtures = Path.of(io.etcdhbase.hbase.probe.auth.PasswordDigestSaslClientFixture.class
+        .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
     List<String> entries = new java.util.ArrayList<>();
     Set<String> packagedJars = new java.util.HashSet<>();
     for (var entry : classpathOrder) {
@@ -1267,11 +1271,14 @@ class M5AuthenticateGatewayProcessIT {
       }
       entries.add(resolvedJar.toString());
     }
-    if (packagedJars.isEmpty() || !processClasses.endsWith(Path.of("target", "test-classes"))) {
+    if (packagedJars.isEmpty() || !processClasses.endsWith(Path.of("target", "test-classes"))
+        || !(hbaseFixtures.endsWith(Path.of("target", "test-classes"))
+            || hbaseFixtures.getFileName().toString().endsWith("-tests.jar"))) {
       throw new IllegalStateException("J56.1 package or J56.2 test harness classpath is incomplete");
     }
     // Keep test harness classes after the package so they cannot shadow its production JARs.
     entries.add(processClasses.toString());
+    entries.add(hbaseFixtures.toString());
     return String.join(System.getProperty("path.separator"), entries);
   }
 

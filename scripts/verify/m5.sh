@@ -222,7 +222,7 @@ elif [[ "$task" == J52 ]]; then
 elif [[ "$task" == J56.2 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo 'J56.2 packaged startup selector is missing' >&2; exit 2; }
   run_logged maven-verify maven.log maven.stderr \
-    env ETCD_HBASE_J56_RUNTIME_DIR="$package_root/runtime" \
+    env J56_TEST_RUNTIME_DIR="$package_root/runtime" \
       scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j56.2-public \
         "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false

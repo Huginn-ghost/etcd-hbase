@@ -118,7 +118,7 @@ public final class RuntimeServer implements AutoCloseable {
     }
   }
 
-  private static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
+  static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
       RuntimeLifecycle lifecycle, StartupObserver observer) {
     return new M3RuntimeGroups.StartupListener() {
       @Override
@@ -138,7 +138,14 @@ public final class RuntimeServer implements AutoCloseable {
       }
 
       @Override
-      public void startupFailed() { lifecycle.beginDraining(); }
+      public java.util.concurrent.CompletionStage<Void> startupFailed(Throwable failure) {
+        lifecycle.beginDraining();
+        try { closeAll(opened); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        return requestsDrained(opened);
+      }
     };
   }
 

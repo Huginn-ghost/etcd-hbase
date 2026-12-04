@@ -48,6 +48,46 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BootstrapTest {
   @Test
+  void failedStartupDrainsAuthenticatedRequestBeforeClosingGroupResources() throws Exception {
+    var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
+        "startup", "127.0.0.1", 0, "group");
+    var limits = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+    var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
+    var physical = new CompletableFuture<Void>();
+    var auth = new AuthService((request, observer) -> {
+      io.etcdhbase.grpc.RequestScopeInterceptor.currentScope().trackPhysicalProducer(physical);
+      observer.onNext(Rpc.AuthenticateResponse.getDefaultInstance());
+      observer.onCompleted();
+    });
+    var bootstrap = Bootstrap.startConfigured(listener, limits, new KvService(), new LeaseService(),
+        new WatchService(), auth, new ClusterService(), new MaintenanceService(),
+        new RequestMetrics(), lifecycle);
+    var channel = ManagedChannelBuilder.forAddress("127.0.0.1", bootstrap.boundListener().port())
+        .usePlaintext().build();
+    try {
+      lifecycle.authenticationReady("group");
+      lifecycle.beginRecovery();
+      AuthGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS)
+          .authenticate(Rpc.AuthenticateRequest.getDefaultInstance());
+      var startup = RuntimeServer.startupListener(List.of(bootstrap), lifecycle, (group, snapshot) -> {});
+      var requests = startup.startupFailed(new IllegalStateException("startup failed"));
+      var groupResources = new M3RuntimeGroups.GroupResources();
+      var cleanup = M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null),
+          groupResources, requests);
+      assertFalse(cleanup.isDone());
+      physical.complete(null);
+      cleanup.get(2, TimeUnit.SECONDS);
+      assertThrows(IllegalStateException.class, () -> groupResources.configureAuthSessionService(null));
+    } finally {
+      physical.complete(null);
+      bootstrap.close();
+      channel.shutdownNow();
+      assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void makesAuthenticationReachableBeforeOpeningTableGroupDataRpcs() throws Exception {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
         "startup", "127.0.0.1", 0, "group");

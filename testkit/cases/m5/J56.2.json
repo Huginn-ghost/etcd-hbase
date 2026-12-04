@@ -34,6 +34,22 @@
     },
     {
       "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.BootstrapTest",
+      "methods": [
+        "failedStartupDrainsAuthenticatedRequestBeforeClosingGroupResources"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.M3RuntimeGroupsTest",
+      "methods": [
+        "failedStartupWaitsForRequestAndRecoveryPhysicalDrainBeforeClosingResources"
+      ]
+    },
+    {
+      "module": "server",
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
       "methods": [

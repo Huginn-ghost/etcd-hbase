@@ -342,6 +342,8 @@ jobs:
     name: J56 Java 21 runtime package and image
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.package_artifact.outputs.artifact-id }}
     steps:
       - name: 确认 Maven 依赖准备成功
         env:
@@ -385,6 +387,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/m5.sh --scope public --task J56 --artifact-root ".artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: 保存当前运行报告
         if: always()
+        id: package_artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: m5-j56-${{ github.run_id }}-${{ github.run_attempt }}
@@ -410,8 +413,9 @@ jobs:
       - name: 下载本次运行的 J56 运行包报告与制品
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: m5-j56-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.j56.outputs.artifact_id }}
+          path: .artifacts/m5/j56-package
+          merge-multiple: true
       - name: Restore the locked Temurin JDK archive
         id: jdk-cache
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
@@ -445,7 +449,7 @@ jobs:
           : "${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}"
           ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/m5.sh --scope public --task J56.2 \
             --artifact-root ".artifacts/m5/j56.2-${{ github.run_id }}-${{ github.run_attempt }}" \
-            --j56-package-root ".artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}"
+            --j56-package-root ".artifacts/m5/j56-package"
       - name: 保存当前运行报告
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

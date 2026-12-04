@@ -73,9 +73,14 @@ class MavenCachePolicyTest(unittest.TestCase):
         download_pin = lock["actions"]["actions/download-artifact"]
         self.assertIn("    needs:\n      - j56\n", job)
         self.assertIn(f"uses: actions/download-artifact@{download_pin}", job)
-        self.assertIn("name: m5-j56-${{ github.run_id }}-${{ github.run_attempt }}", job)
+        producer = jobs["j56"]
+        self.assertIn("artifact_id: ${{ steps.package_artifact.outputs.artifact-id }}", producer)
+        self.assertIn("id: package_artifact", producer)
+        self.assertIn("artifact-ids: ${{ needs.j56.outputs.artifact_id }}", job)
+        self.assertIn("merge-multiple: true", job)
+        self.assertNotIn("github.run_attempt", job.split("- name: Restore the locked", 1)[0])
         self.assertIn("--task J56.2", job)
-        self.assertIn('--j56-package-root ".artifacts/m5/j56-${{ github.run_id }}-${{ github.run_attempt }}"', job)
+        self.assertIn('--j56-package-root ".artifacts/m5/j56-package"', job)
         self.assertIn("      - j56_2\n", jobs["summary"])
 
     def test_consumer_rejects_incomplete_keys_and_failed_preparation_bypass(self):

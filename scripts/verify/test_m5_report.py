@@ -684,7 +684,7 @@ class J56_2RegistryTest(unittest.TestCase):
         registered = m5_report._validate_registry()
         self.assertIn("J56.2", registered)
         surefire, failsafe = m5_report._maven_selectors(registered["J56.2"])
-        self.assertEqual("RuntimeLifecycleTest", surefire)
+        self.assertEqual("BootstrapTest,M3RuntimeGroupsTest,RuntimeLifecycleTest", surefire)
         self.assertEqual(
             "M5AuthenticateGatewayProcessIT#authenticatesDuringRecoveryAndGatesDataUntilReady",
             failsafe,
