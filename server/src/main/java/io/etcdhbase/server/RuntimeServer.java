@@ -149,7 +149,11 @@ public final class RuntimeServer implements AutoCloseable {
       @Override
       public java.util.concurrent.CompletionStage<Void> startupFailed(Throwable failure) {
         var deadline = RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
-        try { stopStartupAdmission(lifecycle, opened); }
+        boolean admissionStopped = false;
+        try {
+          stopStartupAdmission(lifecycle, opened);
+          admissionStopped = true;
+        }
         catch (RuntimeException | Error cleanup) {
           if (cleanup != failure) failure.addSuppressed(cleanup);
         }
@@ -161,7 +165,7 @@ public final class RuntimeServer implements AutoCloseable {
         catch (RuntimeException | Error cleanup) {
           if (cleanup != failure) failure.addSuppressed(cleanup);
         }
-        return requestsDrained(opened);
+        return admissionStopped ? requestsDrained(opened) : new java.util.concurrent.CompletableFuture<>();
       }
     };
   }

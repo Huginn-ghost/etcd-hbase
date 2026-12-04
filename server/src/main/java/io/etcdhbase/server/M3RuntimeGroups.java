@@ -1197,6 +1197,46 @@ final class M3RuntimeGroups implements AutoCloseable {
         resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources::close);
   }
 
+  /**
+   * Stops public startup traffic and gates failed-group resource close on all request drains.
+   * Returns empty and leaves resources open if admission or the request drain cannot be established.
+   */
+  static Optional<CompletableFuture<Void>> closeFailedStartupAfterRequests(
+      StartupListener startupListener, CompletionStage<Void> startupCleanup,
+      GroupResources resources, Throwable primary) {
+    Objects.requireNonNull(startupListener, "startupListener");
+    Objects.requireNonNull(startupCleanup, "startupCleanup");
+    Objects.requireNonNull(resources, "resources");
+    Objects.requireNonNull(primary, "primary");
+
+    Optional<CompletableFuture<Void>> requestsDrained = stopStartupRequests(startupListener, primary);
+    try { resources.stopRecovery(); }
+    catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+    }
+    if (requestsDrained.isEmpty()) return Optional.empty();
+
+    try {
+      CompletableFuture<Void> cleanup = CompletableFuture.allOf(
+          startupCleanup.toCompletableFuture(), requestsDrained.orElseThrow());
+      return Optional.of(closeAfter(cleanup, resources));
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+      return Optional.empty();
+    }
+  }
+
+  private static Optional<CompletableFuture<Void>> stopStartupRequests(
+      StartupListener startupListener, Throwable primary) {
+    try {
+      return Optional.of(Objects.requireNonNull(
+          startupListener.startupFailed(primary), "startupListener.startupFailed").toCompletableFuture());
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+      return Optional.empty();
+    }
+  }
+
   private static Throwable appendFailure(Throwable failure, Throwable additional) {
     if (additional == null) return failure;
     if (failure == null) return additional;
