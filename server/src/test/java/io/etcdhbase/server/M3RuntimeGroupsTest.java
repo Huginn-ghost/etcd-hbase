@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.server.auth.CredentialKeyProvider;
+import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.config.M3RuntimeConfiguration.MemberAdvertisement;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -16,6 +17,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -164,5 +166,114 @@ class M3RuntimeGroupsTest {
     assertSame(scanFailure, runtimeFailure.getSuppressed()[0]);
     assertSame(closeFailure, runtimeFailure.getSuppressed()[1]);
     assertEquals(1, closed.get());
+  }
+
+  @Test
+  void startupFailureStopsAuthAdmissionAndWaitsForRequestDrainBeforeClosingGroupResources()
+      throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var providerCloseCount = new AtomicInteger();
+    resources.configureCredentialKeyProvider(new CredentialKeyProvider() {
+      @Override public String activeKeyId() { return "key"; }
+      @Override public byte[] keyBytes(String keyId) { return new byte[0]; }
+      @Override public void close() { providerCloseCount.incrementAndGet(); }
+    });
+
+    var authAvailable = new AtomicBoolean();
+    var admissionStopped = new AtomicBoolean();
+    var requestCancellationAttempted = new AtomicBoolean();
+    var authRequest = new CompletableFuture<Void>();
+    var authPhysicalProducer = new CompletableFuture<Void>();
+    var requestsDrained = CompletableFuture.allOf(authRequest, authPhysicalProducer);
+    M3RuntimeGroups.StartupListener startupListener = new M3RuntimeGroups.StartupListener() {
+      @Override public void servicesReady(String group,
+          M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) {
+        authAvailable.set(true);
+      }
+
+      @Override public void groupReady(String group,
+          M3TableGroupRuntime runtime) { }
+
+      @Override public void startupFailed() {
+        assertTrue(authAvailable.get(), "Auth may already be reachable before data readiness");
+        admissionStopped.set(true);
+        authAvailable.set(false);
+      }
+
+      @Override public void cancelInFlightRequests() {
+        assertTrue(admissionStopped.get(), "stop admission before cancelling requests");
+        requestCancellationAttempted.set(true);
+      }
+
+      @Override public CompletableFuture<Void> requestsDrained() {
+        assertTrue(requestCancellationAttempted.get());
+        return requestsDrained;
+      }
+    };
+    startupListener.servicesReady("group-a", null,
+        () -> new RuntimeLifecycle.RuntimeHealth(true, false));
+    assertTrue(authAvailable.get());
+
+    var startupCleanup = new CompletableFuture<Void>();
+    var startupFailure = new IllegalStateException("initial readiness failed");
+    var deferredClose = M3RuntimeGroups.closeFailedStartupAfterRequests(
+        startupListener, startupCleanup, resources, startupFailure).orElseThrow();
+
+    assertTrue(admissionStopped.get());
+    assertFalse(authAvailable.get());
+    assertTrue(requestCancellationAttempted.get());
+    assertFalse(deferredClose.isDone());
+    assertEquals(0, providerCloseCount.get(),
+        "auth resources must remain open while Auth is in flight");
+
+    authRequest.complete(null);
+    assertEquals(0, providerCloseCount.get(),
+        "wait for the request's physical producer too");
+    authPhysicalProducer.complete(null);
+    assertEquals(0, providerCloseCount.get(), "also wait for M3 startup cleanup");
+    startupCleanup.complete(null);
+
+    deferredClose.get(2, TimeUnit.SECONDS);
+    assertEquals(1, providerCloseCount.get());
+  }
+
+  @Test
+  void failedStartupKeepsResourcesOpenWhenAdmissionCannotBeStopped() {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var providerCloseCount = new AtomicInteger();
+    resources.configureCredentialKeyProvider(new CredentialKeyProvider() {
+      @Override public String activeKeyId() { return "key"; }
+      @Override public byte[] keyBytes(String keyId) { return new byte[0]; }
+      @Override public void close() { providerCloseCount.incrementAndGet(); }
+    });
+
+    var startupFailure = new IllegalStateException("initial readiness failed");
+    var drainRequested = new AtomicBoolean();
+    M3RuntimeGroups.StartupListener startupListener = new M3RuntimeGroups.StartupListener() {
+      @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) { }
+
+      @Override public void groupReady(String group, M3TableGroupRuntime runtime) { }
+
+      @Override public void startupFailed() {
+        throw new IllegalStateException("could not stop admission");
+      }
+
+      @Override public CompletableFuture<Void> requestsDrained() {
+        drainRequested.set(true);
+        return CompletableFuture.completedFuture(null);
+      }
+    };
+
+    var deferredClose = M3RuntimeGroups.closeFailedStartupAfterRequests(
+        startupListener, CompletableFuture.completedFuture(null), resources, startupFailure);
+
+    assertTrue(deferredClose.isEmpty());
+    assertFalse(drainRequested.get());
+    assertEquals(0, providerCloseCount.get(), "retain resources if requests may still be admitted");
+    assertEquals(1, startupFailure.getSuppressed().length);
+    resources.close();
+    assertEquals(1, providerCloseCount.get());
   }
 }

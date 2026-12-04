@@ -203,15 +203,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         try {
           opened.put(group, managed);
         } catch (RuntimeException | Error failure) {
-          managed.resources().stopRecovery();
-          try { managed.runtime().stopNewOwnerClaims(); }
-          catch (RuntimeException | Error cleanup) {
-            if (cleanup != failure) failure.addSuppressed(cleanup);
-          }
-          try { managed.runtime().close(); }
-          catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-          awaitCleanup(closeAfter(managed.runtime().drained(), managed.resources()),
-              activation.shutdownTimeoutMs(), failure);
+          closeRuntimeAfterDrain(managed.runtime(), managed.resources(),
+              activation.shutdownTimeoutMs(), failure, startupListener);
           throw failure;
         }
         if (ownerForwarding == null) {
@@ -363,12 +356,15 @@ final class M3RuntimeGroups implements AutoCloseable {
             });
       } catch (M3TableGroupRuntime.StartupException failure) {
         providerCloseDeferred = true;
-        resources.stopRecovery();
-        awaitCleanup(closeAfter(failure.cleanup(), resources), activation.shutdownTimeoutMs(), failure);
+        closeFailedStartupAfterRequests(startupListener, failure.cleanup(), resources, failure)
+            .ifPresent(cleanup -> awaitCleanup(
+                cleanup, activation.shutdownTimeoutMs(), failure));
         throw failure;
       } catch (Error fatal) {
-        resources.stopRecovery();
-        providerCloseDeferred = awaitFatalStartupCleanup(fatal, resources, activation.shutdownTimeoutMs());
+        providerCloseDeferred = true;
+        closeFailedStartupAfterRequests(startupListener, fatalStartupCleanup(fatal), resources, fatal)
+            .ifPresent(cleanup -> awaitCleanup(
+                cleanup, activation.shutdownTimeoutMs(), fatal));
         throw fatal;
       }
       try {
@@ -378,8 +374,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         return new ManagedGroup(runtime, resources);
       } catch (RuntimeException | Error failure) {
         providerCloseDeferred = true;
-        resources.stopRecovery();
-        closeRuntimeAfterDrain(runtime, resources, activation.shutdownTimeoutMs(), failure);
+        closeRuntimeAfterDrain(runtime, resources, activation.shutdownTimeoutMs(), failure,
+            startupListener);
         throw failure;
       }
     } catch (Exception | Error failure) {
@@ -783,27 +779,32 @@ final class M3RuntimeGroups implements AutoCloseable {
     return timers;
   }
 
-  private static boolean awaitFatalStartupCleanup(Error fatal, GroupResources resources,
-      int timeoutMs) {
+  private static CompletionStage<Void> fatalStartupCleanup(Error fatal) {
     for (Throwable suppressed : fatal.getSuppressed()) {
       if (suppressed instanceof M3TableGroupRuntime.StartupCleanup cleanup) {
-        awaitCleanup(closeAfter(cleanup.cleanup(), resources), timeoutMs, fatal);
-        return true;
+        return cleanup.cleanup();
       }
     }
-    return false;
+    return CompletableFuture.completedFuture(null);
   }
 
   private static void closeRuntimeAfterDrain(M3TableGroupRuntime runtime,
-      GroupResources resources, int timeoutMs, Throwable failure) {
-    resources.stopRecovery();
+      GroupResources resources, int timeoutMs, Throwable failure, StartupListener startupListener) {
+    Optional<CompletableFuture<Void>> requestsDrained = stopStartupRequests(startupListener, failure);
+    try { resources.stopRecovery(); }
+    catch (RuntimeException | Error cleanup) {
+      if (cleanup != failure) failure.addSuppressed(cleanup);
+    }
     try { runtime.stopNewOwnerClaims(); }
     catch (RuntimeException | Error cleanup) {
       if (cleanup != failure) failure.addSuppressed(cleanup);
     }
+    if (requestsDrained.isEmpty()) return;
     try { runtime.close(); }
     catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-    awaitCleanup(closeAfter(runtime.drained(), resources), timeoutMs, failure);
+    CompletableFuture<Void> drained = CompletableFuture.allOf(
+        runtime.drained(), requestsDrained.orElseThrow());
+    awaitCleanup(closeAfter(drained, resources), timeoutMs, failure);
   }
 
   private static void closeResources(GroupResources resources, Throwable failure) {
@@ -1186,6 +1187,63 @@ final class M3RuntimeGroups implements AutoCloseable {
       GroupResources resources) {
     return closeAfterSettled(List.of(completion, resources.recoveryDrained(),
         resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources::close);
+  }
+
+  /**
+   * Stops public startup traffic and gates failed-group resource close on all request drains.
+   * Returns empty and leaves resources open if admission or the request drain cannot be established.
+   */
+  static Optional<CompletableFuture<Void>> closeFailedStartupAfterRequests(
+      StartupListener startupListener, CompletionStage<Void> startupCleanup,
+      GroupResources resources, Throwable primary) {
+    Objects.requireNonNull(startupListener, "startupListener");
+    Objects.requireNonNull(startupCleanup, "startupCleanup");
+    Objects.requireNonNull(resources, "resources");
+    Objects.requireNonNull(primary, "primary");
+
+    Optional<CompletableFuture<Void>> requestsDrained = stopStartupRequests(startupListener, primary);
+    try { resources.stopRecovery(); }
+    catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+    }
+    if (requestsDrained.isEmpty()) return Optional.empty();
+
+    try {
+      CompletableFuture<Void> cleanup = CompletableFuture.allOf(
+          startupCleanup.toCompletableFuture(), requestsDrained.orElseThrow());
+      return Optional.of(closeAfter(cleanup, resources));
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+      return Optional.empty();
+    }
+  }
+
+  private static Optional<CompletableFuture<Void>> stopStartupRequests(
+      StartupListener startupListener, Throwable primary) {
+    boolean admissionStopped = false;
+    Throwable cleanupFailure = null;
+    try {
+      startupListener.startupFailed();
+      admissionStopped = true;
+    } catch (RuntimeException | Error cleanup) {
+      cleanupFailure = appendFailure(cleanupFailure, cleanup);
+    }
+    try { startupListener.cancelInFlightRequests(); }
+    catch (RuntimeException | Error cleanup) {
+      cleanupFailure = appendFailure(cleanupFailure, cleanup);
+    }
+    if (cleanupFailure != null && cleanupFailure != primary) primary.addSuppressed(cleanupFailure);
+
+    // If admission could not be stopped, retain the resources instead of racing a new RPC.
+    if (!admissionStopped) return Optional.empty();
+
+    try {
+      return Optional.of(Objects.requireNonNull(
+          startupListener.requestsDrained(), "startupListener.requestsDrained"));
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != primary) primary.addSuppressed(cleanup);
+      return Optional.empty();
+    }
   }
 
   private static Throwable appendFailure(Throwable failure, Throwable additional) {
