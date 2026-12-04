@@ -131,7 +131,17 @@ public final class RuntimeServer implements AutoCloseable {
 
         @Override
         public void startupFailed() {
-          lifecycle.beginDraining();
+          stopStartupAdmission(lifecycle, opened);
+        }
+
+        @Override
+        public void cancelInFlightRequests() {
+          RuntimeServer.cancelInFlightRequests(opened);
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<Void> requestsDrained() {
+          return RuntimeServer.requestsDrained(opened);
         }
       };
 
@@ -144,7 +154,24 @@ public final class RuntimeServer implements AutoCloseable {
     } catch (IOException | RuntimeException | Error failure) {
       RuntimeShutdownDeadline shutdownDeadline =
           RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
-      lifecycle.beginDraining();
+      try { stopStartupAdmission(lifecycle, opened); }
+      catch (RuntimeException | Error cleanup) {
+        if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
+      if (groups != null) {
+        try { groups.stopBackgroundTaskClaiming(); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        try { groups.withdrawMemberAdvertisements(shutdownDeadline); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+      }
+      try { cancelInFlightRequests(opened); }
+      catch (RuntimeException | Error cleanup) {
+        if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
       try { closeAll(opened, shutdownDeadline); }
       catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
       if (groups != null) {
@@ -310,6 +337,33 @@ public final class RuntimeServer implements AutoCloseable {
     if (failure == null) return additional;
     if (failure != additional) failure.addSuppressed(additional);
     return failure;
+  }
+
+  private static void stopStartupAdmission(
+      RuntimeLifecycle lifecycle, List<Bootstrap> listeners) {
+    Throwable failure = null;
+    try { lifecycle.beginDrainingAndStopAcceptingRequests(); }
+    catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    for (Bootstrap listener : listeners) {
+      try { listener.stopAcceptingRequests(); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    throwCleanupFailure("startup request admission shutdown failed", failure);
+  }
+
+  private static void cancelInFlightRequests(List<Bootstrap> listeners) {
+    Throwable failure = null;
+    for (Bootstrap listener : listeners) {
+      try { listener.cancelInFlightRequests(); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    throwCleanupFailure("startup request cancellation failed", failure);
+  }
+
+  private static void throwCleanupFailure(String description, Throwable failure) {
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
+    if (failure != null) throw new IllegalStateException(description, failure);
   }
 
   private static void closeAll(List<Bootstrap> opened) {

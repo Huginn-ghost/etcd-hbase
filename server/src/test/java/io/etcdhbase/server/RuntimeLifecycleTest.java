@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.grpc.Status;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -177,6 +178,20 @@ class RuntimeLifecycleTest {
   }
 
   @Test
+  void startupFailureStopsAdmissionAsItEntersDraining() {
+    var lifecycle = new RuntimeLifecycle(Set.of("a"));
+
+    lifecycle.beginDrainingAndStopAcceptingRequests();
+
+    assertEquals(DRAINING, lifecycle.snapshot().phase());
+    assertFalse(lifecycle.acceptsRequestsDuringDrain());
+    var rejection =
+        RuntimeRpcAdmission.rejection(lifecycle, "a", "etcdserverpb.KV/Put").orElseThrow();
+    assertEquals(Status.Code.UNAVAILABLE, rejection.getCode());
+    assertEquals("runtime is draining", rejection.getDescription());
+  }
+
+  @Test
   void livenessRemainsUpWhileDataReadinessClosesForDrain() {
     var lifecycle = serving();
     lifecycle.reportGroupReady("a");
@@ -186,6 +201,11 @@ class RuntimeLifecycleTest {
     lifecycle.beginDraining();
     assertTrue(lifecycle.snapshot().live());
     assertFalse(lifecycle.snapshot().allDataReady());
+    assertTrue(lifecycle.acceptsRequestsDuringDrain());
+
+    lifecycle.stopAcceptingRequests();
+    lifecycle.beginDraining();
+    assertFalse(lifecycle.acceptsRequestsDuringDrain());
 
     lifecycle.stopped();
     assertFalse(lifecycle.snapshot().live());

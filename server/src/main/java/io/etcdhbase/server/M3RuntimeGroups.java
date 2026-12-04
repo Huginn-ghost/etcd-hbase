@@ -126,6 +126,11 @@ final class M3RuntimeGroups implements AutoCloseable {
         RuntimeLifecycle.RuntimeHealthSource healthSource);
     void groupReady(String group, M3TableGroupRuntime runtime);
     default void startupFailed() {}
+    default void cancelInFlightRequests() {}
+    /** Completes after public request scopes and their physical producers have drained. */
+    default CompletableFuture<Void> requestsDrained() {
+      return CompletableFuture.completedFuture(null);
+    }
   }
 
   private M3RuntimeGroups(Map<String, ManagedGroup> groups, ScanScheduler scans,
@@ -254,8 +259,12 @@ final class M3RuntimeGroups implements AutoCloseable {
       catch (RuntimeException | Error cleanup) {
         if (cleanup != failure) failure.addSuppressed(cleanup);
       }
+      try { startupListener.cancelInFlightRequests(); }
+      catch (RuntimeException | Error cleanup) {
+        if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
       try {
-        rollback.closeAfterRequests(CompletableFuture.completedFuture(null), rollbackDeadline);
+        rollback.closeAfterRequests(startupListener.requestsDrained(), rollbackDeadline);
       }
       catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
       awaitCleanup(rollback.drained, rollbackDeadline, failure);
