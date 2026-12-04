@@ -32,8 +32,8 @@ CI_WORKFLOW_CALL_ORDER = (
     "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
-MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 7})
-MAVEN_VALIDATION_JOB_COUNT = 35
+MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 8})
+MAVEN_VALIDATION_JOB_COUNT = 36
 
 # Keep CI Action pins outside the Maven dependency lock so they do not invalidate its cache key.
 
