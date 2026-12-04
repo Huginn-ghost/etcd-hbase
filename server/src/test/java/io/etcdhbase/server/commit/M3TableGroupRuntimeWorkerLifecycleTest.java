@@ -25,6 +25,26 @@ import org.junit.jupiter.api.Test;
 
 class M3TableGroupRuntimeWorkerLifecycleTest {
   @Test
+  void shutdownDeadlineStopsResolvedAndLateOwnerLeases() {
+    try (var scope = RequestScope.withoutDeadline()) {
+      var activePending = new M3TableGroupRuntime.Pending(scope, null, true);
+      var activeOwner = mock(M3OwnerLease.class);
+      activePending.trackOwner(CompletableFuture.completedFuture(activeOwner));
+      activePending.stopOwnerRenewalsAfterShutdownDeadline();
+      verify(activeOwner).stopForShutdownDeadline();
+
+      var startingPending = new M3TableGroupRuntime.Pending(scope, null, true);
+      var lateOwner = mock(M3OwnerLease.class);
+      var ownerFuture = new CompletableFuture<M3OwnerLease>();
+      startingPending.trackOwner(ownerFuture);
+      startingPending.stopOwnerRenewalsAfterShutdownDeadline();
+      ownerFuture.complete(lateOwner);
+      verify(lateOwner).stopForShutdownDeadline();
+      verify(lateOwner, never()).stopNewClaims();
+    }
+  }
+
+  @Test
   void historyMaintenanceRunsWithoutLeaseAndOwnerLossRejectsLateInstallation() {
     try (var scope = RequestScope.withoutDeadline()) {
       var pending = new M3TableGroupRuntime.Pending(scope, null, false);

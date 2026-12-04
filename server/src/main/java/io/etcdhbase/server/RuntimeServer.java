@@ -185,7 +185,11 @@ public final class RuntimeServer implements AutoCloseable {
   private static void cleanupFailedStartup(RuntimeLifecycle lifecycle, List<Bootstrap> opened,
       M3RuntimeGroups groups, int shutdownTimeoutMs, Throwable failure) {
     var deadline = RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
-    try { stopStartupAdmission(lifecycle, opened); }
+    boolean admissionStopped = false;
+    try {
+      stopStartupAdmission(lifecycle, opened);
+      admissionStopped = true;
+    }
     catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
     if (groups != null) {
       try { groups.stopBackgroundTaskClaiming(); }
@@ -198,12 +202,20 @@ public final class RuntimeServer implements AutoCloseable {
     try { closeAll(opened, deadline); }
     catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
     if (groups == null) return;
-    try { groups.closeAfterRequests(requestsDrained(opened), deadline); }
+    var requestDrain = admissionStopped ? requestsDrained(opened)
+        : new java.util.concurrent.CompletableFuture<Void>();
+    try { groups.closeAfterRequests(requestDrain, deadline); }
     catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
     try { groups.drained().get(deadline.remainingNanos(), TimeUnit.NANOSECONDS); }
     catch (Exception cleanup) {
       if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
       if (cleanup != failure) failure.addSuppressed(cleanup);
+      if (cleanup instanceof java.util.concurrent.TimeoutException) {
+        try { groups.stopOwnerRenewalsAfterShutdownDeadline(); }
+        catch (RuntimeException | Error stopFailure) {
+          if (stopFailure != failure) failure.addSuppressed(stopFailure);
+        }
+      }
     }
   }
 
@@ -337,6 +349,8 @@ public final class RuntimeServer implements AutoCloseable {
             "table-group resources did not drain before the shared shutdown deadline; "
                 + "asynchronous cleanup still owns undrained resources",
             timeout));
+        try { groups.stopOwnerRenewalsAfterShutdownDeadline(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
       } catch (Exception | Error cleanup) {
         if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
         failure = appendFailure(failure, cleanup);

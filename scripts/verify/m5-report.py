@@ -76,6 +76,8 @@ J56_3_SCENARIOS = {
     "shared-shutdown-deadline-bounds-member-revocation-and-cleanup",
     "keepalive-children-and-watch-creates-stop-after-propagation-window",
     "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
+    "shutdown-deadline-stops-owner-renewal-without-rewriting-the-durable-fence",
+    "selected-invocation-decision-root-survive-until-higher-epoch-recovery-on-both-layouts",
     "same-candidate-j56-package-sigterm-completes-production-shutdown-hook",
 }
 J56_3_REQUIRED_TESTS = {
@@ -93,6 +95,13 @@ J56_3_REQUIRED_TESTS = {
         {"closeWaitsForAcceptedWorkAndActualServiceCleanup",
          "closedRequestCancelsBeforeTransferWithoutStartingServiceWork",
          "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"},
+    ("server", "surefire", "io.etcdhbase.server.commit.M3OwnerLeaseTest"):
+        {"shutdownDeadlineStopsRenewalButKeepsTheDurableFenceForHigherEpochRecovery"},
+    ("server", "surefire", "io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest"):
+        {"shutdownDeadlineStopsResolvedAndLateOwnerLeases"},
+    ("server", "failsafe", "io.etcdhbase.server.M3ProcessRecoveryIT"):
+        {"selectedPutIsRecoveredAfterPublisherProcessExits",
+         "selectedDeleteIsRecoveredAfterPublisherProcessExits"},
     ("grpc", "surefire", "io.etcdhbase.grpc.RequestScopeInterceptorTest"):
         {"drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
          "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",

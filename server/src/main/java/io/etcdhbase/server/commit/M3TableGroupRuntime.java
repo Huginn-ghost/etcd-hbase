@@ -1317,6 +1317,11 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   /** Prevents standby ownership claims after the drain window while an active owner can renew. */
   public void stopNewOwnerClaims() { resources.stopNewOwnerClaims(); }
 
+  /** Stops renewing durable owner leases after the shared shutdown deadline expires. */
+  public void stopOwnerRenewalsAfterShutdownDeadline() {
+    resources.stopOwnerRenewalsAfterShutdownDeadline();
+  }
+
   /** Publishes after runtime readiness has been projected by the shared lifecycle owner. */
   public CompletionStage<Void> publishMemberAdvertisement(RequestScope scope) {
     Objects.requireNonNull(scope, "scope");
@@ -1413,6 +1418,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private final AtomicBoolean closing = new AtomicBoolean();
     private volatile M3OwnerLease owner;
+    private boolean shutdownDeadlineExpired;
     private volatile Throwable shutdownFailure;
     private boolean ownerStarted;
     private SerialMutationQueue queue;
@@ -1495,12 +1501,19 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           Thread.ofPlatform().daemon().name("m3-backend-", 0).factory());
     }
 
-    private void trackOwner(CompletableFuture<M3OwnerLease> future) {
+    void trackOwner(CompletableFuture<M3OwnerLease> future) {
       ownerStarted = true;
       future.whenComplete((value, failure) -> {
-        owner = value;
+        boolean stopRenewals;
+        synchronized (this) {
+          owner = value;
+          stopRenewals = shutdownDeadlineExpired;
+        }
         try {
-          if (value != null && closing.get()) value.stopNewClaims();
+          if (value != null) {
+            if (stopRenewals) value.stopForShutdownDeadline();
+            else if (closing.get()) value.stopNewClaims();
+          }
         } catch (RuntimeException | Error cleanup) {
           recordShutdownFailure(cleanup);
         } finally {
@@ -1516,6 +1529,15 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     private void stopNewOwnerClaims() {
       M3OwnerLease current = owner;
       if (current != null) current.stopNewClaims();
+    }
+
+    void stopOwnerRenewalsAfterShutdownDeadline() {
+      M3OwnerLease current;
+      synchronized (this) {
+        shutdownDeadlineExpired = true;
+        current = owner;
+      }
+      if (current != null) current.stopForShutdownDeadline();
     }
 
     private void resolveNoOwnerIfUnstarted() {

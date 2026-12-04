@@ -79,7 +79,7 @@ class M3ProcessRecoveryIT {
         Prepared prepared = prepareNextPut(fixture);
         waitForOldOwnerExpiry(fixture);
         runPublisherUntilCrash(fixture, prepared.id(), layout);
-        assertPendingPhysicalState(fixture, priorValue);
+        assertPendingPhysicalState(fixture, prepared, priorValue);
         waitForOldOwnerExpiry(fixture);
         recoverAndVerify(fixture, prepared, priorValue);
       }
@@ -98,7 +98,7 @@ class M3ProcessRecoveryIT {
         Prepared prepared = prepareNextDelete(fixture);
         waitForOldOwnerExpiry(fixture);
         runPublisherUntilCrash(fixture, prepared.id(), layout);
-        assertPendingPhysicalState(fixture, priorValue);
+        assertPendingPhysicalState(fixture, prepared, priorValue);
         waitForOldOwnerExpiry(fixture);
         recoverDeleteAndVerify(fixture, prepared, priorValue);
       }
@@ -297,16 +297,28 @@ class M3ProcessRecoveryIT {
     }
   }
 
-  private static void assertPendingPhysicalState(M3TestEnvironment fixture, byte[] priorValue)
-      throws Exception {
-    try (RequestScope scope = RequestScope.withTimeout(TIMEOUT)) {
-      var state = fixture.control().read(scope).join().orElseThrow().state();
+  private static void assertPendingPhysicalState(
+      M3TestEnvironment fixture, Prepared prepared, byte[] priorValue) throws Exception {
+    var budgets = budgets(fixture);
+    RequestScope scope = RequestScope.withTimeout(TIMEOUT);
+    try {
+      var stores = openStores(fixture, scope);
+      var state = stores.control().read(scope).join().orElseThrow().state();
       assertTrue(state.publication().isPresent());
       assertEquals(3, state.publishedRevision());
       assertEquals(2, state.finalizedRevision());
+      var binding = stores.invocations().read(prepared.id(), scope).join().orElseThrow();
+      var publication = state.publication().orElseThrow();
+      var decision = stores.decisions().read(publication.sequence(), scope).join().orElseThrow();
+      assertEquals(prepared.id(), decision.invocationId());
+      assertTrue(binding.manifestRoot().filter(decision.manifestRoot()::equals).isPresent());
+      assertTrue(stores.manifests().readRoot(decision.manifestRoot(), scope).join().isPresent(),
+          "the selected decision's root remains durable before the replacement owner recovers it");
       var physical = fixture.openPrimary(scope).get(M3PutCommitIT.KEY, 3, ReadProjection.FULL)
           .join().orElseThrow();
       assertArrayEquals(priorValue, physical.value().orElseThrow());
+    } finally {
+      closeAndDrain(scope, budgets);
     }
   }
 

@@ -191,6 +191,59 @@ class M3OwnerLeaseTest {
   }
 
   @Test
+  void shutdownDeadlineStopsRenewalButKeepsTheDurableFenceForHigherEpochRecovery() throws Exception {
+    var clock = new MutableClock(1_000);
+    var store = new MemoryControl();
+    store.blockHeartbeat = true;
+    var owners = new CommitOwnerService(store);
+    var lost = new AtomicInteger();
+    try (var startup = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var replacementStartup = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      var old = M3OwnerLease.acquire(recovery(store, owners), owners, "owner-a",
+          Duration.ofMillis(1200), Duration.ofMillis(50), Duration.ofMillis(400),
+          startup, lost::incrementAndGet, clock).join();
+      M3OwnerLease replacement = null;
+      try {
+        long oldEpoch = old.token().epoch();
+        assertTrue(store.heartbeat.await(5, TimeUnit.SECONDS));
+        old.stopForShutdownDeadline();
+
+        assertFalse(old.isReady(), "shutdown deadline immediately withdraws local owner readiness");
+        assertFalse(old.drained().isDone(),
+            "cancelling the heartbeat request does not claim its physical producer has stopped");
+        store.physicalHeartbeat.complete(null);
+        old.drained().get(5, TimeUnit.SECONDS);
+        var durableOwner = store.currentState();
+        assertEquals(oldEpoch, durableOwner.ownerEpoch());
+        assertEquals("owner-a", durableOwner.ownerInstance().orElseThrow());
+        assertEquals(0, lost.get(), "intentional shutdown does not report lease loss");
+
+        replacement = M3OwnerLease.acquireOrStandby(recovery(store, owners), owners, "owner-b",
+            Duration.ofMillis(1200), Duration.ofMillis(50), Duration.ofMillis(400),
+            replacementStartup, () -> {}, clock).join();
+        assertFalse(replacement.isOwner(), "the durable fence blocks takeover before its verified expiry");
+        assertEquals(durableOwner.ownerLeaseDeadlineEpochMillis(),
+            store.currentState().ownerLeaseDeadlineEpochMillis(),
+            "deadline shutdown must not delete or rewrite the durable owner lease");
+
+        store.expectedOwnerClaim = "owner-b";
+        clock.advance(Math.max(0, durableOwner.ownerLeaseDeadlineEpochMillis() - clock.millis() + 1));
+        assertTrue(store.expectedOwnerClaimed.await(5, TimeUnit.SECONDS));
+        assertTrue(awaitOwner(replacement, Duration.ofSeconds(5)));
+        assertTrue(replacement.token().epoch() > oldEpoch,
+            "takeover must recover under a strictly higher trusted owner epoch");
+        assertEquals("owner-b", store.currentState().ownerInstance().orElseThrow());
+      } finally {
+        store.physicalHeartbeat.complete(null);
+        old.close();
+        if (replacement != null) replacement.close();
+        old.drained().get(5, TimeUnit.SECONDS);
+        if (replacement != null) replacement.drained().get(5, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  @Test
   void cannotBecomeReadyWhenOwnerVerificationFailsAfterRecovery() {
     var store = new MemoryControl();
     store.failVerificationRead = true;

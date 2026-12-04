@@ -23,6 +23,8 @@
     "shared-shutdown-deadline-bounds-member-revocation-and-cleanup",
     "keepalive-children-and-watch-creates-stop-after-propagation-window",
     "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
+    "shutdown-deadline-stops-owner-renewal-without-rewriting-the-durable-fence",
+    "selected-invocation-decision-root-survive-until-higher-epoch-recovery-on-both-layouts",
     "same-candidate-j56-package-sigterm-completes-production-shutdown-hook"
   ],
   "tests": [
@@ -68,6 +70,31 @@
         "closeWaitsForAcceptedWorkAndActualServiceCleanup",
         "closedRequestCancelsBeforeTransferWithoutStartingServiceWork",
         "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.M3OwnerLeaseTest",
+      "methods": [
+        "shutdownDeadlineStopsRenewalButKeepsTheDurableFenceForHigherEpochRecovery"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest",
+      "methods": [
+        "shutdownDeadlineStopsResolvedAndLateOwnerLeases"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M3ProcessRecoveryIT",
+      "methods": [
+        "selectedPutIsRecoveredAfterPublisherProcessExits",
+        "selectedDeleteIsRecoveredAfterPublisherProcessExits"
       ]
     },
     {
