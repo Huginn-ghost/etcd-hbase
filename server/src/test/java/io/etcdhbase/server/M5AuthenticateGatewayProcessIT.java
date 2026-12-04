@@ -32,6 +32,7 @@ import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.grpc.EtcdAuthTokenMetadata;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
@@ -39,8 +40,10 @@ import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.hbase.storage.AuthControlBinding;
+import io.etcdhbase.hbase.storage.HBaseDeploymentBindingStore;
 import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseMemberDirectoryStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration.OwnerPeer;
@@ -68,6 +71,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -76,6 +80,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
@@ -199,9 +204,17 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.STARTUP_READINESS);
   }
 
+  @Test
+  void sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows"),
+        "the package shutdown check sends POSIX SIGTERM");
+    exerciseAuthenticatedRuntimes(Scenario.SIGTERM_SHUTDOWN);
+  }
+
   private enum Scenario {
     BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
-    STARTUP_READINESS
+    STARTUP_READINESS, SIGTERM_SHUTDOWN
   }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
@@ -261,6 +274,9 @@ class M5AuthenticateGatewayProcessIT {
           new OwnerPeer(OWNER_C, "127.0.0.1", ownerCPort, OWNER_C));
       Path activationA = writeActivation(repositoryRoot, OWNER_A, "51", ownerAPort,
           ownerACertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
+      if (scenario == Scenario.SIGTERM_SHUTDOWN) {
+        activationA = enableMemberAdvertisement(activationA, OWNER_A, apiPortA);
+      }
       Path activationB = writeActivation(repositoryRoot, OWNER_B, "52", ownerBPort,
           ownerBCertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
       Path activationC = writeActivation(repositoryRoot, OWNER_C, "53", ownerCPort,
@@ -274,6 +290,24 @@ class M5AuthenticateGatewayProcessIT {
             "the unique test table group must have no owner before A starts");
       }
       try {
+        if (scenario == Scenario.SIGTERM_SHUTDOWN) {
+          processA = startPackagedRuntimeMain(apiServerFile, activationA, hbaseSite,
+              krb5Configuration, "runtime-sigterm.log", apiPortA, j56PackageRuntimeDirectory());
+          try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+            assertEquals(List.of(1701L), ownerControl.memberIds(TABLE_GROUP),
+                "the packaged runtime must publish its configured member before readiness");
+          }
+          processA.close();
+          try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+            ExecutionException unavailable = assertThrows(ExecutionException.class,
+                () -> ownerControl.memberIds(TABLE_GROUP));
+            assertTrue(unavailable.getCause() instanceof MemberDirectoryLifecycle.DirectoryFailure,
+                "the withdrawn member directory must fail closed after SIGTERM");
+            assertEquals(MemberDirectoryLifecycle.Reason.UNAVAILABLE,
+                ((MemberDirectoryLifecycle.DirectoryFailure) unavailable.getCause()).reason());
+          }
+          return;
+        }
         Path packagedRuntime = scenario == Scenario.STARTUP_READINESS
             ? j56PackageRuntimeDirectory() : null;
         processA = startRuntime(apiServerFile, activationA, hbaseSite, krb5Configuration,
@@ -1179,6 +1213,25 @@ class M5AuthenticateGatewayProcessIT {
     return output;
   }
 
+  private Path enableMemberAdvertisement(Path activationFile, String instanceId, int clientPort)
+      throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(activationFile));
+    ObjectNode advertisement = tree.putArray("member_advertisements").addObject();
+    advertisement.put("table_group_id", TABLE_GROUP)
+        .put("member_id", "1701")
+        .put("incarnation", 1)
+        .put("instance_id", instanceId)
+        .put("binding_ttl_ms", 60_000);
+    advertisement.putArray("client_urls").add("https://" + API_ID + ":" + clientPort);
+    advertisement.putArray("permissions").add("read").add("write");
+    Files.write(activationFile, mapper.writeValueAsBytes(tree));
+    try (var input = Files.newInputStream(activationFile)) {
+      new io.etcdhbase.server.config.M3RuntimeConfigurationLoader().load(input);
+    }
+    return activationFile;
+  }
+
   private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
       Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease) throws Exception {
     return startRuntime(runtime, activation, hbaseSite, krb5Configuration, logName,
@@ -1205,10 +1258,34 @@ class M5AuthenticateGatewayProcessIT {
     var process = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile()).start();
-    ProcessNode node = new ProcessNode(process, log, expectedPort, holdAtAuthenticationReady);
+    ProcessNode node = new ProcessNode(process, log, expectedPort, holdAtAuthenticationReady, false);
     try {
       if (holdAtAuthenticationReady) node.awaitAuthenticationReady();
       else node.awaitReady();
+      return node;
+    } catch (Exception | Error failure) {
+      node.terminateAfterStartupFailure();
+      throw failure;
+    }
+  }
+
+  private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime)
+      throws Exception {
+    Path log = temporary.resolve(logName);
+    String classpath = packagedRuntimeClasspath(packagedRuntime);
+    var command = List.of(
+        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Djava.security.krb5.conf=" + krb5Configuration,
+        "-cp", classpath,
+        M5RuntimeShutdownProcess.class.getName(), runtime.toString(), activation.toString(),
+        hbaseSite.toString(), krb5Configuration.toString());
+    var process = new ProcessBuilder(command)
+        .directory(WireProcesses.repositoryRoot().toFile())
+        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+    ProcessNode node = new ProcessNode(process, log, expectedPort, false, true);
+    try {
+      node.awaitRuntimeServerReady();
       return node;
     } catch (Exception | Error failure) {
       node.terminateAfterStartupFailure();
@@ -1475,6 +1552,16 @@ class M5AuthenticateGatewayProcessIT {
       }
     }
 
+    List<Long> memberIds(String tableGroup) throws Exception {
+      var directory = new MemberDirectoryLifecycle(
+          new HBaseMemberDirectoryStore(records), new HBaseDeploymentBindingStore(records),
+          Clock.systemUTC());
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+        return directory.read(tableGroup, scope).get(30, TimeUnit.SECONDS).members().stream()
+            .map(MemberDirectoryLifecycle.Member::memberId).toList();
+      }
+    }
+
     @Override
     public void close() {
       provider.close();
@@ -1486,15 +1573,17 @@ class M5AuthenticateGatewayProcessIT {
     private final Path log;
     private final int expectedPort;
     private final boolean holdsAuthenticationReady;
+    private final boolean usesProductionShutdownHook;
     private boolean closed;
     private boolean startupReleased;
 
     private ProcessNode(Process process, Path log, int expectedPort,
-        boolean holdsAuthenticationReady) {
+        boolean holdsAuthenticationReady, boolean usesProductionShutdownHook) {
       this.process = process;
       this.log = log;
       this.expectedPort = expectedPort;
       this.holdsAuthenticationReady = holdsAuthenticationReady;
+      this.usesProductionShutdownHook = usesProductionShutdownHook;
     }
 
     long pid() { return process.pid(); }
@@ -1511,6 +1600,14 @@ class M5AuthenticateGatewayProcessIT {
       }
       awaitMarker("M5_GATEWAY_AUTH_READY\t" + expectedPort + "\tRECOVERING\tRECOVERING",
           "M5 runtime did not reach authentication readiness during recovery");
+    }
+
+    private void awaitRuntimeServerReady() throws Exception {
+      if (!usesProductionShutdownHook) {
+        throw new IllegalStateException("runtime process does not use the production shutdown hook");
+      }
+      awaitMarker("listeners=1 data_readiness=READY",
+          "packaged RuntimeServer main did not become ready");
     }
 
     private void awaitMarker(String marker, String timeoutMessage) throws Exception {
@@ -1550,7 +1647,25 @@ class M5AuthenticateGatewayProcessIT {
       if (closed) return;
       closed = true;
       if (!process.isAlive()) {
+        if (usesProductionShutdownHook) {
+          assertTrue(readLog().contains(RuntimeServer.SHUTDOWN_COMPLETE_MARKER),
+              "packaged RuntimeServer did not complete its shutdown hook; log:\n" + readLog());
+          return;
+        }
         assertEquals(0, process.exitValue(), "M5 runtime exited unexpectedly; log:\n" + readLog());
+        return;
+      }
+      if (usesProductionShutdownHook) {
+        process.destroy();
+        if (!process.waitFor(120, TimeUnit.SECONDS)) {
+          process.descendants().forEach(ProcessHandle::destroyForcibly);
+          process.destroyForcibly();
+          process.waitFor(10, TimeUnit.SECONDS);
+          throw new AssertionError("packaged RuntimeServer did not exit after SIGTERM; log:\n" + readLog());
+        }
+        String output = readLog();
+        assertTrue(output.contains(RuntimeServer.SHUTDOWN_COMPLETE_MARKER),
+            "shutdown hook did not report successful RuntimeServer.close; log:\n" + output);
         return;
       }
       if (holdsAuthenticationReady && !startupReleased) {

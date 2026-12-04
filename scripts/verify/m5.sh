@@ -30,20 +30,21 @@ while (($#)); do
       package_request="$2"; seen_package=true; shift 2 ;;
     --help)
       cat <<'USAGE'
-用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
+用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 && "$task" != J56 && "$task" != J56.2 ) || "$seen_scope" != true || \
+if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 && "$task" != J56 && "$task" != J56.2 && "$task" != J56.3 ) || "$seen_scope" != true || \
       "$seen_task" != true || "$seen_artifact" != true ]]; then
   echo 'M5 public verification requires a supported task, --scope public, and --artifact-root' >&2
   exit 2
 fi
-if [[ ( "$task" == J56.2 && "$seen_package" != true ) || ( "$task" != J56.2 && "$seen_package" == true ) ]]; then
-  echo '--j56-package-root is required only for J56.2' >&2
+if [[ ( ( "$task" == J56.2 || "$task" == J56.3 ) && "$seen_package" != true ) || \
+      ( ( "$task" != J56.2 && "$task" != J56.3 ) && "$seen_package" == true ) ]]; then
+  echo '--j56-package-root is required only for J56.2 and J56.3' >&2
   exit 2
 fi
 
@@ -52,7 +53,7 @@ python3 scripts/verify/m5-report.py --validate-task "$task"
 "$ETCD_HBASE_JDK21_HOME/bin/java" -version
 
 package_root=''
-if [[ "$task" == J56.2 ]]; then
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   package_root="$(python3 - "$ROOT" "$package_request" <<'PY'
 from pathlib import Path
 import os
@@ -147,7 +148,7 @@ run_logged registry-check registry-check.log registry-check.stderr \
   python3 scripts/verify/m5-report.py --validate-registry
 run_logged report-tests report-tests.log report-tests.stderr \
   python3 scripts/verify/test_m5_report.py
-if [[ "$task" == J56.2 ]]; then
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   run_logged j56-package-source j56-package-source.log j56-package-source.stderr \
     python3 scripts/verify/m5-report.py --bind-j56-package --task "$task" \
       --artifact-root "$artifact_root" --package-root "$package_root"
@@ -215,8 +216,8 @@ elif [[ "$task" == J52 ]]; then
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
   run_logged native-oracle native-oracle.jsonl native-oracle.stderr \
     scripts/dev/go-m0.sh test -json -count=1 -run '^TestM5CompactPinnedNativeBoundaries$' ./internal/scenario
-elif [[ "$task" == J56.2 ]]; then
-  [[ -n "$failsafe_selector" ]] || { echo 'J56.2 packaged startup selector is missing' >&2; exit 2; }
+elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
+  [[ -n "$failsafe_selector" ]] || { echo "$task packaged runtime selector is missing" >&2; exit 2; }
   run_logged maven-verify maven.log maven.stderr \
     env ETCD_HBASE_J56_RUNTIME_DIR="$package_root/runtime" \
       scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j56.2-public \
@@ -231,7 +232,7 @@ else
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
 fi
-if [[ "$task" == J56.2 ]]; then
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   run_logged report-verify report-validation.log report-validation.stderr \
     python3 scripts/verify/m5-report.py --verify-reports --task "$task" \
       --artifact-root "$artifact_root" --package-root "$package_root"

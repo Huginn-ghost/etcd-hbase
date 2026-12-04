@@ -8,14 +8,18 @@ import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -23,12 +27,15 @@ import java.util.function.Function;
  * Enforces bounded admission and propagates client/server deadlines into request-owned resources.
  */
 public final class RequestScopeInterceptor implements ServerInterceptor, AutoCloseable {
+  private record AdmissionAttempt(Status rejection, boolean capacityExhausted) { }
+
   static final Context.Key<RequestScope> SCOPE = Context.key("etcd-hbase-request-scope");
   static final Context.Key<String> TRACE = Context.key("etcd-hbase-trace-id");
   static final Context.Key<String> AUTH_TOKEN = Context.key("etcd-hbase-auth-token");
   private final ScheduledExecutorService scheduler;
   private final Semaphore admission;
   private final Object gate = new Object();
+  private final Set<RequestLifecycle<?, ?>> activeLifecycles = new HashSet<>();
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
   private final java.util.concurrent.ThreadPoolExecutor cleanupExecutor;
   private boolean closing;
@@ -110,32 +117,24 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
       ServerCall<RequestT, ResponseT> call,
       Metadata headers,
       ServerCallHandler<RequestT, ResponseT> next) {
-    Optional<Status> rejected;
-    try {
-      rejected = Objects.requireNonNull(
-          runtimeAdmission.apply(call.getMethodDescriptor().getFullMethodName()), "admission result");
-    } catch (RuntimeException failure) {
-      observationFailures.incrementAndGet();
-      rejected = Optional.of(Status.UNAVAILABLE.withDescription("runtime admission is unavailable"));
-    }
-    if (rejected.isPresent()) {
-      call.close(rejected.orElseThrow(), new Metadata());
-      return new ServerCall.Listener<>() {};
-    }
+    String fullMethodName = call.getMethodDescriptor().getFullMethodName();
+    AdmissionAttempt attempt = acquire(fullMethodName);
+    Status rejected = attempt.rejection();
     var methodClass =
-        RequestLifecycle.classifyMethod(call.getMethodDescriptor().getFullMethodName());
-    if (!acquire()) {
-      try (var scope = RequestScope.withTimeout(timeout)) {
-        scope.close();
-        record(
-            methodClass,
-            RequestCompletionRecorder.Outcome.RESOURCE_EXHAUSTED,
-            UUID.randomUUID().toString(),
-            scope,
-            0);
+        RequestLifecycle.classifyMethod(fullMethodName);
+    if (rejected != null) {
+      if (attempt.capacityExhausted()) {
+        try (var scope = RequestScope.withTimeout(timeout)) {
+          scope.close();
+          record(
+              methodClass,
+              RequestCompletionRecorder.Outcome.RESOURCE_EXHAUSTED,
+              UUID.randomUUID().toString(),
+              scope,
+              0);
+        }
       }
-      call.close(
-          Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), new Metadata());
+      call.close(rejected, new Metadata());
       return new ServerCall.Listener<>() {};
     }
     RequestLifecycle<RequestT, ResponseT> lifecycle = null;
@@ -145,13 +144,18 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
               == io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING
           ? Context.current().withCancellation()
           : Context.current().withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS, scheduler);
-      lifecycle = new RequestLifecycle<>(call, context, methodClass, maxRequestBytes, this);
+      lifecycle = new RequestLifecycle<>(call, context, fullMethodName, methodClass,
+          maxRequestBytes, this);
+      if (!register(lifecycle)) {
+        lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
+        return new ServerCall.Listener<>() {};
+      }
       return lifecycle.start(headers, next);
     } catch (RuntimeException failure) {
       if (lifecycle != null) lifecycle.fail(failure);
       else {
         if (context != null) context.close();
-        release();
+        release(null);
         call.close(
             Status.INTERNAL.withDescription("request initialization failed"), new Metadata());
       }
@@ -159,16 +163,76 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
     } catch (Error failure) {
       if (lifecycle == null) {
         if (context != null) context.close();
-        release();
+        release(null);
       } else lifecycle.finish(Status.INTERNAL);
       throw failure;
     }
   }
 
-  private boolean acquire() {
+  /** Returns null after acquiring a permit, or a status that rejected the call. */
+  private AdmissionAttempt acquire(String fullMethodName) {
     synchronized (gate) {
-      return !closing && admission.tryAcquire();
+      if (closing) {
+        return new AdmissionAttempt(Status.UNAVAILABLE.withDescription("runtime is draining"), false);
+      }
+      try {
+        Optional<Status> rejected = Objects.requireNonNull(
+            runtimeAdmission.apply(fullMethodName), "admission result");
+        if (rejected.isPresent()) return new AdmissionAttempt(rejected.orElseThrow(), false);
+      } catch (RuntimeException failure) {
+        observationFailures.incrementAndGet();
+        return new AdmissionAttempt(
+            Status.UNAVAILABLE.withDescription("runtime admission is unavailable"), false);
+      }
+      return admission.tryAcquire() ? new AdmissionAttempt(null, false)
+          : new AdmissionAttempt(
+              Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), true);
     }
+  }
+
+  private boolean register(RequestLifecycle<?, ?> lifecycle) {
+    synchronized (gate) {
+      if (closing) return false;
+      activeLifecycles.add(lifecycle);
+      return true;
+    }
+  }
+
+  boolean acceptsInboundMessages() {
+    synchronized (gate) {
+      return !closing;
+    }
+  }
+
+  /** Closes listener admission before existing request scopes are cancelled. */
+  public void stopAcceptingRequests() {
+    boolean allDrained;
+    synchronized (gate) {
+      closing = true;
+      allDrained = activeRequests() == 0;
+      if (allDrained) cleanupExecutor.shutdown();
+      gate.notifyAll();
+    }
+    if (allDrained) drained.complete(null);
+  }
+
+  /** Cancels request scopes; selected continuations own detached service recovery scopes. */
+  public void cancelInFlightRequests() {
+    RequestLifecycle<?, ?>[] active;
+    synchronized (gate) {
+      active = activeLifecycles.toArray(RequestLifecycle<?, ?>[]::new);
+    }
+    Throwable failure = null;
+    for (RequestLifecycle<?, ?> lifecycle : active) {
+      try {
+        lifecycle.cancelForDrain();
+      } catch (RuntimeException | Error cancellationFailure) {
+        if (failure == null) failure = cancellationFailure;
+        else if (failure != cancellationFailure) failure.addSuppressed(cancellationFailure);
+      }
+    }
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
   }
 
   void executeCleanup(Runnable cleanup) {
@@ -176,9 +240,10 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
     cleanupExecutor.execute(cleanup);
   }
 
-  void release() {
+  void release(RequestLifecycle<?, ?> lifecycle) {
     boolean allDrained;
     synchronized (gate) {
+      if (lifecycle != null) activeLifecycles.remove(lifecycle);
       admission.release();
       allDrained = closing && activeRequests() == 0;
       if (allDrained) cleanupExecutor.shutdown();
@@ -189,31 +254,38 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
 
   @Override
   public void close() {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    boolean allDrained;
-    synchronized (gate) {
-      closing = true;
-      if (activeRequests() == 0) cleanupExecutor.shutdown();
-      try {
-        while (activeRequests() != 0) {
-          long remaining = deadline - System.nanoTime();
-          if (remaining <= 0) throw new IllegalStateException("request cleanup did not drain");
-          TimeUnit.NANOSECONDS.timedWait(gate, remaining);
-        }
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException("request cleanup drain interrupted");
-      }
-      allDrained = activeRequests() == 0;
-    }
-    if (allDrained) drained.complete(null);
+    closeUntil(System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
+  }
+
+  /** Waits only until the caller's absolute monotonic shutdown deadline. */
+  public void closeUntil(long deadlineNanos) {
+    stopAcceptingRequests();
     try {
-      if (!cleanupExecutor.awaitTermination(5, TimeUnit.SECONDS))
-        throw new IllegalStateException("request cleanup workers did not terminate");
+      drained.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      throw new IllegalStateException("request cleanup shutdown interrupted");
+      throw new IllegalStateException("request cleanup drain interrupted", interrupted);
+    } catch (TimeoutException timeout) {
+      throw new IllegalStateException(
+          "request scopes did not drain before the shared shutdown deadline; active requests="
+              + activeRequests() + "; permits remain held until physical producers stop",
+          timeout);
+    } catch (ExecutionException failure) {
+      throw new IllegalStateException("request cleanup drain failed", failure.getCause());
     }
+    try {
+      if (!cleanupExecutor.awaitTermination(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS)) {
+        throw new IllegalStateException(
+            "request cleanup workers did not terminate before the shared shutdown deadline");
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("request cleanup shutdown interrupted", interrupted);
+    }
+  }
+
+  private static long remainingNanos(long deadlineNanos) {
+    return Math.max(0, deadlineNanos - System.nanoTime());
   }
 
   void record(

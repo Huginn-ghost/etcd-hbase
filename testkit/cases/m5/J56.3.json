@@ -1,0 +1,92 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J56.3",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j56.3-public",
+  "maven_reactor": "server",
+  "maven_profiles": [
+    {
+      "module": "server",
+      "id": "m5-j56.2-public"
+    }
+  ],
+  "backend_adapters": [
+    "kerberos-password"
+  ],
+  "layouts": [
+    "auth-control",
+    "secure-hbase-data"
+  ],
+  "scenarios": [
+    "readiness-and-member-advertisement-withdraw-before-admission-closes",
+    "shared-shutdown-deadline-bounds-member-revocation-and-cleanup",
+    "keepalive-children-and-watch-creates-stop-after-propagation-window",
+    "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
+    "same-candidate-j56-package-sigterm-completes-production-shutdown-hook"
+  ],
+  "tests": [
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.RuntimeShutdownBudgetTest",
+      "methods": [
+        "allShutdownPhasesAndOperationScopesUseTheSameAbsoluteDeadline",
+        "expiredDeadlineCannotGiveAWaiterANewBudget"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.RuntimeRpcAdmissionTest",
+      "methods": [
+        "withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.M3RuntimeGroupsTest",
+      "methods": [
+        "memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
+        "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.RuntimeServerTest",
+      "methods": [
+        "startsMultipleLoopbackAliasesAndClosesIdempotently"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+      "methods": [
+        "closeWaitsForAcceptedWorkAndActualServiceCleanup",
+        "closedRequestCancelsBeforeTransferWithoutStartingServiceWork",
+        "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"
+      ]
+    },
+    {
+      "module": "grpc",
+      "kind": "surefire",
+      "class": "io.etcdhbase.grpc.RequestScopeInterceptorTest",
+      "methods": [
+        "drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
+        "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",
+        "drainStopsNewCallsAndCancelsExistingStreamScopes"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+      "methods": [
+        "sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
+      ]
+    }
+  ]
+}

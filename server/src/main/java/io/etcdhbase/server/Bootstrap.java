@@ -201,6 +201,10 @@ public final class Bootstrap implements AutoCloseable {
 
   CompletionStage<Void> requestsDrained() { return requests.drained(); }
 
+  void stopAcceptingRequests() { requests.stopAcceptingRequests(); }
+
+  void cancelInFlightRequests() { requests.cancelInFlightRequests(); }
+
   public RequestMetrics metrics() {
     return metrics;
   }
@@ -235,27 +239,59 @@ public final class Bootstrap implements AutoCloseable {
 
   @Override
   public void close() {
+    close(RuntimeShutdownDeadline.afterMillis(RuntimeServer.DEFAULT_SHUTDOWN_TIMEOUT_MS));
+  }
+
+  void close(RuntimeShutdownDeadline deadline) {
+    Objects.requireNonNull(deadline, "deadline");
     if (!closed.compareAndSet(false, true)) {
       return;
     }
+    requests.drained().whenComplete((ignored, failure) -> deadlines.shutdownNow());
+    requests.stopAcceptingRequests();
     server.shutdown();
+    Throwable failure = null;
     try {
-      if (!server.awaitTermination(5, TimeUnit.SECONDS)) {
+      if (!server.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
         server.shutdownNow();
-        if (!server.awaitTermination(5, TimeUnit.SECONDS)) {
-          throw new IllegalStateException("gRPC skeleton did not terminate");
+        if (!server.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+          failure = new IllegalStateException(
+              "gRPC listener did not terminate before the shared shutdown deadline");
         }
       }
     } catch (InterruptedException interrupted) {
       server.shutdownNow();
       Thread.currentThread().interrupt();
-    } finally {
+      failure = appendFailure(failure, new IllegalStateException(
+          "gRPC listener shutdown was interrupted", interrupted));
+    }
+    try {
+      requests.closeUntil(deadline.deadlineNanos());
+    } catch (RuntimeException | Error cleanup) {
+      failure = appendFailure(failure, cleanup);
+    }
+    if (requests.drained().toCompletableFuture().isDone()) {
+      deadlines.shutdownNow();
       try {
-        requests.close();
-      } finally {
-        deadlines.shutdownNow();
+        if (!deadlines.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+          failure = appendFailure(failure, new IllegalStateException(
+              "gRPC deadline scheduler did not terminate before the shared shutdown deadline"));
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        failure = appendFailure(failure, new IllegalStateException(
+            "gRPC deadline scheduler shutdown was interrupted", interrupted));
       }
     }
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
+    if (failure != null) throw new IllegalStateException("gRPC listener cleanup failed", failure);
+  }
+
+  private static Throwable appendFailure(Throwable first, Throwable next) {
+    if (first == null) return next;
+    if (first != next) first.addSuppressed(next);
+    return first;
   }
 
   static ListenerBinding parseArguments(String[] arguments) {

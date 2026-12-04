@@ -10,6 +10,7 @@ import io.etcdhbase.grpc.internal.v1.ForwardMutationResponse;
 import io.etcdhbase.grpc.internal.v1.InternalOwnerServiceGrpc;
 import io.etcdhbase.server.config.ListenerAddress;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
+import io.etcdhbase.server.RuntimeShutdownDeadline;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
@@ -370,7 +371,12 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
 
   @Override
   public void close() {
-    List<Throwable> failures = new ArrayList<>();
+    close(RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs));
+  }
+
+  public void close(RuntimeShutdownDeadline deadline) {
+    Objects.requireNonNull(deadline, "deadline");
+    Throwable failure = null;
     Server activeServer;
     RequestScopeInterceptor activeRequests;
     ScheduledThreadPoolExecutor activeDeadlines;
@@ -381,56 +387,83 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
       activeRequests = requests;
       activeDeadlines = deadlines;
     }
+    if (activeRequests != null) {
+      activeRequests.drained().whenComplete((ignored, drainFailure) -> {
+        if (activeDeadlines != null) activeDeadlines.shutdownNow();
+      });
+      activeRequests.stopAcceptingRequests();
+    }
     if (activeServer != null) {
       activeServer.shutdown();
       try {
-        if (!activeServer.awaitTermination(shutdownTimeoutMs, TimeUnit.MILLISECONDS)) {
+        if (!activeServer.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
           activeServer.shutdownNow();
-          if (!activeServer.awaitTermination(shutdownTimeoutMs, TimeUnit.MILLISECONDS)) {
-            failures.add(new IllegalStateException("owner forwarding server did not terminate"));
+          if (!activeServer.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+            failure = appendFailure(failure, new IllegalStateException(
+                "owner forwarding server did not terminate before the shared shutdown deadline"));
           }
         }
       } catch (InterruptedException interrupted) {
         activeServer.shutdownNow();
         Thread.currentThread().interrupt();
-        failures.add(interrupted);
+        failure = appendFailure(failure, new IllegalStateException(
+            "owner forwarding server shutdown was interrupted", interrupted));
       }
     }
     if (activeRequests != null) {
       try {
-        activeRequests.close();
-      } catch (RuntimeException | Error failure) {
-        failures.add(failure);
+        activeRequests.closeUntil(deadline.deadlineNanos());
+      } catch (RuntimeException | Error cleanup) {
+        failure = appendFailure(failure, cleanup);
       }
     }
-    if (activeDeadlines != null) activeDeadlines.shutdownNow();
-    for (ManagedChannel channel : channels.values()) {
+    if (activeDeadlines != null
+        && (activeRequests == null || activeRequests.drained().toCompletableFuture().isDone())) {
+      activeDeadlines.shutdownNow();
+      try {
+        if (!activeDeadlines.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+          failure = appendFailure(failure, new IllegalStateException(
+              "owner forwarding deadline scheduler did not terminate before the shared shutdown deadline"));
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        failure = appendFailure(failure, new IllegalStateException(
+            "owner forwarding deadline scheduler shutdown was interrupted", interrupted));
+      }
+    }
+    List<ManagedChannel> activeChannels = List.copyOf(channels.values());
+    for (ManagedChannel channel : activeChannels) {
       channel.shutdown();
     }
-    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs);
-    for (ManagedChannel channel : channels.values()) {
-      long remaining = Math.max(0, deadline - System.nanoTime());
+    for (ManagedChannel channel : activeChannels) {
       try {
-        if (!channel.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+        if (!channel.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
           channel.shutdownNow();
-          remaining = Math.max(0, deadline - System.nanoTime());
-          if (!channel.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
-            failures.add(new IllegalStateException("owner forwarding channel did not terminate"));
+          if (!channel.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+            failure = appendFailure(failure, new IllegalStateException(
+                "owner forwarding channel did not terminate before the shared shutdown deadline"));
           }
         }
       } catch (InterruptedException interrupted) {
         channel.shutdownNow();
         Thread.currentThread().interrupt();
-        failures.add(interrupted);
+        failure = appendFailure(failure, new IllegalStateException(
+            "owner forwarding channel shutdown was interrupted", interrupted));
         break;
       }
     }
-    channels.clear();
-    handlers.clear();
-    if (!failures.isEmpty()) {
-      IllegalStateException failure = new IllegalStateException("owner forwarding runtime cleanup failed");
-      failures.forEach(failure::addSuppressed);
-      throw failure;
+    if (failure == null) {
+      channels.clear();
+      handlers.clear();
     }
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
+    if (failure != null) throw new IllegalStateException("owner forwarding runtime cleanup failed", failure);
+  }
+
+  private static Throwable appendFailure(Throwable first, Throwable next) {
+    if (first == null) return next;
+    if (first != next) first.addSuppressed(next);
+    return first;
   }
 }

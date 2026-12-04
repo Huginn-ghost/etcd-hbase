@@ -31,6 +31,10 @@ import java.util.function.LongFunction;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
+  private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
+  static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
+  static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
+
   @FunctionalInterface
   interface StartupObserver {
     void authenticationReady(String tableGroup, RuntimeLifecycle.Snapshot snapshot);
@@ -45,7 +49,7 @@ public final class RuntimeServer implements AutoCloseable {
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private RuntimeServer(List<Bootstrap> listeners) {
-    this(listeners, null, 0, null);
+    this(listeners, null, DEFAULT_SHUTDOWN_TIMEOUT_MS, null);
   }
 
   private RuntimeServer(List<Bootstrap> listeners, M3RuntimeGroups groups, int shutdownTimeoutMs,
@@ -138,15 +142,17 @@ public final class RuntimeServer implements AutoCloseable {
       }
       return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
     } catch (IOException | RuntimeException | Error failure) {
+      RuntimeShutdownDeadline shutdownDeadline =
+          RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
       lifecycle.beginDraining();
-      try { closeAll(opened); }
+      try { closeAll(opened, shutdownDeadline); }
       catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
       if (groups != null) {
-        try { groups.closeAfterRequests(requestsDrained(opened)); }
+        try { groups.closeAfterRequests(requestsDrained(opened), shutdownDeadline); }
         catch (RuntimeException | Error cleanup) {
           if (cleanup != failure) failure.addSuppressed(cleanup);
         }
-        try { groups.drained().get(activation.shutdownTimeoutMs(), TimeUnit.MILLISECONDS); }
+        try { groups.drained().get(shutdownDeadline.remainingNanos(), TimeUnit.NANOSECONDS); }
         catch (Exception cleanup) {
           if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
           if (cleanup != failure) failure.addSuppressed(cleanup);
@@ -166,8 +172,10 @@ public final class RuntimeServer implements AutoCloseable {
       }
       return new RuntimeServer(opened);
     } catch (IOException | RuntimeException | Error failure) {
+      RuntimeShutdownDeadline shutdownDeadline =
+          RuntimeShutdownDeadline.afterMillis(DEFAULT_SHUTDOWN_TIMEOUT_MS);
       try {
-        closeAll(opened);
+        closeAll(opened, shutdownDeadline);
       } catch (RuntimeException | Error cleanup) {
         failure.addSuppressed(cleanup);
       }
@@ -230,24 +238,78 @@ public final class RuntimeServer implements AutoCloseable {
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
-    if (lifecycle != null) lifecycle.beginDraining();
+    RuntimeShutdownDeadline shutdownDeadline =
+        RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
     Throwable failure = null;
-    try { closeAll(listeners); }
-    catch (RuntimeException | Error cleanup) { failure = cleanup; }
+    if (lifecycle != null) {
+      try {
+        lifecycle.beginDraining();
+      } catch (RuntimeException | Error cleanup) {
+        failure = appendFailure(failure, cleanup);
+      }
+      if (groups != null) {
+        try {
+          groups.withdrawMemberAdvertisements(shutdownDeadline);
+        } catch (RuntimeException | Error cleanup) {
+          failure = appendFailure(failure, cleanup);
+        }
+      }
+      try {
+        long propagationWait = shutdownDeadline.limitWaitNanos(
+            TimeUnit.MILLISECONDS.toNanos(drainPropagationWindowMs()));
+        if (propagationWait > 0) TimeUnit.NANOSECONDS.sleep(propagationWait);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        failure = appendFailure(failure,
+            new IllegalStateException("runtime drain propagation wait was interrupted", interrupted));
+      }
+      lifecycle.stopAcceptingRequests();
+      for (Bootstrap listener : listeners) {
+        try { listener.stopAcceptingRequests(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+      }
+      if (groups != null) {
+        try { groups.stopBackgroundTaskClaiming(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+      }
+      for (Bootstrap listener : listeners) {
+        try { listener.cancelInFlightRequests(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+      }
+    }
+    if (groups != null) {
+      try { groups.closeAfterRequests(requestsDrained(listeners), shutdownDeadline); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    try { closeAll(listeners, shutdownDeadline); }
+    catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
     if (groups != null) {
       try {
-        groups.closeAfterRequests(requestsDrained(listeners));
-        groups.drained().get(shutdownTimeoutMs, TimeUnit.MILLISECONDS);
+        groups.drained().get(shutdownDeadline.remainingNanos(), TimeUnit.NANOSECONDS);
+      } catch (java.util.concurrent.TimeoutException timeout) {
+        failure = appendFailure(failure, new IllegalStateException(
+            "table-group resources did not drain before the shared shutdown deadline; "
+                + "asynchronous cleanup still owns undrained resources",
+            timeout));
       } catch (Exception | Error cleanup) {
         if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
-        if (failure == null) failure = cleanup;
-        else if (failure != cleanup) failure.addSuppressed(cleanup);
+        failure = appendFailure(failure, cleanup);
       }
     }
     if (lifecycle != null && failure == null) lifecycle.stopped();
     if (failure instanceof Error fatal) throw fatal;
     if (failure instanceof RuntimeException problem) throw problem;
     if (failure != null) throw new IllegalStateException("runtime cleanup did not complete", failure);
+  }
+
+  private long drainPropagationWindowMs() {
+    return Math.max(1, Math.min(MAX_DRAIN_PROPAGATION_MS, shutdownTimeoutMs / 4L));
+  }
+
+  private static Throwable appendFailure(Throwable failure, Throwable additional) {
+    if (failure == null) return additional;
+    if (failure != additional) failure.addSuppressed(additional);
+    return failure;
   }
 
   private static void closeAll(List<Bootstrap> opened) {
@@ -258,6 +320,19 @@ public final class RuntimeServer implements AutoCloseable {
       } catch (RuntimeException | Error failure) {
         if (first == null) first = failure;
         else first.addSuppressed(failure);
+      }
+    }
+    if (first instanceof Error fatal) throw fatal;
+    if (first instanceof RuntimeException failure) throw failure;
+  }
+
+  private static void closeAll(List<Bootstrap> opened, RuntimeShutdownDeadline deadline) {
+    Throwable first = null;
+    for (var listener : opened.reversed()) {
+      try {
+        listener.close(deadline);
+      } catch (RuntimeException | Error failure) {
+        first = appendFailure(first, failure);
       }
     }
     if (first instanceof Error fatal) throw fatal;
@@ -293,7 +368,11 @@ public final class RuntimeServer implements AutoCloseable {
         activated = start(configuration);
       }
       try (RuntimeServer server = activated) {
-        Thread hook = new Thread(server::close, "runtime-server-shutdown");
+        Thread hook = new Thread(() -> {
+          server.close();
+          System.out.println(SHUTDOWN_COMPLETE_MARKER);
+          System.out.flush();
+        }, "runtime-server-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
         try {
           System.out.println(
