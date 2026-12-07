@@ -160,6 +160,12 @@ final class RuntimeLifecycle {
           && !degradations.contains(Degradation.PROCESS_UNRESPONSIVE);
     }
 
+    boolean capabilityReady(Capability capability) {
+      Set<Readiness> issues = capabilities.get(Objects.requireNonNull(capability, "capability"));
+      return authenticationReady && issues != null && issues.isEmpty()
+          && degradations.isEmpty();
+    }
+
     Readiness readiness(Capability capability) {
       Objects.requireNonNull(capability, "capability");
       return RuntimeLifecycle.readiness(
@@ -176,6 +182,7 @@ final class RuntimeLifecycle {
   private final Map<String, HealthMonitor> healthMonitors = new HashMap<>();
   private final HealthPollingFactory healthPollingFactory;
   private HealthPollingHandle healthPollingHandle;
+  private boolean acceptingRequests = true;
   private volatile PublishedState publishedState;
 
   RuntimeLifecycle(Set<String> tableGroups) {
@@ -208,6 +215,8 @@ final class RuntimeLifecycle {
   }
 
   boolean live() { return publishedState.snapshot().live(); }
+
+  synchronized boolean acceptsRequestsDuringDrain() { return acceptingRequests; }
 
   private Snapshot snapshotCurrent() {
     Map<String, Map<Capability, Set<Readiness>>> copy = new HashMap<>();
@@ -440,12 +449,27 @@ final class RuntimeLifecycle {
   }
 
   synchronized void beginDraining() {
+    beginDraining(true);
+  }
+
+  synchronized void beginDrainingAndStopAcceptingRequests() {
+    beginDraining(false);
+  }
+
+  private void beginDraining(boolean acceptRequests) {
     long previousRevision = revision;
     if (phase != Phase.DRAINING && phase != Phase.STOPPED) {
       transitionInternal(revision, Phase.DRAINING);
+      acceptingRequests = acceptRequests;
+    } else if (!acceptRequests) {
+      acceptingRequests = false;
     }
     if (revision != previousRevision) publishSnapshot();
     stopHealthPolling();
+  }
+
+  synchronized void stopAcceptingRequests() {
+    acceptingRequests = false;
   }
 
   synchronized void stopped() {

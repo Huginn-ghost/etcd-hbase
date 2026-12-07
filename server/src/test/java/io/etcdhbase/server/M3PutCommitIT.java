@@ -71,6 +71,17 @@ class M3PutCommitIT {
   private static final Duration TIMEOUT = Duration.ofMinutes(2);
 
   @Test
+  void drainWaitsForRealGrpcResponseSerialization() throws Exception {
+    try (M3TestEnvironment fixture = M3TestEnvironment.start(StorageTableBinding.Layout.HISTORY);
+         Engine engine = new Engine(fixture)) {
+      engine.put(new byte[] {1, 0}, true);
+      Receipt receipt = engine.put(new byte[] {2, (byte) 0xff}, true);
+      engine.assertNettyDrainWaitsForSerialization(receipt);
+      assertPrevious(engine.recover(receipt), new byte[] {1, 0}, 2, 2, 1);
+    }
+  }
+
+  @Test
   void preparesPublishesAndRecoversOriginalResultsOnBothLayouts() throws Exception {
     for (StorageTableBinding.Layout layout : List.of(
         StorageTableBinding.Layout.HISTORY, StorageTableBinding.Layout.NATIVE)) {
@@ -464,6 +475,19 @@ class M3PutCommitIT {
 
     private void assertNettyCancellationWaitsForSerialization(Receipt receipt) throws Exception {
       M3NettyResponseProbe.verifyCancellationDuringSerialization((scope, response) -> {
+        BudgetManager.Account account = account(scope);
+        var resolved = resolver.resolve(receipt.id(), receipt.requestDigest(), AUTHORIZATION,
+            scope, account).join();
+        var command = new PutCommand(KEY, new byte[] {2, (byte) 0xff}, 0, true, false, false);
+        PutResponseEmitter.send(command, resolved, ResultMessages::decodePut,
+            fixture.clusterId(), 1, scope, account, response);
+      }, () -> budgets.snapshot().allocatedBytes());
+      assertEquals(0, budgets.snapshot().allocatedBytes());
+      assertEquals(0, budgets.snapshot().reservedBytes());
+    }
+
+    private void assertNettyDrainWaitsForSerialization(Receipt receipt) throws Exception {
+      M3NettyResponseProbe.verifyDrainDuringSerialization((scope, response) -> {
         BudgetManager.Account account = account(scope);
         var resolved = resolver.resolve(receipt.id(), receipt.requestDigest(), AUTHORIZATION,
             scope, account).join();

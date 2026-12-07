@@ -33,6 +33,7 @@ import io.etcdhbase.core.commit.SelectedSequenceReader;
 import io.etcdhbase.core.commit.UnchangedRangeProof;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
+import io.etcdhbase.core.membership.DeploymentBindingStore;
 import io.etcdhbase.core.lease.LeaseIdAllocator;
 import io.etcdhbase.core.lease.LeaseCostAdmission;
 import io.etcdhbase.core.lease.LeaseTimeRules;
@@ -67,12 +68,18 @@ import io.etcdhbase.server.config.M3MemoryReservations;
 import io.etcdhbase.server.auth.AuthSessionService;
 import io.etcdhbase.server.auth.AuthenticateRpcHandler;
 import io.etcdhbase.server.auth.AuthStatusRpcHandler;
+import io.etcdhbase.server.auth.J50DeploymentBindingAuthorizer;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycle;
+import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
+import io.etcdhbase.server.membership.MemberDirectoryService;
+import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Duration;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.LongFunction;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -118,11 +125,15 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   private final long clusterId;
   private final long memberId;
   private final RequestMetrics metrics;
+  private final MemberDirectoryService memberAdvertisement;
+  private final AuthorizedBackendIdentity memberAdvertisementIdentity;
 
   private M3TableGroupRuntime(Pending resources, KvService kvService, LeaseService leaseService,
       WatchService watchService, AuthService authService, ClusterService clusterService,
       MaintenanceService maintenanceService,
-      Optional<LeaseTimeSource> leaseTime, long clusterId, long memberId, RequestMetrics metrics) {
+      Optional<LeaseTimeSource> leaseTime, long clusterId, long memberId, RequestMetrics metrics,
+      MemberDirectoryService memberAdvertisement,
+      AuthorizedBackendIdentity memberAdvertisementIdentity) {
     this.resources = resources;
     this.kvService = kvService;
     this.leaseService = leaseService;
@@ -134,6 +145,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     this.clusterId = clusterId;
     this.memberId = memberId;
     this.metrics = metrics;
+    this.memberAdvertisement = memberAdvertisement;
+    this.memberAdvertisementIdentity = memberAdvertisementIdentity;
   }
 
   /**
@@ -156,6 +169,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public static M3TableGroupRuntime openDuringRuntimeStartup(M3TableGroupPlan plan,
       M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
       HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      HBaseBackendIdentityProvider memberAuthorizer,
+      Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration,
       BudgetManager budgets, ScanScheduler scans, RequestScope startup,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
@@ -168,7 +183,23 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         .orElse(SYSTEM_LEASE_TIME_SOURCE);
     return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
         Optional.empty(), timeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
-        metrics, servicesReady, authControlBindingFingerprint);
+        metrics, servicesReady, authControlBindingFingerprint, memberAuthorizer,
+        memberConfiguration);
+  }
+
+  /** Preserves callers without configured deployment-member advertising. */
+  public static M3TableGroupRuntime openDuringRuntimeStartup(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      BudgetManager budgets, ScanScheduler scans, RequestScope startup,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady,
+      Optional<String> authControlBindingFingerprint) throws Exception {
+    return openDuringRuntimeStartup(plan, activation, limits, connections, identity, null,
+        Optional.empty(), budgets, scans, startup, leaseTimeSourceFactory, ownerForwarding,
+        leaseTimers, authSessionFactory, metrics, servicesReady, authControlBindingFingerprint);
   }
 
   /** Opens the data path with durable session resolution for requests and owner forwarding. */
@@ -268,7 +299,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       AuthSessionFactory authSessionFactory) throws Exception {
     return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
         cacheLimits, leaseTimeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
-        new RequestMetrics(), ignored -> {}, Optional.empty());
+        new RequestMetrics(), ignored -> {}, Optional.empty(), null, Optional.empty());
   }
 
   private static M3TableGroupRuntime openInternal(M3TableGroupPlan plan,
@@ -281,6 +312,23 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       AuthSessionFactory authSessionFactory, RequestMetrics metrics,
       Consumer<M3TableGroupRuntime> servicesReady,
       Optional<String> authControlBindingFingerprint) throws Exception {
+    return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
+        cacheLimits, leaseTimeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
+        metrics, servicesReady, authControlBindingFingerprint, null, Optional.empty());
+  }
+
+  private static M3TableGroupRuntime openInternal(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity, BudgetManager budgets,
+      ScanScheduler scans, RequestScope startup, Optional<CacheLimits> cacheLimits,
+      BiFunction<Long, Integer, LeaseTimeSource> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding,
+      ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady,
+      Optional<String> authControlBindingFingerprint,
+      HBaseBackendIdentityProvider memberAuthorizer,
+      Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration) throws Exception {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(activation, "activation");
     Objects.requireNonNull(limits, "limits");
@@ -294,6 +342,10 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     Objects.requireNonNull(metrics, "metrics");
     Objects.requireNonNull(servicesReady, "servicesReady");
     Objects.requireNonNull(authControlBindingFingerprint, "authControlBindingFingerprint");
+    Objects.requireNonNull(memberConfiguration, "memberConfiguration");
+    if (memberConfiguration.isPresent() && memberAuthorizer == null) {
+      throw new IllegalArgumentException("member advertisement requires its configured identity provider");
+    }
     if (activation.m4LeaseApiEnabled()
         && activation.activationProfile() == M3RuntimeConfiguration.ActivationProfile.PRODUCTION
         && (authSessionFactory == null || plan.source().hbaseProfile().authenticationMode()
@@ -311,6 +363,19 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     try {
       var stores = await(TableGroupStores.openConfigured(connections, identity, plan,
           activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
+      long memberClusterId = stores.clusterId();
+      MemberDirectoryComponents memberComponents = memberDirectoryComponents(stores);
+      MemberDirectoryService memberAdvertisement = memberConfiguration.map(configFactory -> {
+        MemberDirectoryLifecycle directory = memberComponents.directory().orElseThrow(() ->
+            new IllegalStateException("member directory storage capabilities are not available"));
+        if (memberAuthorizer == null) {
+          throw new IllegalStateException("member advertisement identity provider is not configured");
+        }
+        DeploymentMemberConfiguration configuration = configFactory.apply(memberClusterId);
+        var bindingLifecycle = new DeploymentBindingLifecycle(memberComponents.bindings().orElseThrow(),
+            new J50DeploymentBindingAuthorizer(memberAuthorizer), configuration);
+        return new MemberDirectoryService(configuration, bindingLifecycle, directory);
+      }).orElse(null);
       AuthSessionService authSessions;
       if (!activation.m4LeaseApiEnabled()) {
         verifyLeaseDisabledFormat(stores, startup);
@@ -368,13 +433,18 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       var physicalHistory = assembleHistoryGc(plan, activation, limits, connections, identity,
           budgets, pending, stores, owner, business.metrics(), startup);
       ServiceComponents services = assembleService(plan, activation, limits, identity, authorization, budgets,
-          pending, stores, invocations, owner, business, ownerForwarding, authSessions, connections, physicalHistory);
+          pending, stores, invocations, owner, business, ownerForwarding, authSessions, connections,
+          physicalHistory, memberComponents.directory());
       var runtime = new M3TableGroupRuntime(pending, services.kvService(), services.leaseService(),
           services.watchService(), services.authService(), services.clusterService(),
           services.maintenanceService(), leaseTime, stores.clusterId(), activation.memberIdBits(),
-          business.metrics());
+          business.metrics(), memberAdvertisement, memberAdvertisement == null ? null : identity);
       servicesReady.accept(runtime);
       await(pending.initialReadiness(), startup);
+      if (!runtimeReady(owner.isReady(), leaseTime) || !pending.isReady()) {
+        throw new java.util.concurrent.CompletionException(
+            new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
       startup.closeAsync(CLEANUP);
       await(CompletableFuture.allOf(startup.cleanupCompletion().toCompletableFuture(),
           startup.physicalProducersCompletion().toCompletableFuture()), startup);
@@ -384,9 +454,9 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       }
       return runtime;
     } catch (Exception failure) {
-      throw new StartupException(failure, abort(startup, pending, failure));
+      throw new StartupException(failure, abort(startup, pending, failure), pending);
     } catch (Error fatal) {
-      fatal.addSuppressed(new StartupCleanup(abort(startup, pending, fatal)));
+      fatal.addSuppressed(new StartupCleanup(abort(startup, pending, fatal), pending));
       throw fatal;
     }
   }
@@ -861,7 +931,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       TableGroupStores stores, InvocationService invocations, M3OwnerLease owner,
       BusinessComponents business, OwnerForwardingRuntime ownerForwarding,
       AuthSessionService authSessions, HBaseConnectionFactory connections,
-      java.util.Optional<CompactGateway.PhysicalCompletion> physicalHistory) {
+      java.util.Optional<CompactGateway.PhysicalCompletion> physicalHistory,
+      Optional<MemberDirectoryLifecycle> memberDirectory) {
     java.util.function.Predicate<String> trustedPeer = peer -> ownerForwarding == null
         ? owner.currentToken().map(token -> token.instance().equals(peer)).orElse(false)
         : ownerForwarding.isTrustedPeerIdentity(peer);
@@ -1016,7 +1087,6 @@ public final class M3TableGroupRuntime implements AutoCloseable {
                       snapshot.state().publishedRevision(), 0);
                 })));
     var tableGroupTables = tableGroupTables(plan);
-    var memberDirectory = memberDirectoryLifecycle(stores);
     var memberList = new MemberListGateway(plan.source().tableGroupId(), identity, authorization,
         stores.clusterId(), activation.memberIdBits(), stores.control(), memberDirectory,
         connections, tableGroupTables, authSessions);
@@ -1049,14 +1119,15 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         authService, clusterService, maintenanceService);
   }
 
-  private static Optional<MemberDirectoryLifecycle> memberDirectoryLifecycle(TableGroupStores stores) {
+  private static MemberDirectoryComponents memberDirectoryComponents(TableGroupStores stores) {
     var records = stores.records();
     if (!records.supportsMemberDirectory() || !records.supportsDeploymentBindings()) {
-      return Optional.empty();
+      return new MemberDirectoryComponents(Optional.empty(), Optional.empty());
     }
-    return Optional.of(new MemberDirectoryLifecycle(
-        new HBaseMemberDirectoryStore(records), new HBaseDeploymentBindingStore(records),
-        Clock.systemUTC()));
+    HBaseDeploymentBindingStore bindings = new HBaseDeploymentBindingStore(records);
+    return new MemberDirectoryComponents(Optional.of(new MemberDirectoryLifecycle(
+        new HBaseMemberDirectoryStore(records), bindings, Clock.systemUTC())),
+        Optional.of(bindings));
   }
 
   private static java.util.List<org.apache.hadoop.hbase.TableName> tableGroupTables(
@@ -1240,7 +1311,45 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         && (expiry == null || expiry.isReady());
   }
   public CompletableFuture<Void> drained() { return resources.drained.copy(); }
+
+  public boolean hasMemberAdvertisement() { return memberAdvertisement != null; }
+
+  /** Prevents standby ownership claims after the drain window while an active owner can renew. */
+  public void stopNewOwnerClaims() { resources.stopNewOwnerClaims(); }
+
+  /** Stops renewing durable owner leases after the shared shutdown deadline expires. */
+  public void stopOwnerRenewalsAfterShutdownDeadline() {
+    resources.stopOwnerRenewalsAfterShutdownDeadline();
+  }
+
+  /** Publishes after runtime readiness has been projected by the shared lifecycle owner. */
+  public CompletionStage<Void> publishMemberAdvertisement(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (memberAdvertisement == null) return CompletableFuture.completedFuture(null);
+    return memberAdvertisement.registerAndPublish(memberAdvertisementIdentity, scope)
+        .thenApply(ignored -> null);
+  }
+
+  /** Runs member withdrawal in an independent service scope before request admission closes. */
+  public CompletionStage<Void> revokeMemberAdvertisement(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (memberAdvertisement == null) return CompletableFuture.completedFuture(null);
+    return memberAdvertisement.revokeAndWithdraw(memberAdvertisementIdentity, scope)
+        .thenApply(ignored -> null);
+  }
+
+  /** Renews the configured member binding under a process-owned scope, independent of RPCs. */
+  public CompletionStage<Void> renewMemberAdvertisement(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (memberAdvertisement == null) return CompletableFuture.completedFuture(null);
+    return memberAdvertisement.renewAndPublish(memberAdvertisementIdentity, scope)
+        .thenApply(ignored -> null);
+  }
+
   @Override public void close() { resources.close(); }
+
+  private record MemberDirectoryComponents(Optional<MemberDirectoryLifecycle> directory,
+      Optional<DeploymentBindingStore> bindings) { }
 
   private static CompletableFuture<Void> abort(RequestScope startup, Pending pending, Throwable failure) {
     try { startup.closeAsync(CLEANUP); }
@@ -1259,26 +1368,38 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public static final class StartupException extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
+    private final Pending pending;
 
-    private StartupException(Throwable cause, CompletableFuture<Void> cleanup) {
+    private StartupException(Throwable cause, CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
+      this.pending = pending;
     }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
+
+    public void stopOwnerRenewalsAfterShutdownDeadline() {
+      if (pending != null) pending.stopOwnerRenewalsAfterShutdownDeadline();
+    }
   }
 
   /** Carries the same ownership completion when a fatal startup error must be rethrown. */
   public static final class StartupCleanup extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
+    private final Pending pending;
 
-    private StartupCleanup(CompletableFuture<Void> cleanup) {
+    private StartupCleanup(CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 startup cleanup is still owned", null, false, false);
       this.cleanup = cleanup;
+      this.pending = pending;
     }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
+
+    public void stopOwnerRenewalsAfterShutdownDeadline() {
+      if (pending != null) pending.stopOwnerRenewalsAfterShutdownDeadline();
+    }
   }
 
   private static ByteKey authorizationDigest(AuthorizedBackendIdentity identity) {
@@ -1309,6 +1430,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private final AtomicBoolean closing = new AtomicBoolean();
     private volatile M3OwnerLease owner;
+    private boolean shutdownDeadlineExpired;
     private volatile Throwable shutdownFailure;
     private boolean ownerStarted;
     private SerialMutationQueue queue;
@@ -1391,12 +1513,43 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           Thread.ofPlatform().daemon().name("m3-backend-", 0).factory());
     }
 
-    private void trackOwner(CompletableFuture<M3OwnerLease> future) {
+    void trackOwner(CompletableFuture<M3OwnerLease> future) {
       ownerStarted = true;
       future.whenComplete((value, failure) -> {
-        owner = value;
-        ownerResolved.complete(null);
+        boolean stopRenewals;
+        synchronized (this) {
+          owner = value;
+          stopRenewals = shutdownDeadlineExpired;
+        }
+        try {
+          if (value != null) {
+            if (stopRenewals) value.stopForShutdownDeadline();
+            else if (closing.get()) value.stopNewClaims();
+          }
+        } catch (RuntimeException | Error cleanup) {
+          recordShutdownFailure(cleanup);
+        } finally {
+          ownerResolved.complete(null);
+        }
       });
+    }
+
+    private synchronized void recordShutdownFailure(Throwable failure) {
+      shutdownFailure = merge(shutdownFailure, failure);
+    }
+
+    private void stopNewOwnerClaims() {
+      M3OwnerLease current = owner;
+      if (current != null) current.stopNewClaims();
+    }
+
+    void stopOwnerRenewalsAfterShutdownDeadline() {
+      M3OwnerLease current;
+      synchronized (this) {
+        shutdownDeadlineExpired = true;
+        current = owner;
+      }
+      if (current != null) current.stopForShutdownDeadline();
     }
 
     private void resolveNoOwnerIfUnstarted() {
@@ -1561,13 +1714,15 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           && eventHistoryReady(eventPins != null, history, eventTailer);
     }
 
-    private void close() {
+    void close() {
       synchronized (this) {
         if (!closing.compareAndSet(false, true)) return;
+        try { stopNewOwnerClaims(); }
+        catch (RuntimeException | Error failure) { shutdownFailure = merge(shutdownFailure, failure); }
         try {
           if (expiryWorker != null) expiryWorker.stop();
         } catch (RuntimeException | Error failure) {
-          shutdownFailure = failure;
+          shutdownFailure = merge(shutdownFailure, failure);
         }
         try {
           if (eventHistoryWorker != null) eventHistoryWorker.stop();
@@ -1600,73 +1755,132 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     }
 
     private void drain() {
-      Throwable failure = shutdownFailure;
+      DrainProgress progress = new DrainProgress(shutdownFailure);
+      // A selected mutation may still transfer its outbound publication while it finishes.
+      try {
+        if (queue != null) queue.drained().join();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
+      try {
+        if (handoff != null) handoff.close();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
+      try {
+        if (handoff != null) handoff.drained().join();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (expiryWorker != null) expiryWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (eventHistoryWorker != null) eventHistoryWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try { historyMaintenanceDrained().join(); }
-      catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (gcWorker != null) gcWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         SharedEventTailer tailer = eventTailer;
         if (tailer != null) tailer.close();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        if (queue != null) queue.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        if (handoff != null) { handoff.close(); handoff.drained().join(); }
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        ownerResolved.join();
-        if (owner != null) {
-          owner.close();
-          owner.drained().join();
-        }
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        if (owner != null) while (!owner.awaitTermination(Duration.ofSeconds(30))) { /* wait for the owned timer */ }
-        if (queue != null) while (!queue.awaitTermination(Duration.ofSeconds(30))) { /* wait for the owned lane */ }
-        if (handoff != null) while (!handoff.awaitTermination(Duration.ofSeconds(30))) { /* wait for the publication lane */ }
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        failure = merge(failure, interrupted);
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
+      try { ownerResolved.join(); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
+      M3OwnerLease currentOwner = owner;
+      if (currentOwner != null) {
+        try { currentOwner.stopNewClaims(); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
+        try { currentOwner.close(); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
+        try { currentOwner.drained().join(); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
       }
+      if (owner != null) progress.await("owner timer", () ->
+          owner.awaitTermination(Duration.ofSeconds(30)));
+      if (queue != null) progress.await("mutation queue", () ->
+          queue.awaitTermination(Duration.ofSeconds(30)));
+      if (handoff != null) progress.await("publication handoff", () ->
+          handoff.awaitTermination(Duration.ofSeconds(30)));
       if (worker != null) {
-        worker.shutdown();
-        try {
-          while (!worker.awaitTermination(30, TimeUnit.SECONDS)) { /* wait for owned backend work */ }
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          failure = merge(failure, interrupted);
-        }
+        if (!progress.attempt(worker::shutdown)) progress.attempt(worker::shutdownNow);
+        progress.await("backend worker", () -> worker.awaitTermination(30, TimeUnit.SECONDS));
       }
-      try {
-        recoveryScope.closeAsync(CLEANUP);
-        CompletableFuture.allOf(recoveryScope.cleanupCompletion().toCompletableFuture(),
-            recoveryScope.physicalProducersCompletion().toCompletableFuture()).join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      progress.attempt(() -> recoveryScope.closeAsync(CLEANUP));
+      try { recoveryScope.cleanupCompletion().toCompletableFuture().join(); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
+      try { recoveryScope.physicalProducersCompletion().toCompletableFuture().join(); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
       if (ownedRuntimeTimers != null) {
-        ownedRuntimeTimers.shutdown();
-        try {
-          while (!ownedRuntimeTimers.awaitTermination(30, TimeUnit.SECONDS)) {
-            /* wait for owned response timeout tasks to stop */
+        if (!progress.attempt(ownedRuntimeTimers::shutdown)) {
+          progress.attempt(ownedRuntimeTimers::shutdownNow);
+        }
+        progress.await("runtime timer", () ->
+            ownedRuntimeTimers.awaitTermination(30, TimeUnit.SECONDS));
+      }
+      progress.record(shutdownFailure);
+      progress.restoreInterrupt();
+      if (progress.failure() == null) drained.complete(null);
+      else drained.completeExceptionally(progress.failure());
+    }
+
+    CompletableFuture<Void> drained() { return drained.copy(); }
+
+    @FunctionalInterface
+    private interface TerminationWait { boolean await() throws InterruptedException; }
+
+    private static final class DrainProgress {
+      private Throwable failure;
+      private boolean interrupted;
+
+      private DrainProgress(Throwable failure) { this.failure = failure; }
+
+      private void record(Throwable problem) { failure = merge(failure, problem); }
+
+      private boolean attempt(Runnable cleanup) {
+        try { cleanup.run(); }
+        catch (RuntimeException | Error problem) {
+          record(problem);
+          return false;
+        }
+        return true;
+      }
+
+      private void await(String resource, TerminationWait wait) {
+        boolean failureRecorded = false;
+        while (true) {
+          try {
+            if (wait.await()) return;
+          } catch (InterruptedException problem) {
+            // Do not complete the drain while physical work may still use parent-owned resources.
+            interrupted = true;
+            if (!failureRecorded) {
+              record(new IllegalStateException(resource + " termination wait was interrupted", problem));
+              failureRecorded = true;
+            }
+          } catch (RuntimeException | Error problem) {
+            if (!failureRecorded) {
+              record(new IllegalStateException(resource + " termination wait failed", problem));
+              failureRecorded = true;
+            }
+            try { TimeUnit.MILLISECONDS.sleep(100); }
+            catch (InterruptedException interruptedWait) {
+              interrupted = true;
+              if (!failureRecorded) {
+                record(new IllegalStateException(
+                    resource + " termination retry was interrupted", interruptedWait));
+                failureRecorded = true;
+              }
+            }
           }
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          failure = merge(failure, interrupted);
         }
       }
-      if (failure == null) drained.complete(null);
-      else drained.completeExceptionally(failure);
+
+      private Throwable failure() { return failure; }
+
+      private void restoreInterrupt() {
+        if (interrupted) Thread.currentThread().interrupt();
+      }
     }
 
     private static Throwable merge(Throwable first, Throwable next) {
+      if (next == null) return first;
       if (first == null) return next;
       if (first != next) first.addSuppressed(next);
       return first;
