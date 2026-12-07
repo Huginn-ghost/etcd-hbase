@@ -89,6 +89,7 @@
       "required": [
         "listenerPort",
         "internalTransferPort",
+        "shutdownTimeoutMs",
         "advertisedAddress",
         "tlsServerName",
         "tlsSecretName",
@@ -105,6 +106,11 @@
           "type": "integer",
           "minimum": 1024,
           "maximum": 65535
+        },
+        "shutdownTimeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000
         },
         "advertisedAddress": {
           "type": "string",

@@ -20,6 +20,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if ge $totalShutdownBudget (int $termination.gracePeriodSeconds) -}}
 {{- fail "termination.gracePeriodSeconds must exceed loadBalancerRemovalWindowSeconds plus applicationCloseBudgetSeconds" -}}
 {{- end -}}
+{{- if lt (mul (int $termination.applicationCloseBudgetSeconds) 1000) (int .Values.runtimeValidation.shutdownTimeoutMs) -}}
+{{- fail "termination.applicationCloseBudgetSeconds must cover runtimeValidation.shutdownTimeoutMs" -}}
+{{- end -}}
 {{- if ne (int .Values.listener.port) (int .Values.runtimeValidation.listenerPort) -}}
 {{- fail "listener.port must match runtimeValidation.listenerPort from the verified runtime configuration" -}}
 {{- end -}}
