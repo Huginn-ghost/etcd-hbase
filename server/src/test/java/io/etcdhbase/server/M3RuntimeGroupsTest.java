@@ -171,6 +171,29 @@ class M3RuntimeGroupsTest {
   }
 
   @Test
+  void halfOpenedResourceRetriesOnlyItsFailedCloseStep() {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var providerCloseCount = new AtomicInteger();
+    var closeFailure = new IllegalStateException("provider close failed once");
+    resources.configureCredentialKeyProvider(new CredentialKeyProvider() {
+      @Override public String activeKeyId() { return "key"; }
+      @Override public byte[] keyBytes(String keyId) { return new byte[0]; }
+      @Override public void close() {
+        if (providerCloseCount.incrementAndGet() == 1) throw closeFailure;
+      }
+    });
+
+    RuntimeException reported = assertThrows(RuntimeException.class, resources::close);
+    assertSame(closeFailure, reported);
+    assertEquals(1, providerCloseCount.get());
+
+    resources.close();
+    resources.close();
+    assertEquals(2, providerCloseCount.get(),
+        "successful teardown is idempotent after the retained component completes its retry");
+  }
+
+  @Test
   void backendFactoryClosesAfterAllDrainsSettleAndPreservesFailures() {
     var runtime = new CompletableFuture<Void>();
     var scans = new CompletableFuture<Void>();
@@ -238,8 +261,9 @@ class M3RuntimeGroupsTest {
 
     var startupCleanup = new CompletableFuture<Void>();
     var startupFailure = new IllegalStateException("initial readiness failed");
-    var deferredClose = M3RuntimeGroups.closeFailedStartupAfterRequests(
-        startupListener, startupCleanup, resources, startupFailure).orElseThrow();
+    var rollback = new M3RuntimeGroups.StartupRollback(startupListener);
+    var deferredClose = M3RuntimeGroups.closeAfter(
+        startupCleanup, resources, rollback.begin(startupFailure));
 
     assertTrue(admissionStopped.get());
     assertFalse(authAvailable.get());
@@ -270,7 +294,6 @@ class M3RuntimeGroupsTest {
     });
 
     var startupFailure = new IllegalStateException("initial readiness failed");
-    var drainRequested = new AtomicBoolean();
     M3RuntimeGroups.StartupListener startupListener = new M3RuntimeGroups.StartupListener() {
       @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
           RuntimeLifecycle.RuntimeHealthSource healthSource) { }
@@ -282,11 +305,11 @@ class M3RuntimeGroupsTest {
       }
     };
 
-    var deferredClose = M3RuntimeGroups.closeFailedStartupAfterRequests(
-        startupListener, CompletableFuture.completedFuture(null), resources, startupFailure);
+    var rollback = new M3RuntimeGroups.StartupRollback(startupListener);
+    var deferredClose = M3RuntimeGroups.closeAfter(
+        CompletableFuture.completedFuture(null), resources, rollback.begin(startupFailure));
 
-    assertTrue(deferredClose.isEmpty());
-    assertFalse(drainRequested.get());
+    assertFalse(deferredClose.isDone());
     assertEquals(0, providerCloseCount.get(), "retain resources if requests may still be admitted");
     assertEquals(1, startupFailure.getSuppressed().length);
     resources.close();

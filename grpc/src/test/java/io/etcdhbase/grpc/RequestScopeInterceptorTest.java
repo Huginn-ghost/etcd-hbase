@@ -57,6 +57,44 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void drainDefersTransportCloseUntilResponseSendReturns() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(5), 1024, RequestCompletionRecorder.NOOP);
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var closed = new CountDownLatch(1);
+    var call = newCall(MethodDescriptor.MethodType.UNARY);
+    doAnswer(invocation -> { entered.countDown(); release.await(); return null; })
+        .when(call).sendMessage(any());
+    observeClose(call, new AtomicReference<>(), closed);
+    var observed = new AtomicReference<ServerCall<byte[], byte[]>>();
+    var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      interceptor.interceptCall(call, new Metadata(), (wrapped, headers) -> {
+        observed.set(wrapped);
+        return new ServerCall.Listener<>() {};
+      });
+      var sending = executor.submit(() -> observed.get().sendMessage(new byte[] {1}));
+      assertTrue(entered.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertFalse(closed.await(100, TimeUnit.MILLISECONDS));
+      assertFalse(interceptor.drained().toCompletableFuture().isDone());
+      release.countDown();
+      sending.get(2, TimeUnit.SECONDS);
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void drainStopsNewCallsAndCancelsExistingStreamScopes() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var interceptor = new RequestScopeInterceptor(scheduler, 2,

@@ -130,7 +130,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
-  private static final class StartupRollback {
+  static final class StartupRollback {
     private final StartupListener listener;
     private CompletionStage<Void> requests;
 
@@ -1201,52 +1201,6 @@ final class M3RuntimeGroups implements AutoCloseable {
     renewals.put(group, renewal);
   }
 
-  private static CompletableFuture<Void> closeAfter(CompletionStage<Void> completion,
-      GroupResources resources) {
-    return closeAfterSettled(List.of(completion, resources.recoveryDrained(),
-        resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources::close);
-  }
-
-  /**
-   * Stops public startup traffic and gates failed-group resource close on all request drains.
-   * Returns empty and leaves resources open if admission or the request drain cannot be established.
-   */
-  static Optional<CompletableFuture<Void>> closeFailedStartupAfterRequests(
-      StartupListener startupListener, CompletionStage<Void> startupCleanup,
-      GroupResources resources, Throwable primary) {
-    Objects.requireNonNull(startupListener, "startupListener");
-    Objects.requireNonNull(startupCleanup, "startupCleanup");
-    Objects.requireNonNull(resources, "resources");
-    Objects.requireNonNull(primary, "primary");
-
-    Optional<CompletableFuture<Void>> requestsDrained = stopStartupRequests(startupListener, primary);
-    try { resources.stopRecovery(); }
-    catch (RuntimeException | Error cleanup) {
-      if (cleanup != primary) primary.addSuppressed(cleanup);
-    }
-    if (requestsDrained.isEmpty()) return Optional.empty();
-
-    try {
-      CompletableFuture<Void> cleanup = CompletableFuture.allOf(
-          startupCleanup.toCompletableFuture(), requestsDrained.orElseThrow());
-      return Optional.of(closeAfter(cleanup, resources));
-    } catch (RuntimeException | Error cleanup) {
-      if (cleanup != primary) primary.addSuppressed(cleanup);
-      return Optional.empty();
-    }
-  }
-
-  private static Optional<CompletableFuture<Void>> stopStartupRequests(
-      StartupListener startupListener, Throwable primary) {
-    try {
-      return Optional.of(Objects.requireNonNull(
-          startupListener.startupFailed(primary), "startupListener.startupFailed").toCompletableFuture());
-    } catch (RuntimeException | Error cleanup) {
-      if (cleanup != primary) primary.addSuppressed(cleanup);
-      return Optional.empty();
-    }
-  }
-
   private static Throwable appendFailure(Throwable failure, Throwable additional) {
     if (additional == null) return failure;
     if (failure == null) return additional;
@@ -1458,21 +1412,27 @@ final class M3RuntimeGroups implements AutoCloseable {
           authSessionService == null ? null : authSessionService::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) authSessionService = null;
       outcome = closeComponent(first, sessionIdentities == null ? null : sessionIdentities::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) sessionIdentities = null;
       outcome = closeComponent(first, router == null ? null : router::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) router = null;
       outcome = closeComponent(first, authControlProvider == null ? null : authControlProvider::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) authControlProvider = null;
       outcome = closeComponent(first, credentialKeys == null ? null : credentialKeys::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) credentialKeys = null;
       outcome = closeComponent(first, backendProvider == null ? null : backendProvider::close);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
+      if (outcome.succeeded()) backendProvider = null;
       if (componentsClosed) closed = true;
       if (first instanceof Error fatal) throw fatal;
       if (first instanceof RuntimeException failure) throw failure;

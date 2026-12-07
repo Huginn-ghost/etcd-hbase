@@ -205,6 +205,8 @@ class M3OwnerLeaseTest {
       M3OwnerLease replacement = null;
       try {
         long oldEpoch = old.token().epoch();
+        // A fixed clock would request the already-persisted deadline and skip the renewal CAS.
+        clock.advance(1);
         assertTrue(store.heartbeat.await(5, TimeUnit.SECONDS));
         old.stopForShutdownDeadline();
 

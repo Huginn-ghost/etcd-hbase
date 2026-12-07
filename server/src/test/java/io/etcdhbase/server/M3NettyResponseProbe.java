@@ -46,20 +46,26 @@ final class M3NettyResponseProbe {
   static void verifyCancellationDuringSerialization(Responder<Rpc.PutResponse> responder,
       LongSupplier allocatedBytes) throws Exception {
     verify(KVGrpc.getPutMethod(), Rpc.PutRequest.newBuilder()
-        .setKey(com.google.protobuf.ByteString.copyFromUtf8("probe")).build(), responder, allocatedBytes);
+        .setKey(com.google.protobuf.ByteString.copyFromUtf8("probe")).build(), responder, allocatedBytes, false);
+  }
+
+  static void verifyDrainDuringSerialization(Responder<Rpc.PutResponse> responder,
+      LongSupplier allocatedBytes) throws Exception {
+    verify(KVGrpc.getPutMethod(), Rpc.PutRequest.newBuilder()
+        .setKey(com.google.protobuf.ByteString.copyFromUtf8("probe")).build(), responder, allocatedBytes, true);
   }
 
   static void verifyTxnCancellationDuringSerialization(Responder<Rpc.TxnResponse> responder,
       LongSupplier allocatedBytes) throws Exception {
-    verify(KVGrpc.getTxnMethod(), Rpc.TxnRequest.getDefaultInstance(), responder, allocatedBytes);
+    verify(KVGrpc.getTxnMethod(), Rpc.TxnRequest.getDefaultInstance(), responder, allocatedBytes, false);
   }
 
   private static <Request, Response> void verify(MethodDescriptor<Request, Response> original,
-      Request request, Responder<Response> responder, LongSupplier allocatedBytes) throws Exception {
+      Request request, Responder<Response> responder, LongSupplier allocatedBytes, boolean drain) throws Exception {
     var probe = new Probe<>(original, request, responder, allocatedBytes);
     try {
       probe.start();
-      probe.verifyCancellation();
+      probe.verifyCancellation(drain);
     } finally {
       probe.close();
     }
@@ -121,7 +127,7 @@ final class M3NettyResponseProbe {
       }
     }
 
-    private void verifyCancellation() throws Exception {
+    private void verifyCancellation(boolean drain) throws Exception {
       ClientCall<Request, Response> call = channel.newCall(descriptor, CallOptions.DEFAULT);
       call.start(new ClientCall.Listener<>() {
         @Override public void onClose(Status status, Metadata trailers) {}
@@ -130,14 +136,21 @@ final class M3NettyResponseProbe {
       call.sendMessage(request);
       call.halfClose();
       assertTrue(entered.await(10, TimeUnit.SECONDS), "Netty did not begin response serialization");
-      call.cancel("synthetic cancellation", null);
+      if (drain) {
+        interceptor.stopAcceptingRequests();
+        interceptor.cancelInFlightRequests();
+      } else {
+        call.cancel("synthetic cancellation", null);
+      }
       assertTrue(cancelled.await(10, TimeUnit.SECONDS), "server did not observe cancellation");
       assertTrue(allocatedBytes.getAsLong() > 0, "response bytes must remain accounted");
       assertFalse(requestScope.get().cleanupCompletion().toCompletableFuture().isDone());
       assertFalse(completed.await(100, TimeUnit.MILLISECONDS), "request permit was released early");
+      if (drain) assertFalse(interceptor.drained().toCompletableFuture().isDone());
       release.countDown();
       requestScope.get().cleanupCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
       assertTrue(completed.await(10, TimeUnit.SECONDS));
+      if (drain) interceptor.drained().toCompletableFuture().get(10, TimeUnit.SECONDS);
       assertNull(failure.get());
     }
 

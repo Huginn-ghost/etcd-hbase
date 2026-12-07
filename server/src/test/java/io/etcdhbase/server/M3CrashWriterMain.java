@@ -7,6 +7,7 @@ import io.etcdhbase.core.commit.CommitPublisher;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestCatalog;
 import io.etcdhbase.core.commit.ResultCatalog;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
@@ -21,6 +22,7 @@ import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
 import io.etcdhbase.server.commit.BoundedPublicationHandoff;
 import io.etcdhbase.server.commit.CommitAuthorizationProofTestSupport;
+import io.etcdhbase.server.commit.TableGroupStores;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
@@ -29,10 +31,11 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
 
-/** Test subprocess that exits immediately after a real publication CAS is observed. */
+/** Test subprocess with kill barriers around a real selected publication. */
 public final class M3CrashWriterMain {
   private static final int SELECTED_EXIT = 77;
 
@@ -71,6 +74,15 @@ public final class M3CrashWriterMain {
           provider, identity, system, primary, current, scope).join();
       var decisions = new HBaseCommitDecisionRepository(records);
       var outcomes = new CommitOutcomeResolver(control, decisions);
+      String sigtermStage = System.getenv("M3_FIXTURE_SIGTERM_STAGE");
+      if (Boolean.parseBoolean(System.getenv("M3_FIXTURE_BLOCK_SHUTDOWN"))) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+          System.out.println("m3-crash-fixture: shutdown hook blocked");
+          System.out.flush();
+          awaitSigterm("blocked-shutdown");
+        }, "m3-fixture-blocked-shutdown"));
+      }
+      if ("prepared".equals(sigtermStage)) awaitSigterm("prepared");
       long now = System.currentTimeMillis();
       var owner = new CommitOwnerService(control).claim("m3-crash-child", now, now + 6_000, scope)
           .join().orElseThrow();
@@ -83,16 +95,35 @@ public final class M3CrashWriterMain {
             if (publication.state() != CommitOutcomeResolver.State.SELECTED_PENDING) {
               return CompletableFuture.failedFuture(new IllegalStateException("expected selected publication"));
             }
-            System.out.println("m3-crash-fixture: selected and stopping before materialization");
+            System.out.println("m3-crash-fixture: selected publication is durable");
             System.out.flush();
-            Runtime.getRuntime().halt(SELECTED_EXIT);
-            return CompletableFuture.failedFuture(new AssertionError("process halt returned"));
+            if ("selected".equals(sigtermStage)) awaitSigterm("selected");
+            if (!"post-publication".equals(sigtermStage)) {
+              Runtime.getRuntime().halt(SELECTED_EXIT);
+              return CompletableFuture.failedFuture(new AssertionError("process halt returned"));
+            }
+            var pins = new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
+            return TableGroupStores.open(provider, identity, system, primary, current, pins, serviceScope)
+                .thenCompose(stores -> stores.finalizer().finish(selectedBinding, publication, serviceScope))
+                .thenApply(ignored -> null);
           });
       var controlState = control.read(scope).join().orElseThrow().state();
       var authorization = CommitAuthorizationProofTestSupport.serviceProof(
           identity, binding.authorizationScopeDigest(), controlState.authorizationBarrierGeneration());
       publisher.publish(binding, owner, manifest, scope, authorization).join();
+      if ("post-publication".equals(sigtermStage)) awaitSigterm("post-publication");
       throw new IllegalStateException("selected crash fixture did not halt");
+    }
+  }
+
+  private static void awaitSigterm(String stage) {
+    System.out.println("m3-crash-fixture: waiting-for-sigterm stage=" + stage);
+    System.out.flush();
+    try {
+      new CountDownLatch(1).await();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new java.util.concurrent.CompletionException(interrupted);
     }
   }
 }

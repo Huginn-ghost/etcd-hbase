@@ -212,9 +212,17 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.SIGTERM_SHUTDOWN);
   }
 
+  @Test
+  void sigtermDuringPackagedPutResponseFramingPreservesCommittedResult() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows"),
+        "the package shutdown check sends POSIX SIGTERM");
+    exerciseAuthenticatedRuntimes(Scenario.SIGTERM_OUTBOUND);
+  }
+
   private enum Scenario {
     BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
-    STARTUP_READINESS, SIGTERM_SHUTDOWN
+    STARTUP_READINESS, SIGTERM_SHUTDOWN, SIGTERM_OUTBOUND
   }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
@@ -247,6 +255,9 @@ class M5AuthenticateGatewayProcessIT {
           hbase, plan, adminPrincipal, adminKeytab, bootstrapActivation);
       if (compactRejection || scenario == Scenario.COMPACT_ACL) {
         enableCompactCapabilities(hbase, plan, adminPrincipal, adminKeytab);
+      }
+      if (scenario == Scenario.SIGTERM_SHUTDOWN) {
+        enableMemberCapabilities(hbase, plan, adminPrincipal, adminKeytab);
       }
       String hbaseClusterId = clusters.hbaseClusterId();
       grantUserDataAccess(hbase, plan, adminPrincipal, adminKeytab);
@@ -290,6 +301,16 @@ class M5AuthenticateGatewayProcessIT {
             "the unique test table group must have no owner before A starts");
       }
       try {
+        if (scenario == Scenario.SIGTERM_OUTBOUND) {
+          Path barrier = Files.createDirectory(temporary.resolve("outbound-barrier"));
+          processA = startPackagedRuntimeMain(apiServerFile, activationA, hbaseSite,
+              krb5Configuration, "runtime-outbound.log", apiPortA, j56PackageRuntimeDirectory(), barrier);
+          verifySigtermDuringOutbound(processA, apiServerCFile, activationC, hbaseSite,
+              krb5Configuration, apiCertificate.certificate(), realm, hbase, plan,
+              adminPrincipal, adminKeytab, apiPortC, barrier);
+          processA = null;
+          return;
+        }
         if (scenario == Scenario.SIGTERM_SHUTDOWN) {
           processA = startPackagedRuntimeMain(apiServerFile, activationA, hbaseSite,
               krb5Configuration, "runtime-sigterm.log", apiPortA, j56PackageRuntimeDirectory());
@@ -946,6 +967,18 @@ class M5AuthenticateGatewayProcessIT {
     }
   }
 
+  private static void enableMemberCapabilities(Configuration configuration, M3TableGroupPlan plan,
+      String adminPrincipal, Path adminKeytab) throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(adminPrincipal, adminKeytab);
+         var connection = ConnectionFactory.createAsyncConnection(configuration, operator.user())
+             .get(60, TimeUnit.SECONDS)) {
+      var admin = connection.getAdmin();
+      var system = admin.getDescriptor(plan.system().table()).get(30, TimeUnit.SECONDS);
+      admin.modifyTable(plan.system().withMemberDirectoryCapability(
+          plan.system().withDeploymentBindingCapability(system))).get(30, TimeUnit.SECONDS);
+    }
+  }
+
   private static InitializedClusters initializeTableGroup(Configuration configuration, M3TableGroupPlan plan,
       String adminPrincipal, Path adminKeytab, M3RuntimeConfiguration activation) throws Exception {
     AuthenticationScope scope = new AuthenticationScope(
@@ -1131,7 +1164,9 @@ class M5AuthenticateGatewayProcessIT {
     addAdminIdentity(control.putObject("identity"), adminPrincipal);
 
     ArrayNode clients = auth.putArray("client_profiles");
-    addClientProfile(clients.addObject(), "m5-admin-client", clusterId, hbaseSite);
+    ObjectNode adminClient = clients.addObject();
+    addClientProfile(adminClient, "m5-admin-client", clusterId, hbaseSite);
+    adminClient.put("backend_identity_domain", "fixture-realm");
     ObjectNode endpointClient = clients.addObject();
     addClientProfile(endpointClient, "m5-endpoint-client", clusterId, hbaseSite);
     endpointClient.put("backend_identity_domain", "fixture-realm");
@@ -1222,7 +1257,7 @@ class M5AuthenticateGatewayProcessIT {
         .put("member_id", "1701")
         .put("incarnation", 1)
         .put("instance_id", instanceId)
-        .put("binding_ttl_ms", 60_000);
+        .put("binding_ttl_millis", 60_000);
     advertisement.putArray("client_urls").add("https://" + API_ID + ":" + clientPort);
     advertisement.putArray("permissions").add("read").add("write");
     Files.write(activationFile, mapper.writeValueAsBytes(tree));
@@ -1274,14 +1309,28 @@ class M5AuthenticateGatewayProcessIT {
   private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
       Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime)
       throws Exception {
+    return startPackagedRuntimeMain(runtime, activation, hbaseSite, krb5Configuration,
+        logName, expectedPort, packagedRuntime, null);
+  }
+
+  private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime, Path barrier)
+      throws Exception {
     Path log = temporary.resolve(logName);
     String classpath = packagedRuntimeClasspath(packagedRuntime);
-    var command = List.of(
-        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-        "-Djava.security.krb5.conf=" + krb5Configuration,
+    var command = new java.util.ArrayList<String>();
+    command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+    if (barrier != null) {
+      Path byteBuddy = Path.of(net.bytebuddy.ByteBuddy.class.getProtectionDomain()
+          .getCodeSource().getLocation().toURI()).toRealPath();
+      classpath += System.getProperty("path.separator") + byteBuddy;
+      command.add("-javaagent:" + createOutboundAgent());
+      command.add("-Dj56.test.outbound.barrier=" + barrier.toAbsolutePath());
+    }
+    command.addAll(List.of("-Djava.security.krb5.conf=" + krb5Configuration,
         "-cp", classpath,
         M5RuntimeShutdownProcess.class.getName(), runtime.toString(), activation.toString(),
-        hbaseSite.toString(), krb5Configuration.toString());
+        hbaseSite.toString(), krb5Configuration.toString()));
     var process = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile()).start();
@@ -1295,68 +1344,126 @@ class M5AuthenticateGatewayProcessIT {
     }
   }
 
-  private Path j56PackageRuntimeDirectory() {
-    String configured = System.getenv("J56_TEST_RUNTIME_DIR");
-    if (configured == null || configured.isBlank()) {
-      throw new IllegalStateException("J56_TEST_RUNTIME_DIR must name the J56.1 runtime package");
+  private Path createOutboundAgent() throws IOException {
+    Path jar = temporary.resolve("outbound-agent.jar");
+    var manifest = new java.util.jar.Manifest();
+    manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+    manifest.getMainAttributes().putValue("Premain-Class", M5OutboundBarrierAgent.class.getName());
+    try (var output = new java.util.jar.JarOutputStream(Files.newOutputStream(jar), manifest)) {
+      for (Class<?> type : List.of(M5OutboundBarrierAgent.class,
+          M5OutboundBarrierAgent.FramingAdvice.class, M5OutboundBarrierAgent.AdmissionAdvice.class)) {
+        String resource = type.getName().replace('.', '/') + ".class";
+        output.putNextEntry(new java.util.jar.JarEntry(resource));
+        try (var input = type.getClassLoader().getResourceAsStream(resource)) {
+          if (input == null) throw new IOException("missing outbound agent class: " + resource);
+          input.transferTo(output);
+        }
+        output.closeEntry();
+      }
     }
-    return Path.of(configured);
+    return jar;
+  }
+
+  private void verifySigtermDuringOutbound(ProcessNode process, Path replacementRuntime,
+      Path replacementActivation, Path hbaseSite, Path krb5Configuration, Path certificate,
+      String realm, Configuration hbase, M3TableGroupPlan plan, String adminPrincipal,
+      Path adminKeytab, int replacementPort, Path barrier) throws Exception {
+    ManagedChannel channel = tlsChannel(process.port(), certificate);
+    var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    ProcessNode replacement = null;
+    ByteString key = ByteString.copyFromUtf8("j563-outbound-sigterm");
+    ByteString value = ByteString.copyFromUtf8("committed-before-shutdown");
+    long originalEpoch;
+    try {
+      String token = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .authenticate(Rpc.AuthenticateRequest.newBuilder().setName("alice@" + realm)
+              .setPassword(fixturePassword()).build()).getToken();
+      var kv = authenticatedKv(channel, token);
+      try (var control = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+        CommitState initial = control.read();
+        long before = initial.publishedRevision();
+        originalEpoch = initial.ownerEpoch();
+        Files.writeString(barrier.resolve("arm"), "armed\n");
+        var put = executor.submit(() -> kv.withDeadlineAfter(90, TimeUnit.SECONDS)
+            .put(Rpc.PutRequest.newBuilder().setKey(key).setValue(value).build()));
+        Path entered = barrier.resolve("entered");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!Files.exists(entered) && System.nanoTime() < deadline && process.process.isAlive()) {
+          Thread.sleep(50);
+        }
+        assertTrue(Files.exists(entered), "Put response never entered framing; log:\n" + process.readLog());
+        String evidence = Files.readString(entered);
+        Path emitter = Path.of(java.net.URI.create(evidence.lines().skip(1).findFirst().orElseThrow()))
+            .toRealPath();
+        assertTrue(emitter.startsWith(j56PackageRuntimeDirectory().resolve("lib").toRealPath())
+                && emitter.toString().endsWith(".jar"),
+            "Put response emitter must be loaded from the packaged runtime: " + evidence);
+        assertFalse(put.isDone(), "the client response must still be blocked at the framing barrier");
+        assertEquals(before + 1, control.read().publishedRevision(),
+            "the Put must already be durably published before SIGTERM");
+        process.process.destroy();
+        Path stopped = barrier.resolve("admission-stopped");
+        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (!Files.exists(stopped) && System.nanoTime() < deadline && process.process.isAlive()) {
+          Thread.sleep(50);
+        }
+        assertTrue(Files.exists(stopped), "SIGTERM did not reach listener drain; log:\n" + process.readLog());
+        assertTrue(process.process.isAlive(), "shutdown must wait for the blocked response sender");
+        assertFalse(process.readLog().contains(RuntimeServer.SHUTDOWN_COMPLETE_MARKER));
+        var rejection = assertThrows(StatusRuntimeException.class, () ->
+            kv.withDeadlineAfter(5, TimeUnit.SECONDS)
+                .range(Rpc.RangeRequest.newBuilder().setKey(key).build()));
+        assertTrue(rejection.getStatus().getCode() == Status.Code.UNAVAILABLE
+                || rejection.getStatus().getCode() == Status.Code.CANCELLED,
+            "new requests must be rejected during shutdown: " + rejection.getStatus());
+        Files.writeString(barrier.resolve("release"), "release\n");
+        process.close();
+        try {
+          assertEquals(before + 1, put.get(30, TimeUnit.SECONDS).getHeader().getRevision());
+        } catch (ExecutionException failed) {
+          Status.Code code = Status.fromThrowable(failed.getCause()).getCode();
+          assertTrue(code == Status.Code.CANCELLED || code == Status.Code.UNAVAILABLE,
+              "shutdown must not produce an unrelated Put failure: " + failed.getCause());
+        }
+      }
+      Thread.sleep(OWNER_LEASE_MS + HEARTBEAT_MS);
+      replacement = startPackagedRuntimeMain(replacementRuntime, replacementActivation, hbaseSite,
+          krb5Configuration, "runtime-outbound-replacement.log", replacementPort,
+          j56PackageRuntimeDirectory());
+      try (var control = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+        assertTrue(control.read().ownerEpoch() > originalEpoch,
+            "the replacement process must acquire a higher owner epoch");
+      }
+      ManagedChannel second = tlsChannel(replacement.port(), certificate);
+      try {
+        var result = authenticatedKv(second, token).withDeadlineAfter(60, TimeUnit.SECONDS)
+            .range(Rpc.RangeRequest.newBuilder().setKey(key).build());
+        assertEquals(1, result.getKvsCount());
+        assertEquals(value, result.getKvs(0).getValue());
+      } finally {
+        closeChannel(second);
+      }
+    } finally {
+      Files.writeString(barrier.resolve("release"), "release\n");
+      executor.shutdownNow();
+      closeChannel(channel);
+      closeProcess(replacement);
+    }
+  }
+
+  private Path j56PackageRuntimeDirectory() {
+    return M5RuntimePackageTestSupport.runtimeDirectory();
   }
 
   private String packagedRuntimeClasspath(Path packagedRuntime) throws Exception {
-    Path runtime = packagedRuntime.toRealPath();
-    Path library = runtime.resolve("lib");
-    if (Files.isSymbolicLink(packagedRuntime) || Files.isSymbolicLink(runtime.resolve("lib"))
-        || !Files.isDirectory(library)) {
-      throw new IllegalStateException("J56 runtime library directory is missing or unsafe");
-    }
-    library = library.toRealPath();
-    ObjectMapper mapper = new ObjectMapper();
-    ObjectNode manifest = (ObjectNode) mapper.readTree(
-        Files.readAllBytes(runtime.resolve("runtime-dependencies.json")));
-    var classpathOrder = manifest.path("classpath_order");
-    var declaredModules = manifest.path("project_modules");
-    if (!classpathOrder.isArray() || !declaredModules.isArray()) {
-      throw new IllegalStateException("J56.1 runtime manifest is incomplete");
-    }
-    Set<String> projectModules = new java.util.HashSet<>();
-    declaredModules.forEach(module -> projectModules.add(module.asText()));
-    Set<String> expectedModules = Set.of("protocol", "spi", "core", "hbase", "grpc", "admin", "server");
-    if (!projectModules.equals(expectedModules)) {
-      throw new IllegalStateException("J56.1 runtime project module inventory differs");
-    }
-
-    Path processClasses = Path.of(M5AuthenticateGatewayRuntimeProcess.class
+    Path fixtures = Path.of(io.etcdhbase.hbase.probe.auth.PasswordDigestSaslClientFixture.class
         .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
-    Path hbaseFixtures = Path.of(io.etcdhbase.hbase.probe.auth.PasswordDigestSaslClientFixture.class
-        .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
-    List<String> entries = new java.util.ArrayList<>();
-    Set<String> packagedJars = new java.util.HashSet<>();
-    for (var entry : classpathOrder) {
-      String file = entry.path("file").asText();
-      if (file.isBlank() || !file.endsWith(".jar") || file.contains("/") || file.contains("\\")
-          || !packagedJars.add(file)) {
-        throw new IllegalStateException("J56.1 runtime contains an invalid classpath entry");
-      }
-      Path packagedJar = library.resolve(file);
-      if (Files.isSymbolicLink(packagedJar) || !Files.isRegularFile(packagedJar)) {
-        throw new IllegalStateException("J56.1 runtime classpath JAR is missing or unsafe");
-      }
-      Path resolvedJar = packagedJar.toRealPath();
-      if (!resolvedJar.startsWith(library)) {
-        throw new IllegalStateException("J56.1 runtime classpath JAR escapes its package");
-      }
-      entries.add(resolvedJar.toString());
+    if (!(fixtures.endsWith(Path.of("target", "test-classes"))
+        || fixtures.getFileName().toString().endsWith("-tests.jar"))) {
+      throw new IllegalStateException("secure HBase fixture classpath is incomplete");
     }
-    if (packagedJars.isEmpty() || !processClasses.endsWith(Path.of("target", "test-classes"))
-        || !(hbaseFixtures.endsWith(Path.of("target", "test-classes"))
-            || hbaseFixtures.getFileName().toString().endsWith("-tests.jar"))) {
-      throw new IllegalStateException("J56.1 package or J56.2 test harness classpath is incomplete");
-    }
-    // Keep test harness classes after the package so they cannot shadow its production JARs.
-    entries.add(processClasses.toString());
-    entries.add(hbaseFixtures.toString());
-    return String.join(System.getProperty("path.separator"), entries);
+    return M5RuntimePackageTestSupport.classpath(packagedRuntime)
+        + System.getProperty("path.separator") + fixtures;
   }
 
   private void verifyStartupReadiness(ProcessNode process, Path apiCertificate, String realm)

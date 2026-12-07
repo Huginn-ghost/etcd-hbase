@@ -29,6 +29,10 @@ final class RequestLifecycle<RequestT, ResponseT> {
   private final int maxRequestBytes;
   private final AtomicBoolean finished = new AtomicBoolean();
   private final AtomicBoolean transportClosed = new AtomicBoolean();
+  private final Object transportGate = new Object();
+  private boolean sending;
+  private Status deferredCloseStatus;
+  private Metadata deferredCloseTrailers;
   private final ServerCall<RequestT, ResponseT> observedCall;
   private final Context.CancellationListener cancellation;
 
@@ -52,10 +56,47 @@ final class RequestLifecycle<RequestT, ResponseT> {
     this.observedCall =
         new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
           @Override
+          public void sendMessage(ResponseT message) {
+            var sendDrained = new CompletableFuture<Void>();
+            synchronized (transportGate) {
+              if (transportClosed.get()) return;
+              if (sending) throw new IllegalStateException("concurrent response sends");
+              if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(sendDrained))) return;
+              sending = true;
+            }
+            try {
+              super.sendMessage(message);
+            } finally {
+              Status closeStatus;
+              Metadata closeTrailers;
+              synchronized (transportGate) {
+                sending = false;
+                closeStatus = deferredCloseStatus;
+                closeTrailers = deferredCloseTrailers;
+                deferredCloseStatus = null;
+                deferredCloseTrailers = null;
+              }
+              try {
+                if (closeStatus != null) super.close(closeStatus, closeTrailers);
+              } finally {
+                sendDrained.complete(null);
+              }
+            }
+          }
+
+          @Override
           public void close(Status status, Metadata trailers) {
             if (!transportClosed.compareAndSet(false, true)) return;
+            boolean deferred;
+            synchronized (transportGate) {
+              deferred = sending;
+              if (deferred) {
+                deferredCloseStatus = status;
+                deferredCloseTrailers = trailers;
+              }
+            }
             try {
-              super.close(status, trailers);
+              if (!deferred) super.close(status, trailers);
             } finally {
               finish(status);
             }

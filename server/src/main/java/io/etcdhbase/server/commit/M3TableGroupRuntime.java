@@ -1702,7 +1702,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           && eventHistoryReady(eventPins != null, history, eventTailer);
     }
 
-    private void close() {
+    void close() {
       synchronized (this) {
         if (!closing.compareAndSet(false, true)) return;
         try { stopNewOwnerClaims(); }
@@ -1743,75 +1743,128 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     }
 
     private void drain() {
-      Throwable failure = shutdownFailure;
+      DrainProgress progress = new DrainProgress(shutdownFailure);
+      // A selected mutation may still transfer its outbound publication while it finishes.
+      try {
+        if (queue != null) queue.drained().join();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
+      try {
+        if (handoff != null) handoff.close();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
+      try {
+        if (handoff != null) handoff.drained().join();
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (expiryWorker != null) expiryWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (eventHistoryWorker != null) eventHistoryWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try { historyMaintenanceDrained().join(); }
-      catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         if (gcWorker != null) gcWorker.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try {
         SharedEventTailer tailer = eventTailer;
         if (tailer != null) tailer.close();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        if (queue != null) queue.drained().join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
-      try {
-        if (handoff != null) { handoff.close(); handoff.drained().join(); }
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      } catch (RuntimeException | Error problem) { progress.record(problem); }
       try { ownerResolved.join(); }
-      catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
       M3OwnerLease currentOwner = owner;
       if (currentOwner != null) {
         try { currentOwner.stopNewClaims(); }
-        catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
         try { currentOwner.close(); }
-        catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
         try { currentOwner.drained().join(); }
-        catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+        catch (RuntimeException | Error problem) { progress.record(problem); }
       }
-      try {
-        if (owner != null) while (!owner.awaitTermination(Duration.ofSeconds(30))) { /* wait for the owned timer */ }
-        if (queue != null) while (!queue.awaitTermination(Duration.ofSeconds(30))) { /* wait for the owned lane */ }
-        if (handoff != null) while (!handoff.awaitTermination(Duration.ofSeconds(30))) { /* wait for the publication lane */ }
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        failure = merge(failure, interrupted);
-      }
+      if (owner != null) progress.await("owner timer", () ->
+          owner.awaitTermination(Duration.ofSeconds(30)));
+      if (queue != null) progress.await("mutation queue", () ->
+          queue.awaitTermination(Duration.ofSeconds(30)));
+      if (handoff != null) progress.await("publication handoff", () ->
+          handoff.awaitTermination(Duration.ofSeconds(30)));
       if (worker != null) {
-        worker.shutdown();
-        try {
-          while (!worker.awaitTermination(30, TimeUnit.SECONDS)) { /* wait for owned backend work */ }
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          failure = merge(failure, interrupted);
-        }
+        if (!progress.attempt(worker::shutdown)) progress.attempt(worker::shutdownNow);
+        progress.await("backend worker", () -> worker.awaitTermination(30, TimeUnit.SECONDS));
       }
-      try {
-        recoveryScope.closeAsync(CLEANUP);
-        CompletableFuture.allOf(recoveryScope.cleanupCompletion().toCompletableFuture(),
-            recoveryScope.physicalProducersCompletion().toCompletableFuture()).join();
-      } catch (RuntimeException | Error problem) { failure = merge(failure, problem); }
+      progress.attempt(() -> recoveryScope.closeAsync(CLEANUP));
+      try { recoveryScope.cleanupCompletion().toCompletableFuture().join(); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
+      try { recoveryScope.physicalProducersCompletion().toCompletableFuture().join(); }
+      catch (RuntimeException | Error problem) { progress.record(problem); }
       if (ownedRuntimeTimers != null) {
-        ownedRuntimeTimers.shutdown();
-        try {
-          while (!ownedRuntimeTimers.awaitTermination(30, TimeUnit.SECONDS)) {
-            /* wait for owned response timeout tasks to stop */
+        if (!progress.attempt(ownedRuntimeTimers::shutdown)) {
+          progress.attempt(ownedRuntimeTimers::shutdownNow);
+        }
+        progress.await("runtime timer", () ->
+            ownedRuntimeTimers.awaitTermination(30, TimeUnit.SECONDS));
+      }
+      progress.record(shutdownFailure);
+      progress.restoreInterrupt();
+      if (progress.failure() == null) drained.complete(null);
+      else drained.completeExceptionally(progress.failure());
+    }
+
+    CompletableFuture<Void> drained() { return drained.copy(); }
+
+    @FunctionalInterface
+    private interface TerminationWait { boolean await() throws InterruptedException; }
+
+    private static final class DrainProgress {
+      private Throwable failure;
+      private boolean interrupted;
+
+      private DrainProgress(Throwable failure) { this.failure = failure; }
+
+      private void record(Throwable problem) { failure = merge(failure, problem); }
+
+      private boolean attempt(Runnable cleanup) {
+        try { cleanup.run(); }
+        catch (RuntimeException | Error problem) {
+          record(problem);
+          return false;
+        }
+        return true;
+      }
+
+      private void await(String resource, TerminationWait wait) {
+        boolean failureRecorded = false;
+        while (true) {
+          try {
+            if (wait.await()) return;
+          } catch (InterruptedException problem) {
+            // Do not complete the drain while physical work may still use parent-owned resources.
+            interrupted = true;
+            if (!failureRecorded) {
+              record(new IllegalStateException(resource + " termination wait was interrupted", problem));
+              failureRecorded = true;
+            }
+          } catch (RuntimeException | Error problem) {
+            if (!failureRecorded) {
+              record(new IllegalStateException(resource + " termination wait failed", problem));
+              failureRecorded = true;
+            }
+            try { TimeUnit.MILLISECONDS.sleep(100); }
+            catch (InterruptedException interruptedWait) {
+              interrupted = true;
+              if (!failureRecorded) {
+                record(new IllegalStateException(
+                    resource + " termination retry was interrupted", interruptedWait));
+                failureRecorded = true;
+              }
+            }
           }
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          failure = merge(failure, interrupted);
         }
       }
-      failure = merge(failure, shutdownFailure);
-      if (failure == null) drained.complete(null);
-      else drained.completeExceptionally(failure);
+
+      private Throwable failure() { return failure; }
+
+      private void restoreInterrupt() {
+        if (interrupted) Thread.currentThread().interrupt();
+      }
     }
 
     private static Throwable merge(Throwable first, Throwable next) {

@@ -25,6 +25,7 @@
     "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
     "shutdown-deadline-stops-owner-renewal-without-rewriting-the-durable-fence",
     "selected-invocation-decision-root-survive-until-higher-epoch-recovery-on-both-layouts",
+    "candidate-package-sigterm-at-prepared-selected-and-post-publication-stages",
     "same-candidate-j56-package-sigterm-completes-production-shutdown-hook"
   ],
   "tests": [
@@ -51,7 +52,8 @@
       "class": "io.etcdhbase.server.M3RuntimeGroupsTest",
       "methods": [
         "memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
-        "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"
+        "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer",
+        "halfOpenedResourceRetriesOnlyItsFailedCloseStep"
       ]
     },
     {
@@ -85,16 +87,28 @@
       "kind": "surefire",
       "class": "io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest",
       "methods": [
-        "shutdownDeadlineStopsResolvedAndLateOwnerLeases"
+        "shutdownDeadlineStopsResolvedAndLateOwnerLeases",
+        "repeatedCloseContinuesIndependentReleaseStepsAfterFailures",
+        "lateTailerIsClosedAfterTheRuntimeHasStartedDraining"
       ]
     },
     {
       "module": "server",
-      "kind": "failsafe",
+      "kind": "surefire",
       "class": "io.etcdhbase.server.M3ProcessRecoveryIT",
       "methods": [
         "selectedPutIsRecoveredAfterPublisherProcessExits",
-        "selectedDeleteIsRecoveredAfterPublisherProcessExits"
+        "selectedDeleteIsRecoveredAfterPublisherProcessExits",
+        "selectedPutSurvivesForcedExitAfterShutdownBudgetExpires",
+        "sigtermAtPreparedAndPostPublicationStages"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.M3PutCommitIT",
+      "methods": [
+        "drainWaitsForRealGrpcResponseSerialization"
       ]
     },
     {
@@ -102,6 +116,7 @@
       "kind": "surefire",
       "class": "io.etcdhbase.grpc.RequestScopeInterceptorTest",
       "methods": [
+        "drainDefersTransportCloseUntilResponseSendReturns",
         "drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
         "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",
         "drainStopsNewCallsAndCancelsExistingStreamScopes"
@@ -112,7 +127,8 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
       "methods": [
-        "sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
+        "sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement",
+        "sigtermDuringPackagedPutResponseFramingPreservesCommittedResult"
       ]
     }
   ]

@@ -744,8 +744,10 @@ class J56_3RegistryTest(unittest.TestCase):
         surefire, failsafe = m5_report._maven_selectors(registered["J56.3"])
         self.assertIn("RuntimeShutdownBudgetTest", surefire.split(","))
         self.assertIn("RequestScopeInterceptorTest", surefire.split(","))
+        self.assertIn("M3ProcessRecoveryIT", surefire.split(","))
         self.assertEqual(
-            "M5AuthenticateGatewayProcessIT#sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement",
+            "M5AuthenticateGatewayProcessIT#sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
+            "+sigtermDuringPackagedPutResponseFramingPreservesCommittedResult",
             failsafe,
         )
         self.assertEqual([{"module": "server", "id": "m5-j56.2-public"}],
@@ -897,6 +899,18 @@ class M5J56PackageReportTest(unittest.TestCase):
         self.run["status"] = "passed"
         self._write("run.json", self.run)
         return self.run["source"]
+
+    def test_finalized_package_requires_successful_report_verification(self):
+        self._complete_package_report()
+        self.run["commands"][-1]["exit_code"] = 1
+        self._write("run.json", self.run)
+        with mock.patch.object(m5_report, "validate_j09_runtime"):
+            with self.assertRaisesRegex(m5_report.ReportError, "prerequisite command failed: report-verify"):
+                m5_report._j56_package_input_evidence(self.repo, self.artifact_root, self.run["source"], "J56.3")
+        self.run["commands"].pop()
+        self._write("run.json", self.run)
+        with self.assertRaisesRegex(m5_report.ReportError, "command ledger is incomplete or duplicated"):
+            m5_report._j56_package_input_evidence(self.repo, self.artifact_root, self.run["source"], "J56.3")
 
     def test_package_only_task_has_no_maven_test_selectors(self):
         with self.assertRaisesRegex(m5_report.ReportError, "has no Maven test selectors"):

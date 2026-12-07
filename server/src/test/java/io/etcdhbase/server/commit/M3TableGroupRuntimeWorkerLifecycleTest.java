@@ -1,8 +1,9 @@
 package io.etcdhbase.server.commit;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -18,6 +19,7 @@ import io.etcdhbase.server.observability.RequestMetrics;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +43,56 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       ownerFuture.complete(lateOwner);
       verify(lateOwner).stopForShutdownDeadline();
       verify(lateOwner, never()).stopNewClaims();
+    }
+  }
+
+  @Test
+  void repeatedCloseContinuesIndependentReleaseStepsAfterFailures() throws Exception {
+    try (var scope = RequestScope.withoutDeadline()) {
+      var pending = new M3TableGroupRuntime.Pending(scope, null, true);
+      pending.trackOwner(CompletableFuture.completedFuture(null));
+      var expiry = mock(LeaseExpiryWorker.class);
+      var history = mock(EventHistoryWorker.class);
+      var tailer = mock(SharedEventTailer.class);
+      var expiryFailure = new IllegalStateException("expiry stop failed");
+      var historyFailure = new IllegalStateException("history stop failed");
+      var tailerFailure = new IllegalStateException("tailer close failed");
+      when(expiry.drained()).thenReturn(CompletableFuture.completedFuture(null));
+      when(history.drained()).thenReturn(CompletableFuture.completedFuture(null));
+      org.mockito.Mockito.doThrow(expiryFailure).when(expiry).stop();
+      org.mockito.Mockito.doThrow(historyFailure).when(history).stop();
+      org.mockito.Mockito.doThrow(tailerFailure).when(tailer).close();
+      pending.startExpiryWorker(expiry);
+      pending.installEventHistoryWorker(history);
+      pending.installEventTailer(tailer);
+
+      pending.close();
+      pending.close();
+
+      ExecutionException reported = assertThrows(ExecutionException.class,
+          () -> pending.drained().get(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertSame(expiryFailure, reported.getCause());
+      assertEquals(2, expiryFailure.getSuppressed().length);
+      assertSame(historyFailure, expiryFailure.getSuppressed()[0]);
+      assertSame(tailerFailure, expiryFailure.getSuppressed()[1]);
+      verify(expiry).stop();
+      verify(history).stop();
+      verify(tailer).close();
+    }
+  }
+
+  @Test
+  void lateTailerIsClosedAfterTheRuntimeHasStartedDraining() throws Exception {
+    try (var scope = RequestScope.withoutDeadline()) {
+      var pending = new M3TableGroupRuntime.Pending(scope, null, true);
+      pending.trackOwner(CompletableFuture.completedFuture(null));
+      pending.close();
+      pending.drained().get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+      var lateTailer = mock(SharedEventTailer.class);
+      assertThrows(java.util.concurrent.CompletionException.class,
+          () -> pending.installEventTailer(lateTailer));
+      verify(lateTailer).close();
     }
   }
 

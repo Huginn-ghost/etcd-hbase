@@ -595,6 +595,12 @@
     </profile>
   </profiles>
   <dependencies>
+    <dependency>
+      <groupId>net.bytebuddy</groupId>
+      <artifactId>byte-buddy</artifactId>
+      <version>1.17.7</version>
+      <scope>test</scope>
+    </dependency>
     <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></dependency>
     <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-simple</artifactId><scope>runtime</scope></dependency>
     <dependency><groupId>io.etcdhbase</groupId><artifactId>admin</artifactId><version>${project.version}</version></dependency>

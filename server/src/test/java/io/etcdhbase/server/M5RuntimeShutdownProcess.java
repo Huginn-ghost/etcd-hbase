@@ -1,5 +1,8 @@
 package io.etcdhbase.server;
 
+import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
+import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
@@ -18,6 +21,13 @@ public final class M5RuntimeShutdownProcess {
     Path hbaseSite = Path.of(arguments[2]);
     Path krb5Configuration = Path.of(arguments[3]);
     System.setProperty("java.security.krb5.conf", krb5Configuration.toString());
+
+    try (var input = Files.newInputStream(runtime)) {
+      new RuntimeConfigurationLoader().load(input);
+    }
+    try (var input = Files.newInputStream(activation)) {
+      new M3RuntimeConfigurationLoader().load(input);
+    }
 
     Configuration hbase = HBaseConfiguration.create();
     hbase.addResource(new org.apache.hadoop.fs.Path(hbaseSite.toUri()));

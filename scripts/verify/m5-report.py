@@ -78,6 +78,7 @@ J56_3_SCENARIOS = {
     "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
     "shutdown-deadline-stops-owner-renewal-without-rewriting-the-durable-fence",
     "selected-invocation-decision-root-survive-until-higher-epoch-recovery-on-both-layouts",
+    "candidate-package-sigterm-at-prepared-selected-and-post-publication-stages",
     "same-candidate-j56-package-sigterm-completes-production-shutdown-hook",
 }
 J56_3_REQUIRED_TESTS = {
@@ -88,7 +89,8 @@ J56_3_REQUIRED_TESTS = {
         {"withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow"},
     ("server", "surefire", "io.etcdhbase.server.M3RuntimeGroupsTest"):
         {"memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
-         "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"},
+         "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer",
+         "halfOpenedResourceRetriesOnlyItsFailedCloseStep"},
     ("server", "surefire", "io.etcdhbase.server.RuntimeServerTest"):
         {"startsMultipleLoopbackAliasesAndClosesIdempotently"},
     ("server", "surefire", "io.etcdhbase.server.commit.BoundedPublicationHandoffTest"):
@@ -98,16 +100,24 @@ J56_3_REQUIRED_TESTS = {
     ("server", "surefire", "io.etcdhbase.server.commit.M3OwnerLeaseTest"):
         {"shutdownDeadlineStopsRenewalButKeepsTheDurableFenceForHigherEpochRecovery"},
     ("server", "surefire", "io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest"):
-        {"shutdownDeadlineStopsResolvedAndLateOwnerLeases"},
-    ("server", "failsafe", "io.etcdhbase.server.M3ProcessRecoveryIT"):
+        {"shutdownDeadlineStopsResolvedAndLateOwnerLeases",
+         "repeatedCloseContinuesIndependentReleaseStepsAfterFailures",
+         "lateTailerIsClosedAfterTheRuntimeHasStartedDraining"},
+    ("server", "surefire", "io.etcdhbase.server.M3ProcessRecoveryIT"):
         {"selectedPutIsRecoveredAfterPublisherProcessExits",
-         "selectedDeleteIsRecoveredAfterPublisherProcessExits"},
+         "selectedDeleteIsRecoveredAfterPublisherProcessExits",
+         "selectedPutSurvivesForcedExitAfterShutdownBudgetExpires",
+         "sigtermAtPreparedAndPostPublicationStages"},
+    ("server", "surefire", "io.etcdhbase.server.M3PutCommitIT"):
+        {"drainWaitsForRealGrpcResponseSerialization"},
     ("grpc", "surefire", "io.etcdhbase.grpc.RequestScopeInterceptorTest"):
-        {"drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
+        {"drainDefersTransportCloseUntilResponseSendReturns",
+         "drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
          "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",
          "drainStopsNewCallsAndCancelsExistingStreamScopes"},
     ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
-        {"sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"},
+        {"sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement",
+         "sigtermDuringPackagedPutResponseFramingPreservesCommittedResult"},
 }
 J50_SCENARIOS = {
     "opaque-token-and-encrypted-credential-envelope",

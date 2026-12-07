@@ -11,7 +11,6 @@ import com.google.protobuf.ByteString;
 import etcdserverpb.Rpc;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.bytes.KeyRange;
-import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.InvocationService;
@@ -19,7 +18,6 @@ import io.etcdhbase.core.commit.ManifestPreparation;
 import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.MutationOperationEnvelope;
-import io.etcdhbase.core.commit.RecoveryManager;
 import io.etcdhbase.core.commit.ReadViewRecordStore;
 import io.etcdhbase.core.commit.ResultPreparation;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
@@ -78,10 +76,10 @@ class M3ProcessRecoveryIT {
         assertRevokedReadCannotSeal(fixture);
         Prepared prepared = prepareNextPut(fixture);
         waitForOldOwnerExpiry(fixture);
-        runPublisherUntilCrash(fixture, prepared.id(), layout);
+        runPublisherAtSigtermStage(fixture, prepared.id(), layout, "selected");
         assertPendingPhysicalState(fixture, prepared, priorValue);
         waitForOldOwnerExpiry(fixture);
-        recoverAndVerify(fixture, prepared, priorValue);
+        recoverAndVerify(fixture, prepared, priorValue, layout);
       }
     }
   }
@@ -97,10 +95,65 @@ class M3ProcessRecoveryIT {
         }
         Prepared prepared = prepareNextDelete(fixture);
         waitForOldOwnerExpiry(fixture);
-        runPublisherUntilCrash(fixture, prepared.id(), layout);
+        runPublisherAtSigtermStage(fixture, prepared.id(), layout, "selected");
         assertPendingPhysicalState(fixture, prepared, priorValue);
         waitForOldOwnerExpiry(fixture);
-        recoverDeleteAndVerify(fixture, prepared, priorValue);
+        recoverDeleteAndVerify(fixture, prepared, priorValue, layout);
+      }
+    }
+  }
+
+  @Test
+  void selectedPutSurvivesForcedExitAfterShutdownBudgetExpires() throws Exception {
+    try (M3TestEnvironment fixture = M3TestEnvironment.start(StorageTableBinding.Layout.HISTORY)) {
+      byte[] priorValue = new byte[] {1, 0};
+      try (var engine = new M3PutCommitIT.Engine(fixture, Duration.ofSeconds(15))) {
+        assertEquals(2, engine.put(priorValue, true).result().revision());
+      }
+      Prepared prepared = prepareNextPut(fixture);
+      waitForOldOwnerExpiry(fixture);
+      runPublisherAtStage(fixture, prepared.id(), StorageTableBinding.Layout.HISTORY, "selected", true);
+      assertPendingPhysicalState(fixture, prepared, priorValue);
+      waitForOldOwnerExpiry(fixture);
+      recoverAndVerify(fixture, prepared, priorValue, StorageTableBinding.Layout.HISTORY);
+    }
+  }
+
+  @Test
+  void sigtermAtPreparedAndPostPublicationStages() throws Exception {
+    try (M3TestEnvironment fixture = M3TestEnvironment.start(StorageTableBinding.Layout.HISTORY)) {
+      byte[] priorValue = new byte[] {1, 0};
+      try (var engine = new M3PutCommitIT.Engine(fixture, Duration.ofSeconds(15))) {
+        assertEquals(2, engine.put(priorValue, true).result().revision());
+      }
+      Prepared prepared = prepareNextPut(fixture);
+      waitForOldOwnerExpiry(fixture);
+
+      runPublisherAtSigtermStage(fixture, prepared.id(), StorageTableBinding.Layout.HISTORY, "prepared");
+      var budgets = budgets(fixture);
+      RequestScope scope = RequestScope.withTimeout(TIMEOUT);
+      try {
+        var stores = openStores(fixture, scope);
+        assertTrue(stores.control().read(scope).join().orElseThrow().state().publication().isEmpty(),
+            "SIGTERM before selection must leave no publication decision");
+      } finally {
+        closeAndDrain(scope, budgets);
+      }
+
+      runPublisherAtSigtermStage(fixture, prepared.id(), StorageTableBinding.Layout.HISTORY,
+          "post-publication");
+      RequestScope outboundScope = RequestScope.withTimeout(TIMEOUT);
+      try {
+        var stores = openStores(fixture, outboundScope);
+        var state = stores.control().read(outboundScope).join().orElseThrow().state();
+        assertTrue(state.publication().isEmpty());
+        assertEquals(3, state.publishedRevision());
+        assertEquals(3, state.finalizedRevision());
+        assertArrayEquals(new byte[] {9, (byte) 0xff},
+            fixture.openPrimary(outboundScope).get(M3PutCommitIT.KEY, 3, ReadProjection.FULL)
+                .join().orElseThrow().value().orElseThrow());
+      } finally {
+        closeAndDrain(outboundScope, budgets);
       }
     }
   }
@@ -144,17 +197,19 @@ class M3ProcessRecoveryIT {
     }
   }
 
-  private static void recoverDeleteAndVerify(M3TestEnvironment fixture, Prepared prepared, byte[] priorValue)
+  private void recoverDeleteAndVerify(M3TestEnvironment fixture, Prepared prepared,
+      byte[] priorValue, StorageTableBinding.Layout layout)
       throws Exception {
+    runRecoveryWithCandidatePackage(fixture, prepared, layout);
     var budgets = budgets(fixture);
     RequestScope scope = RequestScope.withTimeout(TIMEOUT);
     try {
       var stores = openStores(fixture, scope);
-      var recovery = new RecoveryManager(fixture.system().profileFingerprint(), stores.control(),
-          new CommitOwnerService(stores.control()), stores.invocations(), stores.outcomes(), stores.finalizer());
-      long now = System.currentTimeMillis();
-      var recovered = recovery.recover("m3-delete-recovery", now, now + 60_000, scope).join();
-      assertEquals(RecoveryManager.State.FINALIZED, recovered.state());
+      var state = stores.control().read(scope).join().orElseThrow().state();
+      var binding = stores.invocations().read(prepared.id(), scope).join().orElseThrow();
+      assertEquals(Math.addExact(binding.preparedOwnerEpoch(), 1), state.ownerEpoch(),
+          "the independent packaged process must take over at a higher owner epoch");
+      assertFalse(state.publication().isPresent());
       var account = budgets.admit(fixture.system().tableGroupId(), scope, reservation());
       try (var result = stores.invocationResults().resolveTransaction(prepared.id(), prepared.digest(),
           M3PutCommitIT.AUTHORIZATION, scope, account).join()) {
@@ -169,7 +224,7 @@ class M3ProcessRecoveryIT {
       assertEquals(StorageMetadata.State.TOMBSTONE, current.metadata().state());
       assertArrayEquals(priorValue, physical.get(M3PutCommitIT.KEY, 2, ReadProjection.FULL)
           .join().orElseThrow().value().orElseThrow());
-      var state = stores.control().read(scope).join().orElseThrow().state();
+      state = stores.control().read(scope).join().orElseThrow().state();
       assertFalse(state.publication().isPresent());
       assertEquals(3, state.publishedRevision());
       assertEquals(3, state.finalizedRevision());
@@ -264,16 +319,22 @@ class M3ProcessRecoveryIT {
         fixture.primary().codec()::bucket, fixture.salt().profile().bucketCount(), scope);
   }
 
-  private void runPublisherUntilCrash(M3TestEnvironment fixture, InvocationId id,
-      StorageTableBinding.Layout layout) throws Exception {
-    Path run = Files.createDirectory(temporaryDirectory.resolve(layout.name().toLowerCase()));
+  private void runPublisherAtSigtermStage(M3TestEnvironment fixture, InvocationId id,
+      StorageTableBinding.Layout layout, String stage) throws Exception {
+    runPublisherAtStage(fixture, id, layout, stage, false);
+  }
+
+  private void runPublisherAtStage(M3TestEnvironment fixture, InvocationId id,
+      StorageTableBinding.Layout layout, String stage, boolean forceAfterBudget) throws Exception {
+    Path run = Files.createDirectory(temporaryDirectory.resolve(
+        layout.name().toLowerCase() + "-" + stage));
     Path configuration = run.resolve("hbase-site.xml");
     Path hosts = run.resolve("hosts");
     Path log = run.resolve("publisher.log");
     fixture.writeClientConfiguration(configuration);
     // The disposable cluster uses loopback; do not let ZooKeeper's hostname diagnostics depend on DNS.
     Files.writeString(hosts, "127.0.0.1 localhost\n::1 localhost\n");
-    String classpath = System.getProperty("java.class.path");
+    String classpath = candidatePackageClasspath();
     String current = fixture.current().map(value -> value.table().getNameAsString()).orElse("-");
     var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
         "-Djdk.net.hosts.file=" + hosts.toAbsolutePath(), "-cp", classpath,
@@ -282,17 +343,39 @@ class M3ProcessRecoveryIT {
         fixture.saltProfileId(), layout.name(), fixture.primary().table().getNameAsString(), current)
         .redirectErrorStream(true).redirectOutput(log.toFile());
     builder.environment().put("M3_FIXTURE_INVOCATION", id.value().toString());
+    builder.environment().put("M3_FIXTURE_SIGTERM_STAGE", stage);
+    builder.environment().put("M3_FIXTURE_BLOCK_SHUTDOWN", Boolean.toString(forceAfterBudget));
     Process child = builder.start();
     try {
       assertTrue(child.pid() > 0 && child.pid() != ProcessHandle.current().pid());
-      assertTrue(child.waitFor(90, TimeUnit.SECONDS), "publisher process did not terminate");
-      assertEquals(77, child.exitValue(), "publisher did not halt at the selected publication; log: " + log);
-      assertTrue(Files.readString(log).contains(
-          "m3-crash-fixture: selected and stopping before materialization"));
+      String marker = "m3-crash-fixture: waiting-for-sigterm stage=" + stage;
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+      while (System.nanoTime() < deadline) {
+        if (Files.isRegularFile(log) && Files.readString(log).contains(marker)) break;
+        if (!child.isAlive()) {
+          throw new AssertionError("publisher exited before " + stage + " stage; log: " + log);
+        }
+        Thread.sleep(100);
+      }
+      assertTrue(Files.isRegularFile(log) && Files.readString(log).contains(marker),
+          "publisher did not reach " + stage + " stage; log: " + log);
+      child.destroy();
+      if (forceAfterBudget) {
+        assertFalse(child.waitFor(3, TimeUnit.SECONDS), "blocked shutdown must outlive its grace budget");
+        assertTrue(Files.readString(log).contains("m3-crash-fixture: shutdown hook blocked"),
+            "the shutdown hook must be active before forced termination");
+        child.destroyForcibly();
+        assertTrue(child.waitFor(10, TimeUnit.SECONDS), "publisher remained alive after forced termination");
+        assertTrue(child.exitValue() != 0, "force-killed publisher must not report successful exit");
+      } else if (!child.waitFor(10, TimeUnit.SECONDS)) {
+        child.destroyForcibly();
+        assertTrue(child.waitFor(10, TimeUnit.SECONDS), "publisher remained alive after force termination");
+      }
+      assertTrue(Files.readString(log).contains(marker));
     } finally {
       if (child.isAlive()) {
         child.destroyForcibly();
-        assertTrue(child.waitFor(10, TimeUnit.SECONDS));
+        assertTrue(child.waitFor(10, TimeUnit.SECONDS), "publisher did not stop after forced termination");
       }
     }
   }
@@ -309,10 +392,9 @@ class M3ProcessRecoveryIT {
       assertEquals(2, state.finalizedRevision());
       var binding = stores.invocations().read(prepared.id(), scope).join().orElseThrow();
       var publication = state.publication().orElseThrow();
-      var decision = stores.decisions().read(publication.sequence(), scope).join().orElseThrow();
-      assertEquals(prepared.id(), decision.invocationId());
-      assertTrue(binding.manifestRoot().filter(decision.manifestRoot()::equals).isPresent());
-      assertTrue(stores.manifests().readRoot(decision.manifestRoot(), scope).join().isPresent(),
+      assertEquals(prepared.id(), publication.invocationId());
+      assertTrue(binding.manifestRoot().filter(publication.manifestRoot()::equals).isPresent());
+      assertTrue(stores.manifests().readRoot(publication.manifestRoot(), scope).join().isPresent(),
           "the selected decision's root remains durable before the replacement owner recovers it");
       var physical = fixture.openPrimary(scope).get(M3PutCommitIT.KEY, 3, ReadProjection.FULL)
           .join().orElseThrow();
@@ -322,21 +404,19 @@ class M3ProcessRecoveryIT {
     }
   }
 
-  private static void recoverAndVerify(M3TestEnvironment fixture, Prepared prepared, byte[] priorValue)
+  private void recoverAndVerify(M3TestEnvironment fixture, Prepared prepared,
+      byte[] priorValue, StorageTableBinding.Layout layout)
       throws Exception {
+    runRecoveryWithCandidatePackage(fixture, prepared, layout);
     var budgets = budgets(fixture);
     RequestScope scope = RequestScope.withTimeout(TIMEOUT);
     try {
       var stores = openStores(fixture, scope);
-      var recovery = new RecoveryManager(fixture.system().profileFingerprint(), stores.control(),
-          new CommitOwnerService(stores.control()), stores.invocations(), stores.outcomes(), stores.finalizer());
-      var selected = stores.control().read(scope).join().orElseThrow().state();
-      assertEquals(stores.invocations().read(prepared.id(), scope).join().orElseThrow().preparedOwnerEpoch(),
-          selected.ownerEpoch());
-      long now = System.currentTimeMillis();
-      var recovered = recovery.recover("m3-recovery-owner", now, now + 60_000, scope).join();
-      assertEquals(RecoveryManager.State.FINALIZED, recovered.state());
-      assertEquals(Math.addExact(selected.ownerEpoch(), 1), recovered.owner().orElseThrow().epoch());
+      var state = stores.control().read(scope).join().orElseThrow().state();
+      var binding = stores.invocations().read(prepared.id(), scope).join().orElseThrow();
+      assertEquals(Math.addExact(binding.preparedOwnerEpoch(), 1), state.ownerEpoch(),
+          "the independent packaged process must take over at a higher owner epoch");
+      assertFalse(state.publication().isPresent());
       var account = budgets.admit(fixture.system().tableGroupId(), scope, reservation());
       try (var result = stores.invocationResults().resolve(prepared.id(), prepared.digest(),
           M3PutCommitIT.AUTHORIZATION, scope, account).join()) {
@@ -348,7 +428,7 @@ class M3ProcessRecoveryIT {
       var physical = fixture.openPrimary(scope).get(M3PutCommitIT.KEY, 3, ReadProjection.FULL)
           .join().orElseThrow();
       assertArrayEquals(new byte[] {9, (byte) 0xff}, physical.value().orElseThrow());
-      var state = stores.control().read(scope).join().orElseThrow().state();
+      state = stores.control().read(scope).join().orElseThrow().state();
       assertFalse(state.publication().isPresent());
       assertEquals(3, state.publishedRevision());
       assertEquals(3, state.finalizedRevision());
@@ -356,6 +436,44 @@ class M3ProcessRecoveryIT {
     } finally {
       closeAndDrain(scope, budgets);
     }
+  }
+
+  private void runRecoveryWithCandidatePackage(M3TestEnvironment fixture, Prepared prepared,
+      StorageTableBinding.Layout layout) throws Exception {
+    Path run = Files.createDirectory(temporaryDirectory.resolve(
+        layout.name().toLowerCase() + "-recovery"));
+    Path configuration = run.resolve("hbase-site.xml");
+    Path hosts = run.resolve("hosts");
+    Path log = run.resolve("recovery.log");
+    fixture.writeClientConfiguration(configuration);
+    Files.writeString(hosts, "127.0.0.1 localhost\n::1 localhost\n");
+    String current = fixture.current().map(value -> value.table().getNameAsString()).orElse("-");
+    Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Djdk.net.hosts.file=" + hosts.toAbsolutePath(), "-cp", candidatePackageClasspath(),
+        M3RecoveryOwnerMain.class.getName(), configuration.toString(),
+        fixture.system().tableGroupId(), fixture.system().table().getNameAsString(),
+        fixture.saltProfileId(), layout.name(), fixture.primary().table().getNameAsString(), current,
+        prepared.id().value().toString())
+        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+    try {
+      assertTrue(child.pid() > 0 && child.pid() != ProcessHandle.current().pid());
+      assertTrue(child.waitFor(90, TimeUnit.SECONDS), "candidate-package recovery process did not exit; log: " + log);
+      assertEquals(0, child.exitValue(), "candidate-package recovery failed; log: " + log);
+      assertTrue(Files.readString(log).contains(
+          "m3-package-recovery: finalized invocation=" + prepared.id()),
+          "recovery marker did not name the selected invocation; log: " + log);
+    } finally {
+      if (child.isAlive()) {
+        child.destroyForcibly();
+        assertTrue(child.waitFor(10, TimeUnit.SECONDS));
+      }
+    }
+  }
+
+  private static String candidatePackageClasspath() throws Exception {
+    String configured = System.getenv("J56_TEST_RUNTIME_DIR");
+    if (configured == null || configured.isBlank()) return System.getProperty("java.class.path");
+    return M5RuntimePackageTestSupport.classpath(Path.of(configured));
   }
 
   private static TableGroupStores openStores(M3TestEnvironment fixture, RequestScope scope) {
