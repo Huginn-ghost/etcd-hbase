@@ -10,8 +10,17 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verify;
 
+import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.SharedEventTailer;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.server.observability.RequestMetrics;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class M3TableGroupRuntimeWorkerLifecycleTest {
@@ -108,6 +117,7 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       var history = mock(EventHistoryWorker.class);
       var historyReady = new java.util.concurrent.CompletableFuture<Void>();
       when(history.initialReadiness()).thenReturn(historyReady);
+      when(history.readinessAfterCurrentCycle()).thenReturn(CompletableFuture.completedFuture(null));
       pending.installEventHistoryWorker(history);
 
       verify(history, times(1)).start();
@@ -123,6 +133,53 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       ready.get(5, java.util.concurrent.TimeUnit.SECONDS);
       pending.ownerLost();
       verify(history).stop();
+    }
+  }
+
+  @Test
+  void startupWaitsForTailerInstallingCycleToRecoverAndDrain() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attempt = new AtomicInteger();
+    var retryStarted = new CountDownLatch(1);
+    var retry = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var physical = new CompletableFuture<Void>();
+    var owner = new CommitOwnerService.OwnerToken("owner", 1);
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      int current = attempt.incrementAndGet();
+      if (current == 1) {
+        return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+      }
+      if (current == 2) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      request.startIfOpen(() -> request.trackPhysicalProducer(physical));
+      retryStarted.countDown();
+      return retry;
+    }, new RequestMetrics());
+    try (var scope = RequestScope.withoutDeadline()) {
+      var pending = new M3TableGroupRuntime.Pending(scope, null, true);
+      var expiry = mock(LeaseExpiryWorker.class);
+      when(expiry.initialReadiness()).thenReturn(CompletableFuture.completedFuture(null));
+      pending.startExpiryWorker(expiry);
+      pending.installEventHistoryWorker(worker);
+      var ready = pending.initialReadiness();
+      assertTrue(retryStarted.await(5, TimeUnit.SECONDS));
+      assertFalse(worker.isReady());
+      pending.installEventTailer(mock(SharedEventTailer.class));
+      assertFalse(ready.isDone(), "tailer installation precedes worker recovery");
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      assertFalse(ready.isDone(), "startup must wait for the cycle's physical producers");
+      physical.complete(null);
+      ready.get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+      pending.ownerLost();
+    } finally {
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      physical.complete(null);
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
     }
   }
 

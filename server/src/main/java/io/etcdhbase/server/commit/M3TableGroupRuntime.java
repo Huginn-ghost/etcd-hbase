@@ -1521,12 +1521,12 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       historyReady.whenComplete((ignored, failure) -> {
         if (failure != null) eventTailerReady.completeExceptionally(failure);
       });
-      CompletableFuture<Void> tailerReady = eventTailerReady.thenApply(tailer -> {
+      CompletableFuture<Void> tailerReady = eventTailerReady.thenCompose(tailer -> {
         if (tailer.isClosed()) {
-          throw new java.util.concurrent.CompletionException(
-              new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+          return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
         }
-        return null;
+        // Installation happens inside a history cycle, before its cleanup and failure state settle.
+        return history.readinessAfterCurrentCycle();
       });
       return CompletableFuture.allOf(current.initialReadiness(), historyReady, tailerReady);
     }
