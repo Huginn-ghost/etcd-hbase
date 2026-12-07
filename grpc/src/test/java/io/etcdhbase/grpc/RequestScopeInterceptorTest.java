@@ -201,6 +201,16 @@ class RequestScopeInterceptorTest {
       });
       activeScope.get().trackPhysicalProducer(physicalProducer);
 
+      var saturatedCall = newCall(MethodDescriptor.MethodType.UNARY);
+      var saturatedStatus = new AtomicReference<Status>();
+      var saturatedTerminated = new CountDownLatch(1);
+      observeClose(saturatedCall, saturatedStatus, saturatedTerminated);
+      interceptor.interceptCall(saturatedCall, new Metadata(), emptyHandler());
+      assertTrue(saturatedTerminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.RESOURCE_EXHAUSTED, saturatedStatus.get().getCode());
+      assertEquals(1, interceptor.activeRequests(),
+          "capacity rejection must not release the admitted request's physical producer hold");
+
       interceptor.stopAcceptingRequests();
       interceptor.cancelInFlightRequests();
 

@@ -129,6 +129,7 @@ class BootstrapTest {
         installReadyServices(bootstrap);
 
         assertEquals("opaque-token", auth.authenticate(authenticate).getToken());
+        awaitRequestResourcesReleased(bootstrap);
         assertEquals(Status.Code.UNAVAILABLE,
             assertThrows(StatusRuntimeException.class, () -> memberList.memberList(memberListRequest))
                 .getStatus().getCode());
@@ -138,10 +139,13 @@ class BootstrapTest {
 
         lifecycle.reportGroupReady("group");
         assertNotNull(memberList.memberList(memberListRequest));
+        awaitRequestResourcesReleased(bootstrap);
         assertNotNull(kv.range(range));
+        awaitRequestResourcesReleased(bootstrap);
         assertNotNull(MaintenanceGrpc.newBlockingStub(channel)
             .withDeadlineAfter(2, TimeUnit.SECONDS)
             .status(Rpc.StatusRequest.getDefaultInstance()));
+        awaitRequestResourcesReleased(bootstrap);
       } finally {
         channel.shutdownNow();
         assertTrue(channel.awaitTermination(2, TimeUnit.SECONDS));
@@ -168,6 +172,15 @@ class BootstrapTest {
     });
     bootstrap.replaceRuntimeServices(kv, new LeaseService(), new WatchService(), auth, cluster,
         readyMaintenanceService());
+  }
+
+  private static void awaitRequestResourcesReleased(Bootstrap bootstrap) throws InterruptedException {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (bootstrap.activeRequests() != 0 && System.nanoTime() < deadlineNanos) {
+      TimeUnit.MILLISECONDS.sleep(1);
+    }
+    assertEquals(0, bootstrap.activeRequests(),
+        "the next RPC must wait until the previous request scope releases its permit");
   }
 
   private static MaintenanceService readyMaintenanceService() {
