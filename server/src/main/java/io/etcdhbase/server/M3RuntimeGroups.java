@@ -120,18 +120,16 @@ final class M3RuntimeGroups implements AutoCloseable {
       @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
           RuntimeLifecycle.RuntimeHealthSource healthSource) {}
       @Override public void groupReady(String group, M3TableGroupRuntime runtime) {}
+      @Override public CompletionStage<Void> startupFailed(Throwable failure,
+          RuntimeShutdownDeadline deadline) {
+        return CompletableFuture.completedFuture(null);
+      }
     };
 
     void servicesReady(String group, M3TableGroupRuntime runtime,
         RuntimeLifecycle.RuntimeHealthSource healthSource);
     void groupReady(String group, M3TableGroupRuntime runtime);
-    default CompletionStage<Void> startupFailed(Throwable failure) {
-      return CompletableFuture.completedFuture(null);
-    }
-    default CompletionStage<Void> startupFailed(Throwable failure,
-        RuntimeShutdownDeadline deadline) {
-      return startupFailed(failure);
-    }
+    CompletionStage<Void> startupFailed(Throwable failure, RuntimeShutdownDeadline deadline);
   }
 
   static final class StartupRollback {

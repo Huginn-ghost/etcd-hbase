@@ -24,13 +24,14 @@ import org.junit.jupiter.api.Test;
 
 class M3RuntimeGroupsTest {
   @Test
-  void runtimeStartupListenerLegacyFailureEntryStopsAdmission() {
+  void runtimeStartupListenerStopsAdmissionOnFailure() {
     var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
     lifecycle.authenticationReady("group");
     lifecycle.beginRecovery();
 
     var listener = RuntimeServer.startupListener(List.of(), lifecycle, (group, snapshot) -> {});
-    var requestsDrained = listener.startupFailed(new IllegalStateException("startup failed"));
+    var requestsDrained = listener.startupFailed(new IllegalStateException("startup failed"),
+        RuntimeShutdownDeadline.afterMillis(1_000));
 
     assertEquals(RuntimeLifecycle.Phase.DRAINING, lifecycle.snapshot().phase());
     assertTrue(requestsDrained.toCompletableFuture().isDone());
@@ -342,7 +343,8 @@ class M3RuntimeGroupsTest {
       @Override public void groupReady(String group,
           M3TableGroupRuntime runtime) { }
 
-      @Override public CompletableFuture<Void> startupFailed(Throwable failure) {
+      @Override public CompletableFuture<Void> startupFailed(Throwable failure,
+          RuntimeShutdownDeadline deadline) {
         assertTrue(authAvailable.get(), "Auth may already be reachable before data readiness");
         admissionStopped.set(true);
         authAvailable.set(false);
@@ -396,7 +398,8 @@ class M3RuntimeGroupsTest {
 
       @Override public void groupReady(String group, M3TableGroupRuntime runtime) { }
 
-      @Override public CompletableFuture<Void> startupFailed(Throwable failure) {
+      @Override public CompletableFuture<Void> startupFailed(Throwable failure,
+          RuntimeShutdownDeadline deadline) {
         throw new IllegalStateException("could not stop admission");
       }
     };
@@ -408,6 +411,50 @@ class M3RuntimeGroupsTest {
     assertFalse(deferredClose.isDone());
     assertEquals(0, providerCloseCount.get(), "retain resources if requests may still be admitted");
     assertEquals(1, startupFailure.getSuppressed().length);
+    resources.close();
+    assertEquals(1, providerCloseCount.get());
+  }
+
+  @Test
+  void failedStartupKeepsResourcesOpenWhenListenerReturnsNullDrain() {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var providerCloseCount = new AtomicInteger();
+    resources.configureCredentialKeyProvider(new CredentialKeyProvider() {
+      @Override public String activeKeyId() { return "key"; }
+      @Override public byte[] keyBytes(String keyId) { return new byte[0]; }
+      @Override public void close() { providerCloseCount.incrementAndGet(); }
+    });
+
+    var callbackCount = new AtomicInteger();
+    M3RuntimeGroups.StartupListener startupListener = new M3RuntimeGroups.StartupListener() {
+      @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) { }
+
+      @Override public void groupReady(String group, M3TableGroupRuntime runtime) { }
+
+      @Override public CompletableFuture<Void> startupFailed(Throwable failure,
+          RuntimeShutdownDeadline deadline) {
+        callbackCount.incrementAndGet();
+        return null;
+      }
+    };
+
+    var startupFailure = new IllegalStateException("initial readiness failed");
+    var rollback = new M3RuntimeGroups.StartupRollback(startupListener, 0);
+    var requestsDrained = rollback.begin(startupFailure);
+    var deferredClose = M3RuntimeGroups.closeAfter(
+        CompletableFuture.completedFuture(null), resources, requestsDrained);
+
+    assertFalse(requestsDrained.toCompletableFuture().isDone());
+    assertFalse(deferredClose.isDone());
+    assertEquals(1, callbackCount.get());
+    assertEquals(1, startupFailure.getSuppressed().length);
+    assertTrue(startupFailure.getSuppressed()[0] instanceof NullPointerException);
+    assertSame(requestsDrained,
+        rollback.begin(new IllegalStateException("secondary startup failure")));
+    assertEquals(1, callbackCount.get(), "a null drain must not trigger a retry or fake success");
+    assertEquals(0, providerCloseCount.get(), "retain resources while request drain is unknown");
+
     resources.close();
     assertEquals(1, providerCloseCount.get());
   }

@@ -71,7 +71,8 @@ class BootstrapTest {
       AuthGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS)
           .authenticate(Rpc.AuthenticateRequest.getDefaultInstance());
       var startup = RuntimeServer.startupListener(List.of(bootstrap), lifecycle, (group, snapshot) -> {});
-      var requests = startup.startupFailed(new IllegalStateException("startup failed"));
+      var requests = startup.startupFailed(new IllegalStateException("startup failed"),
+          RuntimeShutdownDeadline.afterMillis(5_000));
       var groupResources = new M3RuntimeGroups.GroupResources();
       var cleanup = M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null),
           groupResources, requests);

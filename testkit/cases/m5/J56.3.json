@@ -56,9 +56,12 @@
         "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer",
         "halfOpenedResourceRetriesOnlyItsFailedCloseStep",
         "backendFactoryWaitsForRuntimeScannerAndRequestDrain",
-        "runtimeStartupListenerLegacyFailureEntryStopsAdmission",
+        "runtimeStartupListenerStopsAdmissionOnFailure",
         "startupRollbackSharesItsDeadlineAndStopsOwnersRegisteredBeforeAndAfterExpiry",
-        "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved"
+        "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved",
+        "startupFailureStopsAuthAdmissionAndWaitsForRequestDrainBeforeClosingGroupResources",
+        "failedStartupKeepsResourcesOpenWhenAdmissionCannotBeStopped",
+        "failedStartupKeepsResourcesOpenWhenListenerReturnsNullDrain"
       ]
     },
     {

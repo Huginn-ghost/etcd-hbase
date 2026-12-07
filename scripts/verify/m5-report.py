@@ -93,9 +93,12 @@ J56_3_REQUIRED_TESTS = {
          "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer",
          "halfOpenedResourceRetriesOnlyItsFailedCloseStep",
          "backendFactoryWaitsForRuntimeScannerAndRequestDrain",
-         "runtimeStartupListenerLegacyFailureEntryStopsAdmission",
+         "runtimeStartupListenerStopsAdmissionOnFailure",
          "startupRollbackSharesItsDeadlineAndStopsOwnersRegisteredBeforeAndAfterExpiry",
-         "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved"},
+         "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved",
+         "startupFailureStopsAuthAdmissionAndWaitsForRequestDrainBeforeClosingGroupResources",
+         "failedStartupKeepsResourcesOpenWhenAdmissionCannotBeStopped",
+         "failedStartupKeepsResourcesOpenWhenListenerReturnsNullDrain"},
     ("server", "surefire", "io.etcdhbase.server.RuntimeServerTest"):
         {"startsMultipleLoopbackAliasesAndClosesIdempotently"},
     ("server", "surefire", "io.etcdhbase.server.commit.BoundedPublicationHandoffTest"):

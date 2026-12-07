@@ -154,12 +154,6 @@ public final class RuntimeServer implements AutoCloseable {
       }
 
       @Override
-      public java.util.concurrent.CompletionStage<Void> startupFailed(Throwable failure) {
-        return startupFailed(failure,
-            RuntimeShutdownDeadline.afterMillis(DEFAULT_SHUTDOWN_TIMEOUT_MS));
-      }
-
-      @Override
       public java.util.concurrent.CompletionStage<Void> startupFailed(
           Throwable failure, RuntimeShutdownDeadline deadline) {
         rollbackDeadlineObserver.accept(deadline);
