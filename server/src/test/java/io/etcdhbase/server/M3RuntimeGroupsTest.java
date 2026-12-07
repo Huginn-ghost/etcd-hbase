@@ -14,9 +14,10 @@ import io.etcdhbase.server.config.M3RuntimeConfiguration.MemberAdvertisement;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -67,6 +68,54 @@ class M3RuntimeGroupsTest {
 
     assertEquals(1, initialStops.get(), "an owner stop callback must run only once");
     assertSame(lateStopFailure, primary.getSuppressed()[0]);
+  }
+
+  @Test
+  void shutdownDeadlineStopsOwnerRenewalsWhenDrainWaitTimesOut() throws Exception {
+    var drained = new CompletableFuture<Void>();
+    var ownerStopped = new CountDownLatch(1);
+    var stop = new M3RuntimeGroups.ShutdownOwnerDeadlineStop();
+    var deadline = RuntimeShutdownDeadline.afterNanos(TimeUnit.MILLISECONDS.toNanos(30),
+        System::nanoTime);
+    stop.schedule(deadline, ownerStopped::countDown);
+
+    assertThrows(TimeoutException.class,
+        () -> drained.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS));
+    assertTrue(ownerStopped.await(2, TimeUnit.SECONDS),
+        "owner renewal stop must run at the shared deadline");
+    assertTrue(deadline.isExpired());
+    assertFalse(drained.isDone(), "stopping renewals must not fake a completed drain");
+
+    stop.complete(drained, null);
+    drained.get(1, TimeUnit.SECONDS);
+  }
+
+  @Test
+  void shutdownDeadlineStopsOwnerRenewalsAfterDrainWaitIsInterrupted() throws Exception {
+    var drained = new CompletableFuture<Void>();
+    var ownerStopped = new CountDownLatch(1);
+    var stop = new M3RuntimeGroups.ShutdownOwnerDeadlineStop();
+    var deadline = RuntimeShutdownDeadline.afterNanos(TimeUnit.MILLISECONDS.toNanos(30),
+        System::nanoTime);
+    stop.schedule(deadline, ownerStopped::countDown);
+
+    Thread.currentThread().interrupt();
+    assertThrows(InterruptedException.class, () -> {
+      try {
+        drained.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
+      }
+    });
+    assertTrue(Thread.interrupted(), "the waiter must preserve its interrupt status");
+    assertTrue(ownerStopped.await(2, TimeUnit.SECONDS),
+        "the deadline action must not depend on the interrupted waiter");
+    assertTrue(deadline.isExpired());
+    assertFalse(drained.isDone(), "interruption must not fake a completed drain");
+
+    stop.complete(drained, null);
+    drained.get(1, TimeUnit.SECONDS);
   }
 
   @Test

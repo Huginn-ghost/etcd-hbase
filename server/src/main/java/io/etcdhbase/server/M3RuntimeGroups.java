@@ -234,6 +234,33 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
+  /** Runs the owner-lease deadline action independently of the thread waiting for drain. */
+  static final class ShutdownOwnerDeadlineStop {
+    private boolean drainCompleted;
+    private Throwable stopFailure;
+
+    void schedule(RuntimeShutdownDeadline deadline, Runnable stop) {
+      CompletableFuture.delayedExecutor(deadline.remainingNanos(), TimeUnit.NANOSECONDS)
+          .execute(() -> stopUnlessDrained(stop));
+    }
+
+    private synchronized void stopUnlessDrained(Runnable stop) {
+      if (drainCompleted) return;
+      try { stop.run(); }
+      catch (RuntimeException | Error failure) {
+        stopFailure = appendFailure(stopFailure, failure);
+      }
+    }
+
+    synchronized void complete(CompletableFuture<Void> drained, Throwable cleanupFailure) {
+      if (drainCompleted) return;
+      drainCompleted = true;
+      Throwable failure = appendFailure(cleanupFailure, stopFailure);
+      if (failure == null) drained.complete(null);
+      else drained.completeExceptionally(failure);
+    }
+  }
+
   private M3RuntimeGroups(Map<String, ManagedGroup> groups, ScanScheduler scans,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
       Map<String, ScheduledFuture<?>> memberRenewals) {
@@ -1139,6 +1166,8 @@ final class M3RuntimeGroups implements AutoCloseable {
     Objects.requireNonNull(requestsDrained, "requestsDrained");
     Objects.requireNonNull(deadline, "deadline");
     if (!closing.compareAndSet(false, true)) return;
+    var ownerDeadlineStop = new ShutdownOwnerDeadlineStop();
+    ownerDeadlineStop.schedule(deadline, this::stopOwnerRenewalsAfterShutdownDeadline);
     memberRenewals.values().forEach(renewal -> renewal.cancel(false));
     List<CompletableFuture<Void>> cleanup = new ArrayList<>();
     for (ManagedGroup group : groups.values()) {
@@ -1168,10 +1197,9 @@ final class M3RuntimeGroups implements AutoCloseable {
       cleanup.add(closeWhenDrained(group.runtime().drained(), scansDrained, workDrained,
           group.resources()::close));
     }
-    closeAfterSettled(cleanup, () -> {}).whenComplete((ignored, failure) -> {
-      if (failure == null) drained.complete(null);
-      else drained.completeExceptionally(unwrapCompletion(failure));
-    });
+    closeAfterSettled(cleanup, () -> {}).whenComplete((ignored, failure) ->
+        ownerDeadlineStop.complete(drained,
+            failure == null ? null : unwrapCompletion(failure)));
   }
 
   static CompletableFuture<Void> closeWhenDrained(CompletionStage<Void> runtime,
