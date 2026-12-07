@@ -111,6 +111,7 @@ class M5AuthenticateGatewayProcessIT {
   private static final String OWNER_C = "m5-owner-c";
   private static final int OWNER_LEASE_MS = 12_000;
   private static final int HEARTBEAT_MS = 1_000;
+  private static final int FORCED_SHUTDOWN_TIMEOUT_MS = 1_000;
   private static final Set<PosixFilePermission> PRIVATE_FILE = EnumSet.of(
       PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
   private static final ByteKey PIN_CONFIGURATION = ByteKey.copyOf(
@@ -220,9 +221,17 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.SIGTERM_OUTBOUND);
   }
 
+  @Test
+  void shutdownBudgetExpiryStopsOwnerRenewalBeforeForcedExitAndRecovery() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows"),
+        "the package shutdown check sends POSIX SIGTERM");
+    exerciseAuthenticatedRuntimes(Scenario.SIGTERM_OUTBOUND_FORCED);
+  }
+
   private enum Scenario {
     BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
-    STARTUP_READINESS, SIGTERM_SHUTDOWN, SIGTERM_OUTBOUND
+    STARTUP_READINESS, SIGTERM_SHUTDOWN, SIGTERM_OUTBOUND, SIGTERM_OUTBOUND_FORCED
   }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
@@ -283,8 +292,11 @@ class M5AuthenticateGatewayProcessIT {
           new OwnerPeer(OWNER_A, "127.0.0.1", ownerAPort, OWNER_A),
           new OwnerPeer(OWNER_B, "127.0.0.1", ownerBPort, OWNER_B),
           new OwnerPeer(OWNER_C, "127.0.0.1", ownerCPort, OWNER_C));
+      int shutdownTimeoutMs = scenario == Scenario.SIGTERM_OUTBOUND_FORCED
+          ? FORCED_SHUTDOWN_TIMEOUT_MS : 30_000;
       Path activationA = writeActivation(repositoryRoot, OWNER_A, "51", ownerAPort,
-          ownerACertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
+          ownerACertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs,
+          shutdownTimeoutMs);
       if (scenario == Scenario.SIGTERM_SHUTDOWN) {
         activationA = enableMemberAdvertisement(activationA, OWNER_A, apiPortA);
       }
@@ -301,13 +313,18 @@ class M5AuthenticateGatewayProcessIT {
             "the unique test table group must have no owner before A starts");
       }
       try {
-        if (scenario == Scenario.SIGTERM_OUTBOUND) {
+        if (scenario == Scenario.SIGTERM_OUTBOUND
+            || scenario == Scenario.SIGTERM_OUTBOUND_FORCED) {
           Path barrier = Files.createDirectory(temporary.resolve("outbound-barrier"));
+          Path shutdownBlock = scenario == Scenario.SIGTERM_OUTBOUND_FORCED
+              ? Files.createDirectory(temporary.resolve("shutdown-block")) : null;
           processA = startPackagedRuntimeMain(apiServerFile, activationA, hbaseSite,
-              krb5Configuration, "runtime-outbound.log", apiPortA, j56PackageRuntimeDirectory(), barrier);
+              krb5Configuration, "runtime-outbound.log", apiPortA, j56PackageRuntimeDirectory(),
+              barrier, shutdownBlock);
           verifySigtermDuringOutbound(processA, apiServerCFile, activationC, hbaseSite,
               krb5Configuration, apiCertificate.certificate(), realm, hbase, plan,
-              adminPrincipal, adminKeytab, apiPortC, barrier);
+              adminPrincipal, adminKeytab, apiPortC, barrier, shutdownBlock,
+              scenario == Scenario.SIGTERM_OUTBOUND_FORCED);
           processA = null;
           return;
         }
@@ -1216,6 +1233,14 @@ class M5AuthenticateGatewayProcessIT {
   private Path writeActivation(Path repositoryRoot, String instanceId, String memberId,
       int ownerPort, TestTlsCertificate certificate, Path trustedPeers,
       List<OwnerPeer> peers, boolean publicTestLease, int ownerLeaseMs, int heartbeatMs) throws Exception {
+    return writeActivation(repositoryRoot, instanceId, memberId, ownerPort, certificate,
+        trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs, 30_000);
+  }
+
+  private Path writeActivation(Path repositoryRoot, String instanceId, String memberId,
+      int ownerPort, TestTlsCertificate certificate, Path trustedPeers,
+      List<OwnerPeer> peers, boolean publicTestLease, int ownerLeaseMs, int heartbeatMs,
+      int shutdownTimeoutMs) throws Exception {
     ObjectMapper mapper = new ObjectMapper();
     ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
         repositoryRoot.resolve(publicTestLease
@@ -1224,7 +1249,7 @@ class M5AuthenticateGatewayProcessIT {
         .put("owner_lease_ms", ownerLeaseMs)
         .put("heartbeat_ms", heartbeatMs)
         .put("startup_timeout_ms", 90_000)
-        .put("shutdown_timeout_ms", 30_000)
+        .put("shutdown_timeout_ms", shutdownTimeoutMs)
         .put("owner_instance_id", instanceId);
     ObjectNode forwarding = tree.putObject("owner_forwarding")
         .put("bind_host", "127.0.0.1")
@@ -1310,12 +1335,19 @@ class M5AuthenticateGatewayProcessIT {
       Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime)
       throws Exception {
     return startPackagedRuntimeMain(runtime, activation, hbaseSite, krb5Configuration,
-        logName, expectedPort, packagedRuntime, null);
+        logName, expectedPort, packagedRuntime, null, null);
   }
 
   private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
       Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime, Path barrier)
       throws Exception {
+    return startPackagedRuntimeMain(runtime, activation, hbaseSite, krb5Configuration,
+        logName, expectedPort, packagedRuntime, barrier, null);
+  }
+
+  private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime,
+      Path barrier, Path shutdownBlock) throws Exception {
     Path log = temporary.resolve(logName);
     String classpath = packagedRuntimeClasspath(packagedRuntime);
     var command = new java.util.ArrayList<String>();
@@ -1326,6 +1358,9 @@ class M5AuthenticateGatewayProcessIT {
       classpath += System.getProperty("path.separator") + byteBuddy;
       command.add("-javaagent:" + createOutboundAgent());
       command.add("-Dj56.test.outbound.barrier=" + barrier.toAbsolutePath());
+    }
+    if (shutdownBlock != null) {
+      command.add("-Dj56.test.shutdown.block=" + shutdownBlock.toAbsolutePath());
     }
     command.addAll(List.of("-Djava.security.krb5.conf=" + krb5Configuration,
         "-cp", classpath,
@@ -1367,7 +1402,8 @@ class M5AuthenticateGatewayProcessIT {
   private void verifySigtermDuringOutbound(ProcessNode process, Path replacementRuntime,
       Path replacementActivation, Path hbaseSite, Path krb5Configuration, Path certificate,
       String realm, Configuration hbase, M3TableGroupPlan plan, String adminPrincipal,
-      Path adminKeytab, int replacementPort, Path barrier) throws Exception {
+      Path adminKeytab, int replacementPort, Path barrier, Path shutdownBlock,
+      boolean forceAfterBudget) throws Exception {
     ManagedChannel channel = tlsChannel(process.port(), certificate);
     var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
     ProcessNode replacement = null;
@@ -1399,7 +1435,8 @@ class M5AuthenticateGatewayProcessIT {
                 && emitter.toString().endsWith(".jar"),
             "Put response emitter must be loaded from the packaged runtime: " + evidence);
         assertFalse(put.isDone(), "the client response must still be blocked at the framing barrier");
-        assertEquals(before + 1, control.read().publishedRevision(),
+        CommitState selected = control.read();
+        assertEquals(before + 1, selected.publishedRevision(),
             "the Put must already be durably published before SIGTERM");
         process.process.destroy();
         Path stopped = barrier.resolve("admission-stopped");
@@ -1416,14 +1453,46 @@ class M5AuthenticateGatewayProcessIT {
         assertTrue(rejection.getStatus().getCode() == Status.Code.UNAVAILABLE
                 || rejection.getStatus().getCode() == Status.Code.CANCELLED,
             "new requests must be rejected during shutdown: " + rejection.getStatus());
-        Files.writeString(barrier.resolve("release"), "release\n");
-        process.close();
-        try {
-          assertEquals(before + 1, put.get(30, TimeUnit.SECONDS).getHeader().getRevision());
-        } catch (ExecutionException failed) {
-          Status.Code code = Status.fromThrowable(failed.getCause()).getCode();
-          assertTrue(code == Status.Code.CANCELLED || code == Status.Code.UNAVAILABLE,
-              "shutdown must not produce an unrelated Put failure: " + failed.getCause());
+        if (forceAfterBudget) {
+          assertTrue(shutdownBlock != null, "forced shutdown requires the test hook barrier");
+          Path hookEntered = shutdownBlock.resolve("hook-entered");
+          long hookDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+          while (!Files.exists(hookEntered) && System.nanoTime() < hookDeadline
+              && process.process.isAlive()) {
+            Thread.sleep(50);
+          }
+          assertTrue(Files.exists(hookEntered),
+              "the independent shutdown hook must hold the process for the forced-exit probe");
+
+          Thread.sleep(FORCED_SHUTDOWN_TIMEOUT_MS + HEARTBEAT_MS * 2L);
+          assertTrue(process.process.isAlive(), "the test hook must keep the process alive past budget");
+          CommitState afterBudget = control.read();
+          long frozenOwnerDeadline = afterBudget.ownerLeaseDeadlineEpochMillis();
+          assertTrue(frozenOwnerDeadline > System.currentTimeMillis(),
+              "deadline expiry must stop renewal while preserving the durable owner lease");
+          long stableUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEARTBEAT_MS * 2L);
+          while (System.nanoTime() < stableUntil) {
+            Thread.sleep(100);
+            assertEquals(frozenOwnerDeadline, control.read().ownerLeaseDeadlineEpochMillis(),
+                "production owner renewal must stop after the shutdown deadline");
+          }
+
+          process.forceTerminate();
+          CommitState afterKill = control.read();
+          assertEquals(originalEpoch, afterKill.ownerEpoch(),
+              "forced process exit must preserve the old durable fencing epoch");
+          assertEquals(before + 1, afterKill.publishedRevision(),
+              "forced process exit must preserve the committed publication");
+        } else {
+          Files.writeString(barrier.resolve("release"), "release\n");
+          process.close();
+          try {
+            assertEquals(before + 1, put.get(30, TimeUnit.SECONDS).getHeader().getRevision());
+          } catch (ExecutionException failed) {
+            Status.Code code = Status.fromThrowable(failed.getCause()).getCode();
+            assertTrue(code == Status.Code.CANCELLED || code == Status.Code.UNAVAILABLE,
+                "shutdown must not produce an unrelated Put failure: " + failed.getCause());
+          }
         }
       }
       Thread.sleep(OWNER_LEASE_MS + HEARTBEAT_MS);
@@ -1445,6 +1514,10 @@ class M5AuthenticateGatewayProcessIT {
       }
     } finally {
       Files.writeString(barrier.resolve("release"), "release\n");
+      if (shutdownBlock != null) {
+        Files.writeString(shutdownBlock.resolve("release-shutdown"), "release\n");
+        if (process.process.isAlive()) process.forceTerminate();
+      }
       executor.shutdownNow();
       closeChannel(channel);
       closeProcess(replacement);
@@ -1754,6 +1827,17 @@ class M5AuthenticateGatewayProcessIT {
       process.descendants().forEach(ProcessHandle::destroyForcibly);
       process.destroyForcibly();
       process.waitFor(10, TimeUnit.SECONDS);
+    }
+
+    private void forceTerminate() throws InterruptedException {
+      if (closed) return;
+      closed = true;
+      process.descendants().forEach(ProcessHandle::destroyForcibly);
+      process.destroyForcibly();
+      if (!process.waitFor(10, TimeUnit.SECONDS)) {
+        throw new AssertionError("runtime process remained alive after forced termination; log:\n"
+            + readLog());
+      }
     }
 
     @Override

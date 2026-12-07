@@ -27,6 +27,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
@@ -94,10 +96,12 @@ public final class RuntimeServer implements AutoCloseable {
     Map<String, RequestMetrics> metricsByGroup = new LinkedHashMap<>();
     List<Bootstrap> opened = new ArrayList<>();
     M3RuntimeGroups groups = null;
+    var startupRollbackDeadline = new AtomicReference<RuntimeShutdownDeadline>();
     try {
       bindStartupListeners(configuration, lifecycle, metricsByGroup, opened);
       M3RuntimeGroups.StartupListener startupListener =
-          startupListener(opened, lifecycle, startupObserver, activation.shutdownTimeoutMs());
+          startupListener(opened, lifecycle, startupObserver,
+              deadline -> startupRollbackDeadline.compareAndSet(null, deadline));
 
       groups = M3RuntimeGroups.openForRuntimeServer(configuration, activation, leaseTimeSourceFactory,
           metricsByGroup, startupListener);
@@ -106,7 +110,9 @@ public final class RuntimeServer implements AutoCloseable {
       }
       return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
     } catch (IOException | RuntimeException | Error failure) {
-      cleanupFailedStartup(lifecycle, opened, groups, activation.shutdownTimeoutMs(), failure);
+      RuntimeShutdownDeadline deadline = startupRollbackDeadline.get();
+      if (deadline == null) deadline = RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
+      cleanupFailedStartup(lifecycle, opened, groups, deadline, failure);
       throw failure;
     }
   }
@@ -124,11 +130,12 @@ public final class RuntimeServer implements AutoCloseable {
 
   static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
       RuntimeLifecycle lifecycle, StartupObserver observer) {
-    return startupListener(opened, lifecycle, observer, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    return startupListener(opened, lifecycle, observer, ignored -> {});
   }
 
   private static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
-      RuntimeLifecycle lifecycle, StartupObserver observer, int shutdownTimeoutMs) {
+      RuntimeLifecycle lifecycle, StartupObserver observer,
+      Consumer<RuntimeShutdownDeadline> rollbackDeadlineObserver) {
     return new M3RuntimeGroups.StartupListener() {
       @Override
       public void servicesReady(String group, M3TableGroupRuntime runtime,
@@ -148,7 +155,14 @@ public final class RuntimeServer implements AutoCloseable {
 
       @Override
       public java.util.concurrent.CompletionStage<Void> startupFailed(Throwable failure) {
-        var deadline = RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
+        return startupFailed(failure,
+            RuntimeShutdownDeadline.afterMillis(DEFAULT_SHUTDOWN_TIMEOUT_MS));
+      }
+
+      @Override
+      public java.util.concurrent.CompletionStage<Void> startupFailed(
+          Throwable failure, RuntimeShutdownDeadline deadline) {
+        rollbackDeadlineObserver.accept(deadline);
         boolean admissionStopped = false;
         try {
           stopStartupAdmission(lifecycle, opened);
@@ -183,8 +197,7 @@ public final class RuntimeServer implements AutoCloseable {
   }
 
   private static void cleanupFailedStartup(RuntimeLifecycle lifecycle, List<Bootstrap> opened,
-      M3RuntimeGroups groups, int shutdownTimeoutMs, Throwable failure) {
-    var deadline = RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
+      M3RuntimeGroups groups, RuntimeShutdownDeadline deadline, Throwable failure) {
     boolean admissionStopped = false;
     try {
       stopStartupAdmission(lifecycle, opened);

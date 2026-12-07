@@ -78,6 +78,7 @@ J56_3_SCENARIOS = {
     "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
     "shutdown-deadline-stops-owner-renewal-without-rewriting-the-durable-fence",
     "selected-invocation-decision-root-survive-until-higher-epoch-recovery-on-both-layouts",
+    "production-shutdown-budget-expiry-stops-owner-renewal-before-forced-exit-and-recovery",
     "candidate-package-sigterm-at-prepared-selected-and-post-publication-stages",
     "same-candidate-j56-package-sigterm-completes-production-shutdown-hook",
 }
@@ -90,7 +91,11 @@ J56_3_REQUIRED_TESTS = {
     ("server", "surefire", "io.etcdhbase.server.M3RuntimeGroupsTest"):
         {"memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
          "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer",
-         "halfOpenedResourceRetriesOnlyItsFailedCloseStep"},
+         "halfOpenedResourceRetriesOnlyItsFailedCloseStep",
+         "backendFactoryWaitsForRuntimeScannerAndRequestDrain",
+         "runtimeStartupListenerLegacyFailureEntryStopsAdmission",
+         "startupRollbackSharesItsDeadlineAndStopsOwnersRegisteredBeforeAndAfterExpiry",
+         "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved"},
     ("server", "surefire", "io.etcdhbase.server.RuntimeServerTest"):
         {"startsMultipleLoopbackAliasesAndClosesIdempotently"},
     ("server", "surefire", "io.etcdhbase.server.commit.BoundedPublicationHandoffTest"):
@@ -117,7 +122,8 @@ J56_3_REQUIRED_TESTS = {
          "drainStopsNewCallsAndCancelsExistingStreamScopes"},
     ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
         {"sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement",
-         "sigtermDuringPackagedPutResponseFramingPreservesCommittedResult"},
+         "sigtermDuringPackagedPutResponseFramingPreservesCommittedResult",
+         "shutdownBudgetExpiryStopsOwnerRenewalBeforeForcedExitAndRecovery"},
 }
 J50_SCENARIOS = {
     "opaque-token-and-encrypted-credential-envelope",

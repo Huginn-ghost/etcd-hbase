@@ -746,7 +746,8 @@ class J56_3RegistryTest(unittest.TestCase):
         self.assertIn("RequestScopeInterceptorTest", surefire.split(","))
         self.assertIn("M3ProcessRecoveryIT", surefire.split(","))
         self.assertEqual(
-            "M5AuthenticateGatewayProcessIT#sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
+            "M5AuthenticateGatewayProcessIT#shutdownBudgetExpiryStopsOwnerRenewalBeforeForcedExitAndRecovery"
+            "+sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
             "+sigtermDuringPackagedPutResponseFramingPreservesCommittedResult",
             failsafe,
         )

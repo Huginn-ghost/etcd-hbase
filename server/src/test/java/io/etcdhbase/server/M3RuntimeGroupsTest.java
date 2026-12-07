@@ -19,9 +19,55 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class M3RuntimeGroupsTest {
+  @Test
+  void runtimeStartupListenerLegacyFailureEntryStopsAdmission() {
+    var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
+    lifecycle.authenticationReady("group");
+    lifecycle.beginRecovery();
+
+    var listener = RuntimeServer.startupListener(List.of(), lifecycle, (group, snapshot) -> {});
+    var requestsDrained = listener.startupFailed(new IllegalStateException("startup failed"));
+
+    assertEquals(RuntimeLifecycle.Phase.DRAINING, lifecycle.snapshot().phase());
+    assertTrue(requestsDrained.toCompletableFuture().isDone());
+  }
+
+  @Test
+  void startupRollbackSharesItsDeadlineAndStopsOwnersRegisteredBeforeAndAfterExpiry() {
+    var observedDeadline = new AtomicReference<RuntimeShutdownDeadline>();
+    var listener = new M3RuntimeGroups.StartupListener() {
+      @Override public void servicesReady(String group, M3TableGroupRuntime runtime,
+          RuntimeLifecycle.RuntimeHealthSource healthSource) { }
+      @Override public void groupReady(String group, M3TableGroupRuntime runtime) { }
+      @Override public CompletableFuture<Void> startupFailed(Throwable failure,
+          RuntimeShutdownDeadline deadline) {
+        observedDeadline.set(deadline);
+        return CompletableFuture.completedFuture(null);
+      }
+    };
+    var rollback = new M3RuntimeGroups.StartupRollback(listener, 1_000);
+    var primary = new IllegalStateException("startup failed");
+    var initialStops = new AtomicInteger();
+    rollback.registerOwnerDeadlineStop(initialStops::incrementAndGet);
+
+    var requestDrain = rollback.begin(primary);
+    assertSame(observedDeadline.get(), rollback.deadline());
+    assertSame(requestDrain, rollback.begin(new IllegalStateException("secondary failure")));
+
+    rollback.stopOwnerRenewalsAfterShutdownDeadline(primary);
+    assertEquals(1, initialStops.get());
+    var lateStopFailure = new IllegalStateException("late owner stop failed");
+    rollback.registerOwnerDeadlineStop(() -> { throw lateStopFailure; });
+    rollback.stopOwnerRenewalsAfterShutdownDeadline(primary);
+
+    assertEquals(1, initialStops.get(), "an owner stop callback must run only once");
+    assertSame(lateStopFailure, primary.getSuppressed()[0]);
+  }
+
   @Test
   void failedStartupWaitsForRequestAndRecoveryPhysicalDrainBeforeClosingResources() throws Exception {
     var resources = new M3RuntimeGroups.GroupResources();
@@ -101,6 +147,36 @@ class M3RuntimeGroupsTest {
         });
     assertTrue(expiredFailure instanceof IllegalStateException);
     assertEquals(0, expiredStartCount.get(), "expired shutdown budget must not start revocation");
+  }
+
+  @Test
+  void memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved()
+      throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var scope = RequestScope.withoutDeadline();
+    var cleanupFailure = new IllegalStateException("member scope cleanup failed");
+    var producerFailure = new IllegalStateException("member producer failed");
+    var operation = new CompletableFuture<Void>();
+    var physical = new CompletableFuture<Void>();
+    scope.registerScopedCleanup(() -> { throw cleanupFailure; });
+    scope.trackPhysicalProducer(physical);
+
+    var tracked = resources.trackMemberLifecycle(operation, scope);
+    operation.complete(null);
+    scope.closeAsync(Runnable::run);
+    assertFalse(tracked.isDone(), "drain must wait for physical producer settlement");
+    physical.completeExceptionally(producerFailure);
+
+    ExecutionException failure = assertThrows(ExecutionException.class,
+        () -> tracked.get(2, TimeUnit.SECONDS));
+    assertSame(cleanupFailure, failure.getCause());
+    assertEquals(1, cleanupFailure.getSuppressed().length);
+    assertSame(producerFailure, cleanupFailure.getSuppressed()[0]);
+    assertThrows(ExecutionException.class,
+        () -> resources.memberLifecycleDrained().get(2, TimeUnit.SECONDS),
+        "a settled lifecycle failure must remain observable after active tracking is removed");
+    resources.close();
+    scope.close();
   }
 
   @Test
@@ -216,6 +292,26 @@ class M3RuntimeGroupsTest {
     assertEquals(2, runtimeFailure.getSuppressed().length);
     assertSame(scanFailure, runtimeFailure.getSuppressed()[0]);
     assertSame(closeFailure, runtimeFailure.getSuppressed()[1]);
+    assertEquals(1, closed.get());
+  }
+
+  @Test
+  void backendFactoryWaitsForRuntimeScannerAndRequestDrain() throws Exception {
+    var runtime = new CompletableFuture<Void>();
+    var scans = new CompletableFuture<Void>();
+    var requests = new CompletableFuture<Void>();
+    var closed = new AtomicInteger();
+    var completion = M3RuntimeGroups.closeWhenDrained(
+        runtime, scans, requests, closed::incrementAndGet);
+
+    runtime.complete(null);
+    assertFalse(completion.isDone());
+    assertEquals(0, closed.get());
+    scans.complete(null);
+    assertFalse(completion.isDone());
+    assertEquals(0, closed.get());
+    requests.complete(null);
+    completion.get(2, TimeUnit.SECONDS);
     assertEquals(1, closed.get());
   }
 

@@ -454,9 +454,9 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       }
       return runtime;
     } catch (Exception failure) {
-      throw new StartupException(failure, abort(startup, pending, failure));
+      throw new StartupException(failure, abort(startup, pending, failure), pending);
     } catch (Error fatal) {
-      fatal.addSuppressed(new StartupCleanup(abort(startup, pending, fatal)));
+      fatal.addSuppressed(new StartupCleanup(abort(startup, pending, fatal), pending));
       throw fatal;
     }
   }
@@ -1368,26 +1368,38 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public static final class StartupException extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
+    private final Pending pending;
 
-    private StartupException(Throwable cause, CompletableFuture<Void> cleanup) {
+    private StartupException(Throwable cause, CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
+      this.pending = pending;
     }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
+
+    public void stopOwnerRenewalsAfterShutdownDeadline() {
+      if (pending != null) pending.stopOwnerRenewalsAfterShutdownDeadline();
+    }
   }
 
   /** Carries the same ownership completion when a fatal startup error must be rethrown. */
   public static final class StartupCleanup extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
+    private final Pending pending;
 
-    private StartupCleanup(CompletableFuture<Void> cleanup) {
+    private StartupCleanup(CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 startup cleanup is still owned", null, false, false);
       this.cleanup = cleanup;
+      this.pending = pending;
     }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
+
+    public void stopOwnerRenewalsAfterShutdownDeadline() {
+      if (pending != null) pending.stopOwnerRenewalsAfterShutdownDeadline();
+    }
   }
 
   private static ByteKey authorizationDigest(AuthorizedBackendIdentity identity) {

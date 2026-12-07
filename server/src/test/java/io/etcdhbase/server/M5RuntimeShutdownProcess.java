@@ -33,8 +33,26 @@ public final class M5RuntimeShutdownProcess {
     hbase.addResource(new org.apache.hadoop.fs.Path(hbaseSite.toUri()));
     UserGroupInformation.setConfiguration(hbase);
 
+    String shutdownBlock = System.getProperty("j56.test.shutdown.block");
+    if (shutdownBlock != null) {
+      Path barrier = Path.of(shutdownBlock);
+      Runtime.getRuntime().addShutdownHook(new Thread(() -> awaitShutdownRelease(barrier),
+          "m5-test-shutdown-barrier"));
+    }
+
     RuntimeServer.main(new String[] {
         "--config", runtime.toString(), "--m3-config", activation.toString()
     });
+  }
+
+  private static void awaitShutdownRelease(Path barrier) {
+    try {
+      Files.writeString(barrier.resolve("hook-entered"), "entered\n");
+      while (!Files.exists(barrier.resolve("release-shutdown"))) Thread.sleep(25);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    } catch (Exception failure) {
+      System.err.println("M5 test shutdown barrier failed: " + failure.getClass().getSimpleName());
+    }
   }
 }
