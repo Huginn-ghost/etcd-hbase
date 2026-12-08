@@ -94,6 +94,27 @@ final class BackupPlanCommandTest {
   }
 
   @Test
+  void contiguousPlanCoverageIncludesTheCompactBoundaryEvent() throws IOException {
+    BackupManifest plan = validPlan();
+    BackupManifest includesBoundary = copy(plan, plan.formatProfile(), plan.boundary(),
+        new BackupManifest.Coverage(false, 0, true, 9, 20, 7), plan.referenceClosure(),
+        plan.tables(), plan.artifacts(), plan.completion());
+    Path includedPath = writeManifest("compact-boundary-included.json", includesBoundary);
+
+    Result included = execute("plan", "--manifest", includedPath.toString());
+
+    assertEquals(0, included.exitCode());
+    assertEquals("", included.error());
+
+    BackupManifest excludesBoundary = copy(plan, plan.formatProfile(), plan.boundary(),
+        new BackupManifest.Coverage(false, 0, true, 10, 20, 7), plan.referenceClosure(),
+        plan.tables(), plan.artifacts(), plan.completion());
+    Path excludedPath = writeManifest("compact-boundary-excluded.json", excludesBoundary);
+
+    assertInvalidPlan(execute("plan", "--manifest", excludedPath.toString()));
+  }
+
+  @Test
   void rejectsDuplicateTableAndArtifactIdsAndMismatchedClosureReference() throws IOException {
     BackupManifest plan = validPlan();
     List<BackupManifest> invalidPlans = List.of(

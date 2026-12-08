@@ -53,7 +53,7 @@ final class BackupManifestJsonWriterTest {
          "boundary":{"compact_revision":10,"revision_r":20,"sequence_s":7},
          "completion":"COMPLETE",
          "coverage":{"auxiliary_complete":true,"auxiliary_through_sequence":7,
-           "event_from_revision_exclusive":10,"event_through_revision_inclusive":20,
+           "event_from_revision_exclusive":9,"event_through_revision_inclusive":20,
            "event_through_sequence":7,"events_contiguous":true},
          "format_profile":{"history_layout_id":"history","salt_bucket_count":16,
            "salt_encoding_version":1,"salt_profile_id":"salt",
@@ -311,7 +311,7 @@ final class BackupManifestJsonWriterTest {
         new BackupManifest.SourceIdentity("trust", "集群", "group"), 3,
         new BackupManifest.FormatProfile(1, "salt", "crc32", 1, 16, 1, "history"),
         new BackupManifest.Boundary(7, 20, 10),
-        new BackupManifest.Coverage(true, 7, true, 10, 20, 7),
+        new BackupManifest.Coverage(true, 7, true, 9, 20, 7),
         new BackupManifest.ReferenceClosure("closure", 1, true),
         List.of(new BackupManifest.TableSummary("kv", "src:kv", 1, 1, DIGEST)),
         List.of(

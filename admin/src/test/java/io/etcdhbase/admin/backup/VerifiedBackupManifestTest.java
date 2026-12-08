@@ -251,6 +251,40 @@ final class VerifiedBackupManifestTest {
   }
 
   @Test
+  void completeCoverageIncludesCompactBoundaryAndSupportsInitialAndBoundaryOnlyCuts() {
+    BackupManifest valid = completeManifest();
+    BackupManifest missingCompactBoundary = withBoundaryAndCoverage(valid,
+        new BackupManifest.Boundary(7, 20, 10),
+        new BackupManifest.Coverage(true, 7, true, 10, 20, 7));
+    BackupManifestValidationException missingBoundaryFailure = assertThrows(
+        BackupManifestValidationException.class,
+        () -> VerifiedBackupManifest.verifyComplete(
+            missingCompactBoundary, source(content(), null), TEST_LIMITS));
+    assertTrue(missingBoundaryFailure.violations()
+        .contains("coverage:incomplete-or-out-of-boundary"));
+
+    assertCompleteCoverage(new BackupManifest.Boundary(0, 1, 0),
+        new BackupManifest.Coverage(true, 0, true, 0, 1, 0));
+    assertCompleteCoverage(new BackupManifest.Boundary(0, 1, 1),
+        new BackupManifest.Coverage(true, 0, true, 0, 1, 0));
+  }
+
+  @Test
+  void rejectsCompleteManifestWithZeroRevisionR() {
+    BackupManifest valid = completeManifest();
+    BackupManifest zeroRevision = withBoundaryAndCoverage(valid,
+        new BackupManifest.Boundary(7, 0, 0),
+        new BackupManifest.Coverage(true, 7, true, 0, 0, 7));
+
+    BackupManifestValidationException failure = assertThrows(
+        BackupManifestValidationException.class,
+        () -> VerifiedBackupManifest.verifyComplete(
+            zeroRevision, source(content(), null), TEST_LIMITS));
+
+    assertTrue(failure.violations().contains("coverage:incomplete-or-out-of-boundary"));
+  }
+
+  @Test
   void rejectsSaltProfileThatCannotEncodeItsBucketCount() {
     BackupManifest valid = completeManifest();
     BackupManifest.FormatProfile invalidProfile =
@@ -491,11 +525,31 @@ final class VerifiedBackupManifestTest {
         new BackupManifest.FormatProfile(
             1, "salt-profile-1", "crc32-bucket-v1", 1, 16, 1, "SEPARATE_HISTORY_TABLE"),
         new BackupManifest.Boundary(7, 20, 10),
-        new BackupManifest.Coverage(true, 7, true, 10, 20, 7),
+        new BackupManifest.Coverage(true, 7, true, 9, 20, 7),
         new BackupManifest.ReferenceClosure("closure", 4, true),
         List.of(new TableSummary("kv", "source:kv_3", 1, 1, sha256("descriptor"))),
         artifacts,
         Completion.COMPLETE);
+  }
+
+  private static void assertCompleteCoverage(
+      BackupManifest.Boundary boundary, BackupManifest.Coverage coverage) {
+    BackupManifest manifest = withBoundaryAndCoverage(completeManifest(), boundary, coverage);
+    List<String> violations = new ArrayList<>();
+
+    BackupManifestValidator.validateCompleteCoverage(manifest, violations);
+
+    assertTrue(violations.isEmpty(), violations.toString());
+  }
+
+  private static BackupManifest withBoundaryAndCoverage(
+      BackupManifest value,
+      BackupManifest.Boundary boundary,
+      BackupManifest.Coverage coverage) {
+    return new BackupManifest(
+        value.formatVersion(), value.operationId(), value.source(), value.generation(),
+        value.formatProfile(), boundary, coverage, value.referenceClosure(), value.tables(),
+        value.artifacts(), value.completion());
   }
 
   private static Artifact artifact(String id, ArtifactKind kind, String tableId, byte[] value) {

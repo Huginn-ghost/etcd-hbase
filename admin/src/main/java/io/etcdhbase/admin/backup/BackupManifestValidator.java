@@ -279,7 +279,7 @@ final class BackupManifestValidator {
   static void validateCompleteCoverage(BackupManifest manifest, List<String> violations) {
     var boundary = manifest.boundary();
     var coverage = manifest.coverage();
-    if (!isValidBoundary(boundary)
+    if (!isValidCompleteBoundary(boundary)
         || !coverage.auxiliaryComplete()
         || !isWithinAuxiliaryBoundary(boundary, coverage)
         || !auxiliaryCoverageMatches(boundary, coverage)
@@ -295,6 +295,10 @@ final class BackupManifestValidator {
         && boundary.revisionR() >= 0
         && boundary.compactRevision() >= 0
         && boundary.compactRevision() <= boundary.revisionR();
+  }
+
+  private static boolean isValidCompleteBoundary(BackupManifest.Boundary boundary) {
+    return isValidBoundary(boundary) && boundary.revisionR() > 0;
   }
 
   private static boolean isWithinAuxiliaryBoundary(
@@ -319,9 +323,15 @@ final class BackupManifestValidator {
 
   private static boolean eventCoverageMatches(
       BackupManifest.Boundary boundary, BackupManifest.Coverage coverage) {
-    return coverage.eventFromRevisionExclusive() == boundary.compactRevision()
+    return coverage.eventFromRevisionExclusive() == eventCoverageStartExclusive(boundary)
         && coverage.eventThroughRevisionInclusive() == boundary.revisionR()
         && coverage.eventThroughSequence() == boundary.sequenceS();
+  }
+
+  private static long eventCoverageStartExclusive(BackupManifest.Boundary boundary) {
+    long compactRevision = boundary.compactRevision();
+    // The compact boundary event remains replayable; at C=0, revisions start above zero.
+    return compactRevision == 0 ? 0 : compactRevision - 1;
   }
 
   static void requireIdentifier(

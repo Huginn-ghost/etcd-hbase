@@ -183,7 +183,7 @@ final class BackupStatusCommandTest {
         3,
         new BackupManifest.FormatProfile(1, "salt", "crc32", 1, 16, 1, "history"),
         new BackupManifest.Boundary(7, 20, 10),
-        new BackupManifest.Coverage(true, 7, true, 10, 20, 7),
+        new BackupManifest.Coverage(true, 7, true, 9, 20, 7),
         new BackupManifest.ReferenceClosure("closure", 1, true),
         List.of(new BackupManifest.TableSummary("kv", "src:kv", 1, 1, DIGEST)),
         List.of(

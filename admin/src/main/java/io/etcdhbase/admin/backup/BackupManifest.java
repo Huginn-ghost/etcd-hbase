@@ -60,7 +60,8 @@ public record BackupManifest(
 
   /**
    * Declared auxiliary and event coverage. A complete manifest must cover the declared S/R
-   * boundary and the event interval after the compact boundary.
+   * boundary and the retained compact-boundary event through R. The exclusive event start is
+   * {@code max(0, compactRevision - 1)}, so revision C remains in the covered interval.
    */
   public record Coverage(
       boolean auxiliaryComplete,

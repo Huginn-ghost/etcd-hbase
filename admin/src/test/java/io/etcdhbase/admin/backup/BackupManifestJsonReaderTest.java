@@ -136,7 +136,7 @@ final class BackupManifestJsonReaderTest {
            "salt_width_bytes":1,"history_layout_id":"history"},
          "boundary":{"sequence_s":7,"revision_r":20,"compact_revision":10},
          "coverage":{"auxiliary_complete":true,"auxiliary_through_sequence":7,
-           "events_contiguous":true,"event_from_revision_exclusive":10,
+           "events_contiguous":true,"event_from_revision_exclusive":9,
            "event_through_revision_inclusive":20,"event_through_sequence":7},
          "reference_closure":{"artifact_id":"closure","reference_count":1,"complete":true},
          "tables":[%s],"artifacts":[%s],"completion":"COMPLETE"}
