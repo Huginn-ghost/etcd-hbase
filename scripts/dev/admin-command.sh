@@ -6,7 +6,8 @@ case "$ADMIN_COMMAND" in
   io.etcdhbase.admin.InitializeTablesCommand|\
   io.etcdhbase.admin.M3InitializeTablesCommand|\
   io.etcdhbase.admin.backup.BackupPlanCommand|\
-  io.etcdhbase.admin.backup.BackupStatusCommand)
+  io.etcdhbase.admin.backup.BackupStatusCommand|\
+  io.etcdhbase.admin.backup.BackupSnapshotExportCommand)
     shift ;;
   *) printf '%s\n' 'Unknown admin command.' >&2; exit 2 ;;
 esac

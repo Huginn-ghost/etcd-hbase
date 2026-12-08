@@ -64,9 +64,10 @@ public final class BackupPlanCommand {
     return 0;
   }
 
-  private static void validatePlan(BackupManifest manifest) {
+  static void validatePlan(BackupManifest manifest) {
     BackupManifestLimits limits = BackupManifestLimits.defaults();
-    if (manifest.tables().size() > limits.maxTables()
+    if (manifest.formatVersion() != BackupManifest.CURRENT_FORMAT_VERSION
+        || manifest.tables().size() > limits.maxTables()
         || manifest.artifacts().size() > limits.maxArtifacts()) {
       throw invalidPlan();
     }

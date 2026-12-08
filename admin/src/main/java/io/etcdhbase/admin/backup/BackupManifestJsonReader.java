@@ -7,10 +7,12 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -26,12 +28,13 @@ import java.util.Set;
 final class BackupManifestJsonReader {
   static final int MAX_INPUT_BYTES = 8 * 1024 * 1024;
   private static final int MAX_NAME_LENGTH = 128;
-  private static final int MAX_OBJECT_PROPERTIES = 16;
+  private static final int MAX_OBJECT_PROPERTIES = 17;
   private static final int MAX_NUMBER_LENGTH = 20;
   private static final int MAX_FIXED_STRING_LENGTH = 64;
   private static final Set<String> IDENTIFIER_FIELDS = Set.of(
       "trust_domain_id", "cluster_id", "table_group_id", "salt_profile_id", "salt_strategy_id",
-      "history_layout_id", "table_id", "physical_name", "artifact_id");
+      "history_layout_id", "table_id", "physical_name", "artifact_id", "snapshot_name",
+      "table_artifact_id");
 
   private final int maxInputBytes;
   private final BackupManifestLimits limits;
@@ -83,7 +86,17 @@ final class BackupManifestJsonReader {
     }
     try {
       preflight(bytes);
-      return mapper.readValue(bytes, BackupManifest.class);
+      ObjectNode root = mapper.readValue(bytes, ObjectNode.class);
+      JsonNode version = root.get("format_version");
+      if (version != null && version.isIntegralNumber()
+          && version.canConvertToInt()
+          && version.intValue() == BackupManifest.CURRENT_FORMAT_VERSION
+          && !root.has("snapshot_proof")) {
+        // v1 manifests predate the optional J57.3 proof; inject its explicit null so strict
+        // creator-property checks remain enabled for every required field.
+        root.putNull("snapshot_proof");
+      }
+      return mapper.treeToValue(root, BackupManifest.class);
     } catch (IOException parseFailure) {
       // Parser errors can include input values; source read failures were handled separately.
       throw invalidInput();
@@ -157,16 +170,25 @@ final class BackupManifestJsonReader {
 
   private ArrayCounter arrayCounter(JsonStreamContext context, Deque<ArrayCounter> arrays) {
     JsonStreamContext parent = context.getParent();
-    if (!arrays.isEmpty() || parent == null || !parent.inObject()
-        || parent.getParent() == null || !parent.getParent().inRoot()) {
+    if (!arrays.isEmpty() || parent == null || !parent.inObject() || parent.getParent() == null) {
       throw invalidInput();
     }
     String name = parent.getCurrentName();
-    if ("tables".equals(name)) {
+    if (parent.getParent().inRoot() && "tables".equals(name)) {
       return new ArrayCounter(limits.maxTables());
     }
-    if ("artifacts".equals(name)) {
+    if (parent.getParent().inRoot() && "artifacts".equals(name)) {
       return new ArrayCounter(limits.maxArtifacts());
+    }
+    JsonStreamContext proof = parent.getParent();
+    if ("tables".equals(name) && proof.inObject() && "snapshot_proof".equals(proof.getCurrentName())
+        && proof.getParent() != null && proof.getParent().inRoot()) {
+      return new ArrayCounter(limits.maxTables());
+    }
+    if ("retained_system_record_type_ids".equals(name) && proof.inObject()
+        && "snapshot_proof".equals(proof.getCurrentName())
+        && proof.getParent() != null && proof.getParent().inRoot()) {
+      return new ArrayCounter(64);
     }
     throw invalidInput();
   }

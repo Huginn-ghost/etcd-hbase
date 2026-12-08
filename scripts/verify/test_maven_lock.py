@@ -57,6 +57,23 @@ class MavenLockTest(unittest.TestCase):
             with self.assertRaisesRegex(maven_lock.LockError, "SHA-256 mismatch"):
                 maven_lock.verify_artifacts([artifact], Path(directory), require_all=True)
 
+    def test_hbase_mapreduce_export_runtime_is_managed_declared_and_checksummed(self) -> None:
+        lock = copy.deepcopy(self.lock)
+        lock["libraries"]["hbaseMapReduce"]["coordinate"] = (
+            "org.apache.hbase:hbase-mapreduce:0.0.0-review-mismatch"
+        )
+        with self.assertRaisesRegex(maven_lock.LockError, "libraries.hbaseMapReduce"):
+            maven_lock.validate_metadata(lock, ROOT / "pom.xml")
+
+        artifact = next(item for item in maven_lock.collect_artifacts(self.lock)
+                        if item.coordinate == "org.apache.hbase:hbase-mapreduce")
+        with tempfile.TemporaryDirectory(prefix="j57-lock-hbase-mapreduce-") as directory:
+            path = Path(directory) / artifact.relative_path
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"tampered HBase MapReduce artifact")
+            with self.assertRaisesRegex(maven_lock.LockError, "SHA-256 mismatch"):
+                maven_lock.verify_artifacts([artifact], Path(directory), require_all=True)
+
     def test_hadoop_minikdc_version_and_digest_are_enforced(self) -> None:
         lock = copy.deepcopy(self.lock)
         lock["libraries"]["hadoopMiniKdc"]["coordinate"] = (
