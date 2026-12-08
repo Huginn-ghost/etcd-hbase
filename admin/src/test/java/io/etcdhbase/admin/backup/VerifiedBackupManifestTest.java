@@ -48,6 +48,50 @@ final class VerifiedBackupManifestTest {
   }
 
   @Test
+  void acceptsZeroProgressReadAndStillClosesEveryArtifactStream() {
+    BackupManifest manifest = completeManifest();
+    Map<String, byte[]> content = content();
+    StreamCounters streams = new StreamCounters();
+    VerifiedBackupManifest.ArtifactContentSource source =
+        new VerifiedBackupManifest.ArtifactContentSource() {
+          @Override
+          public Set<String> artifactIds() {
+            return content.keySet();
+          }
+
+          @Override
+          public InputStream open(String artifactId) {
+            streams.opened.incrementAndGet();
+            return new FilterInputStream(new ByteArrayInputStream(content.get(artifactId))) {
+              private boolean firstBulkRead = true;
+
+              @Override
+              public int read(byte[] buffer, int offset, int length) throws IOException {
+                if (firstBulkRead) {
+                  firstBulkRead = false;
+                  return 0;
+                }
+                return super.read(buffer, offset, length);
+              }
+
+              @Override
+              public void close() throws IOException {
+                streams.closed.incrementAndGet();
+                super.close();
+              }
+            };
+          }
+        };
+
+    VerifiedBackupManifest verified =
+        VerifiedBackupManifest.verifyComplete(manifest, source, TEST_LIMITS);
+
+    assertEquals(manifest, verified.manifest());
+    assertEquals(content.size(), streams.opened.get());
+    assertEquals(content.size(), streams.closed.get());
+  }
+
+  @Test
   void rejectsIncompleteManifestEvenWhenAllArtifactsArePresentAndValid() {
     BackupManifest incomplete = withCompletion(completeManifest(), Completion.INCOMPLETE);
     StreamCounters streams = new StreamCounters();

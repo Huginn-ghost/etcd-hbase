@@ -60,92 +60,12 @@ final class BackupManifestJsonWriter {
   }
 
   private void checkModel(BackupManifest manifest) {
-    if (manifest.formatVersion() != BackupManifest.CURRENT_FORMAT_VERSION
-        || manifest.generation() <= 0
-        || manifest.tables().size() > limits.maxTables()
-        || manifest.artifacts().size() > limits.maxArtifacts()
-        || manifest.tables().size() > maxOutputBytes
+    if (manifest.tables().size() > maxOutputBytes
         || manifest.artifacts().size() > maxOutputBytes) {
       throw invalidInput();
     }
-    var source = manifest.source();
-    checkIdentifier(source.trustDomainId());
-    checkIdentifier(source.clusterId());
-    checkIdentifier(source.tableGroupId());
-    var profile = manifest.formatProfile();
-    checkIdentifier(profile.saltProfileId());
-    checkIdentifier(profile.saltStrategyId());
-    checkIdentifier(profile.historyLayoutId());
-    checkIdentifier(manifest.referenceClosure().artifactId());
-    for (var table : manifest.tables()) {
-      checkIdentifier(table.tableId());
-      checkIdentifier(table.physicalName());
-      checkDigest(table.descriptorSha256());
-    }
-    long totalBytes = 0;
-    for (var artifact : manifest.artifacts()) {
-      checkIdentifier(artifact.artifactId());
-      if (artifact.kind() == null || artifact.state() == null
-          || artifact.byteCount() < 0 || artifact.byteCount() > limits.maxArtifactBytes()
-          || artifact.byteCount() > limits.maxTotalArtifactBytes() - totalBytes
-          || (manifest.completion() == BackupManifest.Completion.COMPLETE
-              && artifact.state() == BackupManifest.ArtifactState.PARTIAL)) {
-        throw invalidInput();
-      }
-      totalBytes += artifact.byteCount();
-      if (artifact.kind() == BackupManifest.ArtifactKind.TABLE_DATA) {
-        checkIdentifier(artifact.tableId());
-      } else if (artifact.tableId() != null) {
-        throw invalidInput();
-      }
-      if (artifact.sha256() != null) {
-        checkDigest(artifact.sha256());
-      } else if (artifact.state() == BackupManifest.ArtifactState.SEALED) {
-        throw invalidInput();
-      }
-    }
-  }
-
-  private void checkIdentifier(String value) {
-    int maxBytes = Math.min(maxOutputBytes, limits.maxIdentifierBytes());
-    if (value == null || value.length() > maxBytes || value.isBlank()
-        || !value.equals(value.trim())) {
+    if (!BackupManifestValidator.validateForEncoding(manifest, limits).isEmpty()) {
       throw invalidInput();
-    }
-    int bytes = 0;
-    for (int i = 0; i < value.length(); i++) {
-      char c = value.charAt(i);
-      int count;
-      if (c < 0x80) {
-        count = 1;
-      } else if (c < 0x800) {
-        count = 2;
-      } else if (Character.isHighSurrogate(c)) {
-        if (++i >= value.length() || !Character.isLowSurrogate(value.charAt(i))) {
-          throw invalidInput();
-        }
-        count = 4;
-      } else if (Character.isLowSurrogate(c)) {
-        throw invalidInput();
-      } else {
-        count = 3;
-      }
-      if (count > maxBytes - bytes) {
-        throw invalidInput();
-      }
-      bytes += count;
-    }
-  }
-
-  private static void checkDigest(String value) {
-    if (value == null || value.length() != 64) {
-      throw invalidInput();
-    }
-    for (int i = 0; i < value.length(); i++) {
-      char c = value.charAt(i);
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-        throw invalidInput();
-      }
     }
   }
 

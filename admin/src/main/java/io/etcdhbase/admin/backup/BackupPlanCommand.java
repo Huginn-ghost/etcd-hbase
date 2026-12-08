@@ -1,12 +1,11 @@
 package io.etcdhbase.admin.backup;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.hadoop.hbase.TableName;
 
 /** Validates an incomplete manifest plan without creating an operation checkpoint. */
@@ -31,9 +30,6 @@ public final class BackupPlanCommand {
     try {
       manifest = new BackupManifestFileReader(BackupManifestLimits.defaults()).read(
           Path.of(args[2]));
-      new BackupManifestJsonWriter(
-          BackupManifestJsonReader.MAX_INPUT_BYTES, BackupManifestLimits.defaults())
-          .write(manifest, OutputStream.nullOutputStream());
       validatePlan(manifest);
     } catch (NoSuchFileException absent) {
       error.println("backup plan: manifest is not available");
@@ -61,82 +57,61 @@ public final class BackupPlanCommand {
   }
 
   private static void validatePlan(BackupManifest manifest) {
-    if (manifest.formatVersion() != BackupManifest.CURRENT_FORMAT_VERSION
-        || manifest.generation() <= 0
-        || manifest.completion() != BackupManifest.Completion.INCOMPLETE
+    BackupManifestLimits limits = BackupManifestLimits.defaults();
+    if (manifest.tables().size() > limits.maxTables()
+        || manifest.artifacts().size() > limits.maxArtifacts()) {
+      throw invalidPlan();
+    }
+    var common = BackupManifestValidator.validateCommonModel(manifest, limits);
+    var violations = new ArrayList<>(common.violations());
+    validateIncompletePlanState(manifest, violations);
+    BackupManifestValidator.validatePlanCoverage(manifest, violations);
+    validatePhysicalTableNames(manifest, violations);
+    validatePlanArtifactKinds(common.artifactIndex(), violations);
+    validateClosureDeclaration(manifest, common.artifactIndex().closureArtifact(), violations);
+    if (!violations.isEmpty()) {
+      throw invalidPlan();
+    }
+  }
+
+  private static void validatePlanArtifactKinds(
+      BackupManifestValidator.ArtifactIndex artifactIndex, List<String> violations) {
+    if (artifactIndex.otherArtifactCounts().values().stream().anyMatch(count -> count > 1)) {
+      violations.add("artifacts:duplicate-kind");
+    }
+  }
+
+  private static void validateIncompletePlanState(
+      BackupManifest manifest, List<String> violations) {
+    if (manifest.completion() != BackupManifest.Completion.INCOMPLETE
         || manifest.tables().isEmpty()) {
-      throw invalidPlan();
+      violations.add("plan:unsupported-state");
     }
+  }
 
-    BackupManifest.FormatProfile profile = manifest.formatProfile();
-    int saltWidthBytes = profile.saltWidthBytes();
-    if (profile.schemaVersion() <= 0 || profile.saltEncodingVersion() <= 0
-        || profile.saltBucketCount() <= 0 || saltWidthBytes <= 0
-        || saltWidthBytes > Integer.BYTES
-        || profile.saltBucketCount() > (1L << (Byte.SIZE * saltWidthBytes))
-        || !profile.saltStrategyId().matches("[A-Za-z][A-Za-z0-9._-]{0,63}")) {
-      throw invalidPlan();
-    }
-    BackupManifest.Boundary boundary = manifest.boundary();
-    if (boundary.sequenceS() < 0 || boundary.revisionR() < 0 || boundary.compactRevision() < 0
-        || boundary.compactRevision() > boundary.revisionR()) {
-      throw invalidPlan();
-    }
-    BackupManifest.Coverage coverage = manifest.coverage();
-    if (coverage.auxiliaryThroughSequence() < 0
-        || coverage.auxiliaryThroughSequence() > boundary.sequenceS()
-        || (coverage.auxiliaryComplete()
-            && coverage.auxiliaryThroughSequence() != boundary.sequenceS())
-        || coverage.eventFromRevisionExclusive() < 0
-        || coverage.eventFromRevisionExclusive() > coverage.eventThroughRevisionInclusive()
-        || coverage.eventThroughRevisionInclusive() > boundary.revisionR()
-        || coverage.eventThroughSequence() < 0
-        || coverage.eventThroughSequence() > boundary.sequenceS()
-        || (coverage.eventsContiguous()
-            && (coverage.eventFromRevisionExclusive() != boundary.compactRevision()
-                || coverage.eventThroughRevisionInclusive() != boundary.revisionR()
-                || coverage.eventThroughSequence() != boundary.sequenceS()))
-        || manifest.referenceClosure().referenceCount() < 0) {
-      throw invalidPlan();
-    }
-
-    Set<String> tableIds = new HashSet<>();
-    Set<String> physicalNames = new HashSet<>();
+  private static void validatePhysicalTableNames(
+      BackupManifest manifest, List<String> violations) {
     for (BackupManifest.TableSummary table : manifest.tables()) {
-      if (table.schemaVersion() <= 0 || table.profileVersion() <= 0
-          || !tableIds.add(table.tableId()) || !physicalNames.add(table.physicalName())) {
-        throw invalidPlan();
+      if (table.physicalName() == null) {
+        continue;
       }
       try {
         TableName.valueOf(table.physicalName());
       } catch (IllegalArgumentException invalidName) {
-        throw invalidPlan();
+        violations.add("tables:invalid-physical-name");
       }
     }
+  }
 
-    Set<String> artifactIds = new HashSet<>();
-    Set<BackupManifest.ArtifactKind> nonTableKinds = new HashSet<>();
-    BackupManifest.Artifact closureArtifact = null;
-    for (BackupManifest.Artifact artifact : manifest.artifacts()) {
-      if (!artifactIds.add(artifact.artifactId())
-          || (artifact.kind() != BackupManifest.ArtifactKind.TABLE_DATA
-              && !nonTableKinds.add(artifact.kind()))
-          || (artifact.kind() == BackupManifest.ArtifactKind.TABLE_DATA
-              && !tableIds.contains(artifact.tableId()))) {
-        throw invalidPlan();
-      }
-      if (artifact.kind() == BackupManifest.ArtifactKind.REFERENCE_CLOSURE) {
-        if (!artifact.artifactId().equals(manifest.referenceClosure().artifactId())) {
-          throw invalidPlan();
-        }
-        closureArtifact = artifact;
-      }
-    }
+  private static void validateClosureDeclaration(
+      BackupManifest manifest,
+      BackupManifest.Artifact closureArtifact,
+      List<String> violations) {
     if (manifest.referenceClosure().complete()
         && (closureArtifact == null
             || closureArtifact.state() != BackupManifest.ArtifactState.SEALED
             || closureArtifact.sha256() == null)) {
-      throw invalidPlan();
+      violations.add("referenceClosure:incomplete");
     }
   }
 

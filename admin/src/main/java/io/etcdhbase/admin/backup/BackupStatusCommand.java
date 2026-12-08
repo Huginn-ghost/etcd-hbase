@@ -1,10 +1,10 @@
 package io.etcdhbase.admin.backup;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.UUID;
 
 /** Reads one existing manifest record; it does not read or create checkpoint state. */
@@ -64,13 +64,13 @@ public final class BackupStatusCommand {
     return 0;
   }
 
-  private static void validateManifest(BackupManifest manifest) throws IOException {
-    if (manifest.formatVersion() != BackupManifest.CURRENT_FORMAT_VERSION) {
-      throw new IllegalArgumentException("unsupported backup manifest format");
+  private static void validateManifest(BackupManifest manifest) {
+    var violations = new ArrayList<>(BackupManifestValidator.validateCommonModel(
+        manifest, BackupManifestLimits.defaults()).violations());
+    BackupManifestValidator.validateSerializedCompletion(manifest, violations);
+    if (!violations.isEmpty()) {
+      throw new IllegalArgumentException("invalid backup manifest model");
     }
-    new BackupManifestJsonWriter(
-        BackupManifestJsonReader.MAX_INPUT_BYTES, BackupManifestLimits.defaults())
-        .write(manifest, OutputStream.nullOutputStream());
   }
 
   private static void printStatus(

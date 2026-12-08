@@ -94,29 +94,54 @@ final class BackupManifestJsonReader {
         throw invalidInput();
       }
       while ((token = parser.nextToken()) != null) {
-        JsonStreamContext context = parser.getParsingContext();
-        if (token == JsonToken.FIELD_NAME && context.getEntryCount() > MAX_OBJECT_PROPERTIES) {
-          throw invalidInput();
-        }
-        if (token == JsonToken.START_ARRAY) {
-          arrays.push(arrayCounter(context, arrays));
-        } else if (token == JsonToken.END_ARRAY) {
-          arrays.pop();
-        } else if (token == JsonToken.START_OBJECT) {
-          JsonStreamContext parent = context.getParent();
-          if (parent != null && parent.inArray()) {
-            arrays.peek().countEntry();
-          }
-        } else if (token.isScalarValue()) {
-          if (context.inArray()) {
-            arrays.peek().countEntry();
-          }
-          if (token == JsonToken.VALUE_STRING) {
-            checkString(parser);
-          }
-        }
+        inspectToken(parser, token, arrays);
       }
     }
+  }
+
+  private void inspectToken(
+      JsonParser parser, JsonToken token, Deque<ArrayCounter> arrays) throws IOException {
+    switch (token) {
+      case FIELD_NAME -> checkObjectField(parser.getParsingContext());
+      case START_ARRAY -> arrays.push(arrayCounter(parser.getParsingContext(), arrays));
+      case END_ARRAY -> arrays.pop();
+      case START_OBJECT -> countNestedObject(parser.getParsingContext(), arrays);
+      default -> inspectScalar(parser, token, arrays);
+    }
+  }
+
+  private static void checkObjectField(JsonStreamContext context) {
+    if (context.getEntryCount() > MAX_OBJECT_PROPERTIES) {
+      throw invalidInput();
+    }
+  }
+
+  private static void countNestedObject(
+      JsonStreamContext context, Deque<ArrayCounter> arrays) {
+    JsonStreamContext parent = context.getParent();
+    if (parent != null && parent.inArray()) {
+      countArrayEntry(arrays);
+    }
+  }
+
+  private void inspectScalar(
+      JsonParser parser, JsonToken token, Deque<ArrayCounter> arrays) throws IOException {
+    if (!token.isScalarValue()) {
+      return;
+    }
+    if (parser.getParsingContext().inArray()) {
+      countArrayEntry(arrays);
+    }
+    if (token == JsonToken.VALUE_STRING) {
+      checkString(parser);
+    }
+  }
+
+  private static void countArrayEntry(Deque<ArrayCounter> arrays) {
+    if (arrays.isEmpty()) {
+      throw invalidInput();
+    }
+    arrays.peek().countEntry();
   }
 
   private ArrayCounter arrayCounter(JsonStreamContext context, Deque<ArrayCounter> arrays) {
