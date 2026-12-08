@@ -1,10 +1,14 @@
-# etcd-hbase Kubernetes chart
+# etcd-hbase Kubernetes Chart
 
 This chart renders a Deployment, separate auth and data ClusterIP Services, a PodDisruptionBudget, and a NetworkPolicy. It requires Kubernetes 1.21 or later for the `policy/v1` PodDisruptionBudget API. It intentionally has no `values.yaml`: the schema requires environment-specific inputs instead of shipping guessed ports, probes, identities, resource limits, or network peers.
 
 ## Inputs
 
 All root values in `values.schema.json` are required.
+
+**Table 1**
+
+*Required Chart Values*
 
 | Values | Required contract |
 |---|---|
@@ -33,7 +37,7 @@ All root values in `values.schema.json` are required.
 
 The NetworkPolicy only has an effect when the cluster network plugin enforces NetworkPolicy. Validate that the selected CNI implements the rules before relying on them as an isolation boundary.
 
-## Runtime and acceptance boundary
+## Runtime and Acceptance Boundary
 
 The chart does not create Secrets or ConfigMaps, choose application-specific command arguments or probe semantics, establish TLS SANs, or implement readiness withdrawal and graceful close. On SIGTERM, the J56.3 `RuntimeServer` enters DRAINING, withdraws member advertisements, waits for a bounded propagation interval within its shared `shutdownTimeoutMs` deadline, then stops admission and drains resources. The deployment values must match that runtime contract. The auth Service's `publishNotReadyAddresses` behavior, including startup and termination routing, must be verified in J56.4b; the setting alone is not evidence that an endpoint can serve Authenticate.
 
@@ -58,7 +62,7 @@ The runner uses the non-deployable fixture under `scripts/verify/fixtures/`, ren
 
 The `J56 Kubernetes chart preflight` GitHub workflow runs this same offline check. It is not the J56.4b cluster-acceptance gate.
 
-## Temporary-cluster lifecycle check
+## Temporary-Cluster Lifecycle Check
 
 `scripts/verify/j56_kubernetes_cluster.py` adds the J56.4b behavior check. By default it runs only the offline chart and values preflight. The cluster changes require `--apply`, an explicit kube context, and a pre-created namespace labeled `etcd-hbase.dev/j56-temporary=true`. It refuses an existing Helm release or matching chart resources. It does not create namespaces, ConfigMaps, or Secrets, and it leaves the installed release in place for inspection.
 

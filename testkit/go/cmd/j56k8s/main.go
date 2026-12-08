@@ -191,155 +191,215 @@ func loadTLSConfig(options options) (*tls.Config, error) {
 	return config, nil
 }
 
+type session struct {
+	options               options
+	password              string
+	authClient            *clientv3.Client
+	dataClient            *clientv3.Client
+	credentials           *authTokenCredentials
+	prefix                string
+	watch                 clientv3.WatchChan
+	cancelWatch           context.CancelFunc
+	cleanupDone           bool
+	seen                  map[string]struct{}
+	reauthenticationCount int
+}
+
 func runSession(ctx context.Context, options options, password string, tlsConfig *tls.Config,
+	stdin io.Reader, stdout io.Writer) error {
+	session := &session{options: options, password: password, seen: make(map[string]struct{})}
+	return serveSession(ctx, session, func() error { return session.initialize(ctx, tlsConfig, stdout) }, stdin, stdout)
+}
+
+func serveSession(ctx context.Context, session *session, initialize func() error,
 	stdin io.Reader, stdout io.Writer) (runErr error) {
-	authClient, err := newClient(options.authEndpoint, options, tlsConfig, nil)
+	defer func() { runErr = errors.Join(runErr, session.release()) }()
+	if err := initialize(); err != nil {
+		return err
+	}
+	return session.commands(ctx, stdin, stdout)
+}
+
+func (s *session) initialize(ctx context.Context, tlsConfig *tls.Config, stdout io.Writer) error {
+	var err error
+	s.authClient, err = newClient(s.options.authEndpoint, s.options, tlsConfig, nil)
 	if err != nil {
 		return errors.New("J56 authentication client could not be initialized")
 	}
-	defer func() { runErr = errors.Join(runErr, authClient.Close()) }()
-	token, err := authenticate(ctx, authClient, options, password)
+	token, err := authenticate(ctx, s.authClient, s.options, s.password)
 	if err != nil {
 		return err
 	}
-
-	dataCredentials := &authTokenCredentials{}
-	dataCredentials.setToken(token)
-	dataClient, err := newClient(options.dataEndpoint, options, tlsConfig, dataCredentials)
+	s.credentials = &authTokenCredentials{}
+	s.credentials.setToken(token)
+	s.dataClient, err = newClient(s.options.dataEndpoint, s.options, tlsConfig, s.credentials)
 	if err != nil {
 		return errors.New("J56 data client could not be initialized")
 	}
-	defer func() { runErr = errors.Join(runErr, dataClient.Close()) }()
-	if err := verifyDataServiceRejectsInvalidToken(ctx, options, tlsConfig); err != nil {
+	if err := verifyDataServiceRejectsInvalidToken(ctx, s.options, tlsConfig); err != nil {
 		return err
 	}
-
-	prefix, err := freshPrefix()
+	s.prefix, err = freshPrefix()
 	if err != nil {
 		return errors.New("J56 client key prefix could not be generated")
 	}
-	cleanupDone := false
-	defer func() {
-		if cleanupDone {
-			return
-		}
-		cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), min(options.timeout, 10*time.Second))
-		_, cleanupErr := clientv3.NewKV(dataClient).Delete(cleanupContext, prefix, clientv3.WithPrefix())
-		cancelCleanup()
-		if cleanupErr != nil {
-			runErr = errors.Join(runErr, errors.New("J56 client test key cleanup failed after an incomplete session"))
-		}
-	}()
-	seedKey := []byte(prefix + "seed")
-	seedContext, cancelSeed := context.WithTimeout(ctx, options.timeout)
-	seed, err := clientv3.NewKV(dataClient).Put(seedContext, string(seedKey), "seed")
+	return s.initializeWatch(ctx, stdout)
+}
+
+func (s *session) initializeWatch(ctx context.Context, stdout io.Writer) error {
+	seedKey := s.prefix + "seed"
+	seedContext, cancelSeed := context.WithTimeout(ctx, s.options.timeout)
+	seed, err := clientv3.NewKV(s.dataClient).Put(seedContext, seedKey, "seed")
 	cancelSeed()
 	if err != nil || seed == nil || seed.Header == nil {
 		return errors.New("J56 authenticated seed write failed")
 	}
-	seedReadContext, cancelSeedRead := context.WithTimeout(ctx, options.timeout)
-	seedRead, err := clientv3.NewKV(dataClient).Get(seedReadContext, string(seedKey))
-	cancelSeedRead()
-	if err != nil || seedRead == nil || seedRead.Header == nil || len(seedRead.Kvs) != 1 ||
-		string(seedRead.Kvs[0].Key) != string(seedKey) || string(seedRead.Kvs[0].Value) != "seed" ||
-		seedRead.Header.Revision < seed.Header.Revision {
+	readContext, cancelRead := context.WithTimeout(ctx, s.options.timeout)
+	read, err := clientv3.NewKV(s.dataClient).Get(readContext, seedKey)
+	cancelRead()
+	if err != nil || read == nil || read.Header == nil || len(read.Kvs) != 1 ||
+		string(read.Kvs[0].Key) != seedKey || string(read.Kvs[0].Value) != "seed" ||
+		read.Header.Revision < seed.Header.Revision {
 		return errors.New("J56 authenticated seed Range failed")
 	}
-
 	watchContext, cancelWatch := context.WithCancel(ctx)
-	watchPrefix := prefix + "events/"
-	watch := dataClient.Watcher.Watch(watchContext, watchPrefix, clientv3.WithPrefix(),
+	s.cancelWatch = cancelWatch
+	s.watch = s.dataClient.Watcher.Watch(watchContext, s.prefix+"events/", clientv3.WithPrefix(),
 		clientv3.WithRev(seed.Header.Revision+1), clientv3.WithCreatedNotify())
-	watchReadyContext, cancelReady := context.WithTimeout(ctx, options.timeout)
-	if err := awaitWatchCreated(watchReadyContext, watch); err != nil {
-		cancelReady()
-		cancelWatch()
-		return err
-	}
+	readyContext, cancelReady := context.WithTimeout(ctx, s.options.timeout)
+	err = awaitWatchCreated(readyContext, s.watch)
 	cancelReady()
-	memberContext, cancelMember := context.WithTimeout(ctx, options.timeout)
-	if err := verifyMemberURL(memberContext, dataClient, options.clientURL); err != nil {
-		cancelMember()
-		cancelWatch()
+	if err != nil {
 		return err
 	}
-	cancelMember()
-	if err := emit(stdout, output{Status: "ready", AuthChecked: true, DataAuthChecked: true, RangeChecked: true,
-		WatchChecked: true, MembersChecked: true}); err != nil {
-		cancelWatch()
+	if err := s.verifyMembers(ctx); err != nil {
+		return err
+	}
+	if err := emit(stdout, output{Status: "ready", AuthChecked: true, DataAuthChecked: true,
+		RangeChecked: true, WatchChecked: true, MembersChecked: true}); err != nil {
 		return errors.New("J56 client readiness evidence could not be written")
 	}
+	return nil
+}
 
-	defer cancelWatch()
+func (s *session) verifyMembers(ctx context.Context) error {
+	memberContext, cancel := context.WithTimeout(ctx, s.options.timeout)
+	defer cancel()
+	return verifyMemberURL(memberContext, s.dataClient, s.options.clientURL)
+}
+
+func (s *session) commands(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
 	scanner := bufio.NewScanner(stdin)
 	scanner.Buffer(make([]byte, 1024), 64*1024)
-	seen := make(map[string]struct{})
-	reauthenticationCount := 0
 	for scanner.Scan() {
 		var command input
 		if err := json.Unmarshal(scanner.Bytes(), &command); err != nil {
 			return errors.New("J56 client command is invalid JSON")
 		}
-		switch command.Operation {
-		case "reauthenticate":
-			reauthenticationCount++
-			if reauthenticationCount > 16 {
-				return errors.New("J56 client reauthentication limit was exceeded")
-			}
-			token, err := authenticate(ctx, authClient, options, password)
-			if err != nil {
-				return err
-			}
-			dataCredentials.setToken(token)
-			if err := emit(stdout, output{Status: "reauthenticated", AuthChecked: true}); err != nil {
-				return errors.New("J56 refreshed authentication evidence could not be written")
-			}
-		case "put":
-			if !phasePattern.MatchString(command.Phase) {
-				return errors.New("J56 client phase name is invalid")
-			}
-			if _, exists := seen[command.Phase]; exists {
-				return errors.New("J56 client phase was repeated")
-			}
-			seen[command.Phase] = struct{}{}
-			if len(seen) > 32 {
-				return errors.New("J56 client phase limit was exceeded")
-			}
-			result, err := putAndObserve(ctx, dataClient, watch, options.timeout, watchPrefix, command.Phase)
-			if err != nil {
-				return err
-			}
-			memberContext, cancelMember := context.WithTimeout(ctx, options.timeout)
-			memberErr := verifyMemberURL(memberContext, dataClient, options.clientURL)
-			cancelMember()
-			if memberErr != nil {
-				return memberErr
-			}
-			if err := emit(stdout, output{Status: "phase_passed", Phase: command.Phase,
-				Revision: result, RangeChecked: true, WatchChecked: true, MembersChecked: true}); err != nil {
-				return errors.New("J56 client phase evidence could not be written")
-			}
-		case "close":
-			cancelWatch()
-			cleanupContext, cancelCleanup := context.WithTimeout(context.Background(), options.timeout)
-			deleted, err := clientv3.NewKV(dataClient).Delete(cleanupContext, prefix, clientv3.WithPrefix())
-			cancelCleanup()
-			if err != nil || deleted == nil || deleted.Header == nil {
-				return errors.New("J56 client test key cleanup failed")
-			}
-			cleanupDone = true
-			if err := emit(stdout, output{Status: "closed", CleanupChecked: true}); err != nil {
-				return errors.New("J56 client cleanup evidence could not be written")
-			}
+		done, err := s.dispatch(ctx, command, stdout)
+		if err != nil {
+			return err
+		}
+		if done {
 			return nil
-		default:
-			return errors.New("J56 client operation is unsupported")
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	if scanner.Err() != nil {
 		return errors.New("J56 client command stream could not be read")
 	}
 	return errors.New("J56 client command stream ended before cleanup")
+}
+
+func (s *session) dispatch(ctx context.Context, command input, stdout io.Writer) (bool, error) {
+	switch command.Operation {
+	case "reauthenticate":
+		return false, s.reauthenticate(ctx, stdout)
+	case "put":
+		return false, s.phase(ctx, command.Phase, stdout)
+	case "close":
+		return true, s.close(stdout)
+	default:
+		return false, errors.New("J56 client operation is unsupported")
+	}
+}
+
+func (s *session) reauthenticate(ctx context.Context, stdout io.Writer) error {
+	s.reauthenticationCount++
+	if s.reauthenticationCount > 16 {
+		return errors.New("J56 client reauthentication limit was exceeded")
+	}
+	token, err := authenticate(ctx, s.authClient, s.options, s.password)
+	if err != nil {
+		return err
+	}
+	s.credentials.setToken(token)
+	if err := emit(stdout, output{Status: "reauthenticated", AuthChecked: true}); err != nil {
+		return errors.New("J56 refreshed authentication evidence could not be written")
+	}
+	return nil
+}
+
+func (s *session) phase(ctx context.Context, phase string, stdout io.Writer) error {
+	if !phasePattern.MatchString(phase) {
+		return errors.New("J56 client phase name is invalid")
+	}
+	if _, exists := s.seen[phase]; exists {
+		return errors.New("J56 client phase was repeated")
+	}
+	s.seen[phase] = struct{}{}
+	if len(s.seen) > 32 {
+		return errors.New("J56 client phase limit was exceeded")
+	}
+	revision, err := putAndObserve(ctx, s.dataClient, s.watch, s.options.timeout, s.prefix+"events/", phase)
+	if err != nil {
+		return err
+	}
+	if err := s.verifyMembers(ctx); err != nil {
+		return err
+	}
+	if err := emit(stdout, output{Status: "phase_passed", Phase: phase, Revision: revision,
+		RangeChecked: true, WatchChecked: true, MembersChecked: true}); err != nil {
+		return errors.New("J56 client phase evidence could not be written")
+	}
+	return nil
+}
+
+func (s *session) close(stdout io.Writer) error {
+	if s.cancelWatch != nil {
+		s.cancelWatch()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.options.timeout)
+	deleted, err := clientv3.NewKV(s.dataClient).Delete(ctx, s.prefix, clientv3.WithPrefix())
+	cancel()
+	if err != nil || deleted == nil || deleted.Header == nil {
+		return errors.New("J56 client test key cleanup failed")
+	}
+	s.cleanupDone = true
+	if err := emit(stdout, output{Status: "closed", CleanupChecked: true}); err != nil {
+		return errors.New("J56 client cleanup evidence could not be written")
+	}
+	return nil
+}
+
+func (s *session) release() (result error) {
+	if s.cancelWatch != nil {
+		s.cancelWatch()
+	}
+	if s.prefix != "" && !s.cleanupDone {
+		ctx, cancel := context.WithTimeout(context.Background(), min(s.options.timeout, 10*time.Second))
+		_, err := clientv3.NewKV(s.dataClient).Delete(ctx, s.prefix, clientv3.WithPrefix())
+		cancel()
+		if err != nil {
+			result = errors.Join(result, errors.New("J56 client test key cleanup failed after an incomplete session"))
+		}
+	}
+	if s.dataClient != nil {
+		result = errors.Join(result, s.dataClient.Close())
+	}
+	if s.authClient != nil {
+		result = errors.Join(result, s.authClient.Close())
+	}
+	return result
 }
 
 func newClient(endpoint string, options options, tlsConfig *tls.Config,

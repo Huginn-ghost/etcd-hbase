@@ -560,7 +560,13 @@ def record_stage(data: dict, directory: Path, name: str, detail: dict) -> None:
     print(f"[J56] completed {name}")
 
 
-def run_lifecycle(args: argparse.Namespace, evidence_dir: Path, data: dict) -> None:
+def observe_stage(args, driver, evidence_dir, data, name, phase, detail, auth_refreshed, **extra):
+    observation = driver.put_after(phase, args.timeout_seconds)
+    record_stage(data, evidence_dir, name, {**detail, **observation,
+                 "auth_refreshed_before_disruption": auth_refreshed, **extra})
+
+
+def prepare_lifecycle(args, evidence_dir, data):
     helm = shutil.which("helm")
     kubectl = shutil.which("kubectl")
     if helm is None or kubectl is None:
@@ -599,6 +605,11 @@ def run_lifecycle(args: argparse.Namespace, evidence_dir: Path, data: dict) -> N
         "namespace_label_verified": True, "release_absent": True,
     })
 
+    initial_replicas, deployment, data_service = install_release(args, cluster, helm, evidence_dir, data)
+    return helm, cluster, binary, initial_replicas, deployment, data_service
+
+
+def install_release(args, cluster, helm, evidence_dir, data):
     data["release_may_remain_after_run"] = True
     write_evidence(evidence_dir, data)
     helm_upgrade(helm, args, cluster, install=True)
@@ -626,95 +637,104 @@ def run_lifecycle(args: argparse.Namespace, evidence_dir: Path, data: dict) -> N
     write_evidence(evidence_dir, data)
     print("[J56] completed initial rollout")
 
-    driver: ClientDriver | None = None
+    return initial_replicas, deployment, data_service
+
+
+def single_pod(args, cluster, driver, initial_replicas, evidence_dir, data):
+    pods = cluster.pods()
+    if not pods:
+        raise RunnerError("single Pod deletion", "Deployment has no Ready Pod to delete")
+    old_uid = pods[0].get("metadata", {}).get("uid")
+    pod_name = pods[0].get("metadata", {}).get("name")
+    if not old_uid or not pod_name:
+        raise RunnerError("single Pod deletion", "Ready Pod identity is incomplete")
+    auth_refreshed = driver.reauthenticate(args.timeout_seconds)
+    cluster.call(["delete", "pod", pod_name, "--namespace", args.namespace,
+                  "--wait=true", "--timeout", f"{args.timeout_seconds}s"],
+                 stage="single Pod deletion", timeout=args.timeout_seconds + 30)
+    detail = cluster.wait_stable(initial_replicas, removed_uids={old_uid})
+    observe_stage(args, driver, evidence_dir, data, "single Pod deletion and Go reconnect",
+                  "pod-delete", detail, auth_refreshed, replaced_pod_count=1)
+
+
+def full_rebuild(args, cluster, driver, initial_replicas, evidence_dir, data, deployment, data_service):
+    pods = cluster.pods()
+    old_uids = {item.get("metadata", {}).get("uid") for item in pods if item.get("metadata", {}).get("uid")}
+    if len(old_uids) != initial_replicas:
+        raise RunnerError("full Pod rebuild", "Deployment Pod identities are incomplete before rebuild")
+    auth_refreshed = driver.reauthenticate(args.timeout_seconds)
+    cluster.call(["delete", "pods", "--namespace", args.namespace, "--selector", cluster.selector,
+                  "--wait=false"], stage="full Pod rebuild", timeout=60)
+    deployment_id = deployment.get("metadata", {}).get("name")
+    data_service_id = data_service.get("metadata", {}).get("name")
+    if not deployment_id or not data_service_id:
+        raise RunnerError("full Pod rebuild", "Deployment or data Service name is missing")
+    data_unready = cluster.wait_data_unready(deployment_id, data_service_id, initial_replicas)
+    auth_refreshed_during_data_unready = driver.reauthenticate(args.timeout_seconds)
+    if cluster.data_unready_snapshot(deployment_id, data_service_id, initial_replicas) is None:
+        raise RunnerError("auth Service routing", "data Service became ready before auth reachability was confirmed")
+    detail = cluster.wait_stable(initial_replicas, removed_uids=old_uids)
+    observe_stage(args, driver, evidence_dir, data, "full Pod rebuild and Go reconnect",
+                  "full-pod-rebuild", detail, auth_refreshed,
+                  auth_refreshed_during_data_unready=auth_refreshed_during_data_unready,
+                  data_unready_observation=data_unready, replaced_pod_count=len(old_uids))
+
+
+def rolling_restart(args, cluster, driver, initial_replicas, evidence_dir, data):
+    old_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
+                if item.get("metadata", {}).get("uid")}
+    name = deployment_name(cluster)
+    auth_refreshed = driver.reauthenticate(args.timeout_seconds)
+    cluster.call(["rollout", "restart", "deployment", name, "--namespace", args.namespace],
+                 stage="rolling restart")
+    detail = cluster.wait_stable(initial_replicas, removed_uids=old_uids)
+    observe_stage(args, driver, evidence_dir, data, "rolling restart and Go reconnect",
+                  "rolling-restart", detail, auth_refreshed, replaced_pod_count=len(old_uids))
+
+
+def scale_up(args, cluster, driver, initial_replicas, evidence_dir, data, helm):
+    old_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
+                if item.get("metadata", {}).get("uid")}
+    scaled_up = initial_replicas + 1
+    auth_refreshed = driver.reauthenticate(args.timeout_seconds)
+    helm_upgrade(helm, args, cluster, install=False, replicas=scaled_up)
+    detail = cluster.wait_stable(scaled_up)
+    current_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
+                    if item.get("metadata", {}).get("uid")}
+    new_pod_count = len(current_uids - old_uids)
+    if new_pod_count != 1 or not old_uids.issubset(current_uids):
+        raise RunnerError("scale up", "scale-up did not add exactly one Pod while retaining existing Pods")
+    observe_stage(args, driver, evidence_dir, data, "scale up and Go client request",
+                  "scale-up", detail, auth_refreshed, previous_replicas=initial_replicas,
+                  new_pod_count=new_pod_count)
+    return current_uids
+
+
+def scale_down(args, cluster, driver, initial_replicas, evidence_dir, data, helm, scale_down_old_uids):
+    auth_refreshed = driver.reauthenticate(args.timeout_seconds)
+    helm_upgrade(helm, args, cluster, install=False, replicas=initial_replicas)
+    detail = cluster.wait_stable(initial_replicas)
+    current_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
+                    if item.get("metadata", {}).get("uid")}
+    removed_pod_count = len(scale_down_old_uids - current_uids)
+    if removed_pod_count != 1:
+        raise RunnerError("scale down", "scale-down did not remove exactly one Pod")
+    observe_stage(args, driver, evidence_dir, data, "scale down and Go client request",
+                  "scale-down", detail, auth_refreshed, previous_replicas=initial_replicas + 1,
+                  removed_pod_count=removed_pod_count)
+
+
+def run_lifecycle(args: argparse.Namespace, evidence_dir: Path, data: dict) -> None:
+    helm, cluster, binary, replicas, deployment, data_service = prepare_lifecycle(args, evidence_dir, data)
+    driver = create_client_driver(args, binary, evidence_dir)
     try:
-        driver = create_client_driver(args, binary, evidence_dir)
         initial_client = driver.start(args.timeout_seconds)
         record_stage(data, evidence_dir, "Go client auth and TLS readiness", initial_client)
-
-        pods = cluster.pods()
-        if not pods:
-            raise RunnerError("single Pod deletion", "Deployment has no Ready Pod to delete")
-        old_uid = pods[0].get("metadata", {}).get("uid")
-        pod_name = pods[0].get("metadata", {}).get("name")
-        if not old_uid or not pod_name:
-            raise RunnerError("single Pod deletion", "Ready Pod identity is incomplete")
-        auth_refreshed = driver.reauthenticate(args.timeout_seconds)
-        cluster.call(["delete", "pod", pod_name, "--namespace", args.namespace,
-                      "--wait=true", "--timeout", f"{args.timeout_seconds}s"],
-                     stage="single Pod deletion", timeout=args.timeout_seconds + 30)
-        detail = cluster.wait_stable(initial_replicas, removed_uids={old_uid})
-        phase = driver.put_after("pod-delete", args.timeout_seconds)
-        record_stage(data, evidence_dir, "single Pod deletion and Go reconnect", {**detail, **phase,
-                     "auth_refreshed_before_disruption": auth_refreshed,
-                     "replaced_pod_count": 1})
-
-        pods = cluster.pods()
-        old_uids = {item.get("metadata", {}).get("uid") for item in pods if item.get("metadata", {}).get("uid")}
-        if len(old_uids) != initial_replicas:
-            raise RunnerError("full Pod rebuild", "Deployment Pod identities are incomplete before rebuild")
-        auth_refreshed = driver.reauthenticate(args.timeout_seconds)
-        cluster.call(["delete", "pods", "--namespace", args.namespace, "--selector", cluster.selector,
-                      "--wait=false"], stage="full Pod rebuild", timeout=60)
-        deployment_id = deployment.get("metadata", {}).get("name")
-        data_service_id = data_service.get("metadata", {}).get("name")
-        if not deployment_id or not data_service_id:
-            raise RunnerError("full Pod rebuild", "Deployment or data Service name is missing")
-        data_unready = cluster.wait_data_unready(deployment_id, data_service_id, initial_replicas)
-        auth_refreshed_during_data_unready = driver.reauthenticate(args.timeout_seconds)
-        if cluster.data_unready_snapshot(deployment_id, data_service_id, initial_replicas) is None:
-            raise RunnerError("auth Service routing", "data Service became ready before auth reachability was confirmed")
-        detail = cluster.wait_stable(initial_replicas, removed_uids=old_uids)
-        phase = driver.put_after("full-pod-rebuild", args.timeout_seconds)
-        record_stage(data, evidence_dir, "full Pod rebuild and Go reconnect", {**detail, **phase,
-                     "auth_refreshed_before_disruption": auth_refreshed,
-                     "auth_refreshed_during_data_unready": auth_refreshed_during_data_unready,
-                     "data_unready_observation": data_unready,
-                     "replaced_pod_count": len(old_uids)})
-
-        old_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
-                    if item.get("metadata", {}).get("uid")}
-        name = deployment_name(cluster)
-        auth_refreshed = driver.reauthenticate(args.timeout_seconds)
-        cluster.call(["rollout", "restart", "deployment", name, "--namespace", args.namespace],
-                     stage="rolling restart")
-        detail = cluster.wait_stable(initial_replicas, removed_uids=old_uids)
-        phase = driver.put_after("rolling-restart", args.timeout_seconds)
-        record_stage(data, evidence_dir, "rolling restart and Go reconnect", {**detail, **phase,
-                     "auth_refreshed_before_disruption": auth_refreshed,
-                     "replaced_pod_count": len(old_uids)})
-
-        old_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
-                    if item.get("metadata", {}).get("uid")}
-        scaled_up = initial_replicas + 1
-        auth_refreshed = driver.reauthenticate(args.timeout_seconds)
-        helm_upgrade(helm, args, cluster, install=False, replicas=scaled_up)
-        detail = cluster.wait_stable(scaled_up)
-        current_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
-                        if item.get("metadata", {}).get("uid")}
-        new_pod_count = len(current_uids - old_uids)
-        if new_pod_count != 1 or not old_uids.issubset(current_uids):
-            raise RunnerError("scale up", "scale-up did not add exactly one Pod while retaining existing Pods")
-        phase = driver.put_after("scale-up", args.timeout_seconds)
-        record_stage(data, evidence_dir, "scale up and Go client request", {**detail, **phase,
-                     "auth_refreshed_before_disruption": auth_refreshed,
-                     "previous_replicas": initial_replicas,
-                     "new_pod_count": new_pod_count})
-
-        scale_down_old_uids = current_uids
-        auth_refreshed = driver.reauthenticate(args.timeout_seconds)
-        helm_upgrade(helm, args, cluster, install=False, replicas=initial_replicas)
-        detail = cluster.wait_stable(initial_replicas)
-        current_uids = {item.get("metadata", {}).get("uid") for item in cluster.pods()
-                        if item.get("metadata", {}).get("uid")}
-        removed_pod_count = len(scale_down_old_uids - current_uids)
-        if removed_pod_count != 1:
-            raise RunnerError("scale down", "scale-down did not remove exactly one Pod")
-        phase = driver.put_after("scale-down", args.timeout_seconds)
-        record_stage(data, evidence_dir, "scale down and Go client request", {**detail, **phase,
-                     "auth_refreshed_before_disruption": auth_refreshed,
-                     "previous_replicas": scaled_up,
-                     "removed_pod_count": removed_pod_count})
+        single_pod(args, cluster, driver, replicas, evidence_dir, data)
+        full_rebuild(args, cluster, driver, replicas, evidence_dir, data, deployment, data_service)
+        rolling_restart(args, cluster, driver, replicas, evidence_dir, data)
+        current_uids = scale_up(args, cluster, driver, replicas, evidence_dir, data, helm)
+        scale_down(args, cluster, driver, replicas, evidence_dir, data, helm, current_uids)
         data["hpa"] = {"rendered": False, "reason": "no runtime scaling metric has been validated"}
         data["per_instance_request_and_stream_distribution"] = "not measured; J71/J75 follow-up evidence required"
         driver.close(args.timeout_seconds)
