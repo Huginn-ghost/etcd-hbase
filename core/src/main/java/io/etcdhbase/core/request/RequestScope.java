@@ -1,5 +1,6 @@
 package io.etcdhbase.core.request;
 
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -77,6 +78,7 @@ public final class RequestScope implements AutoCloseable {
   private final AtomicInteger cleanupFailureCount = new AtomicInteger();
   private final AtomicReference<Throwable> firstCleanupFailure = new AtomicReference<>();
   private final StorageCostLedger storageCostLedger;
+  private volatile BackupWriterTicket backupWriterTicket;
   private final CompletableFuture<Void> cleanupCompletion = new CompletableFuture<>();
   private final CompletableFuture<Void> cleanupOutcomeCompletion = new CompletableFuture<>();
   private final CompletableFuture<Void> physicalProducersCompletion = new CompletableFuture<>();
@@ -189,6 +191,24 @@ public final class RequestScope implements AutoCloseable {
     this.storageCostLedger = Objects.requireNonNull(storageCostLedger, "storageCostLedger");
     this.storageOperationGate = storageOperationGate;
     this.parentScope = parentScope;
+    this.backupWriterTicket = parentScope == null ? null : parentScope.backupWriterTicket;
+  }
+
+  /** The durable table-group admission ticket inherited by storage child scopes, if any. */
+  public java.util.Optional<BackupWriterTicket> backupWriterTicket() {
+    return java.util.Optional.ofNullable(backupWriterTicket);
+  }
+
+  /** Attaches the ticket before a writer starts; a scope cannot change ticket identity. */
+  public void attachBackupWriterTicket(BackupWriterTicket ticket) {
+    Objects.requireNonNull(ticket, "ticket");
+    synchronized (lock) {
+      if (closed) throw new IllegalStateException("closed request scope cannot acquire writer admission");
+      if (backupWriterTicket != null && !backupWriterTicket.equals(ticket)) {
+        throw new IllegalStateException("request scope already carries another writer ticket");
+      }
+      backupWriterTicket = ticket;
+    }
   }
 
   /** True only for a child created directly from {@code parent}. */

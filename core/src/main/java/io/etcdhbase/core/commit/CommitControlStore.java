@@ -6,6 +6,11 @@ import java.util.concurrent.CompletableFuture;
 
 /** Internal authoritative control-row port; absent state is never initialized implicitly. */
 public interface CommitControlStore {
+  /** Present for a table-group scoped store; required by durable writer admission. */
+  default Optional<String> tableGroupId() {
+    return Optional.empty();
+  }
+
   CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope);
 
   /** Reads the authoritative state with its encoded storage cost for bounded proof work. */

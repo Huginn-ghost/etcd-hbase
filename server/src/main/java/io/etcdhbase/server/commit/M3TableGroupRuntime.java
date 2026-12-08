@@ -983,7 +983,12 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       ownerForwarding.register(plan.source().tableGroupId(), (peer, request, scope) -> {
         try {
           return MutationOperationEnvelope.kind(request.operationBytes()) == MutationOperationEnvelope.Kind.COMPACT
-              ? compactLane.receive(peer, request, scope) : lane.receive(peer, request, scope);
+              ? owner.currentToken().map(token -> BackupWriterTicketGuard.run(stores.control(),
+                  plan.source().tableGroupId(), token,
+                  io.etcdhbase.core.commit.BackupWriterTicket.Kind.COMPACTION, scope,
+                  admitted -> compactLane.receive(peer, request, admitted)))
+                  .orElseGet(() -> compactLane.receive(peer, request, scope))
+              : lane.receive(peer, request, scope);
         } catch (IllegalArgumentException malformed) {
           return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
         }
@@ -1041,7 +1046,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       var tailer = new EventTailerCycle(plan.source().tableGroupId(), pending.queue,
           owner::currentToken, stores, pending.eventPins, budgets, authorization,
           pending, business.metrics());
-      var history = new EventHistoryCycle(backfill, tailer, business.metrics());
+      var history = new EventHistoryCycle(plan.source().tableGroupId(), backfill, tailer,
+          stores.control(), business.metrics());
       // Event/history collection authority. It raises the durable event floors and returns the
       // boundary that system-record retirement may use; it never deletes on its own.
       var eventRetention = new io.etcdhbase.core.commit.EventHistoryRetention(pending.eventPins,
@@ -1062,8 +1068,13 @@ public final class M3TableGroupRuntime implements AutoCloseable {
             new OnlineGcCheckpointStore(stores.records()), budgets, GcCheckpointCycle.MEMORY,
             plan.system().saltProfile().bucketCount(), SYSTEM_GC_PAGE_RECORDS, business.metrics());
         var gcDispatcher = new GcCycleDispatcher(gcCycle::run, preparationGcCycle::run);
+        var fencedGc = (java.util.function.Function<RequestScope,
+            CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
+                .map(token -> BackupWriterTicketGuard.run(stores.control(), plan.source().tableGroupId(), token,
+                    io.etcdhbase.core.commit.BackupWriterTicket.Kind.GC, scope, gcDispatcher::run))
+                .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
         pending.installGcWorker(new GcCheckpointWorker(pending.worker, pending.timers(),
-            Duration.ofMillis(GC_TIMEOUT_MILLIS), gcDispatcher::run, business.metrics()));
+            Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedGc, business.metrics()));
       }
       pending.installEventHistoryWorker(new EventHistoryWorker(
           pending.timers(), owner::currentToken, history::run, business.metrics()));
@@ -1112,7 +1123,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         business.txnReads()::invalidateAuthorization, activation.memberIdBits(),
         alarmReader, statusReader);
     return new ServiceComponents(new KvService(gateway, txnGateway, txnGateway::deleteRange,
-        txnGateway::range).withCompact(assembleCompactGateway(activation, stores, pending, owner,
+        txnGateway::range).withCompact(assembleCompactGateway(plan.source().tableGroupId(), activation,
+            stores, pending, owner,
             compactAuthorization, compactions, physicalHistory, ownerForwarding == null ? Optional.empty()
                 : Optional.of(new CompactForwarder(plan.source().tableGroupId(), plan.system().profileFingerprint(),
                     compactAuthorization, stores.control(), relay, budgets)))), leaseService, watchService,
@@ -1193,7 +1205,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var enumerator = await(io.etcdhbase.hbase.storage.HBaseHistoryKeyEnumerator.open(connections,
         identity, plan.system(), plan.primary(), plan.current(), startup), startup);
     var collector = await(io.etcdhbase.hbase.storage.HBaseHistoryCollector.open(connections,
-        identity, plan.system(), plan.primary(), plan.current(), activation.pinConfiguration(), startup), startup);
+        identity, plan.system(), plan.primary(), plan.current(), activation.pinConfiguration(),
+        stores.control(), startup), startup);
     int buckets = plan.primary().codec().saltProfile().bucketCount();
     var checkpoints = new io.etcdhbase.core.commit.HistoryGcCheckpointStore(stores.records(),
         plan.source().tableGroupId(), plan.system().profileFingerprint(), stores.pins().registryIdentity(),
@@ -1210,11 +1223,16 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         new io.etcdhbase.core.commit.GcCheckpointStore(stores.records()), binding, buckets,
         systemBuckets, budgets, Clock.systemUTC(), metrics));
     var maintenance = new PhysicalGcMaintenanceCycle(cycle, summary);
+    var fencedMaintenance = (java.util.function.Function<RequestScope,
+        CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
+            .map(token -> BackupWriterTicketGuard.run(stores.control(), plan.source().tableGroupId(), token,
+                io.etcdhbase.core.commit.BackupWriterTicket.Kind.PHYSICAL_GC, scope, maintenance::run))
+            .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
     var completion = new PhysicalCompactionWaiter(plan.source().tableGroupId(), budgets,
         pending.timers(), pending.worker, Duration.ofMillis(limits.requestDeadlineMs()),
         () -> physicalCompletionReader(stores, registries, buckets, systemBuckets));
     pending.installHistoryMaintenance(new GcCheckpointWorker(pending.worker, pending.timers(),
-        Duration.ofMillis(GC_TIMEOUT_MILLIS), maintenance::run, metrics), completion);
+        Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedMaintenance, metrics), completion);
     return Optional.of(completion);
   }
 
@@ -1247,14 +1265,20 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         authorization, sessions, connections, tables);
   }
 
-  private static CompactGateway assembleCompactGateway(M3RuntimeConfiguration activation,
+  private static CompactGateway assembleCompactGateway(String tableGroupId, M3RuntimeConfiguration activation,
       TableGroupStores stores, Pending pending, M3OwnerLease owner,
       CompactRequestAuthorization compactAuthorization, io.etcdhbase.core.commit.CompactionService compactions,
       java.util.Optional<CompactGateway.PhysicalCompletion> physicalHistory, Optional<CompactForwarder> forwarding) {
     return new CompactGateway(compactAuthorization,
         stores.clusterId(), activation.memberIdBits(),
         compactions,
-        (bytes, requestScope, work) -> pending.queue.submit(bytes, requestScope, work),
+        (bytes, requestScope, work) -> owner.currentToken()
+            .map(token -> BackupWriterTicketGuard.run(stores.control(),
+                tableGroupId, token,
+                io.etcdhbase.core.commit.BackupWriterTicket.Kind.COMPACTION, requestScope,
+                admitted -> pending.queue.submit(bytes, admitted, work)))
+            .orElseGet(() -> CompletableFuture.failedFuture(
+                new BackendFailure(BackendFailure.Category.UNAVAILABLE))),
         owner::currentToken,
         requestScope -> stores.control().read(requestScope).thenApply(found ->
             found.orElseThrow(() -> new java.util.concurrent.CompletionException(

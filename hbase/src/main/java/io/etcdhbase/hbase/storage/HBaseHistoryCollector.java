@@ -7,6 +7,7 @@ import static io.etcdhbase.hbase.storage.HBaseMaterializationStore.VALUE;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.HistoryGcPermit;
+import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.error.BackendFailure;
@@ -59,11 +60,26 @@ public final class HBaseHistoryCollector {
   public static CompletableFuture<HBaseHistoryCollector> open(HBaseConnectionFactory factory,
       AuthorizedBackendIdentity identity, SystemTableBinding system, StorageTableBinding primary,
       Optional<StorageTableBinding> current, SnapshotPinConfiguration pinConfiguration, RequestScope scope) {
+    return HBaseCommitControlStore.open(factory, identity, system, scope)
+        .thenCompose(control -> open(factory, identity, system, primary, current,
+            pinConfiguration, control, scope));
+  }
+
+  /** Runtime variant binds physical deletes and pin-record updates to the table-group writer gate. */
+  public static CompletableFuture<HBaseHistoryCollector> open(HBaseConnectionFactory factory,
+      AuthorizedBackendIdentity identity, SystemTableBinding system, StorageTableBinding primary,
+      Optional<StorageTableBinding> current, SnapshotPinConfiguration pinConfiguration,
+      CommitControlStore backupWriterControl, RequestScope scope) {
+    Objects.requireNonNull(backupWriterControl, "backupWriterControl");
     return HBaseMaterializationStore.openForTableGroup(factory, identity, system, primary, current, scope)
-        .thenCompose(rows -> HBaseSystemRecordStore.open(factory, identity, system, scope)
-            .thenCompose(records -> SnapshotPinManager.open(records, pinConfiguration, scope))
-            .thenApply(pins -> new HBaseHistoryCollector(rows, primary, system.profileFingerprint(),
-                pins.registryIdentity())));
+        .thenCompose(rows -> {
+          rows.installBackupWriterControl(backupWriterControl, system.tableGroupId());
+          return HBaseSystemRecordStore.open(factory, identity, system, scope).thenCompose(records -> {
+            records.installBackupWriterControl(backupWriterControl);
+            return SnapshotPinManager.open(records, pinConfiguration, scope).thenApply(pins ->
+                new HBaseHistoryCollector(rows, primary, system.profileFingerprint(), pins.registryIdentity()));
+          });
+        });
   }
 
   /** Bounds retained wire/results and value verification buffers for this validated descriptor. */

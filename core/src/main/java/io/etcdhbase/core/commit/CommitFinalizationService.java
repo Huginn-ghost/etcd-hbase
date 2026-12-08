@@ -81,6 +81,26 @@ public final class CommitFinalizationService implements CommitFinalizer {
     if (publication.state() != CommitOutcomeResolver.State.SELECTED_PENDING) {
       return CompletableFuture.completedFuture(publication);
     }
+    var tableGroupId = control.tableGroupId();
+    if (tableGroupId.isPresent()) {
+      return BackupWriterTicketWork.runForCurrentOwner(control, tableGroupId.orElseThrow(),
+          BackupWriterTicket.Kind.OWNER_MUTATION,
+          BackupWriterTicketWork.ticketIdForInvocation(invocation.invocationId()), serviceScope,
+          admitted -> finishAdmitted(invocation, publication, admitted),
+          CommitFinalizationService::ticketCanBeReleased);
+    }
+    return finishAdmitted(invocation, publication, serviceScope);
+  }
+
+  private static boolean ticketCanBeReleased(CommitOutcomeResolver.Resolution resolution) {
+    return resolution.state() != CommitOutcomeResolver.State.SELECTED_PENDING
+        && resolution.state() != CommitOutcomeResolver.State.INDETERMINATE;
+  }
+
+  private CompletableFuture<CommitOutcomeResolver.Resolution> finishAdmitted(
+      InvocationBinding invocation,
+      CommitOutcomeResolver.Resolution publication,
+      RequestScope serviceScope) {
     return outcomes.resolveForFinalization(invocation, serviceScope).thenCompose(current -> {
       if (current.state() != CommitOutcomeResolver.State.SELECTED_PENDING) {
         return CompletableFuture.completedFuture(current);

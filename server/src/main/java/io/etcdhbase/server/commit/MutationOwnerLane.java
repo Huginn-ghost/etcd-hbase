@@ -1,5 +1,7 @@
 package io.etcdhbase.server.commit;
 
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.MutationOperationEnvelope;
 import io.etcdhbase.core.commit.OwnerForwarding;
@@ -11,6 +13,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 
 /** Serializes forwarded mutations before the receiver captures and binds their logical base. */
@@ -68,6 +71,7 @@ public final class MutationOwnerLane {
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
     }
     long entered = nanoTime.getAsLong();
+    var receiverStarted = new AtomicBoolean();
     long bytes = ENVELOPE_ALLOWANCE + 8L * request.operationBytes().length()
         + 2L * request.authorizationContextReference().length() + 2L * tableGroup.length();
     boolean reserved = operationKind == MutationOperationEnvelope.Kind.LEASE_REVOKE
@@ -92,6 +96,7 @@ public final class MutationOwnerLane {
         if (remaining <= 0) {
           return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.TIMEOUT));
         }
+        receiverStarted.set(true);
         MutationForwardRequest delivered = new MutationForwardRequest(request.tableGroupId(),
             request.invocationId(), request.requestDigest(), request.authorizationScopeDigest(),
             request.authorizationContextReference(), request.expectedOwnerEpoch(), remaining,
@@ -99,18 +104,32 @@ public final class MutationOwnerLane {
         return receiver.receive(peerIdentity, delivered, serviceScope)
             .thenApply(reply -> validateReceipt(request, reply));
       };
-      CompletableFuture<OwnerForwarding.Reply> submitted = reserved
-          ? queue.submitReserved(bytes, scope, work)
-          : queue.submit(bytes, scope, work);
-      return submitted.handle((reply, failure) -> {
-        if (failure == null) return reply;
-        if (Boolean.getBoolean("etcdhbase.m4.debug.failures")) {
-          Throwable cause = CompletionFailures.unwrapCompletion(failure);
-          System.err.println("[M4 diagnostic] Mutation owner lane failure: " + cause.getClass().getName());
-          cause.printStackTrace(System.err);
-        }
-        return new OwnerForwarding.Unknown(category(failure));
-      });
+      java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> enqueue =
+          admitted -> {
+            CompletableFuture<OwnerForwarding.Reply> submitted = reserved
+                ? queue.submitReserved(bytes, admitted, work)
+                : queue.submit(bytes, admitted, work);
+            return submitted.handle((reply, failure) -> {
+              if (failure == null) return reply;
+              if (Boolean.getBoolean("etcdhbase.m4.debug.failures")) {
+                Throwable cause = CompletionFailures.unwrapCompletion(failure);
+                System.err.println("[M4 diagnostic] Mutation owner lane failure: " + cause.getClass().getName());
+                cause.printStackTrace(System.err);
+              }
+              return new OwnerForwarding.Unknown(category(failure));
+            });
+          };
+      return BackupWriterTicketWork.runForCurrentOwner(receiver.controlStore(), tableGroup,
+          writerKind(operationKind), BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()),
+          scope, admitted ->
+              enqueue.apply(admitted).thenCompose(reply -> {
+                if (receiverStarted.get() && reply instanceof OwnerForwarding.Unknown unknown
+                    && uncertain(unknown.category())) {
+                  return CompletableFuture.failedFuture(new BackendFailure(unknown.category()));
+                }
+                return CompletableFuture.completedFuture(reply);
+              }))
+          .exceptionally(failure -> new OwnerForwarding.Unknown(category(failure)));
     } catch (RuntimeException failure) {
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(category(failure)));
     }
@@ -126,10 +145,28 @@ public final class MutationOwnerLane {
     return Objects.requireNonNull(reply, "owner returned no reply");
   }
 
+  private static BackupWriterTicket.Kind writerKind(MutationOperationEnvelope.Kind kind) {
+    return switch (kind) {
+      case PUT, TRANSACTION, DELETE_RANGE -> BackupWriterTicket.Kind.OWNER_MUTATION;
+      case LEASE_GRANT -> BackupWriterTicket.Kind.LEASE_GRANT;
+      case LEASE_KEEP_ALIVE -> BackupWriterTicket.Kind.LEASE_RENEWAL;
+      case LEASE_REVOKE -> BackupWriterTicket.Kind.LEASE_REVOCATION;
+      case LEASE_EXPIRY_STEP -> BackupWriterTicket.Kind.LEASE_EXPIRY;
+      case COMPACT -> throw new IllegalArgumentException("Compact is not a mutation-lane operation");
+    };
+  }
+
   private static BackendFailure.Category category(Throwable failure) {
     Throwable cause = CompletionFailures.unwrapCompletion(failure);
     if (cause instanceof BackendFailure backend) return backend.category();
     if (cause instanceof CancellationException) return BackendFailure.Category.CANCELLED;
     return BackendFailure.Category.UNKNOWN;
+  }
+
+  private static boolean uncertain(BackendFailure.Category category) {
+    return switch (category) {
+      case UNAVAILABLE, TIMEOUT, CANCELLED, UNKNOWN -> true;
+      case AUTHENTICATION, INVALID_AUTH_TOKEN, PERMISSION, RESOURCE_LIMIT -> false;
+    };
   }
 }

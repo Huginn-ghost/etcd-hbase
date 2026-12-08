@@ -81,6 +81,26 @@ class SnapshotPinManagerTest {
   }
 
   @Test
+  void backupPinVerifierRecognizesOnlyRowsOwnedByTheOpenedRegistries() {
+    var records = new MemoryRecords();
+    var configuration = new SnapshotPinConfiguration(2, 3, Duration.ofMinutes(1));
+    try (RequestScope scope = scope()) {
+      var snapshots = SnapshotPinManager.initializeFresh(records, configuration, scope).join();
+      var events = EventHistoryPinManager.initializeFresh(records, configuration, Clock.systemUTC(), scope).join();
+      for (var row : records.rows.entrySet()) {
+        if (row.getKey().type() != SystemRecordType.SNAPSHOT_PIN) continue;
+        boolean validSnapshot = snapshots.validatesBackupRecord(row.getKey().identity(), row.getValue());
+        boolean validWatch = events.validatesBackupRecord(row.getKey().identity(), row.getValue());
+        assertTrue(validSnapshot || validWatch, "every durable pin row belongs to an opened registry");
+        assertFalse(validSnapshot && validWatch, "pin row identity cannot belong to both registries");
+      }
+      var unknown = ByteKey.copyOf(new byte[] {0x55, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e});
+      assertFalse(snapshots.validatesBackupRecord(unknown, ByteKey.copyOf(new byte[] {1})));
+      assertFalse(events.validatesBackupRecord(unknown, ByteKey.copyOf(new byte[] {1})));
+    }
+  }
+
+  @Test
   void eventHistoryUsesAnIndependentDurableBoundaryAndRetainsItsExactRoot() {
     var records = new MemoryRecords();
     var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofMinutes(1));

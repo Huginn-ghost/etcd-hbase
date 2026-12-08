@@ -4,6 +4,7 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.request.RequestScope;
 import java.nio.ByteBuffer;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +52,22 @@ public final class EventHistoryPinManager {
 
   /** Identifies the immutable registry generation whose protections must be recovered. */
   public ByteKey registryIdentity() { return registry.registryIdentity(); }
+
+  /** Validates a raw table row only when it belongs to this selected durable Watch registry. */
+  public boolean validatesBackupRecord(ByteKey persistedIdentity, ByteKey value) {
+    Objects.requireNonNull(persistedIdentity, "persistedIdentity");
+    Objects.requireNonNull(value, "value");
+    byte[] prefix = namespace.map(selected -> ByteBuffer.allocate(
+        EventPinRecords.STAGING_PREFIX.length + selected.length())
+        .put(EventPinRecords.STAGING_PREFIX).put(selected.bytes()).array())
+        .orElse(EventPinRecords.PREFIX);
+    byte[] raw = persistedIdentity.bytes();
+    if (raw.length <= prefix.length || !Arrays.equals(raw, 0, prefix.length, prefix, 0, prefix.length)) {
+      return false;
+    }
+    return registry.validatesBackupRecord(
+        ByteKey.copyOf(Arrays.copyOfRange(raw, prefix.length, raw.length)), value);
+  }
 
   SnapshotPinConfiguration configuration() { return registry.configuration(); }
 

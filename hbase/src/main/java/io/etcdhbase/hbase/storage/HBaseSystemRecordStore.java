@@ -1,10 +1,15 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
+import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.EventIndexBackfillCheckpoint;
+import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
+import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Permit;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Reason;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Outcome;
@@ -19,8 +24,15 @@ import io.etcdhbase.hbase.codec.SystemRecordRetirementMessages;
 import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -53,6 +65,13 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   public static final int MAX_EXPIRY_CHECKPOINT_SCAN_BYTES = 1 << 20;
   private static final int MAX_SCAN_ENTRIES = 1024;
   private static final long MAX_SCAN_BYTES = 16L << 20;
+  private static final int BACKUP_INVENTORY_ROWS = 256;
+  private static final long BACKUP_INVENTORY_PAGE_BYTES = 16L << 20;
+  private static final long BACKUP_INVENTORY_MAX_ROWS = 10_000_000L;
+  private static final long BACKUP_INVENTORY_MAX_BYTES = 1L << 30;
+  private static final int BACKUP_INVENTORY_MAX_PAGES = 1_000_000;
+  private static final java.util.concurrent.Executor BACKUP_INVENTORY_CONTINUE =
+      new io.etcdhbase.core.concurrent.ContinuationExecutor();
   static final byte[] VALUE = {'r'};
   static final byte[] TOMBSTONE = {'t'};
   static final byte[] RETIRED_VALUE_GUARD = {0};
@@ -71,6 +90,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   private final boolean memberDirectorySupported;
   private final boolean compactionSupported;
   private final boolean gcFencingSupported;
+  private volatile CommitControlStore backupWriterControl;
 
   HBaseSystemRecordStore(AsyncConnection connection, SystemTableBinding binding,
       boolean resultsSupported, boolean auxiliarySupported, boolean leaseBindingsSupported,
@@ -129,6 +149,274 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   public boolean supportsDeploymentBindings() { return deploymentBindingsSupported; }
   public boolean supportsMemberDirectory() { return memberDirectorySupported; }
   public String tableGroupId() { return binding.tableGroupId(); }
+  public String systemTableName() { return binding.table().getNameAsString(); }
+  public int bucketCount() { return binding.saltProfile().bucketCount(); }
+
+  /** Returns every record domain declared by the validated table descriptor. */
+  public List<SystemRecordType> supportedRecordTypes() {
+    var supported = new ArrayList<SystemRecordType>();
+    for (SystemRecordType type : SystemRecordType.values()) {
+      try {
+        requireTypeSupported(type);
+        supported.add(type);
+      } catch (IllegalStateException unsupported) {
+        // An absent optional capability is excluded only because open() validated that exact descriptor.
+      }
+    }
+    return List.copyOf(supported);
+  }
+
+  /** Enumerates every physical system row, including domains absent from the capability profile. */
+  public CompletableFuture<BackupRowInventoryProof> verifyBackupRowInventory(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    MessageDigest digest;
+    try {
+      digest = MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
+    updateInventoryBytes(digest, "J57.2a-system-row-inventory-v1".getBytes(StandardCharsets.UTF_8));
+    updateInventoryBytes(digest, binding.table().getNameAsString().getBytes(StandardCharsets.UTF_8));
+    updateInventoryBytes(digest, binding.family());
+    digest.update((byte) (gcFencingSupported ? 1 : 0));
+    if (gcFencingSupported) updateInventoryBytes(digest, SystemTableBinding.GC_FENCE_FAMILY);
+    updateInventoryBytes(digest, binding.profileFingerprint().bytes());
+    var inventory = new BackupRowInventory(scope, digest);
+    return inventory.page(Optional.empty(), 0).thenApply(ignored -> inventory.proof());
+  }
+
+  /** Result of scanning all physical system rows; counts are generated only from those rows. */
+  public record BackupRowInventoryProof(ByteKey digest, Map<SystemRecordType, Long> rowCounts) {
+    public BackupRowInventoryProof {
+      Objects.requireNonNull(digest, "digest");
+      Objects.requireNonNull(rowCounts, "rowCounts");
+      rowCounts = Map.copyOf(rowCounts);
+      if (digest.length() != 32 || rowCounts.values().stream().anyMatch(count -> count < 0)) {
+        throw new IllegalArgumentException("invalid backup row inventory proof");
+      }
+    }
+  }
+
+  private final class BackupRowInventory {
+    private final RequestScope scope;
+    private final MessageDigest digest;
+    private long rows;
+    private long bytes;
+    private long controlRows;
+    private int pages;
+    private final EnumMap<SystemRecordType, Long> rowCounts = new EnumMap<>(SystemRecordType.class);
+
+    private BackupRowInventory(RequestScope scope, MessageDigest digest) {
+      this.scope = scope;
+      this.digest = digest;
+    }
+
+    private CompletableFuture<Void> page(Optional<ByteKey> after, int pageNumber) {
+      active();
+      if (++pages > BACKUP_INVENTORY_MAX_PAGES || pageNumber > BACKUP_INVENTORY_MAX_PAGES
+          || rows > BACKUP_INVENTORY_MAX_ROWS || bytes > BACKUP_INVENTORY_MAX_BYTES) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+      }
+      Scan scan = new Scan().setLimit(BACKUP_INVENTORY_ROWS + 1).setCaching(1)
+          .setMaxResultSize(BACKUP_INVENTORY_PAGE_BYTES).addFamily(binding.family());
+      if (gcFencingSupported) scan.addFamily(SystemTableBinding.GC_FENCE_FAMILY);
+      after.ifPresent(cursor -> scan.withStartRow(cursor.bytes(), false));
+      var collector = new BackupInventoryPageCollector(this, after);
+      return scan(scan, scope, collector).thenComposeAsync(found -> {
+        if (found.more()) {
+          return found.lastRow().<CompletableFuture<Void>>map(cursor ->
+              page(Optional.of(cursor), pageNumber + 1)).orElseGet(() ->
+                  CompletableFuture.failedFuture(
+                      new IllegalStateException("system-table inventory has no continuation")));
+        }
+        return controlRows == 1 ? CompletableFuture.completedFuture(null)
+            : CompletableFuture.failedFuture(new IllegalStateException(
+                "system-table inventory does not contain exactly one authoritative control row"));
+      }, BACKUP_INVENTORY_CONTINUE);
+    }
+
+    private BackupRowInventoryProof proof() {
+      digest.update(ByteBuffer.allocate(Long.BYTES).putLong(rows).array());
+      for (SystemRecordType type : SystemRecordType.values()) {
+        long count = rowCounts.getOrDefault(type, 0L);
+        digest.update(ByteBuffer.allocate(Integer.BYTES + Long.BYTES)
+            .putInt(type.id()).putLong(count).array());
+      }
+      return new BackupRowInventoryProof(ByteKey.copyOf(digest.digest()), rowCounts);
+    }
+
+    private void accept(Result result, byte[] encodedRow, long rowBytes) {
+      active();
+      var decoded = binding.keyCodec().decode(encodedRow);
+      try {
+        requireTypeSupported(decoded.type());
+      } catch (IllegalStateException undeclared) {
+        throw new IllegalStateException(
+            "system-table contains a row outside its declared record capability profile", undeclared);
+      }
+      if (decoded.type() == SystemRecordType.CONTROL) {
+        controlRows++;
+        if (!Arrays.equals(encodedRow, binding.controlRow())) {
+          throw new IllegalStateException("system-table contains a non-authoritative control row");
+        }
+      }
+      rowCounts.merge(decoded.type(), 1L, Math::addExact);
+      Optional<SystemRecordGcFence> rowFence = gcFencingSupported
+          ? SystemRecordGcFence.read(result, SystemTableBinding.GC_FENCE_FAMILY)
+          : Optional.empty();
+      validateBackupRetirement(decoded.type(), decoded.identity(), result, rowFence);
+      digestInventoryResult(digest, result);
+      int bucket = binding.keyCodec().bucket(decoded.type(), decoded.identity());
+      digest.update(ByteBuffer.allocate(3 * Integer.BYTES).putInt(decoded.type().id())
+          .putInt(bucket).putInt(decoded.identity().length()).array());
+      updateInventoryBytes(digest, decoded.identity().bytes());
+      rows = Math.addExact(rows, 1);
+      bytes = Math.addExact(bytes, rowBytes);
+      if (rows > BACKUP_INVENTORY_MAX_ROWS || bytes > BACKUP_INVENTORY_MAX_BYTES) {
+        throw new CompletionException(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+      }
+    }
+
+    private void active() {
+      if (scope.isClosed() || scope.isCancelled() || scope.isDeadlineExceeded()) {
+        throw new CompletionException(new BackendFailure(scope.isDeadlineExceeded()
+            ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
+      }
+    }
+
+    private long inventoryResultBytes(org.apache.hadoop.hbase.client.Result result) {
+      byte[] row = result.getRow();
+      Cell[] cells = result.rawCells();
+      if (row == null || row.length == 0 || cells == null || cells.length == 0) {
+        throw new IllegalStateException("system-table inventory row is incomplete");
+      }
+      long resultBytes = row.length;
+      for (Cell cell : cells) {
+        resultBytes = Math.addExact(resultBytes, Byte.toUnsignedInt(cell.getFamilyLength())
+            + (long) cell.getQualifierLength() + cell.getValueLength()
+            + cell.getTagsLength() + 30L);
+        byte[] family = CellUtil.cloneFamily(cell);
+        if (!Arrays.equals(family, binding.family())
+            && (!gcFencingSupported || !Arrays.equals(family, SystemTableBinding.GC_FENCE_FAMILY))) {
+          throw new IllegalStateException("system-table inventory escaped its bound family");
+        }
+      }
+      return resultBytes;
+    }
+
+    private void digestInventoryResult(MessageDigest digest,
+        org.apache.hadoop.hbase.client.Result result) {
+      byte[] row = result.getRow();
+      Cell[] cells = result.rawCells();
+      updateInventoryBytes(digest, row);
+      digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(cells.length).array());
+      for (Cell cell : cells) {
+        byte[] family = CellUtil.cloneFamily(cell);
+        byte[] qualifier = CellUtil.cloneQualifier(cell);
+        byte[] value = CellUtil.cloneValue(cell);
+        byte[] tags = CellUtil.cloneTags(cell);
+        updateInventoryBytes(digest, family);
+        updateInventoryBytes(digest, qualifier);
+        digest.update(ByteBuffer.allocate(Long.BYTES + 1).putLong(cell.getTimestamp())
+            .put(cell.getTypeByte()).array());
+        updateInventoryBytes(digest, value);
+        updateInventoryBytes(digest, tags);
+      }
+    }
+
+    private void validateBackupRetirement(SystemRecordType type, ByteKey identity,
+        org.apache.hadoop.hbase.client.Result result, Optional<SystemRecordGcFence> rowFence) {
+      Cell[] payloadCells = Arrays.stream(result.rawCells())
+          .filter(cell -> CellUtil.matchingFamily(cell, binding.family()))
+          .toArray(Cell[]::new);
+      if (payloadCells.length == 0) {
+        throw new IllegalStateException("system table contains an unowned GC-family-only row");
+      }
+      Cell tombstoneCell = retirementMarker(Result.create(payloadCells), binding.family());
+      if (tombstoneCell == null) return;
+      var tombstone = SystemRecordRetirementMessages.decode(CellUtil.cloneValue(tombstoneCell));
+      if (tombstone.type() != type || !tombstone.identity().equals(identity)) {
+        throw new IllegalStateException("J52 retirement marker differs from its physical row");
+      }
+      SystemRecordGcFence fence = rowFence.orElseThrow(() -> new IllegalStateException(
+          "J52 retirement marker has no durable same-row GC fence"));
+      if (fence.compactGeneration() != tombstone.maintenanceGeneration()) {
+        throw new IllegalStateException("J52 retirement marker generation differs from its row fence");
+      }
+    }
+
+    private final class BackupInventoryPageCollector implements ScanCollector<InventoryPage> {
+      private final BackupRowInventory inventory;
+      private final Optional<ByteKey> after;
+      private ByteKey lastRow;
+      private byte[] previousRow;
+      private long pageBytes;
+      private int acceptedRows;
+      private boolean more;
+
+      private BackupInventoryPageCollector(BackupRowInventory inventory, Optional<ByteKey> after) {
+        this.inventory = inventory;
+        this.after = after;
+      }
+
+      @Override
+      public boolean onResult(Result result) {
+        inventory.active();
+        byte[] encodedRow = result.getRow();
+        if (encodedRow == null || encodedRow.length == 0 || result.rawCells() == null
+            || result.rawCells().length == 0) {
+          throw new IllegalStateException("system-table inventory row is incomplete");
+        }
+        if (previousRow != null && Arrays.compareUnsigned(previousRow, encodedRow) >= 0
+            || after.isPresent() && after.orElseThrow().compareTo(ByteKey.copyOf(encodedRow)) >= 0) {
+          throw new IllegalStateException("system-table inventory cursor did not advance");
+        }
+        previousRow = encodedRow.clone();
+        if (acceptedRows == BACKUP_INVENTORY_ROWS) {
+          more = true;
+          return false;
+        }
+        long rowBytes = inventory.inventoryResultBytes(result);
+        if (rowBytes > BACKUP_INVENTORY_PAGE_BYTES) {
+          throw new CompletionException(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+        }
+        if (pageBytes + rowBytes > BACKUP_INVENTORY_PAGE_BYTES) {
+          if (acceptedRows == 0) {
+            throw new CompletionException(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+          }
+          more = true;
+          return false;
+        }
+        inventory.accept(result, encodedRow, rowBytes);
+        acceptedRows++;
+        pageBytes += rowBytes;
+        lastRow = ByteKey.copyOf(encodedRow);
+        return true;
+      }
+
+      @Override
+      public InventoryPage complete() {
+        return new InventoryPage(more, Optional.ofNullable(lastRow));
+      }
+    }
+  }
+
+  private record InventoryPage(boolean more, Optional<ByteKey> lastRow) {}
+
+  private static void updateInventoryBytes(MessageDigest digest, byte[] value) {
+    digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(value.length).array());
+    digest.update(value);
+  }
+
+  /** Installs the authoritative control row used to admit every subsequent direct record mutation. */
+  public void installBackupWriterControl(CommitControlStore control) {
+    Objects.requireNonNull(control, "control");
+    CommitControlStore previous = backupWriterControl;
+    if (previous != null && previous != control) {
+      throw new IllegalStateException("system record store already uses another writer control row");
+    }
+    backupWriterControl = control;
+  }
 
   public boolean supportsCompaction() { return compactionSupported; }
 
@@ -214,6 +502,12 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   @Override
   public CompletableFuture<CreateResult> createIfAbsent(
       SystemRecordType type, ByteKey identity, ByteKey value, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.PRODUCER,
+        admitted -> createIfAbsentAdmitted(type, identity, value, admitted));
+  }
+
+  private CompletableFuture<CreateResult> createIfAbsentAdmitted(
+      SystemRecordType type, ByteKey identity, ByteKey value, RequestScope scope) {
     requireTypeSupported(type);
     byte[] row = binding.row(type, identity);
     byte[] bytes = checkedValue(value);
@@ -241,6 +535,13 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       Optional<ByteKey> expected,
       ByteKey replacement,
       RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.PRODUCER,
+        admitted -> compareAndSetAdmitted(type, identity, expected, replacement, admitted));
+  }
+
+  private CompletableFuture<Boolean> compareAndSetAdmitted(
+      SystemRecordType type, ByteKey identity, Optional<ByteKey> expected,
+      ByteKey replacement, RequestScope scope) {
     requireTypeSupported(type);
     byte[] row = binding.row(type, identity);
     byte[] bytes = checkedValue(replacement);
@@ -527,6 +828,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     private final int maximumEntries;
     private final long maximumBytes;
     private final ArrayList<SystemRecordEntry> entries = new ArrayList<>();
+    private final ArrayList<ByteKey> inspectedIdentities = new ArrayList<>();
     private long encodedBytes;
     private long physicalRows;
     private long scanRpcCalls;
@@ -579,6 +881,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         ByteKey value = decode(result, binding.family()).orElseThrow();
         entries.add(new SystemRecordEntry(decoded.identity(), value));
       }
+      inspectedIdentities.add(decoded.identity());
       lastInspected = Optional.of(decoded.identity());
       encodedBytes = nextBytes;
       return true;
@@ -613,7 +916,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
     @Override
     public SystemRecordPage complete() {
       return new SystemRecordPage(entries, lastInspected, !hasMore, encodedBytes,
-          physicalRows, Math.max(1, scanRpcCalls));
+          physicalRows, Math.max(1, scanRpcCalls), inspectedIdentities);
     }
   }
 
@@ -772,8 +1075,6 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         leaseExpiryCheckpointsSupported, eventRevisionIndexSupported, compactionSupported);
   }
 
-  int bucketCount() { return binding.saltProfile().bucketCount(); }
-
   /** The profile this store's table group is bound to; a permit must match it exactly. */
   public ByteKey profileFingerprint() {
     return binding.profileFingerprint();
@@ -800,8 +1101,66 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         });
   }
 
+  /**
+   * Verifies one sealed invocation's complete candidate/event/result/auxiliary graph using the
+   * read-only half of J52's bounded preparation-closure proof. Continuations come from scanned
+   * rows and are never accepted from a caller.
+   */
+  public CompletableFuture<ByteKey> verifyPreparationClosure(
+      InvocationBinding binding, RequestScope scope) {
+    Objects.requireNonNull(binding, "binding");
+    Objects.requireNonNull(scope, "scope");
+    if (binding.manifestRoot().isEmpty()) {
+      return CompletableFuture.failedFuture(
+          new IllegalArgumentException("invocation has no sealed preparation root"));
+    }
+    var entry = new SystemRecordEntry(ByteKey.copyOf(binding.invocationId().bytes()),
+        ByteKey.copyOf(io.etcdhbase.hbase.codec.InvocationMessages.encode(binding)));
+    return verifyPreparationClosure(entry, binding, Optional.empty(), scope, 0);
+  }
+
+  /** Revalidates a J52 retirement receipt before accepting an invocation whose root was retired. */
+  public CompletableFuture<Boolean> verifyInvocationClosureEvidence(
+      InvocationBinding binding, RequestScope scope) {
+    Objects.requireNonNull(binding, "binding");
+    Objects.requireNonNull(scope, "scope");
+    if (binding.manifestRoot().isEmpty()) return CompletableFuture.completedFuture(false);
+    ByteKey identity = ByteKey.copyOf(binding.invocationId().bytes());
+    return readInvocationClosureEvidence(identity, scope).thenCompose(receipt -> receipt.isEmpty()
+        ? CompletableFuture.completedFuture(false)
+        : PreparationClosureProof.receiptMatchesBinding(receipt.orElseThrow(), binding, this, this, scope));
+  }
+
+  private CompletableFuture<ByteKey> verifyPreparationClosure(SystemRecordEntry entry,
+      InvocationBinding binding, Optional<Proof> continuation, RequestScope scope, int pages) {
+    if (pages >= 1_000_000 || scope.isClosed() || scope.isDeadlineExceeded()) {
+      return CompletableFuture.failedFuture(new BackendFailure(scope.isDeadlineExceeded()
+          ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.RESOURCE_LIMIT));
+    }
+    return new PreparationClosureProof(this).verify(entry, binding, continuation, scope)
+        .thenCompose(result -> {
+          if (result.complete()) {
+            return CompletableFuture.completedFuture(result.receipt().orElseThrow(() ->
+                new IllegalStateException("complete preparation proof has no receipt")));
+          }
+          Proof next = result.continuation().orElseThrow(() ->
+              new IllegalStateException("incomplete preparation proof has no continuation"));
+          if (continuation.filter(next::equals).isPresent()) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                "preparation closure verifier did not advance its page"));
+          }
+          return verifyPreparationClosure(entry, binding, Optional.of(next), scope, pages + 1);
+        });
+  }
+
   CompletableFuture<Outcome> retire(SystemRecordType type, ByteKey identity, ByteKey expected,
       Permit permit, Reason reason, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.GC,
+        admitted -> retireAdmitted(type, identity, expected, permit, reason, admitted));
+  }
+
+  private CompletableFuture<Outcome> retireAdmitted(SystemRecordType type, ByteKey identity,
+      ByteKey expected, Permit permit, Reason reason, RequestScope scope) {
     requireTypeSupported(type);
     requireGcFencing();
     Objects.requireNonNull(identity, "identity");
@@ -813,6 +1172,12 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   }
 
   CompletableFuture<Void> fenceForGc(SystemRecordType type, ByteKey identity, Permit permit, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.GC,
+        admitted -> fenceForGcAdmitted(type, identity, permit, admitted));
+  }
+
+  private CompletableFuture<Void> fenceForGcAdmitted(SystemRecordType type, ByteKey identity,
+      Permit permit, RequestScope scope) {
     requireTypeSupported(type);
     requireGcFencing();
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
@@ -840,6 +1205,14 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
 
   CompletableFuture<Boolean> persistInvocationWindowEvidence(ByteKey identity, ByteKey expected,
       Optional<ByteKey> previousEvidence, ByteKey evidence, Permit permit, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.GC,
+        admitted -> persistInvocationWindowEvidenceAdmitted(identity, expected,
+            previousEvidence, evidence, permit, admitted));
+  }
+
+  private CompletableFuture<Boolean> persistInvocationWindowEvidenceAdmitted(ByteKey identity,
+      ByteKey expected, Optional<ByteKey> previousEvidence, ByteKey evidence,
+      Permit permit, RequestScope scope) {
     requireGcFencing();
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
         new HBaseSystemRecordGcMutations(this, binding).persistInvocationWindowEvidence(
@@ -848,6 +1221,13 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
 
   CompletableFuture<Boolean> transitionInvocationWindow(ByteKey identity, ByteKey expected,
       ByteKey replacement, ByteKey evidence, Permit permit, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.GC,
+        admitted -> transitionInvocationWindowAdmitted(identity, expected, replacement, evidence,
+            permit, admitted));
+  }
+
+  private CompletableFuture<Boolean> transitionInvocationWindowAdmitted(ByteKey identity,
+      ByteKey expected, ByteKey replacement, ByteKey evidence, Permit permit, RequestScope scope) {
     requireGcFencing();
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
         new HBaseSystemRecordGcMutations(this, binding).transitionInvocationWindow(
@@ -856,6 +1236,14 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
 
   CompletableFuture<Boolean> transitionProvenInvocationWindow(ByteKey identity, ByteKey expected,
       ByteKey replacement, ByteKey evidence, ByteKey proof, boolean install, Permit permit, RequestScope scope) {
+    return withWriterTicket(scope, BackupWriterTicket.Kind.GC,
+        admitted -> transitionProvenInvocationWindowAdmitted(identity, expected, replacement,
+            evidence, proof, install, permit, admitted));
+  }
+
+  private CompletableFuture<Boolean> transitionProvenInvocationWindowAdmitted(ByteKey identity,
+      ByteKey expected, ByteKey replacement, ByteKey evidence, ByteKey proof, boolean install,
+      Permit permit, RequestScope scope) {
     requireGcFencing();
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
         new HBaseSystemRecordGcMutations(this, binding).transitionProvenInvocationWindow(
@@ -875,6 +1263,13 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
   private Put put(byte[] row, byte[] value) {
     return new Put(row).setDurability(Durability.SYNC_WAL)
         .addColumn(binding.family(), VALUE, value);
+  }
+
+  private <T> CompletableFuture<T> withWriterTicket(RequestScope scope, BackupWriterTicket.Kind kind,
+      java.util.function.Function<RequestScope, CompletableFuture<T>> operation) {
+    CommitControlStore control = backupWriterControl;
+    return control == null ? operation.apply(scope)
+        : BackupWriterTicketWork.runForCurrentOwner(control, binding.tableGroupId(), kind, scope, operation);
   }
 
   private <T> CompletableFuture<T> execute(
@@ -908,7 +1303,8 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
 
   private long logicalScanPayloadBytes(Scan scan) {
     return (long) scan.getStartRow().length + scan.getStopRow().length
-        + binding.family().length + VALUE.length;
+        + binding.family().length + (gcFencingSupported ? SystemTableBinding.GC_FENCE_FAMILY.length : 0)
+        + VALUE.length;
   }
 
   private static byte[] checkedValue(ByteKey value) {

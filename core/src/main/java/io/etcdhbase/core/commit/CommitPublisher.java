@@ -66,6 +66,29 @@ public final class CommitPublisher {
       return CompletableFuture.failedFuture(
           new IllegalArgumentException("owner token does not match the sealed invocation"));
     }
+    var tableGroupId = control.tableGroupId();
+    if (tableGroupId.isPresent()) {
+      return BackupWriterTicketWork.runForCurrentOwner(control, tableGroupId.orElseThrow(),
+          BackupWriterTicket.Kind.OWNER_MUTATION,
+          BackupWriterTicketWork.ticketIdForInvocation(invocation.invocationId()), requestScope,
+          admitted -> publishAdmitted(invocation, owner, manifest, admitted, authorization, beforeSelection),
+          CommitPublisher::ticketCanBeReleased);
+    }
+    return publishAdmitted(invocation, owner, manifest, requestScope, authorization, beforeSelection);
+  }
+
+  private static boolean ticketCanBeReleased(CommitOutcomeResolver.Resolution resolution) {
+    return resolution.state() != CommitOutcomeResolver.State.SELECTED_PENDING
+        && resolution.state() != CommitOutcomeResolver.State.INDETERMINATE;
+  }
+
+  private CompletableFuture<CommitOutcomeResolver.Resolution> publishAdmitted(
+      InvocationBinding invocation,
+      CommitOwnerService.OwnerToken owner,
+      ManifestRoot manifest,
+      RequestScope requestScope,
+      CommitAuthorizationProof authorization,
+      Runnable beforeSelection) {
     return planVerifier.verifyForPublication(invocation, manifest, requestScope).thenCompose(verified ->
         invocations.read(invocation.invocationId(), requestScope).thenCompose(found -> {
           InvocationBinding durable = found.orElseThrow(() ->
@@ -121,6 +144,13 @@ public final class CommitPublisher {
       if (!state.supportsAuthorizationBarrier()) {
         return CompletableFuture.failedFuture(
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      // A ticket acquired before maintenance may drain, but it must not turn into a new
+      // selected publication after the fence CAS. Report this known pre-write rejection so
+      // BackupWriterTicketWork can release the ticket instead of retaining an unknown writer.
+      if (state.backupMaintenanceFence()
+          .filter(BackupMaintenanceFence::admissionClosed).isPresent()) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION));
       }
       if (scope.isDeadlineExceeded() || scope.isClosed()) {
         return CompletableFuture.failedFuture(scopeFailure(scope));

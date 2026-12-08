@@ -1,12 +1,16 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketManager;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.CommitAuthorizationProof;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationService;
+import io.etcdhbase.core.commit.MutationOperationEnvelope;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.OwnerForwarding;
 import io.etcdhbase.core.commit.TransactionId;
@@ -15,6 +19,7 @@ import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -75,6 +80,7 @@ public final class MutationForwardReceiver {
   private final AuthorizationResolver authorizations;
   private final MutationProcessor processor;
   private final Clock clock;
+  private final BackupWriterTicketManager backupWriterTickets;
 
   public MutationForwardReceiver(
       CommitControlStore control,
@@ -95,7 +101,10 @@ public final class MutationForwardReceiver {
     this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
     this.processor = Objects.requireNonNull(processor, "processor");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.backupWriterTickets = new BackupWriterTicketManager(control);
   }
+
+  CommitControlStore controlStore() { return control; }
 
   /** A returned Rejected reply guarantees no mutation was dispatched for this invocation. */
   public CompletableFuture<OwnerForwarding.Reply> receive(
@@ -105,7 +114,7 @@ public final class MutationForwardReceiver {
     long requestBudget = Math.min(request.remainingTimeoutNanos(), MAX_LOCAL_TIMEOUT_NANOS);
     RequestScope effectiveScope = scope.childWithTimeoutNanos(requestBudget);
     CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(
-        effectiveScope.cleanupCompletion().toCompletableFuture(),
+        effectiveScope.cleanupOutcomeCompletion().toCompletableFuture(),
         effectiveScope.physicalProducersCompletion().toCompletableFuture());
     RequestScope.ScopedCleanup parentRegistration = scope.registerScopedCleanup(
         () -> {
@@ -113,17 +122,53 @@ public final class MutationForwardReceiver {
           else effectiveScope.close();
         },
         effectiveDrain);
+    var ticketReference = new AtomicReference<BackupWriterTicket>();
+    CompletableFuture<OwnerForwarding.Reply> execution;
     try {
-      return receiveWithinScope(authenticatedPeerIdentity, request, effectiveScope)
-          .whenComplete((reply, failure) -> closeScopeRegistration(parentRegistration));
+      execution = receiveWithinScope(authenticatedPeerIdentity, request, effectiveScope, ticketReference);
     } catch (RuntimeException | Error failure) {
       closeScopeRegistration(parentRegistration);
       throw failure;
     }
+    return execution.handle((reply, failure) -> new ForwardResult(reply, failure))
+        .thenCompose(result -> {
+          Throwable cleanupFailure = null;
+          try {
+            closeScopeRegistration(parentRegistration);
+          } catch (RuntimeException | Error failure) {
+            cleanupFailure = failure;
+          }
+          Throwable closeFailure = cleanupFailure;
+          return effectiveDrain.handle((ignored, drainFailure) ->
+              drainFailure == null ? null : CompletionFailures.unwrapCompletion(drainFailure))
+              .thenCompose(drainFailure -> {
+                Throwable operationFailure = result.failure() == null ? null
+                    : CompletionFailures.unwrapCompletion(result.failure());
+                boolean unresolved = drainFailure != null || closeFailure != null
+                    || operationFailure != null && !safeToRelease(operationFailure)
+                    || result.reply() instanceof OwnerForwarding.Unknown unknown
+                        && uncertain(unknown.category());
+                CompletableFuture<Void> release = unresolved
+                    ? CompletableFuture.completedFuture(null)
+                    : releaseTicket(ticketReference.get(), scope);
+                return release
+                  .handle((ignored, releaseFailure) -> {
+                    Throwable failure = operationFailure;
+                    failure = combine(failure, closeFailure);
+                    failure = combine(failure, drainFailure);
+                    failure = combine(failure, releaseFailure == null ? null
+                        : CompletionFailures.unwrapCompletion(releaseFailure));
+                    if (failure != null) return (OwnerForwarding.Reply) new OwnerForwarding.Unknown(
+                        category(failure));
+                    return Objects.requireNonNull(result.reply(), "owner returned no reply");
+                  });
+              });
+        });
   }
 
   private CompletableFuture<OwnerForwarding.Reply> receiveWithinScope(
-      String authenticatedPeerIdentity, MutationForwardRequest request, RequestScope scope) {
+      String authenticatedPeerIdentity, MutationForwardRequest request, RequestScope scope,
+      AtomicReference<BackupWriterTicket> ticketReference) {
     if (!validPeerIdentity(authenticatedPeerIdentity)
         || request.hopCount() != MutationForwardRequest.MAX_HOPS) {
       return unknown(BackendFailure.Category.PERMISSION);
@@ -143,12 +188,13 @@ public final class MutationForwardReceiver {
               || state.publication().isPresent()) {
             return unknown(BackendFailure.Category.UNAVAILABLE);
           }
-          return authorizeAndBind(authenticatedPeerIdentity, request, scope, state);
+          return authorizeAndBind(authenticatedPeerIdentity, request, scope, state, ticketReference);
         });
   }
 
   private CompletableFuture<OwnerForwarding.Reply> authorizeAndBind(
-      String peerIdentity, MutationForwardRequest request, RequestScope scope, CommitState observed) {
+      String peerIdentity, MutationForwardRequest request, RequestScope scope, CommitState observed,
+      AtomicReference<BackupWriterTicket> ticketReference) {
     CompletableFuture<VerifiedAuthorization> authorization;
     try {
       var authorizationReference = new AtomicReference<CompletableFuture<VerifiedAuthorization>>();
@@ -174,12 +220,96 @@ public final class MutationForwardReceiver {
                   != observed.authorizationBarrierGeneration()) {
             return unknown(BackendFailure.Category.PERMISSION);
           }
-          InvocationBinding proposed = InvocationBinding.begin(
-              request.invocationId(), request.requestDigest(),
-              result.authorization().authorizationScopeDigest(), TransactionId.create(),
-              observed.ownerEpoch(), observed.publishedSequence(), observed.publishedRevision());
-          return bindAndDispatch(request, scope, observed, result.authorization(), proposed);
+          return acquireWriterTicket(request, scope, observed, ticketReference)
+              .thenCompose(ignored -> {
+                InvocationBinding proposed = InvocationBinding.begin(
+                    request.invocationId(), request.requestDigest(),
+                    result.authorization().authorizationScopeDigest(), TransactionId.create(),
+                    observed.ownerEpoch(), observed.publishedSequence(), observed.publishedRevision());
+                return bindAndDispatch(request, scope, observed, result.authorization(), proposed);
+              });
         });
+  }
+
+  private CompletableFuture<Void> acquireWriterTicket(MutationForwardRequest request,
+      RequestScope scope, CommitState observed, AtomicReference<BackupWriterTicket> ticketReference) {
+    if (observed.formatVersion() < CommitState.EVENT_REGISTRY_FORMAT_VERSION
+        || !observed.supportsAuthorizationBarrier()) {
+      // Older control formats cannot start J57 maintenance and remain a read-compatible legacy group.
+      return CompletableFuture.completedFuture(null);
+    }
+    final MutationOperationEnvelope.Kind operationKind;
+    try {
+      operationKind = MutationOperationEnvelope.kind(request.operationBytes());
+    } catch (IllegalArgumentException malformed) {
+      return CompletableFuture.failedFuture(malformed);
+    }
+    BackupWriterTicket.Kind ticketKind = writerKind(operationKind);
+    var inherited = scope.backupWriterTicket();
+    if (inherited.isPresent()) {
+      BackupWriterTicket ticket = inherited.orElseThrow();
+      if (!ticket.tableGroupId().equals(request.tableGroupId()) || ticket.kind() != ticketKind
+          || observed.ownerInstance().filter(ticket.ownerInstance()::equals).isEmpty()
+          || ticket.ownerEpoch() != observed.ownerEpoch()) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      return backupWriterTickets.isAdmitted(ticket, scope).thenCompose(admitted -> admitted
+          ? CompletableFuture.completedFuture(null)
+          : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+    }
+    if (observed.ownerInstance().isEmpty()) {
+      return unknown(BackendFailure.Category.UNAVAILABLE).thenApply(ignored -> null);
+    }
+    return backupWriterTickets.acquire(
+        BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()), request.tableGroupId(),
+        ticketKind,
+        observed.ownerInstance().orElseThrow(), observed.ownerEpoch(), scope).thenCompose(ticket -> {
+          ticketReference.set(ticket);
+          scope.attachBackupWriterTicket(ticket);
+          if (scope.isClosed() || scope.isDeadlineExceeded()) {
+            return CompletableFuture.failedFuture(new BackendFailure(scopeFailureCategory(scope)));
+          }
+          return CompletableFuture.completedFuture(null);
+        });
+  }
+
+  private CompletableFuture<Void> releaseTicket(BackupWriterTicket ticket, RequestScope scope) {
+    if (ticket == null) return CompletableFuture.completedFuture(null);
+    RequestScope cleanupScope = scope.forkWithTimeout(Duration.ofSeconds(5));
+    return backupWriterTickets.release(ticket, cleanupScope)
+        .whenComplete((ignored, failure) -> cleanupScope.close());
+  }
+
+  private static BackupWriterTicket.Kind writerKind(MutationOperationEnvelope.Kind kind) {
+    return switch (kind) {
+      case PUT, TRANSACTION, DELETE_RANGE -> BackupWriterTicket.Kind.OWNER_MUTATION;
+      case LEASE_GRANT -> BackupWriterTicket.Kind.LEASE_GRANT;
+      case LEASE_KEEP_ALIVE -> BackupWriterTicket.Kind.LEASE_RENEWAL;
+      case LEASE_REVOKE -> BackupWriterTicket.Kind.LEASE_REVOCATION;
+      case LEASE_EXPIRY_STEP -> BackupWriterTicket.Kind.LEASE_EXPIRY;
+      case COMPACT -> throw new IllegalArgumentException("Compact is not a forwarded mutation");
+    };
+  }
+
+  private static Throwable combine(Throwable primary, Throwable additional) {
+    if (primary == null) return additional;
+    if (additional != null && additional != primary) primary.addSuppressed(additional);
+    return primary;
+  }
+
+  private static boolean safeToRelease(Throwable failure) {
+    if (!(failure instanceof BackendFailure backend)) return false;
+    return switch (backend.category()) {
+      case AUTHENTICATION, INVALID_AUTH_TOKEN, PERMISSION, RESOURCE_LIMIT -> true;
+      case UNAVAILABLE, TIMEOUT, CANCELLED, UNKNOWN -> false;
+    };
+  }
+
+  private static boolean uncertain(BackendFailure.Category category) {
+    return switch (category) {
+      case UNAVAILABLE, TIMEOUT, CANCELLED, UNKNOWN -> true;
+      case AUTHENTICATION, INVALID_AUTH_TOKEN, PERMISSION, RESOURCE_LIMIT -> false;
+    };
   }
 
   private CompletableFuture<OwnerForwarding.Reply> bindAndDispatch(
@@ -318,6 +448,7 @@ public final class MutationForwardReceiver {
   }
 
   private record ControlRead(Optional<ControlSnapshot> snapshot, Throwable failure) {}
+  private record ForwardResult(OwnerForwarding.Reply reply, Throwable failure) {}
   private record AuthorizationResult(VerifiedAuthorization authorization, Throwable failure) {}
   private record BindingResult(InvocationBinding binding, Throwable failure) {}
 }

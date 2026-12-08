@@ -30,7 +30,11 @@ public final class HBaseDeploymentBindingStore implements DeploymentBindingStore
       SystemTableBinding binding,
       RequestScope scope) {
     return HBaseSystemRecordStore.open(factory, identity, binding, scope)
-        .thenApply(HBaseDeploymentBindingStore::new);
+        .thenCombine(HBaseCommitControlStore.open(factory, identity, binding, scope),
+            (records, control) -> {
+              records.installBackupWriterControl(control);
+              return new HBaseDeploymentBindingStore(records);
+            });
   }
 
   @Override

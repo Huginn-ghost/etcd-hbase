@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.BackupMaintenanceFence;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
@@ -168,6 +170,74 @@ class MutationOwnerLaneTest {
     }
   }
 
+  @Test
+  void indeterminateOwnerReplyKeepsTheDurableWriterTicket() throws Exception {
+    try (Fixture fixture = new Fixture((request, binding, identity, scope) ->
+        CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN)), true);
+        RequestScope scope = RequestScope.withoutDeadline()) {
+      MutationForwardRequest operation = request(LONG_TIMEOUT);
+      var reply = assertInstanceOf(OwnerForwarding.Unknown.class,
+          fixture.lane.receive("trusted-peer", operation, scope).get(5, TimeUnit.SECONDS));
+
+      assertEquals(BackendFailure.Category.UNKNOWN, reply.category());
+      assertEquals(1, fixture.state.get().backupWriterTickets().size(),
+          "maintenance must continue to see an owner result whose publication is unresolved");
+      var retained = fixture.state.get().backupWriterTickets().getFirst();
+      assertEquals(BackupWriterTicketWork.ticketIdForInvocation(operation.invocationId()), retained.ticketId());
+
+      try (RequestScope retryScope = RequestScope.withoutDeadline()) {
+        var retry = assertInstanceOf(OwnerForwarding.Unknown.class,
+            fixture.lane.receive("trusted-peer", operation, retryScope).get(5, TimeUnit.SECONDS));
+        assertEquals(BackendFailure.Category.UNKNOWN, retry.category());
+      }
+      assertEquals(java.util.List.of(retained), fixture.state.get().backupWriterTickets(),
+          "same-invocation retry must read back the retained ticket instead of leaking another one");
+    }
+  }
+
+  @Test
+  void persistentFenceDrainsAdmittedMutationAndRejectsQueuedMutation() throws Exception {
+    var firstResult = new CompletableFuture<OwnerForwarding.Reply>();
+    var firstStarted = new CountDownLatch(1);
+    var calls = new AtomicInteger();
+    try (Fixture fixture = new Fixture((request, binding, identity, scope) -> {
+      if (calls.incrementAndGet() == 1) {
+        firstStarted.countDown();
+        return firstResult;
+      }
+      return CompletableFuture.completedFuture(new OwnerForwarding.Completed(request.invocationId().bytes()));
+    }, true)) {
+      var firstScope = RequestScope.withoutDeadline();
+      var secondScope = RequestScope.withoutDeadline();
+      try {
+        var firstRequest = request(LONG_TIMEOUT);
+        var first = fixture.lane.receive("trusted-peer", firstRequest, firstScope);
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+        assertEquals(1, fixture.state.get().backupWriterTickets().size());
+
+        var operationId = java.util.UUID.fromString("00000000-0000-0000-0000-000000000067");
+        fixture.state.updateAndGet(state -> state.beginBackupMaintenance(operationId));
+        var second = fixture.lane.receive("trusted-peer", request(LONG_TIMEOUT), secondScope);
+        assertTrue(second.isDone(), "fenced admission must reject before entering the local queue");
+        var rejected = assertInstanceOf(OwnerForwarding.Unknown.class, second.join());
+        assertEquals(BackendFailure.Category.UNAVAILABLE, rejected.category());
+        assertEquals(1, calls.get());
+        assertEquals(1, fixture.state.get().backupWriterTickets().size());
+
+        firstResult.complete(new OwnerForwarding.Completed(firstRequest.invocationId().bytes()));
+        assertInstanceOf(OwnerForwarding.Completed.class, first.get(5, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
+        assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
+        assertEquals(BackupMaintenanceFence.Phase.FENCING,
+            fixture.state.get().backupMaintenanceFence().orElseThrow().phase());
+      } finally {
+        firstResult.complete(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
+        firstScope.close();
+        secondScope.close();
+      }
+    }
+  }
+
   private static MutationForwardRequest request(long timeout) {
     ByteKey operation = ByteKey.copyOf(new byte[] {1, 2, 3});
     return new MutationForwardRequest(GROUP, InvocationId.create(),
@@ -187,16 +257,29 @@ class MutationOwnerLaneTest {
     }
 
     private Fixture(MutationForwardReceiver.MutationProcessor processor, AtomicLong clock) {
+      this(processor, clock, false);
+    }
+
+    private Fixture(MutationForwardReceiver.MutationProcessor processor, boolean backupReady) {
+      this(processor, null, backupReady);
+    }
+
+    private Fixture(MutationForwardReceiver.MutationProcessor processor, AtomicLong clock,
+        boolean backupReady) {
+      if (backupReady) state.set(backupReadyState());
       CommitControlStore control = new CommitControlStore() {
+        @Override public Optional<String> tableGroupId() { return Optional.of(GROUP); }
         @Override public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
-          return CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(state.get(), new byte[] {1})));
+          var observed = state.get();
+          return CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(observed,
+              java.nio.ByteBuffer.allocate(Long.BYTES).putLong(observed.stateVersion()).array())));
         }
         @Override public CompletableFuture<Boolean> initializeIfAbsent(CommitState value, RequestScope scope) {
           throw new UnsupportedOperationException();
         }
         @Override public CompletableFuture<Boolean> compareAndSet(
             ControlSnapshot expected, CommitState value, RequestScope scope) {
-          throw new UnsupportedOperationException();
+          return CompletableFuture.completedFuture(state.compareAndSet(expected.state(), value));
         }
       };
       var identity = new AuthorizedBackendIdentity("provider", "fixture", "context",
@@ -213,6 +296,12 @@ class MutationOwnerLaneTest {
       queue.drained().get(5, TimeUnit.SECONDS);
       assertTrue(queue.awaitTermination(Duration.ofSeconds(5)));
     }
+  }
+
+  private static CommitState backupReadyState() {
+    return CommitState.restore(CommitState.EVENT_REGISTRY_FORMAT_VERSION, DIGEST, Optional.of("owner"),
+        1, Long.MAX_VALUE, 1, 0, 1, 0, 1, Optional.empty(), 0,
+        Optional.of(ByteKey.copyOf(new byte[16])), Optional.empty(), 1, true, 0);
   }
 
   private static final class MemoryInvocations implements InvocationRepository {

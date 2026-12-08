@@ -12,8 +12,10 @@ public final class CommitState {
   public static final int LEASE_EXPIRY_FORMAT_VERSION = 4;
   public static final int EVENT_INDEX_FORMAT_VERSION = 5;
   public static final int EVENT_REGISTRY_FORMAT_VERSION = 6;
+  public static final int BACKUP_MAINTENANCE_FORMAT_VERSION = 7;
   public static final int MAX_EVENT_REGISTRY_ATTEMPTS = 32;
   public static final int MAX_OWNER_INSTANCE_BYTES = 128;
+  public static final int MAX_BACKUP_WRITER_TICKETS = 256;
 
   private final ByteKey profileFingerprint;
   private final int formatVersion;
@@ -34,6 +36,9 @@ public final class CommitState {
   private final long authorizationBarrierGeneration;
   private final Optional<InvocationId> compactOperationId;
   private final Optional<PhysicalCompactionSummary> physicalCompactionSummary;
+  private final Optional<BackupMaintenanceFence> backupMaintenanceFence;
+  private final java.util.List<BackupWriterTicket> backupWriterTickets;
+  private final long backupFenceGeneration;
 
   private CommitState(
       int formatVersion,
@@ -71,8 +76,28 @@ public final class CommitState {
       Optional<ByteKey> pendingEventRegistryNamespace, int eventRegistryAttempts,
       boolean authorizationBarrierEnabled, long authorizationBarrierGeneration,
       Optional<InvocationId> compactOperationId, Optional<PhysicalCompactionSummary> physicalCompactionSummary) {
+    this(formatVersion, profileFingerprint, ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis,
+        stateVersion, publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
+        publication, compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace,
+        eventRegistryAttempts, authorizationBarrierEnabled, authorizationBarrierGeneration,
+        compactOperationId, physicalCompactionSummary, Optional.empty(), java.util.List.of(), 0);
+  }
+
+  private CommitState(int formatVersion, ByteKey profileFingerprint, Optional<String> ownerInstance,
+      long ownerEpoch, long ownerLeaseDeadlineEpochMillis, long stateVersion, long publishedSequence,
+      long publishedRevision, long finalizedSequence, long finalizedRevision,
+      Optional<PublicationSlot> publication, long compactRevision, Optional<ByteKey> eventRegistryNamespace,
+      Optional<ByteKey> pendingEventRegistryNamespace, int eventRegistryAttempts,
+      boolean authorizationBarrierEnabled, long authorizationBarrierGeneration,
+      Optional<InvocationId> compactOperationId, Optional<PhysicalCompactionSummary> physicalCompactionSummary,
+      Optional<BackupMaintenanceFence> backupMaintenanceFence,
+      java.util.List<BackupWriterTicket> backupWriterTickets, long backupFenceGeneration) {
     this.physicalCompactionSummary = Objects.requireNonNull(physicalCompactionSummary, "physicalCompactionSummary");
     this.compactOperationId = Objects.requireNonNull(compactOperationId, "compactOperationId");
+    this.backupMaintenanceFence = Objects.requireNonNull(backupMaintenanceFence, "backupMaintenanceFence");
+    this.backupWriterTickets = java.util.List.copyOf(Objects.requireNonNull(backupWriterTickets,
+        "backupWriterTickets"));
+    this.backupFenceGeneration = backupFenceGeneration;
     validatePhysicalSummary(physicalCompactionSummary, profileFingerprint, formatVersion, ownerEpoch,
         stateVersion, finalizedSequence, compactRevision, authorizationBarrierGeneration, compactOperationId);
     this.profileFingerprint = Objects.requireNonNull(profileFingerprint, "profileFingerprint");
@@ -84,7 +109,8 @@ public final class CommitState {
     if (formatVersion != FORMAT_VERSION && formatVersion != AUXILIARY_FORMAT_VERSION
         && formatVersion != LEASE_BINDING_FORMAT_VERSION
         && formatVersion != LEASE_EXPIRY_FORMAT_VERSION
-        && formatVersion != EVENT_INDEX_FORMAT_VERSION && formatVersion != EVENT_REGISTRY_FORMAT_VERSION) {
+        && formatVersion != EVENT_INDEX_FORMAT_VERSION && formatVersion != EVENT_REGISTRY_FORMAT_VERSION
+        && formatVersion != BACKUP_MAINTENANCE_FORMAT_VERSION) {
       throw new IllegalArgumentException("unknown commit control format");
     }
     if ((formatVersion >= EVENT_REGISTRY_FORMAT_VERSION) != eventRegistryNamespace.isPresent()
@@ -98,7 +124,28 @@ public final class CommitState {
         || formatVersion >= EVENT_REGISTRY_FORMAT_VERSION
             && (eventRegistryAttempts == 0 || pendingEventRegistryNamespace.isPresent())
         || authorizationBarrierGeneration < 0
-        || !authorizationBarrierEnabled && authorizationBarrierGeneration != 0) {
+        || !authorizationBarrierEnabled && authorizationBarrierGeneration != 0
+        || backupFenceGeneration < 0
+        || formatVersion < BACKUP_MAINTENANCE_FORMAT_VERSION
+            && (backupFenceGeneration != 0 || backupMaintenanceFence.isPresent()
+                || !this.backupWriterTickets.isEmpty())
+        || formatVersion == BACKUP_MAINTENANCE_FORMAT_VERSION
+            && (backupFenceGeneration == 0 || eventRegistryNamespace.isEmpty()
+                || !authorizationBarrierEnabled)
+        || this.backupWriterTickets.size() > MAX_BACKUP_WRITER_TICKETS
+        || this.backupWriterTickets.stream().map(BackupWriterTicket::ticketId).distinct().count()
+            != this.backupWriterTickets.size()
+        || this.backupWriterTickets.stream().map(BackupWriterTicket::tableGroupId).distinct().count() > 1
+        || this.backupWriterTickets.stream().anyMatch(ticket ->
+            !ticket.profileFingerprint().equals(profileFingerprint)
+                || ticket.generation() > backupFenceGeneration
+                || ticket.ownerEpoch() > ownerEpoch)
+        || backupMaintenanceFence.filter(fence -> fence.generation() != backupFenceGeneration
+            || fence.cut().filter(cut -> !cut.profileFingerprint().equals(profileFingerprint)
+                || cut.generation() != backupFenceGeneration
+                || cut.sequence() != publishedSequence || cut.revision() != publishedRevision
+                || publishedSequence != finalizedSequence || publishedRevision != finalizedRevision
+                || !backupWriterTickets.isEmpty() || publication.isPresent()).isPresent()).isPresent()) {
       throw new IllegalArgumentException("invalid event registry or authorization barrier state");
     }
     this.eventRegistryAttempts = eventRegistryAttempts;
@@ -222,22 +269,180 @@ public final class CommitState {
         compactOperationId, physicalCompactionSummary);
   }
 
+  public static CommitState restore(int formatVersion, ByteKey profileFingerprint,
+      Optional<String> ownerInstance, long ownerEpoch, long ownerLeaseDeadlineEpochMillis,
+      long stateVersion, long publishedSequence, long publishedRevision, long finalizedSequence,
+      long finalizedRevision, Optional<PublicationSlot> publication, long compactRevision,
+      Optional<ByteKey> eventRegistryNamespace, Optional<ByteKey> pendingEventRegistryNamespace,
+      int eventRegistryAttempts, boolean authorizationBarrierEnabled,
+      long authorizationBarrierGeneration, Optional<InvocationId> compactOperationId,
+      Optional<PhysicalCompactionSummary> physicalCompactionSummary,
+      Optional<BackupMaintenanceFence> backupMaintenanceFence,
+      java.util.List<BackupWriterTicket> backupWriterTickets, long backupFenceGeneration) {
+    return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
+        ownerLeaseDeadlineEpochMillis, stateVersion, publishedSequence, publishedRevision,
+        finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
+        pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
+        authorizationBarrierGeneration, compactOperationId, physicalCompactionSummary,
+        backupMaintenanceFence, backupWriterTickets, backupFenceGeneration);
+  }
+
+  /** Closes durable writer admission in this control-row version; retries retain the same ID. */
+  public CommitState beginBackupMaintenance(java.util.UUID operationId) {
+    Objects.requireNonNull(operationId, "operationId");
+    if (backupMaintenanceFence.filter(fence -> fence.operationId().equals(operationId)).isPresent()) {
+      return this;
+    }
+    if (backupMaintenanceFence.filter(fence -> fence.phase() != BackupMaintenanceFence.Phase.ABORTED).isPresent()
+        || ownerInstance.isEmpty() || !supportsAuthorizationBarrier() || !supportsEventRevisionIndex()) {
+      throw new IllegalStateException("backup maintenance requires an idle, fully fenced table group");
+    }
+    long generation = formatVersion < BACKUP_MAINTENANCE_FORMAT_VERSION
+        ? 1 : Math.addExact(backupFenceGeneration, 1);
+    return new CommitState(BACKUP_MAINTENANCE_FORMAT_VERSION, profileFingerprint, ownerInstance,
+        ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence,
+        publishedRevision, finalizedSequence, finalizedRevision, publication, compactRevision,
+        eventRegistryNamespace, pendingEventRegistryNamespace, eventRegistryAttempts,
+        authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId,
+        physicalCompactionSummary,
+        Optional.of(BackupMaintenanceFence.begin(operationId, generation,
+            ownerInstance.orElseThrow(), ownerEpoch)), backupWriterTickets, generation);
+  }
+
+  /** Registers a writer before its first side effect; the returned row version is the linearization point. */
+  public CommitState admitBackupWriter(BackupWriterTicket ticket) {
+    Objects.requireNonNull(ticket, "ticket");
+    long admissionGeneration = formatVersion < BACKUP_MAINTENANCE_FORMAT_VERSION
+        ? 1 : backupFenceGeneration;
+    if (backupMaintenanceFence.filter(BackupMaintenanceFence::admissionClosed).isPresent()
+        || ownerInstance.filter(ticket.ownerInstance()::equals).isEmpty()
+        || ticket.ownerEpoch() != ownerEpoch || ticket.generation() != admissionGeneration
+        || !ticket.profileFingerprint().equals(profileFingerprint)
+        || backupWriterTickets.size() >= MAX_BACKUP_WRITER_TICKETS) {
+      throw new IllegalStateException("backup writer admission is fenced or stale");
+    }
+    if (backupWriterTickets.stream().anyMatch(existing -> existing.ticketId().equals(ticket.ticketId()))) {
+      throw new IllegalStateException("backup writer ticket ID is already in use");
+    }
+    if (!supportsAuthorizationBarrier() || !supportsEventRevisionIndex()
+        || eventRegistryNamespace.isEmpty()) {
+      throw new IllegalStateException("backup writer tickets require the complete control format");
+    }
+    var admitted = new java.util.ArrayList<>(backupWriterTickets);
+    admitted.add(ticket);
+    return new CommitState(BACKUP_MAINTENANCE_FORMAT_VERSION, profileFingerprint, ownerInstance,
+        ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence,
+        publishedRevision, finalizedSequence, finalizedRevision, publication, compactRevision,
+        eventRegistryNamespace, pendingEventRegistryNamespace, eventRegistryAttempts,
+        authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId,
+        physicalCompactionSummary, backupMaintenanceFence, admitted, admissionGeneration);
+  }
+
+  /** Releases a ticket only after its caller has completed or definitively failed all producers. */
+  public CommitState releaseBackupWriter(java.util.UUID ticketId) {
+    Objects.requireNonNull(ticketId, "ticketId");
+    if (backupWriterTickets.stream().noneMatch(ticket -> ticket.ticketId().equals(ticketId))) return this;
+    var remaining = backupWriterTickets.stream()
+        .filter(ticket -> !ticket.ticketId().equals(ticketId)).toList();
+    return copyWithBackup(nextStateVersion(), backupMaintenanceFence, remaining, backupFenceGeneration,
+        ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, publication,
+        publishedSequence, publishedRevision, finalizedSequence, finalizedRevision);
+  }
+
+  public CommitState markBackupDraining(java.util.UUID operationId) {
+    return replaceBackupFence(requireBackupOperation(operationId).draining());
+  }
+
+  public CommitState beginBackupClosure(java.util.UUID operationId) {
+    BackupMaintenanceFence fence = requireBackupOperation(operationId);
+    if (fence.phase() != BackupMaintenanceFence.Phase.DRAINING
+        || !backupWriterTickets.isEmpty() || publication.isPresent()
+        || publishedSequence != finalizedSequence || publishedRevision != finalizedRevision) {
+      throw new IllegalStateException("backup closure cannot start before writers and selected work drain");
+    }
+    return replaceBackupFence(fence.verifyingClosure());
+  }
+
+  /** Persists only a verifier-bound cut after durable admission and publication have drained. */
+  public CommitState establishBackupCut(java.util.UUID operationId, String tableGroupId,
+      long sequence, long revision, ByteKey closureDigest, ByteKey cutToken) {
+    BackupMaintenanceFence fence = requireBackupOperation(operationId);
+    if (fence.phase() != BackupMaintenanceFence.Phase.VERIFYING_CLOSURE
+        || !backupWriterTickets.isEmpty() || publication.isPresent()
+        || publishedSequence != finalizedSequence || publishedRevision != finalizedRevision
+        || sequence != publishedSequence || revision != publishedRevision) {
+      throw new IllegalStateException("backup cut proof no longer matches drained control state");
+    }
+    return replaceBackupFence(fence.cutEstablished(tableGroupId, profileFingerprint,
+        sequence, revision, closureDigest, cutToken));
+  }
+
+  public CommitState blockBackupMaintenance(java.util.UUID operationId, String reasonCode) {
+    return replaceBackupFence(requireBackupOperation(operationId).blocked(reasonCode));
+  }
+
+  public CommitState resumeBackupMaintenance(java.util.UUID operationId) {
+    if (!backupWriterTickets.isEmpty() || publication.isPresent()) {
+      throw new IllegalStateException("blocked backup operation still has active writers");
+    }
+    return replaceBackupFence(requireBackupOperation(operationId).resume());
+  }
+
+  public CommitState abortBackupMaintenance(java.util.UUID operationId) {
+    BackupMaintenanceFence fence = requireBackupOperation(operationId);
+    return replaceBackupFence(fence.abortAfterDrain(backupWriterTickets.size(), publication.isPresent()));
+  }
+
+  private BackupMaintenanceFence requireBackupOperation(java.util.UUID operationId) {
+    BackupMaintenanceFence fence = backupMaintenanceFence.orElseThrow(
+        () -> new IllegalStateException("backup maintenance operation is not present"));
+    if (!fence.operationId().equals(operationId)) {
+      throw new IllegalStateException("backup maintenance operation ID does not match");
+    }
+    return fence;
+  }
+
+  private CommitState replaceBackupFence(BackupMaintenanceFence fence) {
+    return copyWithBackup(nextStateVersion(), Optional.of(fence), backupWriterTickets,
+        backupFenceGeneration, ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis,
+        publication, publishedSequence, publishedRevision, finalizedSequence, finalizedRevision);
+  }
+
+  private CommitState copyWithBackup(long nextVersion,
+      Optional<BackupMaintenanceFence> nextFence, java.util.List<BackupWriterTicket> nextTickets,
+      long nextGeneration, Optional<String> nextOwner, long nextEpoch, long nextLeaseDeadline,
+      Optional<PublicationSlot> nextPublication, long nextPublishedSequence,
+      long nextPublishedRevision, long nextFinalizedSequence, long nextFinalizedRevision) {
+    return new CommitState(BACKUP_MAINTENANCE_FORMAT_VERSION, profileFingerprint,
+        nextOwner, nextEpoch, nextLeaseDeadline, nextVersion, nextPublishedSequence,
+        nextPublishedRevision, nextFinalizedSequence, nextFinalizedRevision, nextPublication,
+        compactRevision, eventRegistryNamespace, pendingEventRegistryNamespace, eventRegistryAttempts,
+        authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId,
+        physicalCompactionSummary, nextFence, nextTickets, nextGeneration);
+  }
+
   /** Selects one durable maintenance operation without creating a KV revision or sequence. */
   public CommitState selectCompaction(long revision, InvocationId operationId) {
     Objects.requireNonNull(operationId, "operationId");
+    requireBackupWritersThawed();
     requireCompactRevision(revision);
     return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
         ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, revision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        authorizationBarrierGeneration, Optional.of(operationId), physicalCompactionSummary);
+        authorizationBarrierGeneration, Optional.of(operationId), physicalCompactionSummary,
+        backupMaintenanceFence, backupWriterTickets, backupFenceGeneration);
   }
 
   public Optional<PhysicalCompactionSummary> physicalCompactionSummary() { return physicalCompactionSummary; }
+  public Optional<BackupMaintenanceFence> backupMaintenanceFence() { return backupMaintenanceFence; }
+  public java.util.List<BackupWriterTicket> backupWriterTickets() { return backupWriterTickets; }
+  public long backupFenceGeneration() { return backupFenceGeneration; }
 
   /** Publishes verified all-domain facts in the same CAS that fences the current maintenance owner. */
   public CommitState publishPhysicalCompaction(PhysicalCompactionSummary summary) {
     Objects.requireNonNull(summary, "summary");
+    requireBackupWritersThawed();
     if (!compactOperationId.equals(Optional.of(summary.operationId())) || summary.ownerEpoch() != ownerEpoch
         || summary.authorizationGeneration() != authorizationBarrierGeneration
         || !summary.registries().profile().equals(profileFingerprint)
@@ -259,7 +464,8 @@ public final class CommitState {
         ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, compactRevision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
-        authorizationBarrierGeneration, compactOperationId, Optional.of(summary));
+        authorizationBarrierGeneration, compactOperationId, Optional.of(summary),
+        backupMaintenanceFence, backupWriterTickets, backupFenceGeneration);
   }
 
   private static void validatePhysicalSummary(Optional<PhysicalCompactionSummary> summary, ByteKey profile,
@@ -429,6 +635,13 @@ public final class CommitState {
   /** Claims an unowned or expired slot. The epoch CAS, not the clock, fences the old process. */
   public CommitState claimOwner(String newOwnerInstance, long nowEpochMillis, long leaseDeadlineEpochMillis) {
     requireOwnerInstance(newOwnerInstance);
+    if (backupMaintenanceFence.filter(fence -> fence.phase() != BackupMaintenanceFence.Phase.ABORTED)
+        .isPresent()) {
+      throw new IllegalStateException("commit owner cannot change while backup maintenance is active");
+    }
+    if (!backupWriterTickets.isEmpty()) {
+      throw new IllegalStateException("commit owner cannot change while backup writer tickets are outstanding");
+    }
     if (ownerEpoch > 0 && !ownerLeaseExpired(nowEpochMillis)) {
       throw new IllegalStateException("current commit owner lease is still active");
     }
@@ -453,6 +666,7 @@ public final class CommitState {
 
   public CommitState publish(PublicationSlot slot) {
     Objects.requireNonNull(slot, "slot");
+    requireBackupWritersThawed();
     if (ownerEpoch == 0 || slot.ownerEpoch() != ownerEpoch
         || slot.baseSequence() != publishedSequence || slot.baseRevision() != publishedRevision
         || publication.isPresent()) {
@@ -477,6 +691,7 @@ public final class CommitState {
   }
 
   public CommitState advanceCompactRevision(long newCompactRevision) {
+    requireBackupWritersThawed();
     requireCompactRevision(newCompactRevision);
     return copy(ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
@@ -493,6 +708,12 @@ public final class CommitState {
     if (ownerInstance.isEmpty() || !ownerInstance.orElseThrow().equals(expectedOwner)
         || ownerEpoch != expectedEpoch) {
       throw new IllegalStateException("commit owner fencing token is stale");
+    }
+  }
+
+  private void requireBackupWritersThawed() {
+    if (backupMaintenanceFence.filter(BackupMaintenanceFence::admissionClosed).isPresent()) {
+      throw new IllegalStateException("backup maintenance fence rejects new table-group writes");
     }
   }
 
@@ -515,7 +736,8 @@ public final class CommitState {
         nextFinalizedRevision, nextPublication, nextCompactRevision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
         nextAuthorizationBarrierGeneration,
-        compactOperationId, physicalCompactionSummary);
+        compactOperationId, physicalCompactionSummary, backupMaintenanceFence,
+        backupWriterTickets, backupFenceGeneration);
   }
 
   private long nextStateVersion() {

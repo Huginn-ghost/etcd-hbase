@@ -183,6 +183,31 @@ class PagedWorksetIndexTest {
     }
   }
 
+  @Test
+  void backupVerifierChecksCheckpointPagesAndRejectsACorruptClosure() throws Exception {
+    for (boolean corrupt : new boolean[] {false, true}) {
+      MemoryRecords records = new MemoryRecords();
+      try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(10))) {
+        var index = index(identity(), records, scope);
+        index.begin().join();
+        var events = new ArrayList<PagedWorksetIndex.EventRef>();
+        for (int ordinal = 0; ordinal < 40; ordinal++) {
+          events.add(ref(ordinal % 4, String.format("verify-%04d", ordinal), ordinal));
+        }
+        index.commitOperation(AsyncCursor.fromIterator(events.iterator())).join();
+        if (corrupt) records.corruptFirstPage();
+
+        var verifier = PagedWorksetIndex.BackupRecordVerifier.open(records, scope);
+        CompletableFuture<Void> verification = CompletableFuture.completedFuture(null);
+        for (var row : records.rows.entrySet()) {
+          verification = verification.thenCompose(ignored -> verifier.verify(row.getKey(), row.getValue()));
+        }
+        if (corrupt) assertThrows(CompletionException.class, verification::join);
+        else verification.join();
+      }
+    }
+  }
+
   private static PagedWorksetIndex.EventRef ref(int bucket, String key, long ordinal) {
     return new PagedWorksetIndex.EventRef(bucket, key(key), ordinal, ByteKey.copyOf(new byte[32]));
   }

@@ -217,6 +217,55 @@ class CommitStateTest {
   }
 
   @Test
+  void durableBackupFenceRejectsNewSelectionsAndDrainsAnAlreadySelectedPublication() {
+    var formatSix = backupReadyState();
+    var selected = formatSix.publish(slot(0, 7, true, formatSix.ownerEpoch()));
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000057");
+    var fenced = selected.beginBackupMaintenance(operationId);
+
+    assertEquals(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, fenced.formatVersion());
+    assertEquals(operationId, fenced.backupMaintenanceFence().orElseThrow().operationId());
+    assertEquals(BackupMaintenanceFence.Phase.FENCING,
+        fenced.backupMaintenanceFence().orElseThrow().phase());
+    assertThrows(IllegalStateException.class,
+        () -> fenced.publish(slot(1, 8, true, fenced.ownerEpoch())));
+    assertThrows(IllegalStateException.class,
+        () -> fenced.beginBackupClosure(operationId));
+
+    var finalized = fenced.finalizePublication(TXN);
+    assertEquals(1, finalized.publishedSequence());
+    assertEquals(1, finalized.finalizedSequence());
+    var draining = finalized.markBackupDraining(operationId);
+    var closure = draining.beginBackupClosure(operationId);
+    assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE,
+        closure.backupMaintenanceFence().orElseThrow().phase());
+    assertEquals(closure, closure.beginBackupMaintenance(operationId));
+  }
+
+  @Test
+  void durableWriterTicketLinearizesBeforeFenceAndCannotEnterAfterIt() {
+    var open = backupReadyState();
+    var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000058"),
+        "test-group", FINGERPRINT, 1, open.ownerInstance().orElseThrow(), open.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var admitted = open.admitBackupWriter(ticket);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000059");
+    var frozen = admitted.beginBackupMaintenance(operationId);
+
+    assertEquals(1, frozen.backupWriterTickets().size());
+    assertThrows(IllegalStateException.class, () -> frozen.admitBackupWriter(new BackupWriterTicket(
+        UUID.fromString("00000000-0000-0000-0000-000000000060"), "test-group", FINGERPRINT,
+        frozen.backupFenceGeneration(), frozen.ownerInstance().orElseThrow(), frozen.ownerEpoch(),
+        BackupWriterTicket.Kind.GC)));
+    assertThrows(IllegalStateException.class, () -> frozen.abortBackupMaintenance(operationId));
+
+    var drained = frozen.releaseBackupWriter(ticket.ticketId());
+    var aborted = drained.abortBackupMaintenance(operationId);
+    assertEquals(BackupMaintenanceFence.Phase.ABORTED,
+        aborted.backupMaintenanceFence().orElseThrow().phase());
+  }
+
+  @Test
   void eventRegistryAttemptsAreDurablyBounded() {
     var state = CommitState.initial(FINGERPRINT, 7).claimOwner("owner-a", 10, 100)
         .upgradeAuxiliaryFormat("owner-a", 1, 11)
@@ -318,5 +367,17 @@ class CommitStateTest {
     return new PublicationSlot(TXN, INVOCATION, ownerEpoch, baseSequence, baseRevision,
         Math.addExact(baseSequence, 1), Math.addExact(baseRevision, containsKeyChanges ? 1 : 0),
         containsKeyChanges, ByteKey.copyOf(new byte[] {1}), ByteKey.copyOf(new byte[32]));
+  }
+
+  private static CommitState backupReadyState() {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.initial(FINGERPRINT, 7).claimOwner("owner-a", 10, 100)
+        .upgradeAuxiliaryFormat("owner-a", 1, 11)
+        .upgradeLeaseBindingFormat("owner-a", 2, 12)
+        .upgradeLeaseExpiryFormat("owner-a", 3, 13)
+        .upgradeEventIndexFormat("owner-a", 4, 14)
+        .reserveEventRegistry("owner-a", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner-a", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner-a", 7, 17);
   }
 }

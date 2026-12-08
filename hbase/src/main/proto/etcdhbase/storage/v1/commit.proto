@@ -27,6 +27,62 @@ message CommitControlState {
   optional bytes compact_operation_id = 17;
   // Bounded immutable all-domain receipt, published by the owner-fenced control CAS.
   optional bytes physical_compaction_summary = 18;
+  // J57 writer admission and maintenance share the same linearizable control-row CAS.
+  optional BackupMaintenance backup_maintenance = 19;
+  repeated BackupWriterTicket backup_writer_tickets = 20;
+  optional int64 backup_fence_generation = 21;
+}
+
+message BackupMaintenance {
+  optional bytes operation_id = 1;
+  optional int64 generation = 2;
+  optional string owner_instance = 3;
+  optional int64 owner_epoch = 4;
+  optional BackupMaintenancePhase phase = 5;
+  optional int64 cut_sequence = 6;
+  optional int64 cut_revision = 7;
+  optional string blocked_reason = 8;
+  optional string cut_table_group_id = 9;
+  optional bytes cut_profile_fingerprint = 10;
+  optional bytes closure_digest = 11;
+  optional bytes cut_token = 12;
+}
+
+message BackupWriterTicket {
+  optional bytes ticket_id = 1;
+  optional bytes profile_fingerprint = 2;
+  optional int64 generation = 3;
+  optional string owner_instance = 4;
+  optional int64 owner_epoch = 5;
+  optional BackupWriterKind kind = 6;
+  optional string table_group_id = 7;
+}
+
+enum BackupMaintenancePhase {
+  BACKUP_MAINTENANCE_PHASE_UNSPECIFIED = 0;
+  BACKUP_MAINTENANCE_FENCING = 1;
+  BACKUP_MAINTENANCE_DRAINING = 2;
+  BACKUP_MAINTENANCE_VERIFYING_CLOSURE = 3;
+  BACKUP_MAINTENANCE_CUT_ESTABLISHED = 4;
+  BACKUP_MAINTENANCE_BLOCKED = 5;
+  BACKUP_MAINTENANCE_ABORTED = 6;
+}
+
+enum BackupWriterKind {
+  BACKUP_WRITER_KIND_UNSPECIFIED = 0;
+  BACKUP_WRITER_OWNER_MUTATION = 1;
+  BACKUP_WRITER_LEASE_GRANT = 2;
+  BACKUP_WRITER_LEASE_RENEWAL = 3;
+  BACKUP_WRITER_LEASE_REVOCATION = 4;
+  BACKUP_WRITER_LEASE_EXPIRY = 5;
+  BACKUP_WRITER_GC = 6;
+  BACKUP_WRITER_HISTORY_GC = 7;
+  BACKUP_WRITER_PHYSICAL_GC = 8;
+  BACKUP_WRITER_EVENT_BACKFILL = 9;
+  BACKUP_WRITER_PIN_UPDATE = 10;
+  BACKUP_WRITER_WATCH_UPDATE = 11;
+  BACKUP_WRITER_PRODUCER = 12;
+  BACKUP_WRITER_COMPACTION = 13;
 }
 
 message PublicationSlot {

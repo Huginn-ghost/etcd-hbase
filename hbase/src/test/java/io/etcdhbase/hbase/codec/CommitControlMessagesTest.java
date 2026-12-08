@@ -9,6 +9,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.PhysicalCompactionSummary;
@@ -155,6 +156,45 @@ class CommitControlMessagesTest {
   }
 
   @Test
+  void backupFenceAndWriterTicketsRoundTripWhileLegacyFormatsStayUnchanged() throws Exception {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    var ready = CommitState.initial(FINGERPRINT, 7).claimOwner("owner-a", 10, 100)
+        .upgradeAuxiliaryFormat("owner-a", 1, 11)
+        .upgradeLeaseBindingFormat("owner-a", 2, 12)
+        .upgradeLeaseExpiryFormat("owner-a", 3, 13)
+        .upgradeEventIndexFormat("owner-a", 4, 14)
+        .reserveEventRegistry("owner-a", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner-a", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner-a", 7, 17);
+    var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000058"),
+        "test-group", FINGERPRINT, 1, "owner-a", ready.ownerEpoch(), BackupWriterTicket.Kind.OWNER_MUTATION);
+    var admitted = ready.admitBackupWriter(ticket);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000057");
+    var fenced = admitted.beginBackupMaintenance(operationId);
+
+    assertStateEquals(fenced, roundTrip(fenced));
+    var wire = CommitProtos.CommitControlState.parseFrom(CommitControlMessages.encode(fenced));
+    assertEquals(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, wire.getFormatVersion());
+    assertTrue(wire.hasBackupMaintenance());
+    assertEquals(1, wire.getBackupWriterTicketsCount());
+    assertEquals(operationId.toString(), roundTrip(fenced)
+        .backupMaintenanceFence().orElseThrow().operationId().toString());
+    assertEquals(ticket, roundTrip(fenced).backupWriterTickets().getFirst());
+    var blocked = fenced.blockBackupMaintenance(operationId, "CLOSURE_PROOF_UNAVAILABLE");
+    assertStateEquals(blocked, roundTrip(blocked));
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(wire.toBuilder()
+        .setBackupMaintenance(wire.getBackupMaintenance().toBuilder().clearOwnerEpoch()).build().toByteArray()));
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(wire.toBuilder()
+        .setBackupWriterTickets(0, wire.getBackupWriterTickets(0).toBuilder()
+            .setProfileFingerprint(ByteString.copyFrom(new byte[31])))
+        .build().toByteArray()));
+    assertThrows(IllegalArgumentException.class, () -> CommitControlMessages.decode(wire.toBuilder()
+        .setBackupMaintenance(wire.getBackupMaintenance().toBuilder()
+            .setPhase(CommitProtos.BackupMaintenancePhase.BACKUP_MAINTENANCE_CUT_ESTABLISHED)
+            .setCutSequence(0).setCutRevision(7)).build().toByteArray()));
+  }
+
+  @Test
   void missingRequiredFieldsAndCorruptNestedValuesAreRejected() throws Exception {
     byte[] missingFields = CommitProtos.CommitControlState.newBuilder()
         .setFormatVersion(CommitState.FORMAT_VERSION).build().toByteArray();
@@ -236,6 +276,9 @@ class CommitControlMessagesTest {
     assertEquals(expected.eventRegistryAttempts(), actual.eventRegistryAttempts());
     assertEquals(expected.supportsAuthorizationBarrier(), actual.supportsAuthorizationBarrier());
     assertEquals(expected.authorizationBarrierGeneration(), actual.authorizationBarrierGeneration());
+    assertEquals(expected.backupMaintenanceFence(), actual.backupMaintenanceFence());
+    assertEquals(expected.backupWriterTickets(), actual.backupWriterTickets());
+    assertEquals(expected.backupFenceGeneration(), actual.backupFenceGeneration());
   }
 
   private static PublicationSlot slot(long baseSequence, long baseRevision,

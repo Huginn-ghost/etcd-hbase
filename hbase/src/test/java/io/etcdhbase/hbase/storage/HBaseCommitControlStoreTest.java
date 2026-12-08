@@ -1,16 +1,20 @@
 package io.etcdhbase.hbase.storage;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupMaintenanceFence;
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.PhysicalCompactionSummary;
+import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class HBaseCommitControlStoreTest {
@@ -89,6 +93,61 @@ class HBaseCommitControlStoreTest {
     var exhausted = restoreBarrier(advanced, Long.MAX_VALUE, advanced.stateVersion() + 1);
     assertThrows(ArithmeticException.class, () -> exhausted.advanceAuthorizationBarrier(
         "owner-a", exhausted.ownerEpoch(), Long.MAX_VALUE));
+  }
+
+  @Test
+  void backupTicketAndFreezeTransitionsShareOneControlCasOrder() {
+    var observed = backupReadyState();
+    var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000058"),
+        "group-a", FINGERPRINT, 1, "owner", observed.ownerEpoch(), BackupWriterTicket.Kind.OWNER_MUTATION);
+    var admitted = observed.admitBackupWriter(ticket);
+    assertTrue(HBaseCommitControlStore.ticketsMatchTableGroup(admitted, "group-a"));
+    assertFalse(HBaseCommitControlStore.ticketsMatchTableGroup(admitted, "other-group"));
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(observed, admitted));
+
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000057");
+    var frozen = admitted.beginBackupMaintenance(operationId);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(admitted, frozen));
+    assertEquals(1, frozen.backupWriterTickets().size());
+    assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(frozen, admitted));
+
+    var drained = frozen.releaseBackupWriter(ticket.ticketId());
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(frozen, drained));
+    var draining = drained.markBackupDraining(operationId);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(drained, draining));
+    var verifying = draining.beginBackupClosure(operationId);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(draining, verifying));
+    var blocked = verifying.blockBackupMaintenance(operationId, "CLOSURE_UNPROVEN");
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(verifying, blocked));
+
+    var forgedCut = CommitState.restore(blocked.formatVersion(),
+        blocked.profileFingerprint(), blocked.ownerInstance(), blocked.ownerEpoch(),
+        blocked.ownerLeaseDeadlineEpochMillis(), blocked.stateVersion() + 1,
+        blocked.publishedSequence(), blocked.publishedRevision(), blocked.finalizedSequence(),
+        blocked.finalizedRevision(), blocked.publication(), blocked.compactRevision(),
+        blocked.eventRegistryNamespace(), blocked.pendingEventRegistryNamespace(),
+        blocked.eventRegistryAttempts(), blocked.supportsAuthorizationBarrier(),
+        blocked.authorizationBarrierGeneration(), blocked.compactOperationId(),
+        blocked.physicalCompactionSummary(), Optional.of(new BackupMaintenanceFence(operationId,
+            blocked.backupFenceGeneration(), "owner", blocked.ownerEpoch(),
+            BackupMaintenanceFence.Phase.CUT_ESTABLISHED,
+            Optional.of(new BackupMaintenanceFence.Cut("table-group", FINGERPRINT,
+                blocked.backupFenceGeneration(), 0, 7, FINGERPRINT, FINGERPRINT)), "")), List.of(),
+        blocked.backupFenceGeneration());
+    assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(blocked, forgedCut),
+        "a structurally valid decoded cut cannot bypass the persisted phase transition");
+  }
+
+  private static CommitState backupReadyState() {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.initial(FINGERPRINT, 7).claimOwner("owner", 10, 100)
+        .upgradeAuxiliaryFormat("owner", 1, 11)
+        .upgradeLeaseBindingFormat("owner", 2, 12)
+        .upgradeLeaseExpiryFormat("owner", 3, 13)
+        .upgradeEventIndexFormat("owner", 4, 14)
+        .reserveEventRegistry("owner", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner", 7, 17);
   }
 
   private static CommitState restoreBarrier(CommitState state, long barrier, long stateVersion) {

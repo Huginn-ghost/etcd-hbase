@@ -179,6 +179,26 @@ class MutationForwardReceiverTest {
   }
 
   @Test
+  void indeterminateDirectReceiverOutcomeRetainsItsDurableWriterTicket() {
+    var control = new MutableControlStore(backupReadyState());
+    var receiver = new MutationForwardReceiver(control,
+        new InvocationService(new InMemoryInvocationRepository()),
+        (peer, request, barrierGeneration, scope) -> CompletableFuture.completedFuture(
+            verifiedAuthorization(barrierGeneration)),
+        (request, binding, authorization, scope) -> CompletableFuture.completedFuture(
+            new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN)));
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var reply = assertInstanceOf(OwnerForwarding.Unknown.class,
+          receiver.receive("authenticated-peer", request(), scope).join());
+
+      assertEquals(BackendFailure.Category.UNKNOWN, reply.category());
+      assertEquals(1, control.current.get().backupWriterTickets().size(),
+          "an unresolved direct owner attempt must remain visible to the maintenance drain");
+    }
+  }
+
+  @Test
   void authorizationScopeMismatchIsRejectedBeforeProcessorDispatch() {
     var repository = new InMemoryInvocationRepository();
     var processors = new AtomicInteger();
@@ -456,6 +476,13 @@ class MutationForwardReceiverTest {
         .claimOwner("owner-current", 10, 2_000);
   }
 
+  private static CommitState backupReadyState() {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.restore(CommitState.EVENT_REGISTRY_FORMAT_VERSION, FINGERPRINT,
+        Optional.of("owner-current"), 2, 2_000, 1, 0, 1, 0, 1, Optional.empty(), 0,
+        Optional.of(namespace), Optional.empty(), 1, true, 0);
+  }
+
   private static PublicationSlot publication(long ownerEpoch) {
     return new PublicationSlot(TRANSACTION, INVOCATION, ownerEpoch, 0, 1,
         1, 2, true, MANIFEST_ROOT, FINGERPRINT);
@@ -493,6 +520,8 @@ class MutationForwardReceiverTest {
       this.lastScope = lastScope;
     }
 
+    @Override public Optional<String> tableGroupId() { return Optional.of(GROUP); }
+
     @Override
     public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
       lastScope.set(scope);
@@ -519,6 +548,8 @@ class MutationForwardReceiverTest {
       current = new AtomicReference<>(initial);
     }
 
+    @Override public Optional<String> tableGroupId() { return Optional.of(GROUP); }
+
     private void advanceTo(CommitState state) {
       current.set(state);
     }
@@ -538,7 +569,7 @@ class MutationForwardReceiverTest {
     @Override
     public CompletableFuture<Boolean> compareAndSet(
         ControlSnapshot observed, CommitState replacement, RequestScope scope) {
-      throw new UnsupportedOperationException();
+      return CompletableFuture.completedFuture(current.compareAndSet(observed.state(), replacement));
     }
   }
 

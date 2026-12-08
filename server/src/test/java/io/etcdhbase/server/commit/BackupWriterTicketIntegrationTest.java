@@ -1,0 +1,252 @@
+package io.etcdhbase.server.commit;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupMaintenanceFence;
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketManager;
+import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
+import io.etcdhbase.core.commit.EventReference;
+import io.etcdhbase.core.commit.EventRevisionIndex;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.ManifestChildReference;
+import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.SnapshotGcBoundary;
+import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.request.RequestScope;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+
+class BackupWriterTicketIntegrationTest {
+  private static final ByteKey PROFILE = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void backgroundWriterTicketRemainsUntilPhysicalProducerDrain() {
+    var control = new MemoryControl(readyState());
+    var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    var producer = new CompletableFuture<Void>();
+    try (var scope = RequestScope.withoutDeadline()) {
+      var operation = BackupWriterTicketGuard.run(control, "table-group", owner,
+          BackupWriterTicket.Kind.GC, scope, child -> {
+            assertTrue(child.startIfOpen(() -> child.trackPhysicalProducer(producer)));
+            return CompletableFuture.completedFuture("done");
+          });
+
+      assertEquals(1, control.state.get().backupWriterTickets().size());
+      var operationId = UUID.fromString("00000000-0000-0000-0000-000000000081");
+      mutate(control, state -> state.beginBackupMaintenance(operationId));
+      try (var deniedScope = RequestScope.withoutDeadline()) {
+        var late = new BackupWriterTicketManager(control).acquire(
+            UUID.fromString("00000000-0000-0000-0000-000000000082"), "table-group",
+            BackupWriterTicket.Kind.HISTORY_GC, owner.instance(), owner.epoch(), deniedScope);
+        assertInstanceOf(BackendFailure.class, failure(late));
+      }
+      assertFalseCompleted(operation);
+
+      producer.complete(null);
+      assertEquals("done", operation.join());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    }
+  }
+
+  @Test
+  void staleOwnerCannotAcquireAfterFenceAbortAndOwnerTakeover() {
+    var control = new MemoryControl(readyState());
+    var old = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    UUID operationId = UUID.fromString("00000000-0000-0000-0000-000000000083");
+    mutate(control, state -> state.beginBackupMaintenance(operationId));
+    mutate(control, state -> state.abortBackupMaintenance(operationId));
+    mutate(control, state -> state.claimOwner("next-owner", 100, 200));
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var late = new BackupWriterTicketManager(control).acquire(
+          UUID.fromString("00000000-0000-0000-0000-000000000084"), "table-group",
+          BackupWriterTicket.Kind.GC, old.instance(), old.epoch(), scope);
+      assertInstanceOf(BackendFailure.class, failure(late));
+    }
+    assertEquals(BackupMaintenanceFence.Phase.ABORTED,
+        control.state.get().backupMaintenanceFence().orElseThrow().phase());
+  }
+
+  @Test
+  void closureRejectsMissingIndexForEveryRetainedKeyChangingDecision() {
+    var state = readyState(10);
+    var transaction = new TransactionId(
+        UUID.fromString("00000000-0000-0000-0000-000000000085"));
+    var invocation = new InvocationId(
+        UUID.fromString("00000000-0000-0000-0000-000000000086"));
+    var key = ByteKey.copyOf(new byte[] {1});
+    var candidateDirectory = new ManifestChildReference(ByteKey.copyOf(new byte[] {2}),
+        ByteKey.copyOf(new byte[32]), 0, 0, key, key, 1, 1, 1, 0);
+    var events = new EventReference(ByteKey.copyOf(new byte[] {3}),
+        ByteKey.copyOf(new byte[32]), 0, 0, 1, 1, 1, 0);
+    var root = ManifestRoot.create(transaction, state.ownerEpoch(), 2, 6, 1, 1,
+        Optional.of(candidateDirectory), 1, 1, Optional.of(events));
+    var decision = new CommitDecision(transaction, invocation, 3, 6, 7,
+        root.systemIdentity(), root.digest(), true);
+    var index = EventRevisionIndex.fromSelected(decision, root);
+
+    assertTrue(TableGroupBackupClosureVerifier.requiresRetainedEventIndex(state, decision));
+    assertThrows(IllegalStateException.class, () ->
+        TableGroupBackupClosureVerifier.validateRetainedEventIndex(
+            state, decision, root, Optional.empty()));
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.validateRetainedEventIndex(
+        state, decision, root, Optional.of(index)));
+    var wrongIndex = new EventRevisionIndex(decision, new EventReference(
+        ByteKey.copyOf(new byte[] {4}), events.digest(), 0, 0, 1, 1, 1, 0));
+    assertThrows(IllegalStateException.class, () ->
+        TableGroupBackupClosureVerifier.validateRetainedEventIndex(
+            state, decision, root, Optional.of(wrongIndex)));
+
+    var compacted = state.selectCompaction(9,
+        new InvocationId(UUID.fromString("00000000-0000-0000-0000-000000000087")));
+    assertFalse(TableGroupBackupClosureVerifier.requiresRetainedEventIndex(compacted, decision));
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.validateRetainedEventIndex(
+        compacted, decision, root, Optional.empty()));
+  }
+
+  @Test
+  void closureRejectsARequestOutsideTheBoundPhysicalTableGroupBeforeScanning() {
+    ByteKey profile = ByteKey.copyOf(new byte[32]);
+    var request = new io.etcdhbase.admin.backup.BackupClosureVerifier.Request(
+        UUID.fromString("00000000-0000-0000-0000-000000000088"), 1, "other-group",
+        profile, "owner", 1, 0, 0);
+    var matchingRequest = new io.etcdhbase.admin.backup.BackupClosureVerifier.Request(
+        UUID.fromString("00000000-0000-0000-0000-000000000088"), 1, "bound-group",
+        profile, "owner", 1, 0, 0);
+
+    assertThrows(CompletionException.class, () -> TableGroupBackupClosureVerifier.requireBoundTableGroup(
+        request, "bound-group", profile, "bound-group", Optional.of("bound-group")).join());
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.requireBoundTableGroup(
+        matchingRequest, "bound-group", profile, "bound-group", Optional.of("bound-group")).join());
+  }
+
+  @Test
+  void closureRequiresTheSelectedWatchRegistryBeforeReadingPinRoots() {
+    assertThrows(CompletionException.class,
+        () -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(true, false).join());
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(true, true).join());
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(false, false).join());
+  }
+
+  @Test
+  void closureRejectsActiveWatchPinWhoseEventRootIsMissingOrNotVerified() {
+    UUID transactionId = UUID.fromString("00000000-0000-0000-0000-000000000089");
+    var rootIdentity = ByteKey.copyOf(new byte[] {9});
+    var rootDigest = ByteKey.copyOf(new byte[32]);
+    var watchProtection = new SnapshotGcBoundary.Protection(0, 0, 1,
+        ByteKey.copyOf(new byte[16]), 4, 1,
+        Optional.of(new TransactionId(transactionId)), Optional.of(rootIdentity), Optional.of(rootDigest));
+
+    assertThrows(CompletionException.class, () -> TableGroupBackupClosureVerifier.validatePinRoots(
+        java.util.List.of(watchProtection), java.util.Map.of(), java.util.Map.of()).join());
+    var matchingRoot = new EventReference(rootIdentity, rootDigest, 0, 0, 1, 0, 1, 0);
+    assertThrows(CompletionException.class, () -> TableGroupBackupClosureVerifier.validatePinRoots(
+        java.util.List.of(watchProtection),
+        java.util.Map.of(new TransactionId(transactionId), Optional.of(matchingRoot)),
+        java.util.Map.of()).join());
+    assertThrows(CompletionException.class, () -> TableGroupBackupClosureVerifier.validatePinRoots(
+        java.util.List.of(watchProtection),
+        java.util.Map.of(new TransactionId(transactionId), Optional.of(matchingRoot)),
+        java.util.Map.of(rootIdentity, ByteKey.copyOf(new byte[] {1}))).join());
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.validatePinRoots(
+        java.util.List.of(watchProtection),
+        java.util.Map.of(new TransactionId(transactionId), Optional.of(matchingRoot)),
+        java.util.Map.of(rootIdentity, rootDigest)).join());
+
+    var differentRoot = new EventReference(ByteKey.copyOf(new byte[] {10}), rootDigest,
+        0, 0, 1, 0, 1, 0);
+    assertThrows(CompletionException.class, () -> TableGroupBackupClosureVerifier.validatePinRoots(
+        java.util.List.of(watchProtection),
+        java.util.Map.of(new TransactionId(transactionId), Optional.of(differentRoot)),
+        java.util.Map.of(rootIdentity, rootDigest)).join());
+  }
+
+  private static void assertFalseCompleted(CompletableFuture<?> future) {
+    assertTrue(!future.isDone());
+  }
+
+  private static CommitState readyState() {
+    return readyState(PROFILE, 7);
+  }
+
+  private static CommitState readyState(long initialRevision) {
+    return readyState(PROFILE, initialRevision);
+  }
+
+  private static CommitState readyState(ByteKey profile) {
+    return readyState(profile, 7);
+  }
+
+  private static CommitState readyState(ByteKey profile, long initialRevision) {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.initial(profile, initialRevision).claimOwner("owner", 10, 50)
+        .upgradeAuxiliaryFormat("owner", 1, 11)
+        .upgradeLeaseBindingFormat("owner", 2, 12)
+        .upgradeLeaseExpiryFormat("owner", 3, 13)
+        .upgradeEventIndexFormat("owner", 4, 14)
+        .reserveEventRegistry("owner", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner", 7, 17);
+  }
+
+  private static Throwable failure(CompletableFuture<?> future) {
+    return org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CompletionException.class,
+        future::join).getCause();
+  }
+
+  private static void mutate(MemoryControl control,
+      java.util.function.UnaryOperator<CommitState> transition) {
+    CommitState observed = control.state.get();
+    CommitState replacement = transition.apply(observed);
+    try (var scope = RequestScope.withoutDeadline()) {
+      assertTrue(control.compareAndSet(new ControlSnapshot(observed, control.token(observed)),
+          replacement, scope).join());
+    }
+  }
+
+  private static final class MemoryControl implements CommitControlStore {
+    private final AtomicReference<CommitState> state;
+    private final String tableGroupId;
+    private MemoryControl(CommitState initial) { this(initial, "table-group"); }
+    private MemoryControl(CommitState initial, String tableGroupId) {
+      state = new AtomicReference<>(initial);
+      this.tableGroupId = tableGroupId;
+    }
+    @Override public Optional<String> tableGroupId() { return Optional.of(tableGroupId); }
+    @Override public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
+      var current = state.get();
+      return CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(current, token(current))));
+    }
+    @Override public CompletableFuture<Boolean> initializeIfAbsent(CommitState initialState,
+        RequestScope scope) {
+      return CompletableFuture.failedFuture(new UnsupportedOperationException());
+    }
+    @Override public CompletableFuture<Boolean> compareAndSet(ControlSnapshot observed,
+        CommitState replacement, RequestScope scope) {
+      if (state.get().stateVersion() != observed.state().stateVersion()) {
+        return CompletableFuture.completedFuture(false);
+      }
+      state.set(replacement);
+      return CompletableFuture.completedFuture(true);
+    }
+    private byte[] token(CommitState current) {
+      return java.nio.ByteBuffer.allocate(Long.BYTES).putLong(current.stateVersion()).array();
+    }
+  }
+}

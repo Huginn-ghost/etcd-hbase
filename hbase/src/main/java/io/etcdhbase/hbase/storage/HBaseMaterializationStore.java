@@ -1,7 +1,10 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.MaterializationStore;
 import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.error.BackendFailure;
@@ -17,7 +20,13 @@ import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -37,6 +46,7 @@ import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.RowMutations;
+import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 
 /** Fenced HISTORY/CURRENT and NATIVE materialization; layout choice remains external evidence. */
@@ -47,12 +57,21 @@ public final class HBaseMaterializationStore implements MaterializationStore {
   static final byte[] HISTORY_GUARD = {'g'};
   private static final int MAX_CAS_ATTEMPTS = 32;
   private static final int MAX_NATIVE_VERSIONS = 1024;
+  private static final int BACKUP_SCAN_ROWS = 256;
+  private static final long BACKUP_SCAN_BYTES = 16L << 20;
+  private static final long BACKUP_SCAN_MAX_ROWS = 10_000_000L;
+  private static final long BACKUP_SCAN_MAX_BYTES = 1L << 30;
+  private static final int BACKUP_SCAN_MAX_PAGES = 1_000_000;
+  private static final java.util.concurrent.Executor BACKUP_CONTINUE =
+      new io.etcdhbase.core.concurrent.ContinuationExecutor();
 
   private final AsyncConnection connection;
   private final StorageTableBinding primary;
   private final Optional<StorageTableBinding> current;
   private final Optional<MaintenanceAlarmWriter> maintenanceAlarms;
   private final int nativeVersionLimit;
+  private volatile CommitControlStore backupWriterControl;
+  private volatile String backupWriterTableGroupId;
 
   private HBaseMaterializationStore(AsyncConnection connection, StorageTableBinding primary,
       Optional<StorageTableBinding> current, Optional<MaintenanceAlarmWriter> maintenanceAlarms,
@@ -157,6 +176,230 @@ public final class HBaseMaterializationStore implements MaterializationStore {
   }
 
   int nativeVersionLimit() { return nativeVersionLimit; }
+
+  /** Installs the group's authoritative admission row for every direct materialization mutation. */
+  public void installBackupWriterControl(CommitControlStore control, String tableGroupId) {
+    Objects.requireNonNull(control, "control");
+    Objects.requireNonNull(tableGroupId, "tableGroupId");
+    if (tableGroupId.isBlank() || tableGroupId.length() > 256) {
+      throw new IllegalArgumentException("invalid materialization writer table group");
+    }
+    CommitControlStore previous = backupWriterControl;
+    String previousGroup = backupWriterTableGroupId;
+    if (previous != null && (previous != control || !tableGroupId.equals(previousGroup))) {
+      throw new IllegalStateException("materialization store already uses another writer control row");
+    }
+    backupWriterControl = control;
+    backupWriterTableGroupId = tableGroupId;
+  }
+
+  /** Bounded, read-only scan of every bound KV table and every retained Cell version. */
+  public CompletableFuture<ByteKey> verifyBackupPhysicalClosure(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    var digest = newBackupDigest();
+    writeInventory(digest, primary);
+    digest.update((byte) (current.isPresent() ? 1 : 0));
+    current.ifPresent(binding -> writeInventory(digest, binding));
+    var scan = new BackupPhysicalScan(scope, digest);
+    return scan.table(primary, Optional.empty(), 0).thenCompose(ignored -> current
+        .map(binding -> scan.table(binding, Optional.empty(), 0))
+        .orElseGet(() -> CompletableFuture.completedFuture(null)))
+        .thenApply(ignored -> ByteKey.copyOf(digest.digest()));
+  }
+
+  private final class BackupPhysicalScan {
+    private final RequestScope scope;
+    private final MessageDigest digest;
+    private long rows;
+    private long bytes;
+    private int pages;
+
+    private BackupPhysicalScan(RequestScope scope, MessageDigest digest) {
+      this.scope = scope;
+      this.digest = digest;
+    }
+
+    private CompletableFuture<Void> table(StorageTableBinding binding, Optional<ByteKey> after,
+        int pageNumber) {
+      active();
+      if (++pages > BACKUP_SCAN_MAX_PAGES || pageNumber > BACKUP_SCAN_MAX_PAGES
+          || rows > BACKUP_SCAN_MAX_ROWS || bytes > BACKUP_SCAN_MAX_BYTES) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+      }
+      Scan request = new Scan().setLimit(BACKUP_SCAN_ROWS + 1).setCaching(1)
+          .setMaxResultSize(BACKUP_SCAN_BYTES).readAllVersions().addFamily(binding.family());
+      after.ifPresent(cursor -> request.withStartRow(cursor.bytes(), false));
+      return execute(scope, binding, table -> table.scanAll(request)).thenComposeAsync(found -> {
+        active();
+        if (found.size() > BACKUP_SCAN_ROWS + 1) {
+          return CompletableFuture.failedFuture(new IllegalStateException("HBase scan exceeded its row limit"));
+        }
+        long pageBytes = 0;
+        for (Result result : found) {
+          pageBytes = Math.addExact(pageBytes, encodedResultBytes(result));
+          if (pageBytes > BACKUP_SCAN_BYTES) {
+            return CompletableFuture.failedFuture(
+                new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+          }
+        }
+        boolean more = found.size() > BACKUP_SCAN_ROWS;
+        int limit = Math.min(found.size(), BACKUP_SCAN_ROWS);
+        ByteKey cursor = after.orElse(null);
+        for (int index = 0; index < limit; index++) {
+          Result result = found.get(index);
+          byte[] row = result.getRow();
+          if (row == null || row.length == 0) {
+            throw new IllegalStateException("KV closure scan returned a row without an identity");
+          }
+          ByteKey identity = ByteKey.copyOf(row);
+          if (cursor != null && cursor.compareTo(identity) >= 0) {
+            throw new IllegalStateException("KV closure scan cursor did not advance");
+          }
+          binding.codec().decode(row);
+          validateBackupRow(binding, row, result, rowKind(binding));
+          long rowBytes = digestRow(binding, row, result);
+          rows = Math.addExact(rows, 1);
+          bytes = Math.addExact(bytes, rowBytes);
+          if (rowBytes > BACKUP_SCAN_BYTES || rows > BACKUP_SCAN_MAX_ROWS
+              || bytes > BACKUP_SCAN_MAX_BYTES) {
+            return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+          }
+          cursor = identity;
+        }
+        if (more && cursor == null) {
+          return CompletableFuture.failedFuture(new IllegalStateException("KV closure scan has no continuation"));
+        }
+        return more ? table(binding, Optional.of(cursor), pageNumber + 1)
+            : CompletableFuture.completedFuture(null);
+      }, BACKUP_CONTINUE);
+    }
+
+    private void active() {
+      if (scope.isClosed() || scope.isCancelled() || scope.isDeadlineExceeded()) {
+        throw new CompletionException(new BackendFailure(scope.isDeadlineExceeded()
+            ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
+      }
+    }
+
+    private long digestRow(StorageTableBinding binding, byte[] row, Result result) {
+      Cell[] cells = result.rawCells();
+      if (cells == null || cells.length == 0) {
+        throw new IllegalStateException("KV closure scan returned a row without Cells");
+      }
+      digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(row.length).array());
+      digest.update(row);
+      digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(cells.length).array());
+      long encodedBytes = row.length;
+      for (Cell cell : cells) {
+        if (!CellUtil.matchingFamily(cell, binding.family())) {
+          throw new IllegalStateException("KV closure scan escaped its bound column family");
+        }
+        byte[] family = CellUtil.cloneFamily(cell);
+        byte[] qualifier = CellUtil.cloneQualifier(cell);
+        byte[] value = CellUtil.cloneValue(cell);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(family.length).array());
+        digest.update(family);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(qualifier.length).array());
+        digest.update(qualifier);
+        digest.update(ByteBuffer.allocate(Long.BYTES + 1).putLong(cell.getTimestamp())
+            .put(cell.getTypeByte()).array());
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(value.length).array());
+        digest.update(value);
+        encodedBytes = Math.addExact(encodedBytes,
+            family.length + (long) qualifier.length + value.length + Long.BYTES + 1);
+      }
+      return encodedBytes;
+    }
+
+    private long encodedResultBytes(Result result) {
+      byte[] row = result.getRow();
+      Cell[] cells = result.rawCells();
+      if (row == null || row.length == 0 || cells == null || cells.length == 0) {
+        throw new IllegalStateException("KV closure scan returned a row without bounded cell data");
+      }
+      long encodedBytes = row.length;
+      for (Cell cell : cells) {
+        encodedBytes = Math.addExact(encodedBytes, (cell.getFamilyLength() & 0xffL)
+            + (cell.getQualifierLength() & 0xffffL) + (long) cell.getValueLength()
+            + Long.BYTES + 1);
+      }
+      return encodedBytes;
+    }
+  }
+
+  private void validateBackupRow(StorageTableBinding binding, byte[] row, Result result,
+      RowFenceMessages.RowKind expectedKind) {
+    validateQualifiers(binding, result, expectedKind);
+    byte[] guardQualifier = guardQualifier(expectedKind);
+    var metadata = indexCells(cells(result, METADATA), "duplicate KV metadata timestamp");
+    var guards = indexCells(cells(result, guardQualifier), "duplicate KV fence timestamp");
+    var values = indexCells(cells(result, VALUE), "duplicate KV value timestamp");
+    for (var entry : guards.entrySet()) {
+      long timestamp = entry.getKey();
+      RowFenceMessages.Fence fence = MaterializationAlarmSignals.persistedDecode(
+          () -> RowFenceMessages.decode(copyFence(entry.getValue())));
+      if (fence.rowKind() != expectedKind
+          || RevisionTimestamp.timestamp(fence.revision()) != timestamp) {
+        throw MaterializationAlarmSignals.corrupt("KV closure row fence does not match its table or timestamp");
+      }
+      if (fence.state() == RowFenceMessages.State.PRESENT) {
+        verifyFenceData(binding, row, result, fence);
+      } else if (metadata.containsKey(timestamp) || values.containsKey(timestamp)) {
+        throw MaterializationAlarmSignals.corrupt("retired KV fence still has data at its revision");
+      }
+    }
+    for (var entry : metadata.entrySet()) {
+      if (!guards.containsKey(entry.getKey())) {
+        throw MaterializationAlarmSignals.corrupt("KV metadata version has no durable row fence");
+      }
+    }
+    for (var entry : values.entrySet()) {
+      if (!metadata.containsKey(entry.getKey()) || !guards.containsKey(entry.getKey())) {
+        throw MaterializationAlarmSignals.corrupt("KV value version has no metadata or durable row fence");
+      }
+    }
+  }
+
+  private static Map<Long, Cell> indexCells(List<Cell> cells, String error) {
+    var indexed = new HashMap<Long, Cell>();
+    for (Cell cell : cells) {
+      if (indexed.put(cell.getTimestamp(), cell) != null) {
+        throw MaterializationAlarmSignals.corrupt(error);
+      }
+    }
+    return indexed;
+  }
+
+  private static RowFenceMessages.RowKind rowKind(StorageTableBinding binding) {
+    return switch (binding.layout()) {
+      case HISTORY -> RowFenceMessages.RowKind.HISTORY;
+      case CURRENT -> RowFenceMessages.RowKind.CURRENT;
+      case NATIVE -> RowFenceMessages.RowKind.NATIVE;
+    };
+  }
+
+  private static void writeInventory(MessageDigest digest, StorageTableBinding binding) {
+    writeBytes(digest, binding.table().getNameAsString().getBytes(StandardCharsets.UTF_8));
+    writeBytes(digest, binding.family());
+    writeBytes(digest, binding.layout().name().getBytes(StandardCharsets.UTF_8));
+    var profile = binding.codec().saltProfile();
+    writeBytes(digest, profile.strategyId().getBytes(StandardCharsets.UTF_8));
+    digest.update(ByteBuffer.allocate(3 * Integer.BYTES).putInt(profile.encodingVersion())
+        .putInt(profile.bucketCount()).putInt(profile.saltWidthBytes()).array());
+  }
+
+  private static MessageDigest newBackupDigest() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
+  }
+
+  private static void writeBytes(MessageDigest digest, byte[] bytes) {
+    digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+    digest.update(bytes);
+  }
 
   private record Descriptors(TableDescriptor primary, Optional<TableDescriptor> current) {}
 
@@ -608,13 +851,24 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       } else {
         condition.ifNotExists(family, guardQualifier);
       }
-      return execute(scope, binding, table -> table.checkAndMutate(condition.build(mutations)))
-          .thenApply(result -> result.isSuccess())
-          .exceptionallyCompose(failure -> MaterializationAlarmSignals.propagateWriteFailure(
-              failure, row, maintenanceAlarms, scope));
+      CommitControlStore writerControl = backupWriterControl;
+      if (writerControl == null) {
+        return mutateRowAdmitted(binding, row, condition, mutations, row, scope);
+      }
+      return BackupWriterTicketWork.runForCurrentOwner(writerControl, backupWriterTableGroupId,
+          BackupWriterTicket.Kind.OWNER_MUTATION, scope, admitted ->
+              mutateRowAdmitted(binding, row, condition, mutations, row, admitted));
     } catch (IOException failure) {
       return CompletableFuture.failedFuture(HBaseFailures.classify(failure));
     }
+  }
+
+  private CompletableFuture<Boolean> mutateRowAdmitted(StorageTableBinding binding, byte[] row,
+      CheckAndMutate.Builder condition, RowMutations mutations, byte[] alarmRow, RequestScope scope) {
+    return execute(scope, binding, table -> table.checkAndMutate(condition.build(mutations)))
+        .thenApply(result -> result.isSuccess())
+        .exceptionallyCompose(failure -> MaterializationAlarmSignals.propagateWriteFailure(
+            failure, alarmRow, maintenanceAlarms, scope));
   }
 
   CompletableFuture<Result> readRow(

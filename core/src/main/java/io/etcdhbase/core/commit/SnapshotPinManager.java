@@ -53,6 +53,27 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
 
   public ByteKey registryIdentity() { return registryId; }
 
+  /** Validates one persisted pin-domain row against this opened registry's fixed layout. */
+  public boolean validatesBackupRecord(ByteKey identity, ByteKey value) {
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(value, "value");
+    if (identity.equals(CONFIGURATION_ID)) {
+      var stored = SnapshotPinRecordCodec.decodeConfiguration(value);
+      return stored.configuration().equals(configuration) && stored.registryId().equals(registryId);
+    }
+    if (identity.equals(INITIALIZATION_ID)) {
+      var stored = SnapshotPinRecordCodec.decodeInitialization(value);
+      return stored.sealedRegistryId().filter(registryId::equals).isPresent();
+    }
+    for (int shard = 0; shard < configuration.shardCount(); shard++) {
+      if (identity.equals(shardIdentity(shard))) {
+        SnapshotPinShard stored = SnapshotPinRecordCodec.decodeShard(value);
+        return stored.shard() == shard && stored.slots().size() == configuration.slotsPerShard();
+      }
+    }
+    return false;
+  }
+
   SnapshotPinConfiguration configuration() { return configuration; }
 
   /** Opens an established registry or resumes an initialization with a durable witness. */
