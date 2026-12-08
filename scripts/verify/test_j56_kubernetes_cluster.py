@@ -4,6 +4,9 @@
 import io
 import json
 import queue
+import re
+from fnmatch import fnmatchcase
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +24,13 @@ from j56_kubernetes_cluster import (
 
 
 class SelectorTests(unittest.TestCase):
+    def test_runner_test_only_change_triggers_j56_workflow(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/j56-kubernetes.yml").read_text()
+        paths_section = workflow.split("    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        paths = re.findall(r'^\s+- "([^"]+)"$', paths_section, re.MULTILINE)
+        self.assertTrue(any(fnmatchcase("scripts/verify/test_j56_kubernetes_cluster.py", item) for item in paths))
+        self.assertFalse(any(fnmatchcase("unrelated/file.txt", item) for item in paths))
+
     def test_resource_selector_uses_the_helm_chart_name(self):
         chart_metadata = (CHART / "Chart.yaml").read_text(encoding="utf-8")
         self.assertIn(f"name: {CHART_NAME}\n", chart_metadata)
@@ -77,6 +87,51 @@ class ClientDriverTests(unittest.TestCase):
 
 
 class KubernetesReadinessTests(unittest.TestCase):
+    def test_new_auth_route_rejects_old_pods_and_stale_endpoints(self):
+        cluster = object.__new__(Kubernetes)
+        cluster.data_unready_snapshot = lambda *args: {"data_ready_endpoints": 0}
+        cluster.all_pods = Mock(return_value=[{"metadata": {"uid": "old", "deletionTimestamp": "now"}},
+                                             {"metadata": {"uid": "new"}}])
+        endpoint = {"addresses": ["127.0.0.1"], "targetRef": {"uid": "old"}}
+        cluster.get_json = lambda *args, **kwargs: {"items": [{"endpoints": [endpoint]}]}
+        args = ("deployment", "data", "auth", 1, {"old"})
+        self.assertIsNone(cluster.new_auth_route_snapshot(*args))
+        cluster.all_pods.return_value = [{"metadata": {"uid": "new"}}]
+        self.assertIsNone(cluster.new_auth_route_snapshot(*args))
+        endpoint["targetRef"]["uid"] = "new"
+        self.assertEqual(cluster.new_auth_route_snapshot(*args), {"data_ready_endpoints": 0})
+        endpoint["conditions"] = {"terminating": True}
+        self.assertIsNone(cluster.new_auth_route_snapshot(*args))
+
+    def stable_cluster(self, inventories):
+        cluster = object.__new__(Kubernetes)
+        cluster.timeout = 20
+        cluster.objects = lambda: tuple({"metadata": {"name": name}} for name in ("dep", "auth", "data", "pdb"))
+        cluster.endpoint_count = lambda name: 1
+        cluster.get_json = Mock(side_effect=lambda resource, **kwargs: (
+            {"items": inventories.pop(0) if len(inventories) > 1 else inventories[0]}
+            if resource == "pods" else
+            {"spec": {"replicas": 1}, "status": {"updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1}}
+            if resource == "deployment" else {"status": {}}))
+        cluster.selector = "selector"
+        return cluster
+
+    def test_wait_stable_requires_terminating_pod_to_disappear(self):
+        ready = {"metadata": {"uid": "new"}, "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}
+        terminating = {"metadata": {"uid": "old", "deletionTimestamp": "now"}}
+        cluster = self.stable_cluster([[ready, terminating], [ready], [ready], [ready]])
+        with patch.object(runner.time, "monotonic", side_effect=range(10)), patch.object(runner.time, "sleep"):
+            self.assertEqual(cluster.wait_stable(1, removed_uids={"old"})["ready_pods"], 1)
+        self.assertEqual(sum(call.args[0] == "pods" for call in cluster.get_json.call_args_list), 4)
+
+    def test_wait_stable_times_out_while_terminating_pod_remains(self):
+        ready = {"metadata": {"uid": "new"}, "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}
+        terminating = {"metadata": {"uid": "old", "deletionTimestamp": "now"}}
+        cluster = self.stable_cluster([[ready, terminating]])
+        with patch.object(runner.time, "monotonic", side_effect=[0, 1, 2, 21]), patch.object(runner.time, "sleep"):
+            with self.assertRaisesRegex(RunnerError, "did not stabilize"):
+                cluster.wait_stable(1, removed_uids={"old"})
+
     def test_data_is_unready_only_with_no_ready_endpoint_and_missing_replicas(self):
         kubernetes = object.__new__(Kubernetes)
         kubernetes.get_json = lambda _resource, **_kwargs: {
@@ -150,20 +205,21 @@ class LifecycleScenarioTests(unittest.TestCase):
             selector="selector",
             pods=lambda: [{"metadata": {"uid": "old"}}],
             call=lambda *a, **k: events.append("delete"),
-            wait_data_unready=lambda *a: events.append("unready") or {"data_ready_endpoints": 0},
-            data_unready_snapshot=lambda *a: events.append("still-unready") or {"data_ready_endpoints": 0},
+            wait_new_auth_route=lambda *a: events.append("unready") or {"data_ready_endpoints": 0},
+            new_auth_route_snapshot=lambda *a: events.append("still-unready") or {"data_ready_endpoints": 0},
             wait_stable=lambda *a, **k: events.append("stable") or {},
         )
         driver = SimpleNamespace(
             reauthenticate=lambda timeout: events.append("auth") or True,
+            fresh_authenticate=lambda timeout: events.append("fresh-auth") or True,
             put_after=lambda phase, timeout: events.append("observe") or {"phase": phase},
         )
         with patch.object(runner, "record_stage") as record:
             runner.full_rebuild(args, cluster, driver, 1, None, {},
                                 {"metadata": {"name": "deployment"}},
-                                {"metadata": {"name": "data"}})
-        self.assertEqual(events, ["auth", "delete", "unready", "auth", "still-unready", "stable", "observe"])
-        self.assertTrue(record.call_args.args[3]["auth_refreshed_during_data_unready"])
+                                {"metadata": {"name": "data"}}, {"metadata": {"name": "auth"}})
+        self.assertEqual(events, ["auth", "delete", "unready", "fresh-auth", "still-unready", "stable", "observe"])
+        self.assertTrue(record.call_args.args[3]["fresh_authentication_during_data_unready"])
 
     def test_scale_down_records_removed_pod_after_auth_and_stability(self):
         events = []

@@ -263,6 +263,18 @@ class ClientDriver:
             raise RunnerError("Go client reauthentication", "Go client did not refresh its auth token")
         return True
 
+    def fresh_authenticate(self, timeout: int) -> bool:
+        assert self.process.stdin is not None
+        try:
+            self.process.stdin.write('{"operation":"fresh-authenticate"}\n')
+            self.process.stdin.flush()
+        except OSError as error:
+            raise RunnerError("Go client fresh authentication", "Go client command channel closed") from error
+        response = self.response(timeout)
+        if response.get("status") != "fresh-authenticated" or response.get("auth_checked") is not True:
+            raise RunnerError("Go client fresh authentication", "Go client did not verify fresh authentication")
+        return True
+
     def put_after(self, phase: str, timeout: int) -> dict:
         assert self.process.stdin is not None
         try:
@@ -409,10 +421,12 @@ class Kubernetes:
             raise RunnerError("resource inventory", "authentication and data Services could not be identified")
         return deployments[0], service_by_name[auth_names[0]], service_by_name[data_names[0]], pdbs[0]
 
-    def pods(self) -> list[dict]:
+    def all_pods(self) -> list[dict]:
         listed = self.get_json("pods", selector=self.selector, stage="Pod query")
-        items = listed.get("items", [])
-        return [item for item in items if not item.get("metadata", {}).get("deletionTimestamp")]
+        return listed.get("items", [])
+
+    def pods(self) -> list[dict]:
+        return [item for item in self.all_pods() if not item.get("metadata", {}).get("deletionTimestamp")]
 
     def endpoint_count(self, service_name: str) -> int:
         selector = f"kubernetes.io/service-name={service_name}"
@@ -435,16 +449,37 @@ class Kubernetes:
             }
         return None
 
-    def wait_data_unready(self, deployment_name: str, data_service_name: str,
-                          expected_replicas: int) -> dict:
+    def new_auth_route_snapshot(self, deployment_name, data_service_name, auth_service_name,
+                                expected_replicas, old_uids):
+        snapshot = self.data_unready_snapshot(deployment_name, data_service_name, expected_replicas)
+        if snapshot is None:
+            return None
+        pods = self.all_pods()
+        uids = {pod.get("metadata", {}).get("uid") for pod in pods}
+        if not uids or None in uids or uids & old_uids or any(
+                pod.get("metadata", {}).get("deletionTimestamp") for pod in pods):
+            return None
+        slices = self.get_json("endpointslices.discovery.k8s.io",
+                               selector=f"kubernetes.io/service-name={auth_service_name}",
+                               stage="auth route observation").get("items", [])
+        endpoints = [endpoint for item in slices for endpoint in item.get("endpoints", [])
+                     if endpoint.get("addresses")]
+        if not endpoints or any(endpoint.get("targetRef", {}).get("uid") not in uids
+                                or endpoint.get("conditions", {}).get("terminating") is True
+                                for endpoint in endpoints):
+            return None
+        return snapshot
+
+    def wait_new_auth_route(self, deployment_name, data_service_name, auth_service_name,
+                            expected_replicas, old_uids):
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
-            snapshot = self.data_unready_snapshot(deployment_name, data_service_name, expected_replicas)
+            snapshot = self.new_auth_route_snapshot(deployment_name, data_service_name,
+                                                    auth_service_name, expected_replicas, old_uids)
             if snapshot is not None:
                 return snapshot
             time.sleep(2)
-        raise RunnerError("data readiness observation",
-                          "full Pod rebuild did not expose a period with zero ready data endpoints")
+        raise RunnerError("auth Service routing", "new auth route was not observed while data was unready")
 
     def wait_stable(self, expected_replicas: int, *, removed_uids: set[str] | None = None) -> dict:
         deadline = time.monotonic() + self.timeout
@@ -460,17 +495,19 @@ class Kubernetes:
             deployment = self.get_json("deployment", name=deployment_name, stage="readiness wait")
             desired = deployment.get("spec", {}).get("replicas", 1)
             status = deployment.get("status", {})
-            pods = self.pods()
+            all_pods = self.all_pods()
+            pods = [item for item in all_pods if not item.get("metadata", {}).get("deletionTimestamp")]
             ready_pods = [item for item in pods if item.get("status", {}).get("phase") == "Running" and
                           any(condition.get("type") == "Ready" and condition.get("status") == "True"
                               for condition in item.get("status", {}).get("conditions", []))]
-            current_uids = {item.get("metadata", {}).get("uid") for item in pods}
+            current_uids = {item.get("metadata", {}).get("uid") for item in all_pods}
             auth_count = self.endpoint_count(auth_name)
             data_count = self.endpoint_count(data_name)
             fully_ready = (desired == expected_replicas and status.get("updatedReplicas", 0) == expected_replicas and
                            status.get("readyReplicas", 0) == expected_replicas and
                            status.get("availableReplicas", 0) == expected_replicas and
-                           len(pods) == expected_replicas and len(ready_pods) == expected_replicas and
+                           len(all_pods) == expected_replicas and len(pods) == expected_replicas and
+                           len(ready_pods) == expected_replicas and
                            auth_count == expected_replicas and data_count == expected_replicas and
                            not (removed_uids or set()).intersection(current_uids))
             if fully_ready:
@@ -657,7 +694,7 @@ def single_pod(args, cluster, driver, initial_replicas, evidence_dir, data):
                   "pod-delete", detail, auth_refreshed, replaced_pod_count=1)
 
 
-def full_rebuild(args, cluster, driver, initial_replicas, evidence_dir, data, deployment, data_service):
+def full_rebuild(args, cluster, driver, initial_replicas, evidence_dir, data, deployment, data_service, auth_service):
     pods = cluster.pods()
     old_uids = {item.get("metadata", {}).get("uid") for item in pods if item.get("metadata", {}).get("uid")}
     if len(old_uids) != initial_replicas:
@@ -667,16 +704,19 @@ def full_rebuild(args, cluster, driver, initial_replicas, evidence_dir, data, de
                   "--wait=false"], stage="full Pod rebuild", timeout=60)
     deployment_id = deployment.get("metadata", {}).get("name")
     data_service_id = data_service.get("metadata", {}).get("name")
-    if not deployment_id or not data_service_id:
-        raise RunnerError("full Pod rebuild", "Deployment or data Service name is missing")
-    data_unready = cluster.wait_data_unready(deployment_id, data_service_id, initial_replicas)
-    auth_refreshed_during_data_unready = driver.reauthenticate(args.timeout_seconds)
-    if cluster.data_unready_snapshot(deployment_id, data_service_id, initial_replicas) is None:
-        raise RunnerError("auth Service routing", "data Service became ready before auth reachability was confirmed")
+    auth_service_id = auth_service.get("metadata", {}).get("name")
+    if not deployment_id or not data_service_id or not auth_service_id:
+        raise RunnerError("full Pod rebuild", "Deployment or Service name is missing")
+    data_unready = cluster.wait_new_auth_route(deployment_id, data_service_id, auth_service_id,
+                                              initial_replicas, old_uids)
+    fresh_authentication_during_data_unready = driver.fresh_authenticate(args.timeout_seconds)
+    if cluster.new_auth_route_snapshot(deployment_id, data_service_id, auth_service_id,
+                                       initial_replicas, old_uids) is None:
+        raise RunnerError("auth Service routing", "new auth route or data-unready window changed during authentication")
     detail = cluster.wait_stable(initial_replicas, removed_uids=old_uids)
     observe_stage(args, driver, evidence_dir, data, "full Pod rebuild and Go reconnect",
                   "full-pod-rebuild", detail, auth_refreshed,
-                  auth_refreshed_during_data_unready=auth_refreshed_during_data_unready,
+                  fresh_authentication_during_data_unready=fresh_authentication_during_data_unready,
                   data_unready_observation=data_unready, replaced_pod_count=len(old_uids))
 
 
@@ -731,7 +771,8 @@ def run_lifecycle(args: argparse.Namespace, evidence_dir: Path, data: dict) -> N
         initial_client = driver.start(args.timeout_seconds)
         record_stage(data, evidence_dir, "Go client auth and TLS readiness", initial_client)
         single_pod(args, cluster, driver, replicas, evidence_dir, data)
-        full_rebuild(args, cluster, driver, replicas, evidence_dir, data, deployment, data_service)
+        _, auth_service, _, _ = cluster.objects()
+        full_rebuild(args, cluster, driver, replicas, evidence_dir, data, deployment, data_service, auth_service)
         rolling_restart(args, cluster, driver, replicas, evidence_dir, data)
         current_uids = scale_up(args, cluster, driver, replicas, evidence_dir, data, helm)
         scale_down(args, cluster, driver, replicas, evidence_dir, data, helm, current_uids)

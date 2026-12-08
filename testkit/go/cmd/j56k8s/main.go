@@ -194,6 +194,7 @@ func loadTLSConfig(options options) (*tls.Config, error) {
 type session struct {
 	options               options
 	password              string
+	tlsConfig             *tls.Config
 	authClient            *clientv3.Client
 	dataClient            *clientv3.Client
 	credentials           *authTokenCredentials
@@ -207,7 +208,7 @@ type session struct {
 
 func runSession(ctx context.Context, options options, password string, tlsConfig *tls.Config,
 	stdin io.Reader, stdout io.Writer) error {
-	session := &session{options: options, password: password, seen: make(map[string]struct{})}
+	session := &session{options: options, password: password, tlsConfig: tlsConfig, seen: make(map[string]struct{})}
 	return serveSession(ctx, session, func() error { return session.initialize(ctx, tlsConfig, stdout) }, stdin, stdout)
 }
 
@@ -314,6 +315,10 @@ func (s *session) dispatch(ctx context.Context, command input, stdout io.Writer)
 	switch command.Operation {
 	case "reauthenticate":
 		return false, s.reauthenticate(ctx, stdout)
+	case "fresh-authenticate":
+		return false, s.freshAuthenticate(ctx, stdout, func() (*clientv3.Client, error) {
+			return newClient(s.options.authEndpoint, s.options, s.tlsConfig, nil)
+		})
 	case "put":
 		return false, s.phase(ctx, command.Phase, stdout)
 	case "close":
@@ -321,6 +326,22 @@ func (s *session) dispatch(ctx context.Context, command input, stdout io.Writer)
 	default:
 		return false, errors.New("J56 client operation is unsupported")
 	}
+}
+
+func (s *session) freshAuthenticate(ctx context.Context, stdout io.Writer,
+	open func() (*clientv3.Client, error)) (result error) {
+	client, err := open()
+	if err != nil {
+		return errors.New("J56 fresh authentication client could not be initialized")
+	}
+	defer func() { result = errors.Join(result, client.Close()) }()
+	if _, err := authenticate(ctx, client, s.options, s.password); err != nil {
+		return err
+	}
+	if err := emit(stdout, output{Status: "fresh-authenticated", AuthChecked: true}); err != nil {
+		return errors.New("J56 fresh authentication evidence could not be written")
+	}
+	return nil
 }
 
 func (s *session) reauthenticate(ctx context.Context, stdout io.Writer) error {
