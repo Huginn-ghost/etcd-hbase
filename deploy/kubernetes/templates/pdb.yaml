@@ -1,0 +1,15 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "etcd-hbase.fullname" . }}
+  labels:
+    {{- include "etcd-hbase.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "etcd-hbase.selectorLabels" . | nindent 6 }}
+  {{- if hasKey .Values.pdb "minAvailable" }}
+  minAvailable: {{ toJson .Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ toJson .Values.pdb.maxUnavailable }}
+  {{- end }}

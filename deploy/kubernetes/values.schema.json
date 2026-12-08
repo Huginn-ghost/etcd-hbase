@@ -1,0 +1,793 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "replicaCount",
+    "image",
+    "runtime",
+    "runtimeValidation",
+    "listener",
+    "service",
+    "probes",
+    "resources",
+    "security",
+    "scratch",
+    "secretVolumes",
+    "termination",
+    "rollout",
+    "pdb",
+    "networkPolicy"
+  ],
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "pullPolicy"],
+      "properties": {
+        "reference": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "args",
+        "configMapName",
+        "configMapKey",
+        "configMountPath"
+      ],
+      "properties": {
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "configMapName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+        },
+        "configMapKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "configMountPath": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/[^:]+$"
+        }
+      }
+    },
+    "runtimeValidation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listenerPort",
+        "internalTransferPort",
+        "shutdownTimeoutMs",
+        "advertisedAddress",
+        "tlsServerName",
+        "tlsSecretName",
+        "tlsCertificateKey",
+        "tlsPrivateKeyKey"
+      ],
+      "properties": {
+        "listenerPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "internalTransferPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "shutdownTimeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000
+        },
+        "advertisedAddress": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tlsServerName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tlsSecretName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+        },
+        "tlsCertificateKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tlsPrivateKeyKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "listener": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["port"],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["auth", "data"],
+      "properties": {
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port", "publishNotReadyAddresses"],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "publishNotReadyAddresses": {
+              "type": "boolean"
+            }
+          }
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port"],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        }
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startup", "readiness", "liveness"],
+      "properties": {
+        "startup": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/probe"
+            },
+            {
+              "properties": {
+                "successThreshold": {
+                  "enum": [1]
+                }
+              }
+            }
+          ]
+        },
+        "readiness": {
+          "$ref": "#/definitions/probe"
+        },
+        "liveness": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/probe"
+            },
+            {
+              "properties": {
+                "successThreshold": {
+                  "enum": [1]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/resourceSet"
+        },
+        "limits": {
+          "$ref": "#/definitions/resourceSet"
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runAsUser", "runAsGroup", "fsGroup"],
+      "properties": {
+        "runAsUser": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "runAsGroup": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fsGroup": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "scratch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mountPath", "sizeLimit", "medium"],
+      "properties": {
+        "mountPath": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/[^:]+$"
+        },
+        "sizeLimit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "medium": {
+          "type": "string",
+          "enum": ["", "Memory"]
+        }
+      }
+    },
+    "secretVolumes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/secretVolume"
+      }
+    },
+    "termination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gracePeriodSeconds",
+        "loadBalancerRemovalWindowSeconds",
+        "applicationCloseBudgetSeconds",
+        "preStop"
+      ],
+      "properties": {
+        "gracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "loadBalancerRemovalWindowSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "applicationCloseBudgetSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "preStop": {
+          "$ref": "#/definitions/preStopHandler"
+        }
+      }
+    },
+    "rollout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxSurge", "maxUnavailable"],
+      "properties": {
+        "maxSurge": {
+          "$ref": "#/definitions/rolloutValue"
+        },
+        "maxUnavailable": {
+          "$ref": "#/definitions/rolloutValue"
+        }
+      }
+    },
+    "pdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minAvailable": {
+          "$ref": "#/definitions/nonNegativeOrPercentage"
+        },
+        "maxUnavailable": {
+          "$ref": "#/definitions/nonNegativeOrPercentage"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["minAvailable"],
+          "not": {
+            "required": ["maxUnavailable"]
+          }
+        },
+        {
+          "required": ["maxUnavailable"],
+          "not": {
+            "required": ["minAvailable"]
+          }
+        }
+      ]
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clientSources",
+        "internalTransferPort",
+        "internalTransferSources",
+        "egress"
+      ],
+      "properties": {
+        "clientSources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/networkPolicyPeer"
+          }
+        },
+        "internalTransferPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "internalTransferSources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/networkPolicyPeer"
+          }
+        },
+        "egress": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/networkPolicyEgressRule"
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "namedOrNumericPort": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 15,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        }
+      ]
+    },
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "initialDelaySeconds",
+        "periodSeconds",
+        "timeoutSeconds",
+        "successThreshold",
+        "failureThreshold"
+      ],
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "successThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "exec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["command"],
+          "properties": {
+            "command": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "httpGet": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "port", "scheme"],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "port": {
+              "$ref": "#/definitions/namedOrNumericPort"
+            },
+            "scheme": {
+              "type": "string",
+              "enum": ["HTTP", "HTTPS"]
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1
+            },
+            "httpHeaders": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "value"],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tcpSocket": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port"],
+          "properties": {
+            "port": {
+              "$ref": "#/definitions/namedOrNumericPort"
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "grpc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port", "service"],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "service": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["exec"]
+        },
+        {
+          "required": ["httpGet"]
+        },
+        {
+          "required": ["tcpSocket"]
+        },
+        {
+          "required": ["grpc"]
+        }
+      ]
+    },
+    "preStopHandler": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": ["exec"],
+          "additionalProperties": false,
+          "properties": {
+            "exec": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["command"],
+              "properties": {
+                "command": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["httpGet"],
+          "additionalProperties": false,
+          "properties": {
+            "httpGet": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "port", "scheme"],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "port": {
+                  "$ref": "#/definitions/namedOrNumericPort"
+                },
+                "scheme": {
+                  "type": "string",
+                  "enum": ["HTTP", "HTTPS"]
+                },
+                "host": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "httpHeaders": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "value"],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "resourceSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpu", "memory", "ephemeral-storage"],
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "memory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ephemeral-storage": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "secretVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "secretName", "mountPath", "defaultMode", "items"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "secretName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+        },
+        "mountPath": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^/[^:]+$"
+        },
+        "defaultMode": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 511
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "path"],
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "rolloutValue": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^[0-9]+%$"
+        }
+      ]
+    },
+    "nonNegativeOrPercentage": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^[0-9]+%$"
+        }
+      ]
+    },
+    "labelSelector": {
+      "type": "object"
+    },
+    "networkPolicyPeer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ipBlock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cidr"],
+          "properties": {
+            "cidr": {
+              "type": "string",
+              "minLength": 1
+            },
+            "except": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "namespaceSelector": {
+          "$ref": "#/definitions/labelSelector"
+        },
+        "podSelector": {
+          "$ref": "#/definitions/labelSelector"
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["ipBlock"]
+        },
+        {
+          "required": ["namespaceSelector"]
+        },
+        {
+          "required": ["podSelector"]
+        }
+      ],
+      "not": {
+        "required": ["ipBlock"],
+        "anyOf": [
+          {
+            "required": ["namespaceSelector"]
+          },
+          {
+            "required": ["podSelector"]
+          }
+        ]
+      }
+    },
+    "networkPolicyPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "port"],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": ["TCP", "UDP"]
+        },
+        "port": {
+          "$ref": "#/definitions/namedOrNumericPort"
+        },
+        "endPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "networkPolicyEgressRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["to", "ports"],
+      "properties": {
+        "to": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/networkPolicyPeer"
+          }
+        },
+        "ports": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/networkPolicyPort"
+          }
+        }
+      }
+    }
+  }
+}

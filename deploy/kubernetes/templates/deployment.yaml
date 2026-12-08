@@ -1,0 +1,94 @@
+{{- include "etcd-hbase.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "etcd-hbase.fullname" . }}
+  labels:
+    {{- include "etcd-hbase.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "etcd-hbase.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ toJson .Values.rollout.maxSurge }}
+      maxUnavailable: {{ toJson .Values.rollout.maxUnavailable }}
+  template:
+    metadata:
+      labels:
+        {{- include "etcd-hbase.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.termination.gracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.security.runAsUser }}
+        runAsGroup: {{ .Values.security.runAsGroup }}
+        fsGroup: {{ .Values.security.fsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: etcd-hbase
+          image: {{ .Values.image.reference | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
+          command: {{ toJson .Values.runtime.command }}
+          args: {{ toJson .Values.runtime.args }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.listener.port }}
+              protocol: TCP
+            - name: internal-mtls
+              containerPort: {{ .Values.networkPolicy.internalTransferPort }}
+              protocol: TCP
+          startupProbe:
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          lifecycle:
+            preStop:
+              {{- toYaml .Values.termination.preStop | nindent 14 }}
+          volumeMounts:
+            - name: runtime-config
+              mountPath: {{ .Values.runtime.configMountPath | quote }}
+              subPath: {{ .Values.runtime.configMapKey | quote }}
+              readOnly: true
+            - name: scratch
+              mountPath: {{ .Values.scratch.mountPath | quote }}
+            {{- range .Values.secretVolumes }}
+            - name: {{ .name }}
+              mountPath: {{ .mountPath | quote }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: runtime-config
+          configMap:
+            name: {{ .Values.runtime.configMapName | quote }}
+            items:
+              - key: {{ .Values.runtime.configMapKey | quote }}
+                path: {{ .Values.runtime.configMapKey | quote }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.scratch.sizeLimit | quote }}
+            {{- if eq .Values.scratch.medium "Memory" }}
+            medium: Memory
+            {{- end }}
+        {{- range .Values.secretVolumes }}
+        - name: {{ .name }}
+          secret:
+            secretName: {{ .secretName | quote }}
+            defaultMode: {{ .defaultMode }}
+            items:
+              {{- toYaml .items | nindent 14 }}
+        {{- end }}

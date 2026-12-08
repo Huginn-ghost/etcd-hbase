@@ -1,0 +1,134 @@
+{
+  "replicaCount": 3,
+  "image": {
+    "reference": "registry.invalid/etcd-hbase:j56-fixture",
+    "pullPolicy": "IfNotPresent"
+  },
+  "runtime": {
+    "command": ["/app/bin/etcd-hbase"],
+    "args": ["--config", "/etc/etcd-hbase/server.yaml"],
+    "configMapName": "etcd-hbase-fixture",
+    "configMapKey": "server.yaml",
+    "configMountPath": "/etc/etcd-hbase/server.yaml"
+  },
+  "runtimeValidation": {
+    "listenerPort": 2379,
+    "internalTransferPort": 2380,
+    "shutdownTimeoutMs": 60000,
+    "advertisedAddress": "etcd-hbase-data.j56-fixture.svc.cluster.local:2379",
+    "tlsServerName": "etcd-hbase-data.j56-fixture.svc.cluster.local",
+    "tlsSecretName": "etcd-hbase-fixture-tls",
+    "tlsCertificateKey": "tls.crt",
+    "tlsPrivateKeyKey": "tls.key"
+  },
+  "listener": {
+    "port": 2379
+  },
+  "service": {
+    "auth": {
+      "port": 2379,
+      "publishNotReadyAddresses": true
+    },
+    "data": {
+      "port": 2379
+    }
+  },
+  "probes": {
+    "startup": {
+      "initialDelaySeconds": 0,
+      "periodSeconds": 5,
+      "timeoutSeconds": 2,
+      "successThreshold": 1,
+      "failureThreshold": 24,
+      "tcpSocket": {
+        "port": "grpc"
+      }
+    },
+    "readiness": {
+      "initialDelaySeconds": 0,
+      "periodSeconds": 5,
+      "timeoutSeconds": 2,
+      "successThreshold": 1,
+      "failureThreshold": 2,
+      "tcpSocket": {
+        "port": "grpc"
+      }
+    },
+    "liveness": {
+      "initialDelaySeconds": 0,
+      "periodSeconds": 10,
+      "timeoutSeconds": 2,
+      "successThreshold": 1,
+      "failureThreshold": 3,
+      "tcpSocket": {
+        "port": "grpc"
+      }
+    }
+  },
+  "resources": {
+    "requests": {
+      "cpu": "100m",
+      "memory": "256Mi",
+      "ephemeral-storage": "64Mi"
+    },
+    "limits": {
+      "cpu": "1",
+      "memory": "1Gi",
+      "ephemeral-storage": "256Mi"
+    }
+  },
+  "security": {
+    "runAsUser": 65532,
+    "runAsGroup": 65532,
+    "fsGroup": 65532
+  },
+  "scratch": {
+    "mountPath": "/tmp",
+    "sizeLimit": "64Mi",
+    "medium": ""
+  },
+  "secretVolumes": [
+    {
+      "name": "runtime-tls",
+      "secretName": "etcd-hbase-fixture-tls",
+      "mountPath": "/etc/etcd-hbase/tls",
+      "defaultMode": 288,
+      "items": [
+        {"key": "tls.crt", "path": "tls.crt"},
+        {"key": "tls.key", "path": "tls.key"}
+      ]
+    }
+  ],
+  "termination": {
+    "gracePeriodSeconds": 120,
+    "loadBalancerRemovalWindowSeconds": 30,
+    "applicationCloseBudgetSeconds": 60,
+    "preStop": {
+      "exec": {
+        "command": ["/app/bin/etcd-hbase", "drain", "--fixture"]
+      }
+    }
+  },
+  "rollout": {
+    "maxSurge": 1,
+    "maxUnavailable": 0
+  },
+  "pdb": {
+    "minAvailable": 2
+  },
+  "networkPolicy": {
+    "clientSources": [
+      {"ipBlock": {"cidr": "192.0.2.0/24"}}
+    ],
+    "internalTransferPort": 2380,
+    "internalTransferSources": [
+      {"ipBlock": {"cidr": "198.51.100.0/24"}}
+    ],
+    "egress": [
+      {
+        "to": [{"ipBlock": {"cidr": "203.0.113.0/24"}}],
+        "ports": [{"protocol": "TCP", "port": 16020}]
+      }
+    ]
+  }
+}
