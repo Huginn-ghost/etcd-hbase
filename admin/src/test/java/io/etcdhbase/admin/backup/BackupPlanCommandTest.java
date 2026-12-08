@@ -134,6 +134,34 @@ final class BackupPlanCommandTest {
     assertFalse(Files.exists(absentDirectory));
   }
 
+  @Test
+  void reportsManifestReadFailureAsUnavailable() throws IOException {
+    Path manifestPath = temporaryDirectory.resolve("unreadable.json");
+    Files.writeString(manifestPath, "{}");
+    BackupManifestFileReader failingReader = new BackupManifestFileReader(
+        BackupManifestLimits.defaults()) {
+      @Override
+      BackupManifest read(Path ignored) throws IOException {
+        throw new IOException("private backend detail");
+      }
+    };
+
+    Result result = execute(failingReader, "plan", "--manifest", manifestPath.toString());
+
+    assertEquals(1, result.exitCode());
+    assertEquals("backup plan: manifest is unavailable\n", result.error());
+  }
+
+  @Test
+  void reportsMalformedManifestAsInvalidPlan() throws IOException {
+    Path manifestPath = temporaryDirectory.resolve("malformed.json");
+    Files.writeString(manifestPath, "{");
+
+    Result result = execute("plan", "--manifest", manifestPath.toString());
+
+    assertInvalidPlan(result);
+  }
+
   private Path writeManifest(BackupManifest manifest) throws IOException {
     return writeManifest("manifest.json", manifest);
   }
@@ -148,11 +176,17 @@ final class BackupPlanCommandTest {
   }
 
   private static Result execute(String... arguments) {
+    return execute(null, arguments);
+  }
+
+  private static Result execute(BackupManifestFileReader reader, String... arguments) {
     ByteArrayOutputStream output = new ByteArrayOutputStream();
     ByteArrayOutputStream error = new ByteArrayOutputStream();
-    int exitCode = BackupPlanCommand.run(arguments,
-        new PrintStream(output, true, StandardCharsets.UTF_8),
-        new PrintStream(error, true, StandardCharsets.UTF_8));
+    PrintStream outputStream = new PrintStream(output, true, StandardCharsets.UTF_8);
+    PrintStream errorStream = new PrintStream(error, true, StandardCharsets.UTF_8);
+    int exitCode = reader == null
+        ? BackupPlanCommand.run(arguments, outputStream, errorStream)
+        : BackupPlanCommand.run(arguments, outputStream, errorStream, reader);
     return new Result(
         exitCode,
         output.toString(StandardCharsets.UTF_8),

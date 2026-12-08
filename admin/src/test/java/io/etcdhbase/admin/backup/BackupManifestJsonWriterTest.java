@@ -211,7 +211,7 @@ final class BackupManifestJsonWriterTest {
     assertFalse(failing.flushed);
   }
 
-  private static BackupManifest read(byte[] bytes, BackupManifestLimits limits) {
+  private static BackupManifest read(byte[] bytes, BackupManifestLimits limits) throws IOException {
     return new BackupManifestJsonReader(bytes.length, limits).read(new ByteArrayInputStream(bytes));
   }
 

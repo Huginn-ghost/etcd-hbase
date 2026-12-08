@@ -86,13 +86,33 @@ final class BackupStatusCommandTest {
 
     Result unsupportedResult = execute(unsupported, OPERATION_ID);
     Path malformed = temporaryDirectory.resolve("malformed.json");
-    Files.writeString(malformed, "{\"format_version\":1}", StandardCharsets.UTF_8);
+    Files.writeString(malformed, "{", StandardCharsets.UTF_8);
     Result malformedResult = execute(malformed, OPERATION_ID);
 
     assertEquals(1, unsupportedResult.exitCode());
     assertTrue(unsupportedResult.output().contains("manifest_state: CORRUPTED"));
     assertEquals(1, malformedResult.exitCode());
     assertTrue(malformedResult.output().contains("manifest_state: CORRUPTED"));
+    assertFalse(malformedResult.output().contains("manifest_state: UNAVAILABLE"));
+  }
+
+  @Test
+  void reportsManifestReadFailureAsUnavailable() throws IOException {
+    Path manifestPath = temporaryDirectory.resolve("unreadable.json");
+    Files.writeString(manifestPath, "{}");
+    BackupManifestFileReader failingReader = new BackupManifestFileReader(
+        BackupManifestLimits.defaults()) {
+      @Override
+      BackupManifest read(Path ignored) throws IOException {
+        throw new IOException("private backend detail");
+      }
+    };
+
+    Result result = execute(failingReader, manifestPath, OPERATION_ID);
+
+    assertEquals(1, result.exitCode());
+    assertTrue(result.output().contains("manifest_state: UNAVAILABLE"));
+    assertEquals("backup status: manifest storage is unavailable\n", result.error());
   }
 
   @Test
@@ -131,12 +151,24 @@ final class BackupStatusCommandTest {
         "--operation-id", operationId.toString());
   }
 
+  private static Result execute(
+      BackupManifestFileReader reader, Path manifestPath, UUID operationId) {
+    return execute(reader, "status", "--manifest", manifestPath.toString(),
+        "--operation-id", operationId.toString());
+  }
+
   private static Result execute(String... arguments) {
+    return execute(null, arguments);
+  }
+
+  private static Result execute(BackupManifestFileReader reader, String... arguments) {
     ByteArrayOutputStream output = new ByteArrayOutputStream();
     ByteArrayOutputStream error = new ByteArrayOutputStream();
-    int exitCode = BackupStatusCommand.run(arguments,
-        new PrintStream(output, true, StandardCharsets.UTF_8),
-        new PrintStream(error, true, StandardCharsets.UTF_8));
+    PrintStream outputStream = new PrintStream(output, true, StandardCharsets.UTF_8);
+    PrintStream errorStream = new PrintStream(error, true, StandardCharsets.UTF_8);
+    int exitCode = reader == null
+        ? BackupStatusCommand.run(arguments, outputStream, errorStream)
+        : BackupStatusCommand.run(arguments, outputStream, errorStream, reader);
     return new Result(
         exitCode,
         output.toString(StandardCharsets.UTF_8),

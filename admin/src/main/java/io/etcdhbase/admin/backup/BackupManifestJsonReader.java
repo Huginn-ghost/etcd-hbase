@@ -70,18 +70,29 @@ final class BackupManifestJsonReader {
   }
 
   /** Reads one bounded JSON object; the caller retains ownership of the input stream. */
-  BackupManifest read(InputStream input) {
+  BackupManifest read(InputStream input) throws IOException {
     Objects.requireNonNull(input, "input");
+    byte[] bytes;
     try {
-      byte[] bytes = input.readNBytes(maxInputBytes + 1);
-      if (bytes.length == 0 || bytes.length > maxInputBytes) {
-        throw invalidInput();
-      }
+      bytes = input.readNBytes(maxInputBytes + 1);
+    } catch (IOException ignored) {
+      throw new SourceReadException();
+    }
+    if (bytes.length == 0 || bytes.length > maxInputBytes) {
+      throw invalidInput();
+    }
+    try {
       preflight(bytes);
       return mapper.readValue(bytes, BackupManifest.class);
-    } catch (IOException failure) {
-      // Parser and backend errors can include input values or storage locations.
+    } catch (IOException parseFailure) {
+      // Parser errors can include input values; source read failures were handled separately.
       throw invalidInput();
+    }
+  }
+
+  static final class SourceReadException extends IOException {
+    SourceReadException() {
+      super("backup manifest input is unavailable");
     }
   }
 

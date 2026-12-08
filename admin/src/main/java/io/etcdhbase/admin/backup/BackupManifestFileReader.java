@@ -10,7 +10,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 
 /** Reads one existing, bounded manifest file without following a final symbolic link. */
-final class BackupManifestFileReader {
+class BackupManifestFileReader {
   private final BackupManifestLimits limits;
 
   BackupManifestFileReader(BackupManifestLimits limits) {

@@ -20,6 +20,15 @@ public final class BackupPlanCommand {
   }
 
   static int run(String[] args, PrintStream output, PrintStream error) {
+    return run(args, output, error,
+        new BackupManifestFileReader(BackupManifestLimits.defaults()));
+  }
+
+  static int run(
+      String[] args,
+      PrintStream output,
+      PrintStream error,
+      BackupManifestFileReader manifestFileReader) {
     if (args == null || args.length != 3 || !"plan".equals(args[0])
         || !"--manifest".equals(args[1]) || args[2] == null || args[2].isBlank()) {
       error.println("usage: plan --manifest PATH");
@@ -28,8 +37,7 @@ public final class BackupPlanCommand {
 
     BackupManifest manifest;
     try {
-      manifest = new BackupManifestFileReader(BackupManifestLimits.defaults()).read(
-          Path.of(args[2]));
+      manifest = manifestFileReader.read(Path.of(args[2]));
       validatePlan(manifest);
     } catch (NoSuchFileException absent) {
       error.println("backup plan: manifest is not available");

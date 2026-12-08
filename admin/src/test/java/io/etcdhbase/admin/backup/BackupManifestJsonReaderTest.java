@@ -2,6 +2,7 @@ package io.etcdhbase.admin.backup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,7 +26,7 @@ final class BackupManifestJsonReaderTest {
       """.formatted(DIGEST);
 
   @Test
-  void readsAnObjectAtTheExactByteAndCollectionLimitsWithoutClosingInput() {
+  void readsAnObjectAtTheExactByteAndCollectionLimitsWithoutClosingInput() throws IOException {
     byte[] bytes = bytes(manifest(TABLE, ARTIFACT));
     TrackingInputStream input = new TrackingInputStream(bytes);
 
@@ -102,17 +103,18 @@ final class BackupManifestJsonReaderTest {
   }
 
   @Test
-  void doesNotExposeInputOrBackendErrors() {
+  void preservesSourceReadFailureWithoutExposingBackendErrors() {
     InputStream failing = new InputStream() {
       @Override
       public int read() throws IOException {
         throw new IOException("private backend detail");
       }
     };
-    IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+    BackupManifestJsonReader.SourceReadException failure = assertThrows(
+        BackupManifestJsonReader.SourceReadException.class,
         () -> new BackupManifestJsonReader(1024, LIMITS).read(failing));
-    assertFalse(failure.getMessage().contains("private backend detail"));
-    assertTrue(failure.getMessage().contains("backup manifest"));
+    assertEquals("backup manifest input is unavailable", failure.getMessage());
+    assertNull(failure.getCause());
   }
 
   private static void assertRejected(String json) {

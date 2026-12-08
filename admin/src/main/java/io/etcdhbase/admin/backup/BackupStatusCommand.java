@@ -19,6 +19,15 @@ public final class BackupStatusCommand {
   }
 
   static int run(String[] args, PrintStream output, PrintStream error) {
+    return run(args, output, error,
+        new BackupManifestFileReader(BackupManifestLimits.defaults()));
+  }
+
+  static int run(
+      String[] args,
+      PrintStream output,
+      PrintStream error,
+      BackupManifestFileReader manifestFileReader) {
     if (args == null || args.length != 5 || !"status".equals(args[0])
         || !"--manifest".equals(args[1]) || args[2] == null || args[2].isBlank()
         || !"--operation-id".equals(args[3]) || args[4] == null || args[4].isBlank()) {
@@ -41,7 +50,7 @@ public final class BackupStatusCommand {
 
     BackupManifest manifest;
     try {
-      manifest = new BackupManifestFileReader(BackupManifestLimits.defaults()).read(manifestPath);
+      manifest = manifestFileReader.read(manifestPath);
       validateManifest(manifest);
       if (!operationId.equals(manifest.operationId())) {
         throw new IllegalArgumentException("operation identity mismatch");
