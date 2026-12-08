@@ -96,6 +96,12 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             go_report(path)
 
+    def test_go_requires_j56_client(self):
+        self.assertIn("cmd/j56k8s", GO_PACKAGES)
+        path = self.write_go_events(self.go_events(GO_PACKAGES - {"cmd/j56k8s"}))
+        with self.assertRaises(ValueError):
+            go_report(path)
+
     def test_go_requires_m4_driver(self):
         self.assertIn("cmd/m4driver", GO_PACKAGES)
         path = self.write_go_events(self.go_events(GO_PACKAGES - {"cmd/m4driver"}))
