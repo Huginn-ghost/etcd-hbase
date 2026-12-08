@@ -33,6 +33,7 @@ final class BackupManifestJsonReaderTest {
     BackupManifest parsed = new BackupManifestJsonReader(bytes.length, LIMITS).read(input);
 
     assertEquals(1, parsed.formatVersion());
+    assertNull(parsed.snapshotProof());
     assertEquals("trust", parsed.source().trustDomainId());
     assertEquals(1, parsed.tables().size());
     assertEquals(1, parsed.artifacts().size());

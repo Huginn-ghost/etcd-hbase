@@ -25,6 +25,7 @@ SUPPORTED_LIBRARY_ENTRIES = {
     "hadoop",
     "hadoopMiniKdc",
     "hbase",
+    "hbaseMapReduce",
     "hbaseTestingUtil",
     "hbaseServerProtobuf",
     "jackson",
@@ -239,7 +240,7 @@ def collect_artifacts(lock: dict[str, object]) -> list[Artifact]:
 
     libraries = lock.get("libraries", {})
     if isinstance(libraries, dict):
-        for name in ("hbase", "hbaseTestingUtil", "hbaseServerProtobuf", "hadoop", "hadoopMiniKdc", "guava", "slf4j", "slf4jTestLogger", "snakeYaml", "javaxAnnotation"):
+        for name in ("hbase", "hbaseMapReduce", "hbaseTestingUtil", "hbaseServerProtobuf", "hadoop", "hadoopMiniKdc", "guava", "slf4j", "slf4jTestLogger", "snakeYaml", "javaxAnnotation"):
             record = libraries.get(name)
             if isinstance(record, dict):
                 add_artifact(artifacts, str(record.get("coordinate", "")), record.get("sha256"))
@@ -359,10 +360,15 @@ def validate_metadata(lock: dict[str, object], root_pom: Path) -> int:
             if any(actual_version != version for actual_version in versions):
                 errors.append(f"{label} has a module override for managed version {version}: {versions}")
 
-    for name in ("hbase", "hbaseTestingUtil", "hadoop", "hadoopMiniKdc", "guava", "slf4j", "slf4jTestLogger", "snakeYaml", "javaxAnnotation"):
+    for name in ("hbase", "hbaseMapReduce", "hbaseTestingUtil", "hadoop", "hadoopMiniKdc", "guava", "slf4j", "slf4jTestLogger", "snakeYaml", "javaxAnnotation"):
         record = libraries.get(name)
         if isinstance(record, dict) and record.get("coordinate"):
             require_managed(str(record["coordinate"]), f"libraries.{name}")
+
+    mapreduce = libraries.get("hbaseMapReduce")
+    if isinstance(mapreduce, dict):
+        group, artifact, version, _ = coordinate_parts(str(mapreduce.get("coordinate", "")))
+        require_declared(group, artifact, version, "libraries.hbaseMapReduce")
 
     # The unshaded test server requires a legacy protobuf ABI, outside the application dependency graph.
     server_protobuf = libraries.get("hbaseServerProtobuf")

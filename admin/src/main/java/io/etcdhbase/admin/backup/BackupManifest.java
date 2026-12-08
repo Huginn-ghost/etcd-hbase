@@ -1,5 +1,7 @@
 package io.etcdhbase.admin.backup;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -23,9 +25,21 @@ public record BackupManifest(
     ReferenceClosure referenceClosure,
     List<TableSummary> tables,
     List<Artifact> artifacts,
-    Completion completion) {
+    Completion completion,
+    @JsonProperty(required = false) @JsonInclude(JsonInclude.Include.NON_NULL)
+        SnapshotProof snapshotProof) {
 
   public static final int CURRENT_FORMAT_VERSION = 1;
+  public static final int SNAPSHOT_FORMAT_VERSION = 2;
+
+  /** Source-compatible constructor for the published J57.1 manifest v1 contract. */
+  public BackupManifest(int formatVersion, UUID operationId, SourceIdentity source, long generation,
+      FormatProfile formatProfile, Boundary boundary, Coverage coverage,
+      ReferenceClosure referenceClosure, List<TableSummary> tables, List<Artifact> artifacts,
+      Completion completion) {
+    this(formatVersion, operationId, source, generation, formatProfile, boundary, coverage,
+        referenceClosure, tables, artifacts, completion, null);
+  }
 
   public BackupManifest {
     Objects.requireNonNull(operationId, "operationId");
@@ -73,6 +87,46 @@ public record BackupManifest(
 
   /** The closure artifact must be complete and is independently digest-verified. */
   public record ReferenceClosure(String artifactId, long referenceCount, boolean complete) {}
+
+  /** Versioned proof binding one J57.2 cut to the exported snapshots and logical artifacts. */
+  public record SnapshotProof(
+      int proofVersion,
+      int logicalFormatVersion,
+      UUID operationId,
+      long generation,
+      long sequence,
+      long revision,
+      long compactRevision,
+      long closureRecordCount,
+      String closureDigestSha256,
+      String sanitizedControlStateSha256,
+      String auxiliaryArtifactId,
+      long auxiliaryRecordCount,
+      String eventArtifactId,
+      long eventRecordCount,
+      String closureArtifactId,
+      List<Integer> retainedSystemRecordTypeIds,
+      List<TableSnapshotProof> tables) {
+    public SnapshotProof {
+      retainedSystemRecordTypeIds = List.copyOf(Objects.requireNonNull(
+          retainedSystemRecordTypeIds, "retainedSystemRecordTypeIds"));
+      tables = List.copyOf(Objects.requireNonNull(tables, "tables"));
+    }
+  }
+
+  /** HBase ExportSnapshot evidence and its corresponding logical TABLE_DATA artifact. */
+  public record TableSnapshotProof(
+      String tableId,
+      String physicalName,
+      String descriptorSha256,
+      String snapshotName,
+      String exportTreeSha256,
+      String tableArtifactId,
+      String tableArtifactSha256,
+      long recordCount,
+      long cellCount,
+      long exportByteCount,
+      int exportFileCount) {}
 
   /** Physical table and immutable descriptor summary for one table in the source table group. */
   public record TableSummary(
