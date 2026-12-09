@@ -14,6 +14,7 @@ import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -29,7 +30,7 @@ import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 
-/** HBase adapter for the one authoritative M2 control row; connections remain factory-owned. */
+/** HBase adapter for the one authoritative M2 control row; this store does not own connections. */
 public final class HBaseCommitControlStore implements CommitControlStore {
   static final byte[] STATE = {'s'};
 
@@ -77,6 +78,22 @@ public final class HBaseCommitControlStore implements CommitControlStore {
             }))).exceptionallyCompose(failure -> failed(failure));
   }
 
+  /** Opens a control store over a caller-owned connection without taking ownership of it. */
+  public static CompletableFuture<HBaseCommitControlStore> open(
+      AsyncConnection connection, SystemTableBinding binding, RequestScope scope) {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(binding, "binding");
+    Objects.requireNonNull(scope, "scope");
+    return startRequest(scope, () -> connection.getAdmin().getDescriptor(binding.table())
+        .thenApply(descriptor -> {
+          binding.validate(descriptor);
+          return new HBaseCommitControlStore(connection, binding,
+              binding.supportsAuxiliary(descriptor), binding.supportsLeaseBindings(descriptor),
+              binding.supportsLeaseExpiryCheckpoints(descriptor),
+              binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor));
+        })).exceptionallyCompose(failure -> failed(failure));
+  }
+
   @Override
   public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
     return readWithSize(scope).thenApply(SystemRecordRead::value);
@@ -112,6 +129,36 @@ public final class HBaseCommitControlStore implements CommitControlStore {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
           "control initialization requires a fenced empty initial state"));
     }
+    return writeInitialState(initialState, scope);
+  }
+
+  /**
+   * Initializes a fresh restored target at the verified source watermarks. The target starts
+   * ownerless; the first runtime owner must claim the new generation independently. The caller
+   * must verify the target against its immutable restore root before calling this method.
+   */
+  public CompletableFuture<Boolean> initializeRestoredIfAbsent(
+      CommitState initialState, RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (!isRestoredInitialState(initialState)
+        || !initialState.profileFingerprint().equals(binding.profileFingerprint())) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "restored control initialization requires a fenced, finalized target baseline"));
+    }
+    return writeInitialState(initialState, scope).thenCompose(created ->
+        read(scope).thenApply(found -> {
+          CommitState persisted = found.map(ControlSnapshot::state).orElseThrow(
+              () -> new IllegalStateException("restored control baseline is not durable"));
+          if (!Arrays.equals(CommitControlMessages.encode(initialState),
+              CommitControlMessages.encode(persisted))) {
+            throw new IllegalStateException(
+                "restored control baseline differs after strong readback");
+          }
+          return created;
+        }));
+  }
+
+  private CompletableFuture<Boolean> writeInitialState(CommitState initialState, RequestScope scope) {
     byte[] encodedState = CommitControlMessages.encode(initialState);
     long requestPayloadBytes = (long) binding.controlRow().length + binding.family().length
         + STATE.length + encodedState.length;
@@ -121,6 +168,29 @@ public final class HBaseCommitControlStore implements CommitControlStore {
           .ifNotExists(binding.family(), STATE).build(put);
       return table.checkAndMutate(check).thenApply(result -> result.isSuccess());
     });
+  }
+
+  private static boolean isRestoredInitialState(CommitState state) {
+    return state != null
+        && state.formatVersion() == CommitState.FORMAT_VERSION
+        && state.ownerInstance().isEmpty()
+        && state.ownerEpoch() == 0
+        && state.ownerLeaseDeadlineEpochMillis() == 0
+        && state.stateVersion() == 1
+        && state.publishedSequence() == state.finalizedSequence()
+        && state.publishedRevision() == state.finalizedRevision()
+        && state.publication().isEmpty()
+        && state.compactRevision() <= state.finalizedRevision()
+        && state.eventRegistryNamespace().isEmpty()
+        && state.pendingEventRegistryNamespace().isEmpty()
+        && state.eventRegistryAttempts() == 0
+        && !state.supportsAuthorizationBarrier()
+        && state.authorizationBarrierGeneration() == 0
+        && state.compactOperationId().isEmpty()
+        && state.physicalCompactionSummary().isEmpty()
+        && state.backupMaintenanceFence().isEmpty()
+        && state.backupWriterTickets().isEmpty()
+        && state.backupFenceGeneration() == 0;
   }
 
   @Override

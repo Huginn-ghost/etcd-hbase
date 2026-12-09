@@ -43,6 +43,12 @@ scripts/dev/admin-command.sh \
 
 目标代次不继承源 `CONTROL`、owner、`INVOCATION` 或 `RESULT` 行。备份系统记录闭包不包含 `CONTROL`/owner 状态；恢复仍完整流读并校验原始系统表 artifact，物化 staging 时跳过 `INVOCATION` 和 `RESULT`，所以 restore-root 导入源（staging）及目标中的上述记录计数均为零。已选择业务数据、事件和 Lease 状态仍按恢复闭包导入。auth-control/session 表、token、凭据封套和密钥不属于业务 artifact；部署方须从独立受控配置激活目标 auth-control 与后台身份。运行时 dataset digest 绑定目标表组指纹和新 cluster ID，因此源 token 及内部转发引用在目标解析时失效。客户端重新 `Authenticate` 后才能在新 endpoint 建立会话；目标 auth registry 尚未绑定新的运行配置时，认证保持不可用，不能回退接受源代次身份。
 
+导入完成 J53 `TARGET_VERIFIED` 的强读回后，恢复器才以 HBase 条件写入创建目标 `CONTROL` 基线，并强读回确认它与恢复根的 `sequence S`、`revision R` 和 `compact C` 完全一致。目标以无 owner 状态开始；第一次目标运行时必须通过自己的 owner CAS 接管，不复用源 owner/token。源在 `CUT_ESTABLISHED` 后仍受持久维护 fence 约束；若该源被另行恢复到没有此 fence 的旧状态，操作者必须继续保持其离线，直到目标接管和切换完成。相同 restore operation 续跑会核对已有基线，发现它已改变就失败，不重置目标状态。
+
+目标 schema/profile 必须与备份声明的版本匹配。目标程序只能在读写能力检查通过后启动；无法安全写入当前 descriptor 格式的旧程序会被拒绝，必须从一致备份隔离恢复，不能通过应用回退降级 schema。
+
+发生 schema 回退不兼容时，先保持该目标不可用并保留源端 fence；用一份 COMPLETE 且已验证的备份、新的 restore operation ID、全新目标物理表组和兼容的 salt/profile 执行上述 `restore`。检查 `TARGET_VERIFIED`、恢复根、Lease 截止时间和目标身份后，再配置支持目标 descriptor 的程序及独立 auth-control，完成目标 owner 接管与运行时就绪检查后切换客户端 endpoint。不要用旧程序打开新 schema，也不要把旧程序的目标表重新指向源表。
+
 ```sh
 scripts/dev/admin-command.sh \
   io.etcdhbase.admin.BackupRestoreImportCommand \

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -44,6 +45,9 @@ import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
+import io.etcdhbase.core.lease.LeaseBindingIdentity;
+import io.etcdhbase.core.lease.LeaseBindingVersion;
+import io.etcdhbase.core.lease.LeaseCostAdmission;
 import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseIdentity;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
@@ -56,6 +60,8 @@ import io.etcdhbase.hbase.api.HBaseUserContext;
 import io.etcdhbase.hbase.backup.HBaseBackupCutReader;
 import io.etcdhbase.hbase.backup.TemporaryExportHBaseClusterProcess;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
+import io.etcdhbase.hbase.codec.InvocationMessages;
+import io.etcdhbase.hbase.codec.LeaseBindingMessages;
 import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
@@ -83,13 +89,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
@@ -154,6 +161,7 @@ final class BackupRestoreImportIT {
           HBaseCommitControlStore control;
           HBaseSystemRecordStore records;
           HBaseMaterializationStore materialization;
+          SeededSource seededSource;
           UUID backupOperation = UUID.randomUUID();
           long generation;
           try (RequestScope scope = RequestScope.withTimeout(OPERATION_TIMEOUT)) {
@@ -165,8 +173,9 @@ final class BackupRestoreImportIT {
                 sourcePlan.primary(), sourcePlan.current(), scope));
             expectedLeaseState = LeaseState.grant(new LeaseIdentity(735, 9), 86_400,
                 Math.addExact(System.currentTimeMillis(), TimeUnit.DAYS.toMillis(2)), 1);
-            seedSelectedSource(control, records, materialization, sourcePlan,
+            seededSource = seedSelectedSource(control, records, materialization, sourcePlan,
                 expectedLeaseState, scope);
+            expectedLeaseState = seededSource.leaseState();
             var status = await(new BackupConsistentCutCoordinator(
                 new BackupMaintenanceOperationStore(control),
                 (request, closureScope) -> materialization.verifyBackupPhysicalClosure(closureScope))
@@ -187,7 +196,8 @@ final class BackupRestoreImportIT {
           BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
               .read(manifestPath);
           assertEquals(Completion.COMPLETE, complete.completion());
-          assertSystemArtifactContainsInvocation(complete, operationDirectory, sourcePlan);
+          assertSystemArtifactContainsInvocation(complete, operationDirectory, sourcePlan,
+              seededSource.invocations());
           assertEquals(2, complete.snapshotProof().proofVersion());
           assertTrue(complete.snapshotProof().ownerEpoch() > 0);
           assertTrue(complete.snapshotProof().stateVersion() > 0);
@@ -196,6 +206,14 @@ final class BackupRestoreImportIT {
               connection, sourcePlan.system(), backupOperation, generation);
           assertEquals(complete.snapshotProof().ownerEpoch(), persistedCut.ownerEpoch());
           assertEquals(complete.snapshotProof().stateVersion(), persistedCut.stateVersion());
+          try (RequestScope scope = RequestScope.withTimeout(OPERATION_TIMEOUT)) {
+            CommitState fencedSource = await(control.read(scope)).orElseThrow().state();
+            var fence = fencedSource.backupMaintenanceFence().orElseThrow();
+            assertEquals(backupOperation, fence.operationId());
+            assertEquals(BackupMaintenanceFence.Phase.CUT_ESTABLISHED, fence.phase());
+            assertTrue(fence.admissionClosed(), "the old source must remain fenced at the cut");
+            assertTrue(fencedSource.backupWriterTickets().isEmpty());
+          }
           List<TableName> sourceTables = sourcePlan.source().tables().stream()
               .map(table -> TableName.valueOf(sourcePlan.source().namespace(), table.tableName()))
               .toList();
@@ -218,6 +236,14 @@ final class BackupRestoreImportIT {
             assertVerifiedRestore(resumed, complete, sourceTables, admin);
             assertRestoredLeaseState(resumed, initialization, sourcePlan, provider, identity,
                 expectedLeaseState);
+            assertRestoredControlBaseline(resumed, initialization, sourcePlan, provider, identity);
+            RestoreResult resumedAgain = BackupRestoreImporter.restore(connection, async,
+                initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
+                TRUST_DOMAIN, operationDirectory, crashOperation, OPERATION_TIMEOUT);
+            assertEquals(resumed.restoreRoot().digest(), resumedAgain.restoreRoot().digest(),
+                "same-operation recovery must retain the verified restore root");
+            assertRestoredControlBaseline(resumedAgain, initialization, sourcePlan,
+                provider, identity);
           }
 
           UUID unknownAckOperation = UUID.randomUUID();
@@ -233,12 +259,16 @@ final class BackupRestoreImportIT {
             assertVerifiedRestore(restored, complete, sourceTables, admin);
             assertRestoredLeaseState(restored, initialization, sourcePlan, provider, identity,
                 expectedLeaseState);
+            assertRestoredControlBaselineAndTakeover(restored, initialization, sourcePlan,
+                provider, identity, complete.snapshotProof().ownerEpoch());
           }
 
           verifyCorruptAndMissingArtifactsFailBeforeDdl(connection, administrator,
               initialization, operationDirectory, admin);
           verifyLegacyAndUnsupportedBackupsFailBeforeDdl(connection, administrator,
               initialization, operationDirectory, admin);
+          verifySchemaDowngradeFailsBeforeDdl(connection, administrator, initialization,
+              operationDirectory, admin);
           verifySameNameConflictIsPreserved(connection, initialization, operationDirectory, admin,
               complete);
           verifyAclDenial(configuration, initialization, operationDirectory,
@@ -342,7 +372,7 @@ final class BackupRestoreImportIT {
     return new BackupFormatStores(control, records);
   }
 
-  private static void seedSelectedSource(HBaseCommitControlStore control,
+  private static SeededSource seedSelectedSource(HBaseCommitControlStore control,
       HBaseSystemRecordStore records, HBaseMaterializationStore materialization,
       M3TableGroupPlan plan, LeaseState leaseState, RequestScope scope) throws Exception {
     CommitState state = await(control.read(scope)).orElseThrow().state();
@@ -378,22 +408,64 @@ final class BackupRestoreImportIT {
         await(new HBaseEventRevisionIndexRepository(records).createIfAbsent(
             EventRevisionIndex.fromSelected(decision, root), scope)));
     cas(control, scope, current -> current.finalizePublication(transaction));
+
+    TransactionId updateTransaction = TransactionId.create();
+    InvocationId updateInvocation = InvocationId.create();
+    byte[] updatedValue = "source-value-v2".getBytes(StandardCharsets.UTF_8);
+    var leaseCosts = new LeaseCostAdmission(LeaseCostAdmission.DEFAULT_LIMITS);
+    LeaseState updatedLeaseState = leaseState.withBindingAccounting(2, 1, key.length(),
+        leaseCosts.revokeCostBytes(key, updatedValue.length),
+        leaseCosts.bindingHistoryRecordBytes(key));
+    StoredRecord updatedRecord = StoredRecord.live(key,
+        new StorageMetadata(1, 3, 2, updatedLeaseState.identity().leaseId(),
+            StorageMetadata.State.LIVE, updatedValue.length),
+        updatedValue);
+    PreparedCandidate update = new PreparedCandidate(updateTransaction, epoch, 1, 2, updatedRecord);
+    PreparedEvent updateEvent = new PreparedEvent(updateTransaction, epoch, 1, 2, 0,
+        PreparedEvent.Kind.PUT, updatedRecord, Optional.of(record));
+    var updateRoot = await(new ManifestPreparation(new HBaseManifestRepository(records),
+        new ManifestPreparation.Limits(1, updatedValue.length, 1, 1_000_000))
+        .prepare(updateTransaction, epoch, 1, 2, List.of(update).iterator(),
+            List.of(updateEvent).iterator(), scope));
+    CommitDecision updateDecision = new CommitDecision(updateTransaction, updateInvocation,
+        2, 2, 3, updateRoot.systemIdentity(), updateRoot.digest(), true);
+    PublicationSlot updateSlot = new PublicationSlot(updateTransaction, updateInvocation, epoch,
+        1, 2, 2, 3, true, updateRoot.systemIdentity(), updateRoot.digest());
+    cas(control, scope, current -> current.publish(updateSlot));
+    assertEquals(io.etcdhbase.core.commit.MaterializationStore.ApplyResult.APPLIED,
+        await(materialization.applySelected(updateDecision, update, scope)));
+    var updateInvocationBinding = InvocationBinding.restore(updateInvocation,
+        ByteKey.copyOf(new byte[32]), ByteKey.copyOf(new byte[32]), updateTransaction, epoch,
+        1, 2, InvocationBinding.State.WINDOW_CLOSED, Optional.empty(), Optional.empty(),
+        Optional.empty(), false);
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(new HBaseInvocationRepository(records).createIfAbsent(updateInvocationBinding, scope)));
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(new HBaseEventRevisionIndexRepository(records).createIfAbsent(
+            EventRevisionIndex.fromSelected(updateDecision, updateRoot), scope)));
+    cas(control, scope, current -> current.finalizePublication(updateTransaction));
+    var leaseBinding = new LeaseBindingVersion(updatedLeaseState.identity(), key, true,
+        2, updatedRecord.metadata().createRevision(), updatedRecord.metadata().modificationRevision());
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(records.createIfAbsent(SystemRecordType.LEASE_BINDING,
+            leaseBinding.recordIdentity().encode(), LeaseBindingMessages.encode(leaseBinding), scope)));
     cas(control, scope, current -> current.advanceCompactRevision(2));
     ByteKey leaseStateIdentity = LeaseRecordIdentity.stateVersion(
-        leaseState.identity().leaseId(), leaseState.sequence());
+        updatedLeaseState.identity().leaseId(), updatedLeaseState.sequence());
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
         await(records.createIfAbsent(SystemRecordType.LEASE_STATE, leaseStateIdentity,
-            LeaseStateMessages.encode(leaseState), scope)));
+            LeaseStateMessages.encode(updatedLeaseState), scope)));
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
         await(records.createIfAbsent(SystemRecordType.LEASE_ENUMERATION,
-            LeaseRecordIdentity.enumeration(leaseState.identity().leaseId()),
-            new LeaseEnumerationPointer(leaseState.sequence()).encode(), scope)));
-    var expiryCandidate = new ExpiryCandidateIdentity(leaseState.deadlineEpochMillis(),
-        leaseState.identity().leaseId(), leaseState.identity().incarnation(),
-        leaseState.renewalGeneration());
+            LeaseRecordIdentity.enumeration(updatedLeaseState.identity().leaseId()),
+            new LeaseEnumerationPointer(updatedLeaseState.sequence()).encode(), scope)));
+    var expiryCandidate = new ExpiryCandidateIdentity(updatedLeaseState.deadlineEpochMillis(),
+        updatedLeaseState.identity().leaseId(), updatedLeaseState.identity().incarnation(),
+        updatedLeaseState.renewalGeneration());
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
         await(records.createIfAbsent(SystemRecordType.EXPIRY_CANDIDATE, expiryCandidate.encode(),
-            new ExpiryCandidateRecord(leaseState.sequence()).encode(), scope)));
+            new ExpiryCandidateRecord(updatedLeaseState.expiryCandidateSequence()).encode(), scope)));
+    return new SeededSource(updatedLeaseState, List.of(retiredInvocation, updateInvocationBinding));
   }
 
   private static void assertRestoredLeaseState(RestoreResult restored,
@@ -430,10 +502,79 @@ final class BackupRestoreImportIT {
       var candidate = new ExpiryCandidateIdentity(expected.deadlineEpochMillis(),
           expected.identity().leaseId(), expected.identity().incarnation(),
           expected.renewalGeneration());
-      assertEquals(new ExpiryCandidateRecord(expected.sequence()),
+      assertEquals(new ExpiryCandidateRecord(expected.expiryCandidateSequence()),
           ExpiryCandidateRecord.decode(await(records.read(SystemRecordType.EXPIRY_CANDIDATE,
               candidate.encode(), scope)).orElseThrow()));
+      var bindingIdentity = new LeaseBindingIdentity(expected.identity().leaseId(),
+          expected.identity().incarnation(),
+          ByteKey.copyOf("j57-source-key".getBytes(StandardCharsets.UTF_8)), expected.sequence());
+      assertEquals(new LeaseBindingVersion(expected.identity(), bindingIdentity.key(), true,
+          expected.sequence(), 1, 3), LeaseBindingMessages.decode(
+              await(records.read(SystemRecordType.LEASE_BINDING, bindingIdentity.encode(), scope))
+                  .orElseThrow()));
     }
+  }
+
+  private static void assertRestoredControlBaseline(RestoreResult restored,
+      InitializationConfiguration initialization, M3TableGroupPlan sourcePlan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity) throws Exception {
+    SystemTableBinding targetSystem = restoredSystemBinding(restored, initialization, sourcePlan);
+    try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var targetControl = await(HBaseCommitControlStore.open(
+          provider, identity, targetSystem, scope));
+      CommitState baseline = await(targetControl.read(scope)).orElseThrow().state();
+      var cut = restored.restoreRoot().sourceCut();
+      assertEquals(1, baseline.stateVersion());
+      assertEquals(cut.publishedSequence(), baseline.publishedSequence());
+      assertEquals(cut.publishedSequence(), baseline.finalizedSequence());
+      assertEquals(cut.publishedRevision(), baseline.publishedRevision());
+      assertEquals(cut.publishedRevision(), baseline.finalizedRevision());
+      assertEquals(cut.compactRevision(), baseline.compactRevision());
+      assertTrue(baseline.ownerInstance().isEmpty(), "restored owner state must start unclaimed");
+      assertEquals(0, baseline.ownerEpoch());
+      assertTrue(baseline.publication().isEmpty());
+      assertTrue(baseline.backupMaintenanceFence().isEmpty());
+    }
+  }
+
+  private static void assertRestoredControlBaselineAndTakeover(RestoreResult restored,
+      InitializationConfiguration initialization, M3TableGroupPlan sourcePlan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
+      long sourceOwnerEpoch) throws Exception {
+    SystemTableBinding targetSystem = restoredSystemBinding(restored, initialization, sourcePlan);
+    try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var targetControl = await(HBaseCommitControlStore.open(
+          provider, identity, targetSystem, scope));
+      var observed = await(targetControl.read(scope)).orElseThrow();
+      CommitState baseline = observed.state();
+      assertEquals(0, baseline.ownerEpoch(), "source owner epoch must not be copied");
+      long now = System.currentTimeMillis();
+      CommitState claimed = baseline.claimOwner("j57-it-target-owner", now,
+          Math.addExact(now, TimeUnit.MINUTES.toMillis(5)));
+      assertTrue(await(targetControl.compareAndSet(observed, claimed, scope)),
+          "the target must accept a new owner through its real HBase control row");
+      CommitState current = await(targetControl.read(scope)).orElseThrow().state();
+      assertEquals("j57-it-target-owner", current.ownerInstance().orElseThrow());
+      assertEquals(Math.addExact(baseline.ownerEpoch(), 1), current.ownerEpoch());
+      assertNotEquals("j57-it-owner", current.ownerInstance().orElseThrow());
+      assertTrue(sourceOwnerEpoch > 0);
+      assertThrows(IllegalStateException.class, () -> current.heartbeat("j57-it-owner",
+          sourceOwnerEpoch, Math.addExact(now, TimeUnit.MINUTES.toMillis(10))),
+          "the old source owner token must be rejected by the new target state");
+    }
+  }
+
+  private static SystemTableBinding restoredSystemBinding(RestoreResult restored,
+      InitializationConfiguration initialization, M3TableGroupPlan sourcePlan) throws Exception {
+    var targetSalt = initialization.saltProfiles().stream()
+        .filter(profile -> profile.id().equals("target-salt")).findFirst().orElseThrow();
+    var strategy = new HashSaltStrategy(new io.etcdhbase.spi.salt.SaltProfile(
+        targetSalt.strategyId(), targetSalt.encodingVersion(), targetSalt.bucketCount(),
+        targetSalt.saltWidthBytes()));
+    TableName table = restoreTableName(sourcePlan.source().namespace(), restored.operationId(),
+        "t", "system");
+    return new SystemTableBinding(table, sourcePlan.system().family(),
+        sourcePlan.source().tableGroupId(), targetSalt.id(), strategy);
   }
 
   private static void cas(HBaseCommitControlStore control, RequestScope scope,
@@ -494,9 +635,25 @@ final class BackupRestoreImportIT {
       catch (IOException failure) { return false; }
     }));
     assertEquals(sourceTables.size() - 1, restored.restoreRoot().tableProofs().size());
+    for (var proof : restored.restoreRoot().tableProofs()) {
+      assertEquals(proof.logical().sourceDigest(), proof.logical().targetDigest(),
+          "each selected KV/history table must match its strong target readback");
+    }
+    var historyProof = restored.restoreRoot().tableProofs().stream()
+        .filter(proof -> proof.tableId().equals("history")).findFirst().orElseThrow();
+    assertTrue(historyProof.logical().sourceRecordCount() > 0,
+        "the restore closure must include a retained historical KV version");
+    assertEquals(historyProof.logical().sourceRecordCount(),
+        historyProof.logical().targetRecordCount());
     assertSystemDomain(restored, SystemRecordType.INVOCATION, 0, 0);
     assertSystemDomain(restored, SystemRecordType.RESULT, 0, 0);
     assertSystemDomain(restored, SystemRecordType.CONTROL, 0, 0);
+    assertSystemDomain(restored, SystemRecordType.EVENT, 2, 2);
+    assertSystemDomain(restored, SystemRecordType.EVENT_REVISION_INDEX, 2, 2);
+    assertSystemDomain(restored, SystemRecordType.LEASE_STATE, 1, 1);
+    assertSystemDomain(restored, SystemRecordType.LEASE_ENUMERATION, 1, 1);
+    assertSystemDomain(restored, SystemRecordType.LEASE_BINDING, 1, 1);
+    assertSystemDomain(restored, SystemRecordType.EXPIRY_CANDIDATE, 1, 1);
     assertTrue(restored.restoreRoot().pageCheckpoints().stream()
         .allMatch(io.etcdhbase.core.maintenance.GenerationRebuildProgress.PageCheckpoint::complete));
     assertNotNull(restored.restoreRoot().systemTableProof());
@@ -511,23 +668,51 @@ final class BackupRestoreImportIT {
   }
 
   private static void assertSystemArtifactContainsInvocation(BackupManifest manifest,
-      Path backupDirectory, M3TableGroupPlan sourcePlan) throws Exception {
+      Path backupDirectory, M3TableGroupPlan sourcePlan,
+      List<InvocationBinding> expectedInvocations) throws Exception {
     var systemArtifact = manifest.snapshotProof().tables().stream()
         .filter(table -> table.tableId().equals("system"))
         .findFirst().orElseThrow();
     String artifactFile = java.util.HexFormat.of().formatHex(
         MessageDigest.getInstance("SHA-256").digest(
             systemArtifact.tableArtifactId().getBytes(StandardCharsets.UTF_8))) + ".j57";
-    AtomicInteger invocations = new AtomicInteger();
+    Map<ByteKey, InvocationBinding> expectedByIdentity = new HashMap<>();
+    for (InvocationBinding expected : expectedInvocations) {
+      InvocationBinding previous = expectedByIdentity.put(
+          ByteKey.copyOf(expected.invocationId().bytes()), expected);
+      assertNull(previous, "seeded invocation identities must be unique");
+    }
+    List<InvocationBinding> observedInvocations = new ArrayList<>();
     SnapshotRecordArtifactRestorer.streamTable(manifest, systemArtifact,
         backupDirectory.resolve("artifacts").resolve(artifactFile), sourcePlan.system(),
         (row, cells) -> {
-          if (sourcePlan.system().keyCodec().decode(row).type() == SystemRecordType.INVOCATION) {
-            invocations.incrementAndGet();
-          }
+          var key = sourcePlan.system().keyCodec().decode(row);
+          if (key.type() != SystemRecordType.INVOCATION) return;
+          assertEquals(1, cells.size(), "invocation rows must contain one live record cell");
+          var valueCell = cells.getFirst();
+          assertArrayEquals(sourcePlan.system().family(), valueCell.family());
+          assertArrayEquals(new byte[] {'r'}, valueCell.qualifier());
+          assertEquals(KeyValue.Type.Put, KeyValue.Type.codeToType(valueCell.type()));
+          InvocationBinding expected = expectedByIdentity.remove(key.identity());
+          assertNotNull(expected,
+              "system artifact contains an unexpected or duplicate invocation identity");
+          InvocationBinding actual = InvocationMessages.decode(valueCell.value());
+          assertEquals(expected.invocationId(), actual.invocationId());
+          assertEquals(expected.transactionId(), actual.transactionId());
+          assertEquals(expected.preparedOwnerEpoch(), actual.preparedOwnerEpoch());
+          assertEquals(expected.baseSequence(), actual.baseSequence());
+          assertEquals(expected.baseRevision(), actual.baseRevision());
+          assertEquals(expected.state(), actual.state());
+          assertArrayEquals(InvocationMessages.encode(expected), valueCell.value());
+          observedInvocations.add(actual);
         });
-    assertEquals(1, invocations.get(),
-        "verified system artifact must contain the seeded invocation");
+    assertTrue(expectedByIdentity.isEmpty(),
+        "every seeded invocation must appear exactly once in the verified system artifact");
+    assertEquals(2, observedInvocations.size(),
+        "both selected source transactions must retain their invocation rows");
+    assertEquals(2,
+        observedInvocations.stream().map(InvocationBinding::transactionId).distinct().count(),
+        "the two invocation rows must belong to separate selected transactions");
   }
 
   private void verifyCorruptAndMissingArtifactsFailBeforeDdl(Connection connection,
@@ -599,6 +784,29 @@ final class BackupRestoreImportIT {
           TRUST_DOMAIN, unsupported, unsupportedOperation, OPERATION_TIMEOUT));
     }
     assertNoOperationTables(admin, unsupportedOperation);
+  }
+
+  private void verifySchemaDowngradeFailsBeforeDdl(Connection connection,
+      User administrator, InitializationConfiguration initialization, Path backupDirectory,
+      Admin admin) throws Exception {
+    Path newerSchema = copyBackup(backupDirectory, directory.resolve("newer-schema-backup"));
+    Path manifestPath = newerSchema.resolve("manifest.json");
+    ObjectNode manifest = (ObjectNode) JSON.readTree(Files.readAllBytes(manifestPath));
+    ((ObjectNode) manifest.get("format_profile")).put("schema_version",
+        Math.addExact(initialization.schemaVersion(), 1));
+    Files.write(manifestPath, JSON.writeValueAsBytes(manifest));
+
+    UUID operation = UUID.randomUUID();
+    try (AsyncConnection async = async(connection.getConfiguration(), administrator)) {
+      IOException failure = assertThrows(IOException.class,
+          () -> BackupRestoreImporter.restore(connection, async, initialization, "local",
+              HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt", TRUST_DOMAIN, newerSchema,
+              operation, OPERATION_TIMEOUT),
+          "an older target schema must not accept a newer source format");
+      assertEquals("backup source schema or trust identity differs from selected J55 input",
+          failure.getMessage());
+    }
+    assertNoOperationTables(admin, operation);
   }
 
   private void verifySameNameConflictIsPreserved(Connection connection,
@@ -767,6 +975,12 @@ final class BackupRestoreImportIT {
 
   private record BackupFormatStores(HBaseCommitControlStore control,
       HBaseSystemRecordStore records) {}
+
+  private record SeededSource(LeaseState leaseState, List<InvocationBinding> invocations) {
+    private SeededSource {
+      invocations = List.copyOf(invocations);
+    }
+  }
 
   private static HBaseCredentialAuthenticator localAclSuperuserAuthenticator(
       String expectedPrincipal) {

@@ -14,10 +14,14 @@ import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableGroup;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan.Generation;
 import io.etcdhbase.core.maintenance.RestoreRoot;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.hbase.codec.CommitControlMessages;
+import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseGenerationRebuildProgressStore;
 import io.etcdhbase.hbase.storage.HBaseStorageTableImporter;
 import io.etcdhbase.hbase.storage.HBaseSystemTableImporter;
@@ -275,17 +279,38 @@ public final class BackupRestoreImporter {
         .sorted(Comparator.comparing(TablePair::tableId)).map(pair ->
             new HBaseGenerationRebuildImporter.StorageTablePair(pair.tableId(), pair.source(),
                 pair.target())).toList();
+    CommitState restoredControlBaseline = restoredControlBaseline(targetPlan.system(), sourceCut);
     RestoreRoot rootProof = new HBaseGenerationRebuildImporter(asyncConnection, progressStore, limits)
         .importAndVerifyPlanned(rebuildPlan, sourceCut, storagePairs, stagePlan.system(),
-            targetPlan.system(), stageDescriptors, targetDescriptors);
+            targetPlan.system(), stageDescriptors, targetDescriptors,
+            ByteKey.copyOf(CommitControlMessages.encode(restoredControlBaseline)));
     rootProof.verify(rebuildPlan, sourceCut);
     if (!progressStore.load(rebuildPlan, sourceCut).orElseThrow()
         .completedStage().filter(stage -> stage == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
         .isPresent()) {
       throw new IOException("restore target has not reached the selected verified stage");
     }
+    initializeRestoredControlBaseline(asyncConnection, targetPlan.system(), rootProof, timeout);
     return new RestoreResult(restoreOperationId, targetGeneration, targetCluster, selectedLayout,
         rootProof, inputs.stream().map(TableInput::targetPhysical).toList(), progressTable);
+  }
+
+  private static void initializeRestoredControlBaseline(AsyncConnection connection,
+      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
+    CommitState baseline = restoredControlBaseline(targetSystem, root.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
+      HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, scope), timeout);
+    }
+  }
+
+  private static CommitState restoredControlBaseline(SystemTableBinding targetSystem,
+      RestoreRoot.SourceCut cut) {
+    return CommitState.restore(CommitState.FORMAT_VERSION,
+        targetSystem.profileFingerprint(), java.util.Optional.empty(), 0, 0, 1,
+        cut.publishedSequence(), cut.publishedRevision(), cut.publishedSequence(),
+        cut.publishedRevision(), java.util.Optional.empty(), cut.compactRevision());
   }
 
   static TableName restorePhysicalName(String namespace, UUID operationId, String role,
