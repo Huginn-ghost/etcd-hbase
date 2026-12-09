@@ -124,32 +124,63 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
     Objects.requireNonNull(scope, "scope");
     return requireBoundTableGroup(request, system.tableGroupId(), system.profileFingerprint(),
         records.tableGroupId(), control.tableGroupId()).thenCompose(ignored -> readControl(request, scope))
-        .thenCompose(state -> readBoundaries(scope).thenCompose(boundaries -> {
-          var digest = sha256();
-          digestInventory(digest, request);
-          digestControl(digest, state);
-          digestBoundaries(digest, boundaries);
-          var walk = new Walk(request, scope, digest, state, boundaries);
-          return records.verifyBackupRowInventory(scope).thenCompose(systemInventory -> {
-            put(digest, systemInventory.digest().bytes());
-            return materialization.verifyBackupPhysicalClosure(scope).thenCompose(physicalDigest -> {
-              put(digest, physicalDigest.bytes());
-              return walk.types(records.supportedRecordTypes(), 0)
-                  .thenCompose(ignored -> {
-                    walk.verifyInventoryCounts(systemInventory.rowCounts());
-                    return validatePinRoots(boundaries, walk);
-                  })
-                  .thenCompose(ignored -> readBoundaries(scope))
-                  .thenCompose(after -> readControl(request, scope).thenApply(afterState -> {
-                    if (!boundaries.equals(after) || !sameFence(state, afterState, request)) {
-                      throw new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-                    }
-                    digestBoundaries(digest, after);
-                    return ByteKey.copyOf(digest.digest());
-                  }));
-            });
-          });
-        }));
+        .thenCompose(state -> verifyWithState(request, scope, state));
+  }
+
+  private CompletableFuture<ByteKey> verifyWithState(Request request, RequestScope scope,
+      CommitState state) {
+    return readBoundaries(scope)
+        .thenCompose(boundaries -> verifyClosure(request, scope, state, boundaries));
+  }
+
+  private CompletableFuture<ByteKey> verifyClosure(Request request, RequestScope scope,
+      CommitState state, Boundaries boundaries) {
+    var digest = sha256();
+    digestInventory(digest, request);
+    digestControl(digest, state);
+    digestBoundaries(digest, boundaries);
+    var walk = new Walk(request, scope, digest, state, boundaries);
+    var verification = new Verification(request, scope, state, boundaries, digest, walk);
+    return records.verifyBackupRowInventory(scope)
+        .thenCompose(systemInventory -> verifySystemAndPhysicalClosure(verification, systemInventory));
+  }
+
+  private CompletableFuture<ByteKey> verifySystemAndPhysicalClosure(Verification verification,
+      HBaseSystemRecordStore.BackupRowInventoryProof systemInventory) {
+    put(verification.digest(), systemInventory.digest().bytes());
+    return materialization.verifyBackupPhysicalClosure(verification.scope())
+        .thenCompose(physicalDigest -> verifyRecordClosureAndStability(
+            verification, systemInventory, physicalDigest));
+  }
+
+  private CompletableFuture<ByteKey> verifyRecordClosureAndStability(Verification verification,
+      HBaseSystemRecordStore.BackupRowInventoryProof systemInventory, ByteKey physicalDigest) {
+    put(verification.digest(), physicalDigest.bytes());
+    return verification.walk().types(records.supportedRecordTypes(), 0)
+        .thenCompose(ignored -> verifyWalkAndStability(verification, systemInventory));
+  }
+
+  private CompletableFuture<ByteKey> verifyWalkAndStability(Verification verification,
+      HBaseSystemRecordStore.BackupRowInventoryProof systemInventory) {
+    verification.walk().verifyInventoryCounts(systemInventory.rowCounts());
+    return validatePinRoots(verification.boundaries(), verification.walk())
+        .thenCompose(ignored -> verifyStableBoundaries(verification));
+  }
+
+  private CompletableFuture<ByteKey> verifyStableBoundaries(Verification verification) {
+    return readBoundaries(verification.scope()).thenCompose(after ->
+        readControl(verification.request(), verification.scope()).thenApply(afterState ->
+            finishVerifiedClosure(verification, after, afterState)));
+  }
+
+  private ByteKey finishVerifiedClosure(Verification verification, Boundaries after,
+      CommitState afterState) {
+    if (!verification.boundaries().equals(after)
+        || !sameFence(verification.state(), afterState, verification.request())) {
+      throw new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    digestBoundaries(verification.digest(), after);
+    return ByteKey.copyOf(verification.digest().digest());
   }
 
   private CompletableFuture<CommitState> readControl(Request request, RequestScope scope) {
@@ -879,6 +910,9 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
         new IllegalStateException("retained key-changing decision has no event revision index"));
     index.verifySelected(decision, root);
   }
+
+  private record Verification(Request request, RequestScope scope, CommitState state,
+      Boundaries boundaries, MessageDigest digest, Walk walk) {}
 
   private record Boundaries(SnapshotGcBoundary kv, Optional<SnapshotGcBoundary> events) {
     private Boundaries(SnapshotGcBoundary kv, SnapshotGcBoundary events) {

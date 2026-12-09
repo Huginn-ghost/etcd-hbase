@@ -229,49 +229,70 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       Scan request = new Scan().setLimit(BACKUP_SCAN_ROWS + 1).setCaching(1)
           .setMaxResultSize(BACKUP_SCAN_BYTES).readAllVersions().addFamily(binding.family());
       after.ifPresent(cursor -> request.withStartRow(cursor.bytes(), false));
-      return execute(scope, binding, table -> table.scanAll(request)).thenComposeAsync(found -> {
-        active();
-        if (found.size() > BACKUP_SCAN_ROWS + 1) {
-          return CompletableFuture.failedFuture(new IllegalStateException("HBase scan exceeded its row limit"));
+      return execute(scope, binding, table -> table.scanAll(request))
+          .thenComposeAsync(found -> processPage(binding, after, pageNumber, found), BACKUP_CONTINUE);
+    }
+
+    private CompletableFuture<Void> processPage(StorageTableBinding binding, Optional<ByteKey> after,
+        int pageNumber, List<Result> found) {
+      active();
+      if (found.size() > BACKUP_SCAN_ROWS + 1) {
+        return CompletableFuture.failedFuture(new IllegalStateException("HBase scan exceeded its row limit"));
+      }
+      if (!pageFitsByteBudget(found)) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+      }
+      boolean more = found.size() > BACKUP_SCAN_ROWS;
+      int rowCount = Math.min(found.size(), BACKUP_SCAN_ROWS);
+      return digestRows(binding, found, after, rowCount)
+          .thenCompose(cursor -> continueTable(binding, pageNumber, more, cursor));
+    }
+
+    private boolean pageFitsByteBudget(List<Result> found) {
+      long pageBytes = 0;
+      for (Result result : found) {
+        pageBytes = Math.addExact(pageBytes, encodedResultBytes(result));
+        if (pageBytes > BACKUP_SCAN_BYTES) return false;
+      }
+      return true;
+    }
+
+    private CompletableFuture<ByteKey> digestRows(StorageTableBinding binding, List<Result> found,
+        Optional<ByteKey> after, int rowCount) {
+      ByteKey cursor = after.orElse(null);
+      for (int index = 0; index < rowCount; index++) {
+        Result result = found.get(index);
+        byte[] row = result.getRow();
+        if (row == null || row.length == 0) {
+          return CompletableFuture.failedFuture(
+              new IllegalStateException("KV closure scan returned a row without an identity"));
         }
-        long pageBytes = 0;
-        for (Result result : found) {
-          pageBytes = Math.addExact(pageBytes, encodedResultBytes(result));
-          if (pageBytes > BACKUP_SCAN_BYTES) {
-            return CompletableFuture.failedFuture(
-                new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
-          }
+        ByteKey identity = ByteKey.copyOf(row);
+        if (cursor != null && cursor.compareTo(identity) >= 0) {
+          return CompletableFuture.failedFuture(
+              new IllegalStateException("KV closure scan cursor did not advance"));
         }
-        boolean more = found.size() > BACKUP_SCAN_ROWS;
-        int limit = Math.min(found.size(), BACKUP_SCAN_ROWS);
-        ByteKey cursor = after.orElse(null);
-        for (int index = 0; index < limit; index++) {
-          Result result = found.get(index);
-          byte[] row = result.getRow();
-          if (row == null || row.length == 0) {
-            throw new IllegalStateException("KV closure scan returned a row without an identity");
-          }
-          ByteKey identity = ByteKey.copyOf(row);
-          if (cursor != null && cursor.compareTo(identity) >= 0) {
-            throw new IllegalStateException("KV closure scan cursor did not advance");
-          }
-          binding.codec().decode(row);
-          validateBackupRow(binding, row, result, rowKind(binding));
-          long rowBytes = digestRow(binding, row, result);
-          rows = Math.addExact(rows, 1);
-          bytes = Math.addExact(bytes, rowBytes);
-          if (rowBytes > BACKUP_SCAN_BYTES || rows > BACKUP_SCAN_MAX_ROWS
-              || bytes > BACKUP_SCAN_MAX_BYTES) {
-            return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
-          }
-          cursor = identity;
+        binding.codec().decode(row);
+        validateBackupRow(binding, row, result, rowKind(binding));
+        long rowBytes = digestRow(binding, row, result);
+        rows = Math.addExact(rows, 1);
+        bytes = Math.addExact(bytes, rowBytes);
+        if (rowBytes > BACKUP_SCAN_BYTES || rows > BACKUP_SCAN_MAX_ROWS
+            || bytes > BACKUP_SCAN_MAX_BYTES) {
+          return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
         }
-        if (more && cursor == null) {
-          return CompletableFuture.failedFuture(new IllegalStateException("KV closure scan has no continuation"));
-        }
-        return more ? table(binding, Optional.of(cursor), pageNumber + 1)
-            : CompletableFuture.completedFuture(null);
-      }, BACKUP_CONTINUE);
+        cursor = identity;
+      }
+      return CompletableFuture.completedFuture(cursor);
+    }
+
+    private CompletableFuture<Void> continueTable(StorageTableBinding binding, int pageNumber,
+        boolean more, ByteKey cursor) {
+      if (!more) return CompletableFuture.completedFuture(null);
+      if (cursor == null) {
+        return CompletableFuture.failedFuture(new IllegalStateException("KV closure scan has no continuation"));
+      }
+      return table(binding, Optional.of(cursor), pageNumber + 1);
     }
 
     private void active() {
