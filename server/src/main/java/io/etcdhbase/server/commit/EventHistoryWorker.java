@@ -194,6 +194,12 @@ final class EventHistoryWorker {
           ? null : CompletionFailures.unwrapCompletionPreservingSuppressed(primaryFailure);
       Throwable cleanupCause = cleanupFailure.join();
       Throwable producerCause = producerFailure.join();
+      if (settledFailure != null && isPublicationInFlight(settledFailure)
+          && cleanupCause == null && producerCause == null
+          && request.cleanupFailureCount() == 0 && outcomeFailure == null) {
+        finish(request, new CycleResult(false, false), null, null);
+        return;
+      }
       settledFailure = appendFailure(settledFailure, cleanupCause);
       settledFailure = appendFailure(settledFailure, producerCause);
 
@@ -210,6 +216,13 @@ final class EventHistoryWorker {
       }
       finish(request, result, settledFailure, drainFailure);
     });
+  }
+
+  private static boolean isPublicationInFlight(Throwable failure) {
+    Throwable cause = CompletionFailures.unwrapCompletionPreservingSuppressed(failure);
+    if (!(cause instanceof BackendFailure backend)
+        || !(backend.getCause() instanceof EventBackfillCycle.ReadinessFailure readiness)) return false;
+    return readiness.code() == EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT;
   }
 
   private void finish(RequestScope request, CycleResult result, Throwable failure, Throwable drainFailure) {

@@ -257,6 +257,44 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
   }
 
   @Test
+  void selectedPublicationDuringBackfillKeepsWorkerReadyAndRetries() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attempt = new AtomicInteger();
+    var retryStarted = new CountDownLatch(1);
+    var retry = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var owner = new CommitOwnerService.OwnerToken("owner", 1);
+    var publicationInFlight = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
+        new EventBackfillCycle.ReadinessFailure(
+            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      if (attempt.getAndIncrement() == 0) {
+        return CompletableFuture.failedFuture(publicationInFlight);
+      }
+      retryStarted.countDown();
+      return retry;
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady(), "a selected publication is a retryable backfill boundary");
+      assertEquals(Optional.empty(), worker.lastFailure());
+      assertTrue(retryStarted.await(5, TimeUnit.SECONDS));
+
+      var nextCycle = worker.readinessAfterCurrentCycle();
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      nextCycle.get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+      assertEquals(2, attempt.get());
+    } finally {
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void readinessRequiresEventPinsAHealthyWorkerAndAnOpenTailer() {
     var history = mock(EventHistoryWorker.class);
     var tailer = mock(SharedEventTailer.class);
