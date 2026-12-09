@@ -41,6 +41,8 @@ scripts/dev/admin-command.sh \
 
 `restore` 只接受已验证的 COMPLETE J57.3 manifest 和完整 artifact 集。目标使用新的恢复 operation ID、物理表名、generation 和逻辑 cluster ID；target salt profile 必须与来源不同。导入先将 artifact 流写入恢复 operation 专属的 staging 表，再调用 J53 importer 重编码表绑定、系统记录、索引和 guard。只有 restore-root 与目标 selected 校验都持久成功后才报告 `TARGET_VERIFIED`。来源物理表只作为 artifact 和绑定校验的身份，不会被写入。缺少 `owner_epoch/state_version` 的旧 snapshot proof 可以被解析，但不能建立 J53 SourceCut，因此会在建表前拒绝导入。
 
+目标代次不继承源 `CONTROL`、owner、`INVOCATION` 或 `RESULT` 行。备份系统记录闭包不包含 `CONTROL`/owner 状态；恢复仍完整流读并校验原始系统表 artifact，物化 staging 时跳过 `INVOCATION` 和 `RESULT`，所以 restore-root 导入源（staging）及目标中的上述记录计数均为零。已选择业务数据、事件和 Lease 状态仍按恢复闭包导入。auth-control/session 表、token、凭据封套和密钥不属于业务 artifact；部署方须从独立受控配置激活目标 auth-control 与后台身份。运行时 dataset digest 绑定目标表组指纹和新 cluster ID，因此源 token 及内部转发引用在目标解析时失效。客户端重新 `Authenticate` 后才能在新 endpoint 建立会话；目标 auth registry 尚未绑定新的运行配置时，认证保持不可用，不能回退接受源代次身份。
+
 ```sh
 scripts/dev/admin-command.sh \
   io.etcdhbase.admin.BackupRestoreImportCommand \
@@ -52,4 +54,4 @@ scripts/dev/admin-command.sh \
   --restore-operation-id 3d638ab8-35d2-4a11-bfae-09e11b536e78
 ```
 
-如果进程退出或 ACK 未知，修正环境后使用同一个 restore operation ID 续跑；不要复用来源备份的 operation ID。已存在但不属于该 operation 的目标表会使导入失败，保留其 descriptor。成功输出包含目标 generation、cluster ID、selected layout 和 restore-root 摘要。
+如果进程退出或 ACK 未知，修正环境后使用同一个 restore operation ID 续跑；不要复用来源备份的 operation ID。已存在但不属于该 operation 的目标表会使导入失败，保留其 descriptor。成功输出包含目标 generation、cluster ID、selected layout、目标物理表名和 restore-root 摘要；据此准备指向目标表组的运行配置，再从独立受控来源配置 auth-control、密钥与后台身份。配置及 registry 激活完成前目标保持不可用。

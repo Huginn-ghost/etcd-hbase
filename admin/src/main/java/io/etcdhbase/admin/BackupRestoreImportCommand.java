@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 
 /** Executes one new J57.4 isolated import using the configured target management identity. */
@@ -64,6 +65,9 @@ public final class BackupRestoreImportCommand {
               output.println("target_cluster_id: " + restored.targetClusterId());
               output.println("selected_layout: " + restored.selectedLayout());
               output.println("target_table_count: " + restored.targetTables().size());
+              output.println("target_tables: " + restored.targetTables().stream()
+                  .map(TableName::getNameAsString)
+                  .collect(java.util.stream.Collectors.joining(",")));
               output.println("restore_root_sha256: " + restored.restoreRoot().digest());
               return null;
             }

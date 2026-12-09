@@ -33,7 +33,9 @@ import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.EventHistoryRegistryUpgrade;
 import io.etcdhbase.core.commit.EventRevisionIndex;
+import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.ManifestPreparation;
 import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.commit.PreparedEvent;
@@ -52,6 +54,7 @@ import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseEventRevisionIndexRepository;
+import io.etcdhbase.hbase.storage.HBaseInvocationRepository;
 import io.etcdhbase.hbase.storage.HBaseManifestRepository;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
@@ -77,6 +80,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
@@ -170,6 +174,7 @@ final class BackupRestoreImportIT {
           BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
               .read(manifestPath);
           assertEquals(Completion.COMPLETE, complete.completion());
+          assertSystemArtifactContainsInvocation(complete, operationDirectory, sourcePlan);
           assertEquals(2, complete.snapshotProof().proofVersion());
           assertTrue(complete.snapshotProof().ownerEpoch() > 0);
           assertTrue(complete.snapshotProof().stateVersion() > 0);
@@ -346,6 +351,12 @@ final class BackupRestoreImportIT {
     cas(control, scope, current -> current.publish(selected));
     assertEquals(io.etcdhbase.core.commit.MaterializationStore.ApplyResult.APPLIED,
         await(materialization.applySelected(decision, candidate, scope)));
+    var retiredInvocation = InvocationBinding.restore(invocation,
+        ByteKey.copyOf(new byte[32]), ByteKey.copyOf(new byte[32]), transaction, epoch,
+        0, 1, InvocationBinding.State.WINDOW_CLOSED, Optional.empty(), Optional.empty(),
+        Optional.empty(), false);
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(new HBaseInvocationRepository(records).createIfAbsent(retiredInvocation, scope)));
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
         await(new HBaseEventRevisionIndexRepository(records).createIfAbsent(
             EventRevisionIndex.fromSelected(decision, root), scope)));
@@ -411,9 +422,40 @@ final class BackupRestoreImportIT {
       catch (IOException failure) { return false; }
     }));
     assertEquals(sourceTables.size() - 1, restored.restoreRoot().tableProofs().size());
+    assertSystemDomain(restored, SystemRecordType.INVOCATION, 0, 0);
+    assertSystemDomain(restored, SystemRecordType.RESULT, 0, 0);
+    assertSystemDomain(restored, SystemRecordType.CONTROL, 0, 0);
     assertTrue(restored.restoreRoot().pageCheckpoints().stream()
         .allMatch(io.etcdhbase.core.maintenance.GenerationRebuildProgress.PageCheckpoint::complete));
     assertNotNull(restored.restoreRoot().systemTableProof());
+  }
+
+  private static void assertSystemDomain(RestoreResult restored, SystemRecordType type,
+      long expectedSourceRows, long expectedTargetRows) {
+    var proof = restored.restoreRoot().systemTableProof().recordTypeProofs().stream()
+        .filter(item -> item.type() == type).findFirst().orElseThrow();
+    assertEquals(expectedSourceRows, proof.sourceRowCount(), "source row count for " + type);
+    assertEquals(expectedTargetRows, proof.targetRowCount(), "target row count for " + type);
+  }
+
+  private static void assertSystemArtifactContainsInvocation(BackupManifest manifest,
+      Path backupDirectory, M3TableGroupPlan sourcePlan) throws Exception {
+    var systemArtifact = manifest.snapshotProof().tables().stream()
+        .filter(table -> table.tableId().equals("system"))
+        .findFirst().orElseThrow();
+    String artifactFile = java.util.HexFormat.of().formatHex(
+        MessageDigest.getInstance("SHA-256").digest(
+            systemArtifact.tableArtifactId().getBytes(StandardCharsets.UTF_8))) + ".j57";
+    AtomicInteger invocations = new AtomicInteger();
+    SnapshotRecordArtifactRestorer.streamTable(manifest, systemArtifact,
+        backupDirectory.resolve("artifacts").resolve(artifactFile), sourcePlan.system(),
+        (row, cells) -> {
+          if (sourcePlan.system().keyCodec().decode(row).type() == SystemRecordType.INVOCATION) {
+            invocations.incrementAndGet();
+          }
+        });
+    assertEquals(1, invocations.get(),
+        "verified system artifact must contain the seeded invocation");
   }
 
   private void verifyCorruptAndMissingArtifactsFailBeforeDdl(Connection connection,

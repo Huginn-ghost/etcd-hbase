@@ -14,6 +14,7 @@ import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableGroup;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan.Generation;
 import io.etcdhbase.core.maintenance.RestoreRoot;
@@ -70,6 +71,8 @@ public final class BackupRestoreImporter {
   private static final String ROLE_ATTRIBUTE = "etcdhbase.j57.restore.role";
   private static final String PLAN_ATTRIBUTE = "etcdhbase.j57.restore.plan-digest";
   private static final HexFormat HEX = HexFormat.of();
+  private static final Set<SystemRecordType> STAGING_EXCLUDED_SYSTEM_RECORDS =
+      Set.of(SystemRecordType.INVOCATION, SystemRecordType.RESULT);
 
   public record RestoreResult(UUID operationId, long targetGeneration, long targetClusterId,
       HistoryLayout selectedLayout, RestoreRoot restoreRoot, List<TableName> targetTables,
@@ -207,6 +210,7 @@ public final class BackupRestoreImporter {
     GenerationRebuildPlan rebuildPlan = new GenerationRebuildPlan(restoreOperationId,
         ByteKey.copyOf(stagePlan.source().tableGroupId().getBytes(StandardCharsets.UTF_8)), source,
         target, mappings, systemMapping);
+    String restorePlanIdentity = restorePlanIdentity(rebuildPlan.digest());
     HBaseStorageTableImporter.Limits limits = new HBaseStorageTableImporter.Limits(
         256, 8L << 20, 100_000, 4L << 20, 100_000_000, 1L << 40, timeout);
 
@@ -224,7 +228,7 @@ public final class BackupRestoreImporter {
     TableDescriptor progressDescriptor = TableDescriptorBuilder.newBuilder(
         HBaseGenerationRebuildProgressStore.descriptor(progressTable))
         .setValue(OPERATION_ATTRIBUTE, restoreOperationId.toString())
-        .setValue(PLAN_ATTRIBUTE, rebuildPlan.digest().toString()).build();
+        .setValue(PLAN_ATTRIBUTE, restorePlanIdentity).build();
     PlannedHBaseTable plannedProgress = new PlannedHBaseTable(progressDescriptor, new byte[0][]);
 
     try (Admin admin = connection.getAdmin()) {
@@ -236,7 +240,7 @@ public final class BackupRestoreImporter {
         preflightOrReject(admin, input.targetPhysical(), targetTable.descriptor(), targetTable);
       }
       createOrResume(admin, progressTable, progressDescriptor, plannedProgress, restoreOperationId,
-          rebuildPlan.digest().toString());
+          restorePlanIdentity);
       for (TableInput input : inputs) {
         PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
         PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
@@ -250,13 +254,19 @@ public final class BackupRestoreImporter {
     for (TableInput input : inputs) {
       PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
       byte[] family = onlyFamily(stage.descriptor());
+      boolean systemTable = input.sourcePhysical().equals(configuredSource.system().table());
       // Keep the artifact-to-HBase path streaming; the single strong table scan below verifies
-      // every row and rejects both missing and unplanned cells after acknowledged writes.
+      // every materialized row and rejects missing or unplanned cells after acknowledged writes.
+      // Invocation and result records remain covered by the artifact digest but never enter stage.
       SnapshotRecordArtifactRestorer.streamTable(manifest, input.artifactProof(),
           requireArtifact(artifacts, input.artifactProof().tableArtifactId()), stagePlan.system(),
-          (row, cells) -> materializeRow(connection, input.stagePhysical(), family, row, cells, timeout));
+          (row, cells) -> {
+            if (!isExcludedFromRestoreStage(row, stagePlan.system(), systemTable)) {
+              materializeRow(connection, input.stagePhysical(), family, row, cells, timeout);
+            }
+          });
       verifyMaterializedTable(connection, input.stagePhysical(), family, manifest, artifacts,
-          input.artifactProof(), stagePlan.system());
+          input.artifactProof(), stagePlan.system(), systemTable);
     }
 
     HBaseGenerationRebuildProgressStore progressStore =
@@ -283,6 +293,19 @@ public final class BackupRestoreImporter {
     String operation = operationId.toString().replace("-", "");
     String digest = HEX.formatHex(sha256(tableId.getBytes(StandardCharsets.UTF_8))).substring(0, 16);
     return TableName.valueOf(namespace, "j57r_" + operation + "_" + role + "_" + digest);
+  }
+
+  private static String restorePlanIdentity(ByteKey planDigest) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update("etcd-hbase/j57/restore-target-identity/v1".getBytes(StandardCharsets.US_ASCII));
+      digest.update(planDigest.bytes());
+      STAGING_EXCLUDED_SYSTEM_RECORDS.stream().sorted().forEach(type ->
+          digest.update((byte) type.id()));
+      return HEX.formatHex(digest.digest());
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    }
   }
 
   private static void requireBackupMatchesConfiguration(BackupManifest manifest,
@@ -525,13 +548,14 @@ public final class BackupRestoreImporter {
   private static void verifyMaterializedTable(Connection connection, TableName tableName,
       byte[] family, BackupManifest manifest, Map<String, Path> artifacts,
       TableSnapshotProof proof,
-      SystemTableBinding binding) throws IOException {
+      SystemTableBinding binding, boolean systemTable) throws IOException {
     try (Table table = connection.getTable(tableName);
          ResultScanner scanner = table.getScanner(new Scan().setRaw(true).readAllVersions()
              .setConsistency(org.apache.hadoop.hbase.client.Consistency.STRONG).setCaching(1))) {
       Result[] observed = {scanner.next()};
       SnapshotRecordArtifactRestorer.streamTable(manifest, proof,
           requireArtifact(artifacts, proof.tableArtifactId()), binding, (row, cells) -> {
+            if (isExcludedFromRestoreStage(row, binding, systemTable)) return;
             if (observed[0] == null) throw new IOException("restore staging table is missing an artifact row");
             List<KeyValue> expected = cells.stream().map(cell -> new KeyValue(row, cell.family(),
                 cell.qualifier(), cell.timestamp(), KeyValue.Type.codeToType(cell.type()),
@@ -542,6 +566,16 @@ public final class BackupRestoreImporter {
             observed[0] = scanner.next();
           });
       if (observed[0] != null) throw new IOException("restore staging table contains unplanned rows");
+    }
+  }
+
+  private static boolean isExcludedFromRestoreStage(byte[] row, SystemTableBinding binding,
+      boolean systemTable) throws IOException {
+    if (!systemTable) return false;
+    try {
+      return STAGING_EXCLUDED_SYSTEM_RECORDS.contains(binding.keyCodec().decode(row).type());
+    } catch (RuntimeException malformed) {
+      throw new IOException("system artifact contains an invalid record key", malformed);
     }
   }
 
