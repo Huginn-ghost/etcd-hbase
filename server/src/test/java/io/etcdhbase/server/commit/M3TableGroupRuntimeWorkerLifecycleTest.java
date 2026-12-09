@@ -237,6 +237,7 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       var ready = pending.initialReadiness();
       assertTrue(retryStarted.await(5, TimeUnit.SECONDS));
       assertFalse(worker.isReady());
+      assertEquals(Optional.of(BackendFailure.Category.UNAVAILABLE), worker.lastFailure());
       pending.installEventTailer(mock(SharedEventTailer.class));
       assertFalse(ready.isDone(), "tailer installation precedes worker recovery");
       retry.complete(new EventHistoryWorker.CycleResult(false, false));
