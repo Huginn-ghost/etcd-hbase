@@ -1,12 +1,5 @@
 package io.etcdhbase.admin.backup;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.StreamReadFeature;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.MapperFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.PropertyNamingStrategies;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.etcdhbase.admin.BackupSnapshotExportConnections;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.admin.TableGroupPlanFactory;
@@ -27,7 +20,6 @@ import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
 import io.etcdhbase.hbase.backup.HBaseBackupCutReader;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -49,7 +41,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.TableName;
@@ -60,19 +51,7 @@ import org.apache.hadoop.hbase.security.User;
 
 /** Produces one complete backup from a persisted J57.2 cut and deterministic HBase snapshots. */
 public final class BackupSnapshotExportCommand {
-  private static final int MAX_JOURNAL_BYTES = 4 * 1024 * 1024;
   private static final HexFormat HEX = HexFormat.of();
-  private static final ObjectMapper JOURNAL_JSON = JsonMapper.builder(
-      JsonFactory.builder()
-          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-          .build())
-      .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
-      .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-      .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
-      .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
-      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-      .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
-      .build();
 
   private BackupSnapshotExportCommand() {}
 
@@ -159,9 +138,10 @@ public final class BackupSnapshotExportCommand {
     Path artifactsDirectory = operationDirectory.resolve("artifacts");
     ensureDirectory(artifactsDirectory);
     Path journalPath = operationDirectory.resolve("operation.json");
+    BackupSnapshotExportJournal.Journal journal =
+        BackupSnapshotExportJournal.startOrRead(journalPath, plan, cut);
     Map<String, Artifact> currentArtifacts = new HashMap<>();
     writeIncompleteManifest(manifestPath, plan, cut, currentArtifacts);
-    Journal journal = startJournal(journalPath, plan, cut, tables);
 
     HBaseSnapshotExporter exporter = new HBaseSnapshotExporter();
     List<TableSnapshotProof> snapshotProofs = new ArrayList<>(tables.size());
@@ -186,7 +166,8 @@ public final class BackupSnapshotExportCommand {
           planned.summary().physicalName(), descriptorHash, exported.snapshotName(),
           exported.exportTreeSha256(), planned.artifact().artifactId(), "0".repeat(64), 0,
           0, exported.byteCount(), exported.fileCount());
-      journal = recordSnapshot(journalPath, journal, base, exported.byteCount(), exported.fileCount());
+      journal = BackupSnapshotExportJournal.recordSnapshot(journalPath, journal, base,
+          exported.byteCount(), exported.fileCount());
       snapshotProofs.add(base);
     }
 
@@ -566,103 +547,6 @@ public final class BackupSnapshotExportCommand {
     return true;
   }
 
-  private static Journal startJournal(Path path, BackupManifest plan,
-      HBaseBackupCutReader.PersistedCut cut, List<PlannedTable> tables) throws IOException {
-    String closureDigest = HEX.formatHex(cut.closureDigest().bytes());
-    String stateDigest = HEX.formatHex(cut.sanitizedControlStateDigest().bytes());
-    String planDigest = planDigest(plan);
-    Journal journal;
-    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-      if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-          || Files.size(path) > MAX_JOURNAL_BYTES) throw new IOException("backup journal is invalid");
-      try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-        journal = JOURNAL_JSON.readValue(input, Journal.class);
-      }
-      if (journal.formatVersion() != 2 || !journal.operationId().equals(plan.operationId())
-          || journal.generation() != plan.generation() || journal.sequence() != cut.sequence()
-          || journal.revision() != cut.revision()
-          || journal.compactRevision() != cut.compactRevision()
-          || !journal.closureDigestSha256().equals(closureDigest)
-          || !journal.sanitizedControlStateSha256().equals(stateDigest)
-          || !journal.planSha256().equals(planDigest)) {
-        throw new IOException("backup journal belongs to a different frozen cut");
-      }
-      Set<String> expected = tables.stream().map(item -> item.summary().tableId())
-          .collect(java.util.stream.Collectors.toUnmodifiableSet());
-      if (journal.tables().size() != expected.size()
-          || !journal.tables().stream().map(TableProgress::tableId).collect(
-              java.util.stream.Collectors.toSet()).equals(expected)) {
-        throw new IOException("backup journal table inventory differs from this operation");
-      }
-      return journal;
-    }
-    journal = new Journal(2, plan.operationId(), plan.generation(), cut.sequence(), cut.revision(),
-        cut.compactRevision(), closureDigest, stateDigest, planDigest,
-        tables.stream().map(item -> new TableProgress(item.summary().tableId(),
-            HBaseSnapshotExporter.snapshotName(plan.operationId(), plan.generation(),
-                item.summary().tableId()), item.summary().descriptorSha256(), null, 0, 0)).toList());
-    persistJournal(path, journal);
-    return journal;
-  }
-
-  private static Journal recordSnapshot(Path path, Journal journal, TableSnapshotProof proof,
-      long byteCount, int fileCount) throws IOException {
-    List<TableProgress> updated = new ArrayList<>(journal.tables().size());
-    boolean found = false;
-    for (TableProgress table : journal.tables()) {
-      if (!table.tableId().equals(proof.tableId())) {
-        updated.add(table);
-        continue;
-      }
-      found = true;
-      if (!table.snapshotName().equals(proof.snapshotName())
-          || !table.descriptorSha256().equals(proof.descriptorSha256())
-          || table.exportTreeSha256() != null
-              && (!table.exportTreeSha256().equals(proof.exportTreeSha256())
-                  || table.exportBytes() != byteCount || table.exportFiles() != fileCount)) {
-        throw new IOException("snapshot export proof changed while resuming the same generation");
-      }
-      updated.add(new TableProgress(table.tableId(), table.snapshotName(), table.descriptorSha256(),
-          proof.exportTreeSha256(), byteCount, fileCount));
-    }
-    if (!found) throw new IOException("snapshot export table is absent from the durable journal");
-    Journal replacement = new Journal(journal.formatVersion(), journal.operationId(),
-        journal.generation(), journal.sequence(), journal.revision(), journal.compactRevision(),
-        journal.closureDigestSha256(), journal.sanitizedControlStateSha256(), journal.planSha256(),
-        updated);
-    persistJournal(path, replacement);
-    return replacement;
-  }
-
-  private static String planDigest(BackupManifest plan) throws IOException {
-    ByteArrayOutputStream encoded = new ByteArrayOutputStream();
-    new BackupManifestJsonWriter(BackupManifestJsonReader.MAX_INPUT_BYTES,
-        BackupManifestLimits.defaults()).write(plan, encoded);
-    return HEX.formatHex(newDigest().digest(encoded.toByteArray()));
-  }
-
-  private static MessageDigest newDigest() {
-    try { return MessageDigest.getInstance("SHA-256"); }
-    catch (NoSuchAlgorithmException impossible) {
-      throw new IllegalStateException("SHA-256 is unavailable", impossible);
-    }
-  }
-
-  private static void persistJournal(Path path, Journal journal) throws IOException {
-    byte[] bytes;
-    try { bytes = JOURNAL_JSON.writeValueAsBytes(journal); }
-    catch (IOException invalid) { throw new IOException("backup journal could not be encoded", invalid); }
-    if (bytes.length == 0 || bytes.length > MAX_JOURNAL_BYTES) {
-      throw new IOException("backup journal exceeds its resource limit");
-    }
-    Path partial = partialPath(path);
-    removePartial(partial);
-    try (OutputStream output = Files.newOutputStream(partial, StandardOpenOption.CREATE_NEW,
-        StandardOpenOption.WRITE)) { output.write(bytes); }
-    forceFile(partial);
-    installArtifact(partial, path);
-  }
-
   private static InitializationConfiguration loadInitialization(Path path) throws IOException {
     try (InputStream input = Files.newInputStream(path)) {
       return new InitializationConfigurationLoader().load(input);
@@ -723,24 +607,4 @@ public final class BackupSnapshotExportCommand {
 
   private record ArtifactFileReferences(String auxiliaryId, String eventId, String closureId) {}
 
-  private record Journal(int formatVersion, UUID operationId, long generation, long sequence,
-      long revision, long compactRevision, String closureDigestSha256,
-      String sanitizedControlStateSha256, String planSha256, List<TableProgress> tables) {
-    Journal { tables = List.copyOf(tables); }
-  }
-
-  private record TableProgress(String tableId, String snapshotName, String descriptorSha256,
-      String exportTreeSha256, long exportBytes, int exportFiles) {
-    TableProgress {
-      if (tableId == null || snapshotName == null || descriptorSha256 == null
-          || !descriptorSha256.matches("[0-9a-f]{64}")
-          || exportTreeSha256 != null && !exportTreeSha256.matches("[0-9a-f]{64}")
-          || exportBytes < 0 || exportFiles < 0
-          || (exportTreeSha256 == null
-              ? exportBytes != 0 || exportFiles != 0
-              : exportBytes <= 0 || exportFiles <= 0)) {
-        throw new IllegalArgumentException("invalid table snapshot progress");
-      }
-    }
-  }
 }
