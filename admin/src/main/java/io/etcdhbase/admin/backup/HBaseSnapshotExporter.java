@@ -41,6 +41,17 @@ public final class HBaseSnapshotExporter {
   private static final PathFilter ALL_PATHS = ignored -> true;
   static final String EXPORT_SCRATCH_PREFIX = ".j57-export-";
 
+  @FunctionalInterface
+  interface SnapshotLookup {
+    /** Returns the table recorded under the requested deterministic snapshot name, or null. */
+    TableName find(String snapshotName) throws IOException;
+  }
+
+  @FunctionalInterface
+  interface SnapshotRequest {
+    void create(String snapshotName, TableName table) throws IOException;
+  }
+
   public record SnapshotArtifact(
       String snapshotName,
       TableName table,
@@ -160,19 +171,33 @@ public final class HBaseSnapshotExporter {
 
   private static void ensureSnapshot(Admin admin, String snapshotName, TableName table)
       throws IOException {
-    SnapshotDescription existing = findSnapshot(admin, snapshotName);
+    ensureSnapshot(name -> findSnapshotTable(admin, name),
+        (name, requestedTable) -> admin.snapshot(name, requestedTable), snapshotName, table);
+  }
+
+  /**
+   * Applies the snapshot create/read-back protocol. The lookup always addresses the original
+   * operation/generation-derived name; a caller must never supply a replacement name on retry.
+   */
+  static void ensureSnapshot(SnapshotLookup lookup, SnapshotRequest request, String snapshotName,
+      TableName table) throws IOException {
+    Objects.requireNonNull(lookup, "lookup");
+    Objects.requireNonNull(request, "request");
+    Objects.requireNonNull(snapshotName, "snapshotName");
+    Objects.requireNonNull(table, "table");
+    TableName existing = lookup.find(snapshotName);
     if (existing != null) {
       requireSnapshotTable(existing, table);
       return;
     }
     try {
-      admin.snapshot(snapshotName, table);
+      request.create(snapshotName, table);
     } catch (IOException | RuntimeException snapshotFailure) {
       // The RPC may have committed while its acknowledgement was lost. Accept only the same
       // deterministic name bound to the same source table; never create a new generation here.
-      SnapshotDescription observed;
+      TableName observed;
       try {
-        observed = findSnapshot(admin, snapshotName);
+        observed = lookup.find(snapshotName);
       } catch (IOException readbackFailure) {
         snapshotFailure.addSuppressed(readbackFailure);
         if (snapshotFailure instanceof IOException io) throw io;
@@ -184,27 +209,29 @@ public final class HBaseSnapshotExporter {
       }
       requireSnapshotTable(observed, table);
     }
-    verifySnapshot(admin, snapshotName, table);
+    TableName verified = lookup.find(snapshotName);
+    if (verified == null) throw new IOException("deterministic HBase snapshot is unavailable");
+    requireSnapshotTable(verified, table);
   }
 
   private static void verifySnapshot(Admin admin, String snapshotName, TableName table)
       throws IOException {
-    SnapshotDescription existing = findSnapshot(admin, snapshotName);
+    TableName existing = findSnapshotTable(admin, snapshotName);
     if (existing == null) throw new IOException("deterministic HBase snapshot is unavailable");
     requireSnapshotTable(existing, table);
   }
 
-  private static SnapshotDescription findSnapshot(Admin admin, String snapshotName)
+  private static TableName findSnapshotTable(Admin admin, String snapshotName)
       throws IOException {
     Pattern exactName = Pattern.compile("^" + Pattern.quote(snapshotName) + "$");
     List<SnapshotDescription> matches = admin.listSnapshots(exactName);
     if (matches.size() > 1) throw new IOException("snapshot name is not unique");
-    return matches.isEmpty() ? null : matches.getFirst();
+    return matches.isEmpty() ? null : matches.getFirst().getTableName();
   }
 
-  private static void requireSnapshotTable(SnapshotDescription snapshot, TableName table)
+  private static void requireSnapshotTable(TableName recordedTable, TableName table)
       throws IOException {
-    if (snapshot.getTableName() == null || !table.equals(snapshot.getTableName())) {
+    if (recordedTable == null || !table.equals(recordedTable)) {
       throw new IOException("deterministic snapshot name is bound to a different source table");
     }
   }

@@ -127,7 +127,7 @@ final class BackupSnapshotExportTest {
     assertNull(parsed.snapshotProof());
   }
 
-  private static BackupManifest versionTwoManifest() {
+  static BackupManifest versionTwoManifest() {
     UUID operation = UUID.fromString("d1f90b14-64af-4e84-a9b8-8592fd8d3bf8");
     String digest = "a".repeat(64);
     TableSummary table = new TableSummary("primary", "test:primary", 1, 1, digest);
