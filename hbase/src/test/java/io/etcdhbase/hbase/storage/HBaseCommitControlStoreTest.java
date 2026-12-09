@@ -96,6 +96,30 @@ class HBaseCommitControlStoreTest {
   }
 
   @Test
+  void legacyFormatUpgradesPreserveTheUninitializedBackupFenceState() {
+    var state = CommitState.initial(FINGERPRINT, 1).claimOwner("owner", 1, 10_000);
+    var auxiliary = state.upgradeAuxiliaryFormat("owner", state.ownerEpoch(), 2);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(state, auxiliary));
+
+    var leaseBindings = auxiliary.upgradeLeaseBindingFormat("owner", auxiliary.ownerEpoch(), 3);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(auxiliary, leaseBindings));
+
+    var leaseExpiry = leaseBindings.upgradeLeaseExpiryFormat("owner", leaseBindings.ownerEpoch(), 4);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(leaseBindings, leaseExpiry));
+
+    var eventIndex = leaseExpiry.upgradeEventIndexFormat("owner", leaseExpiry.ownerEpoch(), 5);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(leaseExpiry, eventIndex));
+
+    var namespace = ByteKey.copyOf(new byte[16]);
+    var registryReserved = eventIndex.reserveEventRegistry("owner", eventIndex.ownerEpoch(), 6, namespace);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(eventIndex, registryReserved));
+
+    var eventRegistry = registryReserved.upgradeEventRegistryFormat(
+        "owner", registryReserved.ownerEpoch(), 7, namespace);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(registryReserved, eventRegistry));
+  }
+
+  @Test
   void backupTicketAndFreezeTransitionsShareOneControlCasOrder() {
     var observed = backupReadyState();
     var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000058"),

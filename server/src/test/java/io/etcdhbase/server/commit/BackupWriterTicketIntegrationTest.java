@@ -18,17 +18,29 @@ import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.EventReference;
 import io.etcdhbase.core.commit.EventRevisionIndex;
+import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.InvocationRepository;
+import io.etcdhbase.core.commit.InvocationService;
 import io.etcdhbase.core.commit.ManifestChildReference;
 import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.MutationForwardRequest;
+import io.etcdhbase.core.commit.OwnerForwarding;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
+import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.spi.identity.AuthenticationScope;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -64,6 +76,62 @@ class BackupWriterTicketIntegrationTest {
       producer.complete(null);
       assertEquals("done", operation.join());
       assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    }
+  }
+
+  @Test
+  void forwardedReplyDoesNotWaitForPhysicalDrainButTicketDoes() {
+    var control = new MemoryControl(readyState());
+    var producer = new CompletableFuture<Void>();
+    var binding = new AtomicReference<InvocationBinding>();
+    InvocationRepository invocations = new InvocationRepository() {
+      @Override public CompletableFuture<Optional<InvocationBinding>> read(
+          InvocationId invocationId, RequestScope scope) {
+        return CompletableFuture.completedFuture(Optional.ofNullable(binding.get()));
+      }
+      @Override public CompletableFuture<SystemRecordStore.CreateResult> createIfAbsent(
+          InvocationBinding proposed, RequestScope scope) {
+        return CompletableFuture.completedFuture(binding.compareAndSet(null, proposed)
+            ? SystemRecordStore.CreateResult.CREATED : SystemRecordStore.CreateResult.ALREADY_PRESENT);
+      }
+      @Override public CompletableFuture<Boolean> compareAndSet(
+          InvocationBinding expected, InvocationBinding replacement, RequestScope scope) {
+        return CompletableFuture.completedFuture(binding.compareAndSet(expected, replacement));
+      }
+    };
+    ByteKey authorizationDigest = ByteKey.copyOf(new byte[32]);
+    var identity = new AuthorizedBackendIdentity("test-provider", "subject", "context",
+        new AuthenticationScope("table-group", "profile"), Set.of("table-group"), 1);
+    var request = new MutationForwardRequest("table-group", InvocationId.create(),
+        MutationForwardRequest.digest("table-group", ByteKey.copyOf(new byte[] {1, 2, 3})),
+        authorizationDigest, ByteKey.copyOf("ctx-1".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+        control.state.get().ownerEpoch(),
+        MutationForwardRequest.MAX_TIMEOUT_NANOS, MutationForwardRequest.MAX_HOPS,
+        ByteKey.copyOf(new byte[] {1, 2, 3}));
+    var receiver = new MutationForwardReceiver(control, new InvocationService(invocations),
+        (peer, forwarded, barrierGeneration, scope) -> CompletableFuture.completedFuture(
+            CommitAuthorizationProofTestSupport.verified(identity, authorizationDigest, barrierGeneration)),
+        (forwarded, selected, authorization, scope) -> {
+          scope.trackPhysicalProducer(producer);
+          return CompletableFuture.completedFuture(new OwnerForwarding.Completed(
+              forwarded.invocationId().bytes()));
+        }, Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC));
+    var scope = RequestScope.withoutDeadline();
+    try {
+      var response = receiver.receive("peer", request, scope);
+      assertTrue(response.isDone(), "the durable owner result must be returned before cleanup drain");
+      assertInstanceOf(OwnerForwarding.Completed.class, response.join());
+      assertEquals(1, control.state.get().backupWriterTickets().size(),
+          "the maintenance ticket remains active until the actual producer drains");
+
+      scope.close();
+      assertFalse(scope.cleanupCompletion().toCompletableFuture().isDone());
+      producer.complete(null);
+      scope.cleanupOutcomeCompletion().toCompletableFuture().join();
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    } finally {
+      producer.complete(null);
+      scope.close();
     }
   }
 

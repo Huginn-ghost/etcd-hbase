@@ -113,9 +113,11 @@ public final class MutationForwardReceiver {
     Objects.requireNonNull(scope, "scope");
     long requestBudget = Math.min(request.remainingTimeoutNanos(), MAX_LOCAL_TIMEOUT_NANOS);
     RequestScope effectiveScope = scope.childWithTimeoutNanos(requestBudget);
-    CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(
+    CompletableFuture<Void> producerDrain = CompletableFuture.allOf(
         effectiveScope.cleanupOutcomeCompletion().toCompletableFuture(),
         effectiveScope.physicalProducersCompletion().toCompletableFuture());
+    CompletableFuture<Void> ticketSettlement = new CompletableFuture<>();
+    CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(producerDrain, ticketSettlement);
     RequestScope.ScopedCleanup parentRegistration = scope.registerScopedCleanup(
         () -> {
           if (scope.isCancelled()) effectiveScope.cancel();
@@ -127,42 +129,53 @@ public final class MutationForwardReceiver {
     try {
       execution = receiveWithinScope(authenticatedPeerIdentity, request, effectiveScope, ticketReference);
     } catch (RuntimeException | Error failure) {
-      closeScopeRegistration(parentRegistration);
+      try {
+        closeScopeRegistration(parentRegistration);
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+      } finally {
+        ticketSettlement.complete(null);
+      }
       throw failure;
     }
     return execution.handle((reply, failure) -> new ForwardResult(reply, failure))
-        .thenCompose(result -> {
+        .thenApply(result -> {
           Throwable cleanupFailure = null;
           try {
             closeScopeRegistration(parentRegistration);
           } catch (RuntimeException | Error failure) {
             cleanupFailure = failure;
           }
-          Throwable closeFailure = cleanupFailure;
-          return effectiveDrain.handle((ignored, drainFailure) ->
-              drainFailure == null ? null : CompletionFailures.unwrapCompletion(drainFailure))
-              .thenCompose(drainFailure -> {
-                Throwable operationFailure = result.failure() == null ? null
-                    : CompletionFailures.unwrapCompletion(result.failure());
-                boolean unresolved = drainFailure != null || closeFailure != null
-                    || operationFailure != null && !safeToRelease(operationFailure)
-                    || result.reply() instanceof OwnerForwarding.Unknown unknown
-                        && uncertain(unknown.category());
-                CompletableFuture<Void> release = unresolved
-                    ? CompletableFuture.completedFuture(null)
-                    : releaseTicket(ticketReference.get(), scope);
-                return release
-                  .handle((ignored, releaseFailure) -> {
-                    Throwable failure = operationFailure;
-                    failure = combine(failure, closeFailure);
-                    failure = combine(failure, drainFailure);
-                    failure = combine(failure, releaseFailure == null ? null
-                        : CompletionFailures.unwrapCompletion(releaseFailure));
-                    if (failure != null) return (OwnerForwarding.Reply) new OwnerForwarding.Unknown(
-                        category(failure));
-                    return Objects.requireNonNull(result.reply(), "owner returned no reply");
-                  });
-              });
+          // The durable owner outcome is the RPC result; producer drain only controls ticket release.
+          finishTicketAfterDrain(result, cleanupFailure, producerDrain, ticketSettlement,
+              ticketReference, scope);
+          if (result.failure() != null) {
+            return new OwnerForwarding.Unknown(category(result.failure()));
+          }
+          if (cleanupFailure != null) {
+            return new OwnerForwarding.Unknown(category(cleanupFailure));
+          }
+          return Objects.requireNonNull(result.reply(), "owner returned no reply");
+        });
+  }
+
+  private void finishTicketAfterDrain(ForwardResult result, Throwable closeFailure,
+      CompletableFuture<Void> producerDrain, CompletableFuture<Void> ticketSettlement,
+      AtomicReference<BackupWriterTicket> ticketReference, RequestScope scope) {
+    producerDrain.handle((ignored, failure) -> failure)
+        .thenCompose(drainFailure -> {
+          Throwable operationFailure = result.failure() == null ? null
+              : CompletionFailures.unwrapCompletion(result.failure());
+          boolean unresolved = drainFailure != null || closeFailure != null
+              || operationFailure != null && !safeToRelease(operationFailure)
+              || result.reply() instanceof OwnerForwarding.Unknown unknown
+                  && uncertain(unknown.category());
+          return unresolved ? CompletableFuture.completedFuture(null)
+              : releaseTicket(ticketReference.get(), scope);
+        })
+        .whenComplete((ignored, failure) -> {
+          if (failure == null) ticketSettlement.complete(null);
+          else ticketSettlement.completeExceptionally(CompletionFailures.unwrapCompletion(failure));
         });
   }
 
@@ -289,12 +302,6 @@ public final class MutationForwardReceiver {
       case LEASE_EXPIRY_STEP -> BackupWriterTicket.Kind.LEASE_EXPIRY;
       case COMPACT -> throw new IllegalArgumentException("Compact is not a forwarded mutation");
     };
-  }
-
-  private static Throwable combine(Throwable primary, Throwable additional) {
-    if (primary == null) return additional;
-    if (additional != null && additional != primary) primary.addSuppressed(additional);
-    return primary;
   }
 
   private static boolean safeToRelease(Throwable failure) {
