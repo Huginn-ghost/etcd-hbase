@@ -103,38 +103,44 @@ class CompactGatewayAuthorizationTest {
             new CompactionService(fixture.control, fixture.records, Clock.systemUTC()),
             new SessionAuthorizationResolver(GROUP, fixture.sessions, "trusted"::equals), authorization);
         var reply = lane.receive("trusted", request, scope).get(5, TimeUnit.SECONDS);
-        if (scenario == 0) {
-          var completed = assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Completed.class, reply);
-          assertEquals(AuthorizationScopeDigest.fromIdentity(USER),
-              CompactionOperation.decode(ByteKey.copyOf(completed.operationResult())).authorizationDigest());
-          assertEquals(5, fixture.state.get().compactRevision());
-          assertEquals(3, fixture.permissionChecks.get());
-          assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
-        } else {
-          assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Unknown.class, reply);
-          switch (scenario) {
-            case 1 -> {
-              assertEquals(1, fixture.permissionChecks.get());
-              fixture.requireUnchanged();
-            }
-            case 2 -> {
-              assertEquals(2, fixture.permissionChecks.get());
-              fixture.requireRejectedBeforeOperationCreation();
-            }
-            case 3 -> {
-              assertEquals(2, fixture.permissionChecks.get());
-              assertEquals(3, fixture.sessionChecks.get());
-              fixture.requireForwardedPreparedWithoutSelection();
-            }
-            default -> throw new AssertionError("unexpected authorization scenario");
-          }
-        }
+        assertForwardedScenarioOutcome(scenario, fixture, reply);
         verify(fixture.connections, never()).connectionFor(SERVICE);
       } finally {
         queue.close();
         queue.drained().get(5, TimeUnit.SECONDS);
         assertTrue(queue.awaitTermination(java.time.Duration.ofSeconds(5)));
       }
+    }
+  }
+
+  private static void assertForwardedScenarioOutcome(int scenario, Fixture fixture,
+      io.etcdhbase.core.commit.OwnerForwarding.Reply reply) {
+    switch (scenario) {
+      case 0 -> {
+        var completed = assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Completed.class, reply);
+        assertEquals(AuthorizationScopeDigest.fromIdentity(USER),
+            CompactionOperation.decode(ByteKey.copyOf(completed.operationResult())).authorizationDigest());
+        assertEquals(5, fixture.state.get().compactRevision());
+        assertEquals(3, fixture.permissionChecks.get());
+        assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
+      }
+      case 1 -> {
+        assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Unknown.class, reply);
+        assertEquals(1, fixture.permissionChecks.get());
+        fixture.requireUnchanged();
+      }
+      case 2 -> {
+        assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Unknown.class, reply);
+        assertEquals(2, fixture.permissionChecks.get());
+        fixture.requireRejectedBeforeOperationCreation();
+      }
+      case 3 -> {
+        assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Unknown.class, reply);
+        assertEquals(2, fixture.permissionChecks.get());
+        assertEquals(3, fixture.sessionChecks.get());
+        fixture.requireForwardedPreparedWithoutSelection();
+      }
+      default -> throw new AssertionError("unexpected authorization scenario");
     }
   }
 
