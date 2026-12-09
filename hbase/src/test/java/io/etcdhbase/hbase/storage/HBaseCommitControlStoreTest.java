@@ -21,6 +21,30 @@ class HBaseCommitControlStoreTest {
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);
 
   @Test
+  void backupStateInvariantAllowsOrdinaryPreMaintenanceFormatUpgrades() {
+    var initial = CommitState.initial(FINGERPRINT, 7).claimOwner("owner", 10, 100);
+    var auxiliary = initial.upgradeAuxiliaryFormat("owner", 1, 11);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(initial, auxiliary));
+
+    var bindings = auxiliary.upgradeLeaseBindingFormat("owner", 2, 12);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(auxiliary, bindings));
+    var expiry = bindings.upgradeLeaseExpiryFormat("owner", 3, 13);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(bindings, expiry));
+    var index = expiry.upgradeEventIndexFormat("owner", 4, 14);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(expiry, index));
+
+    var namespace = ByteKey.copyOf(new byte[16]);
+    var pending = index.reserveEventRegistry("owner", 5, 15, namespace);
+    var registry = pending.upgradeEventRegistryFormat("owner", 6, 16, namespace);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(pending, registry));
+
+    var fenced = registry.enableAuthorizationBarrier("owner", 7, 17);
+    var maintenance = fenced.beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-000000000057"));
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(fenced, maintenance));
+  }
+
+  @Test
   void physicalSummaryCannotBeDroppedRewrittenOrPublishedTogetherWithAnOwnerChange() {
     var operation = InvocationId.create();
     var registries = new GcCheckpoint.RegistryBinding(FINGERPRINT, ByteKey.copyOf(new byte[16]),

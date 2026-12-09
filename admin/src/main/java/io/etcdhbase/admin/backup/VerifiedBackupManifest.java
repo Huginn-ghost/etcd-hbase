@@ -3,9 +3,12 @@ package io.etcdhbase.admin.backup;
 import io.etcdhbase.admin.backup.BackupManifest.Artifact;
 import io.etcdhbase.admin.backup.BackupManifest.ArtifactKind;
 import io.etcdhbase.admin.backup.BackupManifest.Completion;
+import io.etcdhbase.admin.backup.BackupManifest.SnapshotProof;
+import io.etcdhbase.core.maintenance.RestoreRoot;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -34,6 +37,29 @@ public final class VerifiedBackupManifest {
 
   public BackupManifest manifest() {
     return manifest;
+  }
+
+  /**
+   * Creates the J53 cut from a content-verified J57.3 proof and the cluster ID read from its
+   * retained system-table identity row. Legacy proofs remain readable but cannot establish this
+   * restore-root input.
+   */
+  public RestoreRoot.SourceCut restoreSourceCut(Map<String, Path> artifactPaths,
+      io.etcdhbase.hbase.storage.SystemTableBinding sourceBinding) throws IOException {
+    SnapshotProof proof = manifest.snapshotProof();
+    if (manifest.formatVersion() != BackupManifest.SNAPSHOT_FORMAT_VERSION
+        || proof == null || proof.proofVersion() != 2
+        || proof.logicalFormatVersion() != SnapshotRecordArtifactWriter.FORMAT_VERSION
+        || proof.ownerEpoch() == null || proof.stateVersion() == null) {
+      throw new IllegalStateException(
+          "backup format does not contain a source cut accepted for restore-root import");
+    }
+    long sourceClusterId = SnapshotRecordArtifactWriter.verifiedSourceClusterId(
+        manifest, Objects.requireNonNull(artifactPaths, "artifactPaths"),
+        Objects.requireNonNull(sourceBinding, "sourceBinding"));
+    return new RestoreRoot.SourceCut(sourceClusterId, proof.ownerEpoch(),
+        proof.stateVersion(), proof.sequence(), proof.revision(), proof.sequence(),
+        proof.revision(), proof.compactRevision());
   }
 
   /**

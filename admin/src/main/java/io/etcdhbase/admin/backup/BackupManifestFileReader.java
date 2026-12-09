@@ -10,10 +10,10 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 
 /** Reads one existing, bounded manifest file without following a final symbolic link. */
-class BackupManifestFileReader {
+public class BackupManifestFileReader {
   private final BackupManifestLimits limits;
 
-  BackupManifestFileReader(BackupManifestLimits limits) {
+  public BackupManifestFileReader(BackupManifestLimits limits) {
     this.limits = Objects.requireNonNull(limits, "limits");
   }
 
@@ -29,6 +29,11 @@ class BackupManifestFileReader {
       return new BackupManifestJsonReader(
           BackupManifestJsonReader.MAX_INPUT_BYTES, limits).read(input);
     }
+  }
+
+  /** Cross-package entry point that preserves the package-local reader override contract. */
+  public static BackupManifest readFrom(Path path, BackupManifestLimits limits) throws IOException {
+    return new BackupManifestFileReader(limits).read(path);
   }
 
   static final class InvalidManifestFileException extends IOException {

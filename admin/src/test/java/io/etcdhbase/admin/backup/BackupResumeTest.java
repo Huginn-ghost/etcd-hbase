@@ -56,7 +56,8 @@ final class BackupResumeTest {
     assertThrows(IOException.class,
         () -> BackupSnapshotExportJournal.startOrRead(journalPath, plan, changedCut));
     var changedGeneration = new HBaseBackupCutReader.PersistedCut(plan.operationId(),
-        plan.generation() + 1, plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), 4, 4, 2,
+        plan.generation() + 1, plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]),
+        0, 1, 4, 4, 2,
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(DIGEST_A)),
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(DIGEST_B)));
     assertThrows(IOException.class,
@@ -130,7 +131,7 @@ final class BackupResumeTest {
   private static HBaseBackupCutReader.PersistedCut cut(BackupManifest plan, long sequence,
       String closureDigest, String controlDigest) {
     return new HBaseBackupCutReader.PersistedCut(plan.operationId(), plan.generation(),
-        plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), sequence, 4, 2,
+        plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), 0, 1, sequence, 4, 2,
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(closureDigest)),
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(controlDigest)));
   }

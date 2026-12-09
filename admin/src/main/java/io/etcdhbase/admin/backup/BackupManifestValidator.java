@@ -167,8 +167,14 @@ final class BackupManifestValidator {
       violations.add("snapshotProof:missing");
       return;
     }
-    if (proof.proofVersion() != 1
-        || proof.logicalFormatVersion() != SnapshotRecordArtifactWriter.FORMAT_VERSION
+    boolean legacySnapshotProof = proof.proofVersion() == 1
+        && proof.logicalFormatVersion() == SnapshotRecordArtifactWriter.LEGACY_FORMAT_VERSION
+        && proof.ownerEpoch() == null && proof.stateVersion() == null;
+    boolean restoreSnapshotProof = proof.proofVersion() == 2
+        && proof.logicalFormatVersion() == SnapshotRecordArtifactWriter.FORMAT_VERSION
+        && proof.ownerEpoch() != null && proof.ownerEpoch() >= 0
+        && proof.stateVersion() != null && proof.stateVersion() > 0;
+    if ((!legacySnapshotProof && !restoreSnapshotProof)
         || proof.operationId() == null
         || !proof.operationId().equals(manifest.operationId())
         || proof.generation() != manifest.generation()

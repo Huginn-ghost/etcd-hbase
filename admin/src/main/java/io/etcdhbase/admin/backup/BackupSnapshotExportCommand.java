@@ -124,7 +124,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void execute(BackupManifest plan, Connection connection, User user,
+  static void execute(BackupManifest plan, Connection connection, User user,
       Configuration configuration, M3TableGroupPlan tablePlan, Path operationDirectory,
       Path manifestPath) throws Exception {
     SystemTableBinding system = tablePlan.system();
@@ -226,8 +226,9 @@ public final class BackupSnapshotExportCommand {
         domainArtifactIds.get(ArtifactKind.AUXILIARY_DATA),
         domainArtifactIds.get(ArtifactKind.EVENT_DATA),
         domainArtifactIds.get(ArtifactKind.REFERENCE_CLOSURE));
-    SnapshotProof proof = new SnapshotProof(1, SnapshotRecordArtifactWriter.FORMAT_VERSION,
-        plan.operationId(), plan.generation(), cut.sequence(), cut.revision(), cut.compactRevision(),
+    SnapshotProof proof = new SnapshotProof(2, SnapshotRecordArtifactWriter.FORMAT_VERSION,
+        plan.operationId(), plan.generation(), cut.ownerEpoch(), cut.stateVersion(),
+        cut.sequence(), cut.revision(), cut.compactRevision(),
         domains.closure().recordCount(), HEX.formatHex(cut.closureDigest().bytes()),
         HEX.formatHex(cut.sanitizedControlStateDigest().bytes()), references.auxiliaryId(),
         domains.auxiliary().recordCount(), references.eventId(), domains.events().recordCount(),

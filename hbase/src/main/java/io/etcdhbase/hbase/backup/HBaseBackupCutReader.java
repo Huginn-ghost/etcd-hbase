@@ -27,6 +27,8 @@ public final class HBaseBackupCutReader {
       long generation,
       String tableGroupId,
       ByteKey profileFingerprint,
+      long ownerEpoch,
+      long stateVersion,
       long sequence,
       long revision,
       long compactRevision,
@@ -39,6 +41,7 @@ public final class HBaseBackupCutReader {
       Objects.requireNonNull(closureDigest, "closureDigest");
       Objects.requireNonNull(sanitizedControlStateDigest, "sanitizedControlStateDigest");
       if (generation <= 0 || tableGroupId.isBlank() || profileFingerprint.length() != 32
+          || ownerEpoch < 0 || stateVersion <= 0
           || sequence < 0 || revision <= 0 || compactRevision < 0 || compactRevision > revision
           || closureDigest.length() != 32 || sanitizedControlStateDigest.length() != 32) {
         throw new IllegalArgumentException("invalid persisted backup cut");
@@ -92,8 +95,9 @@ public final class HBaseBackupCutReader {
 
     byte[] sanitized = sanitizedState(state);
     return new PersistedCut(operationId, generation, binding.tableGroupId(),
-        binding.profileFingerprint(), cut.sequence(), cut.revision(), state.compactRevision(),
-        cut.closureDigest(), ByteKey.copyOf(sha256(sanitized)));
+        binding.profileFingerprint(), state.ownerEpoch(), state.stateVersion(),
+        cut.sequence(), cut.revision(),
+        state.compactRevision(), cut.closureDigest(), ByteKey.copyOf(sha256(sanitized)));
   }
 
   /** Removes the private maintenance cut and its token while retaining recoverable control state. */
