@@ -476,7 +476,7 @@ public final class BackupRestoreImporter {
         new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(),
             plan.rebuild().limits().operationTimeout());
     SystemTableBinding target = plan.tables().targetPlan().system();
-    CommitState baseline = restoredControlBaseline(target, plan.backup().sourceCut());
+    CommitState baseline = restoredControlBaselineForSourceCut(target, plan.backup().sourceCut());
     try (RequestScope scope = RequestScope.withTimeout(plan.rebuild().limits().operationTimeout())) {
       var control = HBaseOperationAwaiter.await(HBaseCommitControlStore.open(asyncConnection, target, scope),
           plan.rebuild().limits().operationTimeout());
@@ -538,7 +538,8 @@ public final class BackupRestoreImporter {
     return targetRegistry;
   }
 
-  private static CommitState restoredControlBaseline(SystemTableBinding target, RestoreRoot.SourceCut cut) {
+  private static CommitState restoredControlBaselineForSourceCut(
+      SystemTableBinding target, RestoreRoot.SourceCut cut) {
     return CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, target.profileFingerprint(),
         java.util.Optional.empty(), 0, 0, 1, cut.publishedSequence(), cut.publishedRevision(),
         cut.finalizedSequence(), cut.finalizedRevision(), java.util.Optional.empty(), cut.compactRevision());
@@ -553,6 +554,24 @@ public final class BackupRestoreImporter {
         .isEmpty()) {
       throw new IOException("restore target has not reached the selected verified stage");
     }
+  }
+
+  private static void initializeRestoredControlBaseline(AsyncConnection connection,
+      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
+    CommitState baseline = restoredControlBaseline(targetSystem, root.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
+      HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, scope), timeout);
+    }
+  }
+
+  private static CommitState restoredControlBaseline(SystemTableBinding targetSystem,
+      RestoreRoot.SourceCut cut) {
+    return CommitState.restore(CommitState.FORMAT_VERSION,
+        targetSystem.profileFingerprint(), java.util.Optional.empty(), 0, 0, 1,
+        cut.publishedSequence(), cut.publishedRevision(), cut.publishedSequence(),
+        cut.publishedRevision(), java.util.Optional.empty(), cut.compactRevision());
   }
 
   static TableName restorePhysicalName(String namespace, UUID operationId, String role,

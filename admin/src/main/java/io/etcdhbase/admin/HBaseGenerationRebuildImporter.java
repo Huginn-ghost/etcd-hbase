@@ -131,24 +131,21 @@ public final class HBaseGenerationRebuildImporter {
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
       SystemTableBinding targetSystem, Map<TableName, PlannedHBaseTable> plannedSourceTables,
       Map<TableName, PlannedHBaseTable> plannedTargetTables,
-      ByteKey expectedRestoreControlState,
-      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator) throws IOException {
+        Optional.empty(), Optional.empty());
     Objects.requireNonNull(plannedSourceTables, "plannedSourceTables");
     Objects.requireNonNull(plannedTargetTables, "plannedTargetTables");
     Objects.requireNonNull(expectedRestoreControlState, "expectedRestoreControlState");
     return importAndVerify(plan, sourceCut, storagePairs, sourceSystem, targetSystem,
         new DescriptorExpectations(plannedSourceTables, plannedTargetTables),
-        Optional.of(expectedRestoreControlState), restoredPinValidator);
+      ByteKey expectedRestoreControlState,
+      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator) throws IOException {
   }
 
   private RestoreRoot importAndVerify(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
       SystemTableBinding targetSystem, DescriptorExpectations descriptorExpectations,
-      Optional<ByteKey> expectedRestoreControlState,
-      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator)
-      throws IOException {
-    ImportContext context = prepareImportContext(plan, sourceCut, storagePairs,
-        sourceSystem, targetSystem, descriptorExpectations, expectedRestoreControlState, restoredPinValidator);
+      ByteKey expectedRestoreControlState,
+      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator) throws IOException {
     GenerationRebuildProgress progress = loadOrStartImport(context);
     RestoreRoot root;
     if (progress.completedStage().orElse(null) == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
@@ -175,14 +172,21 @@ public final class HBaseGenerationRebuildImporter {
       SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
       DescriptorExpectations descriptorExpectations,
       Optional<ByteKey> expectedRestoreControlState,
-      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator) throws IOException {
+      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator)
+      throws IOException {
+    ImportContext context = prepareImportContext(plan, sourceCut, storagePairs,
+        sourceSystem, targetSystem, descriptorExpectations, expectedRestoreControlState, restoredPinValidator);
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(sourceCut, "sourceCut");
     Objects.requireNonNull(storagePairs, "storagePairs");
     Objects.requireNonNull(sourceSystem, "sourceSystem");
     Objects.requireNonNull(targetSystem, "targetSystem");
     Objects.requireNonNull(expectedRestoreControlState, "expectedRestoreControlState");
-    Objects.requireNonNull(restoredPinValidator, "restoredPinValidator");
+      Optional<ByteKey> expectedRestoreControlState,
+      Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> restoredPinValidator)
+      throws IOException {
+    ImportContext context = prepareImportContext(plan, sourceCut, storagePairs,
+        sourceSystem, targetSystem, descriptorExpectations, expectedRestoreControlState, restoredPinValidator);
     if (sourceCut.clusterId() != plan.source().clusterId()) {
       throw new IllegalArgumentException("source cut belongs to another source cluster");
     }
@@ -196,7 +200,7 @@ public final class HBaseGenerationRebuildImporter {
     HBaseSystemTableImporter.validateSourceIdentity(connection, sourceSystem,
         plan.source().clusterId(), limits.operationTimeout());
     return new ImportContext(plan, sourceCut, mappings, orderedPairs, sourceSystem,
-        targetSystem, descriptorExpectations, descriptors, expectedRestoreControlState, restoredPinValidator);
+    Objects.requireNonNull(restoredPinValidator, "restoredPinValidator");
   }
 
   private GenerationRebuildProgress loadOrStartImport(ImportContext context) throws IOException {
@@ -539,7 +543,7 @@ public final class HBaseGenerationRebuildImporter {
         context.descriptors().targetSystemDescriptor(), limits,
         root.systemTableProof().recordTypeProofs().stream()
             .map(RestoreRoot.SystemRecordTypeProof::type).toList(),
-        context.expectedRestoreControlState(), context.restoredPinValidator());
+        targetSystem, descriptorExpectations, descriptors, expectedRestoreControlState, restoredPinValidator);
     if (!systemProof.equals(root.systemTableProof())) {
       throw new IllegalStateException("system-table readback differs from the restore root");
     }
