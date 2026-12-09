@@ -298,9 +298,9 @@ class CompactGatewayAuthorizationTest {
     private final SystemRecordStore records = mock(SystemRecordStore.class);
     private final Map<ByteKey, ByteKey> values = new HashMap<>();
     private final AtomicReference<CommitState> state = new AtomicReference<>(CommitState.restore(
-        CommitState.FORMAT_VERSION, ByteKey.copyOf(new byte[32]), Optional.of("owner"), 4,
+        CommitState.EVENT_REGISTRY_FORMAT_VERSION, ByteKey.copyOf(new byte[32]), Optional.of("owner"), 4,
         Long.MAX_VALUE, 2, 2, 12, 2, 12, Optional.empty(), 0,
-        Optional.empty(), Optional.empty(), 0, true, 0));
+        Optional.of(ByteKey.copyOf(new byte[16])), Optional.empty(), 1, true, 1));
     private final CommitState initialState = state.get();
     private final AuthSessionService sessions = mock(AuthSessionService.class);
     private final boolean authenticated;
