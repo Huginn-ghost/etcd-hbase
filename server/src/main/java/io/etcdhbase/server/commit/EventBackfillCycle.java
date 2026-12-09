@@ -139,9 +139,7 @@ final class EventBackfillCycle {
   }
 
   private CycleResult execute(CommitOwnerService.OwnerToken owner, RequestScope parent) throws Exception {
-    SelectedPublicationRecovery.resumeIfPending(stores.control(), stores.invocations(),
-        stores.finalizer(), owner, clock, parent).join();
-    Optional<EventIndexBackfillCheckpoint> current = readCheckpoint(parent);
+    Optional<EventIndexBackfillCheckpoint> current = readCheckpoint(owner, parent);
     try (Child windowScope = new Child(parent)) {
       var account = budgets.admitReserved(tableGroup, windowScope.scope, RESERVATION, READ_LIMITS);
       var budget = proof(windowScope.scope, account);
@@ -181,10 +179,13 @@ final class EventBackfillCycle {
     }
   }
 
-  private Optional<EventIndexBackfillCheckpoint> readCheckpoint(RequestScope parent) throws Exception {
+  private Optional<EventIndexBackfillCheckpoint> readCheckpoint(
+      CommitOwnerService.OwnerToken owner, RequestScope parent) throws Exception {
     try (Child readScope = new Child(parent)) {
       var account = budgets.admitReserved(tableGroup, readScope.scope, RESERVATION, READ_LIMITS);
       var budget = proof(readScope.scope, account);
+      SelectedPublicationRecovery.resumeIfPending(stores.control(), stores.invocations(),
+          stores.finalizer(), owner, clock, readScope.scope).join();
       var pinned = stores.views().openAuxiliary(authorization, readScope.scope).join();
       return new EventIndexBackfillReader(stores.records(), stores.manifests())
           .read(pinned, readScope.scope, budget).join();
