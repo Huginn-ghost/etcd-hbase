@@ -41,13 +41,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.TableDescriptor;
-import org.apache.hadoop.hbase.security.User;
 
 /** Produces one complete backup from a persisted J57.2 cut and deterministic HBase snapshots. */
 public final class BackupSnapshotExportCommand {
@@ -70,50 +68,7 @@ public final class BackupSnapshotExportCommand {
     }
 
     try {
-      InitializationConfiguration initialization = loadInitialization(options.initialization());
-      BootstrapOperatorConfiguration operator = loadOperator(options.operator());
-      M3TableGroupPlan tablePlan = M3TableGroupPlan.from(TableGroupPlanFactory.create(
-          initialization, options.tableGroup(), options.historyLayout()));
-      operator.validateFor(tablePlan, initialization);
-      BackupManifest plan = new BackupManifestFileReader(BackupManifestLimits.defaults())
-          .read(options.manifest());
-      BackupPlanCommand.validatePlan(plan);
-      requirePlanMatchesConfiguration(plan, tablePlan, operator);
-      Path outputRoot = prepareDirectory(options.outputDirectory());
-      Path operationDirectory = outputRoot.resolve("operation-" + plan.operationId()
-          + "-g" + plan.generation());
-      ensureDirectory(operationDirectory);
-      Path manifestPath = operationDirectory.resolve("manifest.json");
-
-      if (Files.exists(manifestPath, LinkOption.NOFOLLOW_LINKS)) {
-        BackupManifest existing = new BackupManifestFileReader(BackupManifestLimits.defaults())
-            .read(manifestPath);
-        requireSameOperation(plan, existing);
-        if (existing.completion() == Completion.COMPLETE) {
-          verifyComplete(existing, operationDirectory, tablePlan);
-          output.println("backup_state: COMPLETE");
-          output.println("operation_id: " + existing.operationId());
-          output.println("generation: " + existing.generation());
-          return 0;
-        }
-      }
-      BackupSnapshotExportConnections.withManagementIdentity(initialization, operator, tablePlan,
-          (connection, user, configuration) -> {
-            execute(plan, connection, user, configuration, tablePlan, operationDirectory,
-                manifestPath);
-            return null;
-          });
-      BackupManifest completed = new BackupManifestFileReader(BackupManifestLimits.defaults())
-          .read(manifestPath);
-      if (completed.completion() != Completion.COMPLETE) {
-        throw new IOException("backup operation did not publish a complete manifest");
-      }
-      output.println("backup_state: COMPLETE");
-      output.println("operation_id: " + completed.operationId());
-      output.println("generation: " + completed.generation());
-      output.println("table_count: " + completed.tables().size());
-      output.println("artifact_count: " + completed.artifacts().size());
-      return 0;
+      return executePrepared(prepareCommand(options), output);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       error.println("backup snapshot-export: interrupted; operation remains incomplete; retry the same operation and generation");
@@ -124,134 +79,65 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void execute(BackupManifest plan, Connection connection, User user,
-      Configuration configuration, M3TableGroupPlan tablePlan, Path operationDirectory,
-      Path manifestPath) throws Exception {
-    SystemTableBinding system = tablePlan.system();
-    HBaseBackupCutReader cutReader = new HBaseBackupCutReader();
-    requireClusterIdentity(connection, plan.source().clusterId());
-    HBaseBackupCutReader.PersistedCut cut = cutReader.read(connection, system,
-        plan.operationId(), plan.generation());
-    requireCutMatchesManifestSource(plan, cut);
-    List<PlannedTable> tables = resolveTables(plan, tablePlan);
-    Map<ArtifactKind, String> domainArtifactIds = resolveDomainArtifactIds(plan);
-    Path artifactsDirectory = operationDirectory.resolve("artifacts");
-    ensureDirectory(artifactsDirectory);
-    Path journalPath = operationDirectory.resolve("operation.json");
-    BackupSnapshotExportJournal.Journal journal =
-        BackupSnapshotExportJournal.startOrRead(journalPath, plan, cut);
-    Map<String, Artifact> currentArtifacts = new HashMap<>();
-    writeIncompleteManifest(manifestPath, plan, cut, currentArtifacts);
-
-    HBaseSnapshotExporter exporter = new HBaseSnapshotExporter();
-    List<TableSnapshotProof> snapshotProofs = new ArrayList<>(tables.size());
-    for (PlannedTable planned : tables) {
-      TableName table = TableName.valueOf(planned.summary().physicalName());
-      TableDescriptor descriptor;
-      try (Admin admin = connection.getAdmin()) {
-        descriptor = admin.getDescriptor(table);
-        validateDescriptor(planned, tablePlan, descriptor);
+  private static PreparedCommand prepareCommand(Options options) throws Exception {
+    InitializationConfiguration initialization = loadInitialization(options.initialization());
+    BootstrapOperatorConfiguration operator = loadOperator(options.operator());
+    M3TableGroupPlan tablePlan = M3TableGroupPlan.from(TableGroupPlanFactory.create(
+        initialization, options.tableGroup(), options.historyLayout()));
+    operator.validateFor(tablePlan, initialization);
+    BackupManifest plan = new BackupManifestFileReader(BackupManifestLimits.defaults())
+        .read(options.manifest());
+    BackupPlanCommand.validatePlan(plan);
+    requirePlanMatchesConfiguration(plan, tablePlan, operator);
+    Path outputRoot = prepareDirectory(options.outputDirectory());
+    Path operationDirectory = outputRoot.resolve("operation-" + plan.operationId()
+        + "-g" + plan.generation());
+    ensureDirectory(operationDirectory);
+    Path manifestPath = operationDirectory.resolve("manifest.json");
+    BackupManifest existing = null;
+    if (Files.exists(manifestPath, LinkOption.NOFOLLOW_LINKS)) {
+      existing = new BackupManifestFileReader(BackupManifestLimits.defaults()).read(manifestPath);
+      requireSameOperation(plan, existing);
+      if (existing.completion() == Completion.COMPLETE) {
+        verifyComplete(existing, operationDirectory, tablePlan);
+      } else {
+        existing = null;
       }
-      String descriptorHash = HBaseSnapshotExporter.descriptorSha256(descriptor);
-      if (!planned.summary().descriptorSha256().equals(descriptorHash)) {
-        throw new IOException("source descriptor differs from the J57.1 plan");
-      }
-      HBaseSnapshotExporter.SnapshotArtifact exported = exporter.export(connection, user,
-          configuration, plan.operationId(), plan.generation(), planned.summary().tableId(),
-          table, descriptorHash);
-      if (!exported.table().equals(table) || !exported.descriptorSha256().equals(descriptorHash)) {
-        throw new IOException("snapshot export does not match the planned table descriptor");
-      }
-      TableSnapshotProof base = new TableSnapshotProof(planned.summary().tableId(),
-          planned.summary().physicalName(), descriptorHash, exported.snapshotName(),
-          exported.exportTreeSha256(), planned.artifact().artifactId(), "0".repeat(64), 0,
-          0, exported.byteCount(), exported.fileCount());
-      journal = BackupSnapshotExportJournal.recordSnapshot(journalPath, journal, base,
-          exported.byteCount(), exported.fileCount());
-      snapshotProofs.add(base);
     }
+    return new PreparedCommand(initialization, operator, tablePlan, plan, operationDirectory,
+        manifestPath, existing);
+  }
 
-    List<TableSnapshotProof> tableProofs = new ArrayList<>(tables.size());
-    Map<String, Path> artifactPaths = new LinkedHashMap<>();
-    for (int index = 0; index < tables.size(); index++) {
-      PlannedTable planned = tables.get(index);
-      TableSnapshotProof base = snapshotProofs.get(index);
-      Path finalPath = artifactPath(artifactsDirectory, planned.artifact().artifactId());
-      Path partialPath = partialPath(finalPath);
-      removePartial(partialPath);
-      boolean systemTable = planned.table().equals(system.table());
-      SnapshotRecordArtifactWriter.ArtifactFile written = SnapshotRecordArtifactWriter.writeTable(
-          user, configuration, configuration.get("hbase.rootdir"),
-          plan, cut, base, systemTable, system, partialPath);
-      installArtifact(partialPath, finalPath);
-      SnapshotRecordArtifactWriter.ArtifactFile sealed = withPath(written, finalPath);
-      currentArtifacts.put(planned.artifact().artifactId(), artifact(planned.artifact(), sealed));
-      artifactPaths.put(sealed.artifactId(), sealed.path());
-      tableProofs.add(new TableSnapshotProof(base.tableId(), base.physicalName(),
-          base.descriptorSha256(), base.snapshotName(), base.exportTreeSha256(),
-          base.tableArtifactId(), sealed.sha256(), sealed.recordCount(), sealed.cellCount(),
-          base.exportByteCount(), base.exportFileCount()));
-      writeIncompleteManifest(manifestPath, plan, cut, currentArtifacts);
+  private static int executePrepared(PreparedCommand command, java.io.PrintStream output)
+      throws Exception {
+    if (command.completedManifest() != null) {
+      printComplete(command.completedManifest(), output, false);
+      return 0;
     }
-
-    Map<ArtifactKind, Path> domainPartials = new EnumMap<>(ArtifactKind.class);
-    Map<ArtifactKind, Path> domainFinals = new EnumMap<>(ArtifactKind.class);
-    for (ArtifactKind kind : List.of(ArtifactKind.AUXILIARY_DATA, ArtifactKind.EVENT_DATA,
-        ArtifactKind.REFERENCE_CLOSURE)) {
-      Path target = artifactPath(artifactsDirectory, domainArtifactIds.get(kind));
-      domainFinals.put(kind, target);
-      domainPartials.put(kind, partialPath(target));
-      removePartial(partialPath(target));
+    BackupSnapshotExportConnections.withManagementIdentity(command.initialization(),
+        command.operator(), command.tablePlan(), (connection, user, configuration) -> {
+          BackupSnapshotExportRun.start(command.plan(), connection, user, configuration,
+              command.tablePlan(), command.operationDirectory(), command.manifestPath()).run();
+          return null;
+        });
+    BackupManifest completed = new BackupManifestFileReader(BackupManifestLimits.defaults())
+        .read(command.manifestPath());
+    if (completed.completion() != Completion.COMPLETE) {
+      throw new IOException("backup operation did not publish a complete manifest");
     }
-    TableSnapshotProof systemProof = tableProofs.stream()
-        .filter(proof -> proof.physicalName().equals(system.table().getNameAsString()))
-        .findFirst().orElseThrow(() -> new IOException("system table is absent from the snapshot plan"));
-    SnapshotRecordArtifactWriter.DomainFiles domains = SnapshotRecordArtifactWriter.writeSystemDomains(
-        user, configuration, configuration.get("hbase.rootdir"),
-        plan, cut,
-        systemProof, tableProofs, system, domainArtifactIds, domainPartials);
-    List<SnapshotRecordArtifactWriter.ArtifactFile> domainFiles = List.of(domains.auxiliary(),
-        domains.events(), domains.closure());
-    for (SnapshotRecordArtifactWriter.ArtifactFile domainFile : domainFiles) {
-      Path finalPath = domainFinals.get(domainKind(plan, domainFile.artifactId()));
-      installArtifact(domainFile.path(), finalPath);
-      SnapshotRecordArtifactWriter.ArtifactFile sealed = withPath(domainFile, finalPath);
-      Artifact planned = findArtifact(plan, sealed.artifactId());
-      currentArtifacts.put(sealed.artifactId(), artifact(planned, sealed));
-      artifactPaths.put(sealed.artifactId(), finalPath);
+    printComplete(completed, output, true);
+    return 0;
+  }
+
+  private static void printComplete(BackupManifest completed, java.io.PrintStream output,
+      boolean includeCounts) {
+    output.println("backup_state: COMPLETE");
+    output.println("operation_id: " + completed.operationId());
+    output.println("generation: " + completed.generation());
+    if (includeCounts) {
+      output.println("table_count: " + completed.tables().size());
+      output.println("artifact_count: " + completed.artifacts().size());
     }
-    writeIncompleteManifest(manifestPath, plan, cut, currentArtifacts);
-
-    ArtifactFileReferences references = new ArtifactFileReferences(
-        domainArtifactIds.get(ArtifactKind.AUXILIARY_DATA),
-        domainArtifactIds.get(ArtifactKind.EVENT_DATA),
-        domainArtifactIds.get(ArtifactKind.REFERENCE_CLOSURE));
-    SnapshotProof proof = new SnapshotProof(1, SnapshotRecordArtifactWriter.FORMAT_VERSION,
-        plan.operationId(), plan.generation(), cut.sequence(), cut.revision(), cut.compactRevision(),
-        domains.closure().recordCount(), HEX.formatHex(cut.closureDigest().bytes()),
-        HEX.formatHex(cut.sanitizedControlStateDigest().bytes()), references.auxiliaryId(),
-        domains.auxiliary().recordCount(), references.eventId(), domains.events().recordCount(),
-        references.closureId(), GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
-            .stream().map(io.etcdhbase.core.commit.SystemRecordType::id).toList(), tableProofs);
-    BackupManifest complete = completeManifest(plan, cut, currentArtifacts, proof,
-        domains.closure().recordCount());
-    BackupManifest incompleteWithProof = new BackupManifest(BackupManifest.SNAPSHOT_FORMAT_VERSION,
-        complete.operationId(), complete.source(), complete.generation(), complete.formatProfile(),
-        complete.boundary(), new BackupManifest.Coverage(false, 0, false, 0, 0, 0),
-        new BackupManifest.ReferenceClosure(references.closureId(),
-            domains.closure().recordCount(), false), complete.tables(), complete.artifacts(),
-        Completion.INCOMPLETE, proof);
-    persistManifest(manifestPath, incompleteWithProof);
-
-    SnapshotRecordArtifactWriter.verifySystemDomainBindings(incompleteWithProof,
-        artifactPaths, system);
-    VerifiedBackupManifest.verifyComplete(complete, contentSource(complete, artifactPaths),
-        BackupManifestLimits.defaults());
-    SnapshotRecordArtifactWriter.verifySystemDomainBindings(complete, artifactPaths, system);
-    HBaseBackupCutReader.PersistedCut after = cutReader.read(connection, system,
-        plan.operationId(), plan.generation());
-    if (!cut.equals(after)) throw new IOException("persisted cut changed while exporting snapshots");
-    persistManifest(manifestPath, complete);
   }
 
   private static void verifyComplete(BackupManifest manifest, Path operationDirectory,
@@ -269,7 +155,7 @@ public final class BackupSnapshotExportCommand {
     SnapshotRecordArtifactWriter.verifySystemDomainBindings(manifest, paths, tablePlan.system());
   }
 
-  private static VerifiedBackupManifest.ArtifactContentSource contentSource(
+  static VerifiedBackupManifest.ArtifactContentSource contentSource(
       BackupManifest manifest, Map<String, Path> paths) {
     Set<String> ids = manifest.artifacts().stream().map(Artifact::artifactId)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -302,7 +188,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void requireClusterIdentity(Connection connection, String expectedClusterId)
+  static void requireClusterIdentity(Connection connection, String expectedClusterId)
       throws IOException {
     if (expectedClusterId == null || expectedClusterId.isBlank()) {
       throw new IOException("J57.1 source cluster identifier is missing");
@@ -317,7 +203,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void requireCutMatchesManifestSource(BackupManifest manifest,
+  static void requireCutMatchesManifestSource(BackupManifest manifest,
       HBaseBackupCutReader.PersistedCut cut) throws IOException {
     if (!manifest.source().tableGroupId().equals(cut.tableGroupId())
         || manifest.generation() != cut.generation()) {
@@ -325,7 +211,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static List<PlannedTable> resolveTables(BackupManifest manifest,
+  static List<PlannedTable> resolveTables(BackupManifest manifest,
       M3TableGroupPlan tablePlan) throws IOException {
     Map<String, TableSchemaCandidate> configured = new HashMap<>();
     for (TableSchemaCandidate table : tablePlan.source().tables()) {
@@ -362,7 +248,7 @@ public final class BackupSnapshotExportCommand {
     return List.copyOf(resolved);
   }
 
-  private static void validateDescriptor(PlannedTable planned, M3TableGroupPlan plan,
+  static void validateDescriptor(PlannedTable planned, M3TableGroupPlan plan,
       TableDescriptor descriptor) throws IOException {
     try {
       if (planned.table().equals(plan.system().table())) plan.system().validate(descriptor);
@@ -375,7 +261,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static Map<ArtifactKind, String> resolveDomainArtifactIds(BackupManifest manifest)
+  static Map<ArtifactKind, String> resolveDomainArtifactIds(BackupManifest manifest)
       throws IOException {
     Map<ArtifactKind, String> ids = new EnumMap<>(ArtifactKind.class);
     for (Artifact artifact : manifest.artifacts()) {
@@ -391,7 +277,7 @@ public final class BackupSnapshotExportCommand {
     return ids;
   }
 
-  private static void writeIncompleteManifest(Path path, BackupManifest plan,
+  static void writeIncompleteManifest(Path path, BackupManifest plan,
       HBaseBackupCutReader.PersistedCut cut, Map<String, Artifact> produced) throws IOException {
     List<Artifact> artifacts = plan.artifacts().stream().map(artifact ->
         produced.getOrDefault(artifact.artifactId(), new Artifact(artifact.artifactId(),
@@ -405,7 +291,7 @@ public final class BackupSnapshotExportCommand {
     persistManifest(path, incomplete);
   }
 
-  private static BackupManifest completeManifest(BackupManifest plan,
+  static BackupManifest completeManifest(BackupManifest plan,
       HBaseBackupCutReader.PersistedCut cut, Map<String, Artifact> produced,
       SnapshotProof proof, long closureCount) {
     List<Artifact> artifacts = plan.artifacts().stream().map(item -> {
@@ -425,32 +311,32 @@ public final class BackupSnapshotExportCommand {
         plan.tables(), artifacts, Completion.COMPLETE, proof);
   }
 
-  private static Artifact artifact(Artifact planned,
+  static Artifact artifact(Artifact planned,
       SnapshotRecordArtifactWriter.ArtifactFile file) {
     return new Artifact(planned.artifactId(), planned.kind(), planned.tableId(), file.byteCount(),
         file.sha256(), ArtifactState.SEALED);
   }
 
-  private static Artifact findArtifact(BackupManifest manifest, String id) throws IOException {
+  static Artifact findArtifact(BackupManifest manifest, String id) throws IOException {
     return manifest.artifacts().stream().filter(item -> item.artifactId().equals(id)).findFirst()
         .orElseThrow(() -> new IOException("manifest artifact is missing"));
   }
 
-  private static ArtifactKind domainKind(BackupManifest plan, String artifactId) throws IOException {
+  static ArtifactKind domainKind(BackupManifest plan, String artifactId) throws IOException {
     return findArtifact(plan, artifactId).kind();
   }
 
-  private static SnapshotRecordArtifactWriter.ArtifactFile withPath(
+  static SnapshotRecordArtifactWriter.ArtifactFile withPath(
       SnapshotRecordArtifactWriter.ArtifactFile artifact, Path path) {
     return new SnapshotRecordArtifactWriter.ArtifactFile(artifact.artifactId(), path,
         artifact.byteCount(), artifact.sha256(), artifact.recordCount(), artifact.cellCount());
   }
 
-  private static Path artifactPath(Path directory, String artifactId) {
+  static Path artifactPath(Path directory, String artifactId) {
     return directory.resolve(safeId(artifactId) + ".j57");
   }
 
-  private static Path partialPath(Path finalPath) {
+  static Path partialPath(Path finalPath) {
     return finalPath.resolveSibling(finalPath.getFileName() + ".partial");
   }
 
@@ -463,7 +349,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void installArtifact(Path partial, Path target) throws IOException {
+  static void installArtifact(Path partial, Path target) throws IOException {
     if (Files.isSymbolicLink(partial) || Files.isSymbolicLink(target)) {
       throw new IOException("snapshot artifact path contains a symbolic link");
     }
@@ -474,7 +360,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void removePartial(Path partial) throws IOException {
+  static void removePartial(Path partial) throws IOException {
     if (Files.isSymbolicLink(partial)) throw new IOException("snapshot partial path is a symbolic link");
     Files.deleteIfExists(partial);
   }
@@ -490,7 +376,7 @@ public final class BackupSnapshotExportCommand {
     return directory.toRealPath(LinkOption.NOFOLLOW_LINKS);
   }
 
-  private static void ensureDirectory(Path directory) throws IOException {
+  static void ensureDirectory(Path directory) throws IOException {
     if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(directory)) {
       throw new IOException("backup operation directory is a symbolic link");
     }
@@ -500,7 +386,7 @@ public final class BackupSnapshotExportCommand {
     }
   }
 
-  private static void persistManifest(Path path, BackupManifest manifest) throws IOException {
+  static void persistManifest(Path path, BackupManifest manifest) throws IOException {
     Path partial = partialPath(path);
     removePartial(partial);
     try (var output = Files.newOutputStream(partial, StandardOpenOption.CREATE_NEW,
@@ -602,7 +488,11 @@ public final class BackupSnapshotExportCommand {
   private record Options(Path initialization, Path operator, Path manifest,
       Path outputDirectory, String tableGroup, HistoryLayout historyLayout) {}
 
-  private record PlannedTable(BackupManifest.TableSummary summary,
+  private record PreparedCommand(InitializationConfiguration initialization,
+      BootstrapOperatorConfiguration operator, M3TableGroupPlan tablePlan, BackupManifest plan,
+      Path operationDirectory, Path manifestPath, BackupManifest completedManifest) {}
+
+  record PlannedTable(BackupManifest.TableSummary summary,
       TableSchemaCandidate schema, TableName table, Artifact artifact) {}
 
   private record ArtifactFileReferences(String auxiliaryId, String eventId, String closureId) {}

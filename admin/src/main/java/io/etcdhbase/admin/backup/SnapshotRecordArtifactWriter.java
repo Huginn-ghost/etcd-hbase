@@ -151,6 +151,7 @@ final class SnapshotRecordArtifactWriter {
         ArtifactKind.REFERENCE_CLOSURE};
     Counts[] counts = {new Counts(), new Counts(), new Counts()};
     EventRevisionCoverage retainedEventRevisions = new EventRevisionCoverage(cut);
+    // This scope owns all three partial outputs and restore scratch; the nested scope owns scanner.
     try (ArtifactOutput auxiliary = openOutput(outputs.get(kinds[0]), artifactIds.get(kinds[0]),
              plan, cut, kinds[0], allTables, true);
         ArtifactOutput events = openOutput(outputs.get(kinds[1]), artifactIds.get(kinds[1]),
@@ -158,42 +159,30 @@ final class SnapshotRecordArtifactWriter {
         ArtifactOutput closure = openOutput(outputs.get(kinds[2]), artifactIds.get(kinds[2]),
             plan, cut, kinds[2], allTables, true);
         RestoreScratch restore = createRestoreScratch(configuration, root)) {
+      DomainOutput auxiliaryDomain = new DomainOutput(auxiliary, counts[0]);
+      DomainOutput eventDomain = new DomainOutput(events, counts[1]);
+      DomainOutput closureDomain = new DomainOutput(closure, counts[2]);
       try (var scanner = new TableSnapshotScanner(configuration, root, restore.directory(),
           systemProof.snapshotName(),
           snapshotScan(true))) {
         Result result;
         while ((result = scanner.next()) != null) {
           Row row = logicalRow(result, true, systemBinding, cut);
-          SystemRecordKeyCodec.DecodedKey decoded = systemBinding.keyCodec().decode(row.key());
-          if (!RETAINED_SYSTEM_RECORD_TYPES.contains(decoded.type())) continue;
-          writeDomainRecord(closure.data(), decoded, row);
-          counts[2].records = Math.addExact(counts[2].records, 1);
-          counts[2].cells = Math.addExact(counts[2].cells, row.cells().size());
-          if (isAuxiliary(decoded.type())) {
-            writeDomainRecord(auxiliary.data(), decoded, row);
-            counts[0].records = Math.addExact(counts[0].records, 1);
-            counts[0].cells = Math.addExact(counts[0].cells, row.cells().size());
-          }
-          if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) {
-            writeDomainRecord(events.data(), decoded, row);
-            counts[1].records = Math.addExact(counts[1].records, 1);
-            counts[1].cells = Math.addExact(counts[1].cells, row.cells().size());
-          }
-          if (decoded.type() == SystemRecordType.EVENT_REVISION_INDEX) {
-            verifyEventIndex(row, decoded.identity().bytes(), cut, retainedEventRevisions,
-                systemBinding);
-          }
+          writeSystemDomainRow(row, cut, systemBinding, retainedEventRevisions,
+              auxiliaryDomain, eventDomain, closureDomain);
         }
       }
       verifyRetainedEventCoverage(cut, retainedEventRevisions);
-      writeFooter(auxiliary.data(), counts[0]);
-      writeFooter(events.data(), counts[1]);
-      writeFooter(closure.data(), counts[2]);
+      auxiliaryDomain.finish();
+      eventDomain.finish();
+      closureDomain.finish();
     } catch (ArithmeticException overflow) {
-      outputs.values().forEach(SnapshotRecordArtifactWriter::deleteQuietly);
-      throw new IOException("snapshot domain record count exceeds its limit", overflow);
+      IOException failure = new IOException("snapshot domain record count exceeds its limit",
+          overflow);
+      deleteOutputsOnFailure(outputs, failure);
+      throw failure;
     } catch (IOException | RuntimeException failure) {
-      outputs.values().forEach(SnapshotRecordArtifactWriter::deleteQuietly);
+      deleteOutputsOnFailure(outputs, failure);
       throw failure;
     }
     return new DomainFiles(
@@ -202,9 +191,60 @@ final class SnapshotRecordArtifactWriter {
         summarize(artifactIds.get(kinds[2]), outputs.get(kinds[2]), counts[2]));
   }
 
+  private static void writeSystemDomainRow(Row row, HBaseBackupCutReader.PersistedCut cut,
+      SystemTableBinding binding, EventRevisionCoverage eventRevisions,
+      DomainOutput auxiliary, DomainOutput events, DomainOutput closure) throws IOException {
+    SystemRecordKeyCodec.DecodedKey decoded = binding.keyCodec().decode(row.key());
+    if (!RETAINED_SYSTEM_RECORD_TYPES.contains(decoded.type())) return;
+    closure.write(decoded, row);
+    if (isAuxiliary(decoded.type())) auxiliary.write(decoded, row);
+    if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) events.write(decoded, row);
+    verifyEventIndexIfNeeded(row, decoded, cut, eventRevisions, binding);
+  }
+
+  private static void deleteOutputsOnFailure(Map<ArtifactKind, Path> outputs,
+      Throwable failure) {
+    for (Path output : outputs.values()) {
+      if (output == null) continue;
+      try {
+        Files.deleteIfExists(output);
+      } catch (IOException cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+    }
+  }
+
   static void verifySystemDomainBindings(BackupManifest manifest,
       Map<String, Path> artifactPaths, SystemTableBinding binding) throws IOException {
     SnapshotProof proof = Objects.requireNonNull(manifest.snapshotProof(), "snapshot proof");
+    SystemDomainPaths paths = resolveSystemDomainPaths(manifest, proof, artifactPaths, binding);
+    HBaseBackupCutReader.PersistedCut cut = cutFromManifest(manifest, proof);
+    EventRevisionCoverage eventRevisions = new EventRevisionCoverage(cut);
+    try (var table = openRows(paths.systemTablePath(), ArtifactKind.TABLE_DATA, manifest,
+             paths.systemTableProof(), proof, binding);
+        var closureReader = openDomainRows(paths.closurePath(), ArtifactKind.REFERENCE_CLOSURE,
+            manifest, proof, binding);
+        var auxReader = openDomainRows(paths.auxiliaryPath(), ArtifactKind.AUXILIARY_DATA,
+            manifest, proof, binding);
+        var eventReader = openDomainRows(paths.eventsPath(), ArtifactKind.EVENT_DATA,
+            manifest, proof, binding)) {
+      DomainVerificationCounts counts = verifySystemDomainRows(table, closureReader, auxReader,
+          eventReader, cut, eventRevisions, binding);
+      if (counts.closure() != proof.closureRecordCount()
+          || counts.closure() != manifest.referenceClosure().referenceCount()
+          || counts.auxiliary() != proof.auxiliaryRecordCount()
+          || counts.events() != proof.eventRecordCount()) {
+        throw invalidArtifact();
+      }
+      verifyRetainedEventCoverage(cut, eventRevisions);
+    } catch (IllegalArgumentException | ArithmeticException | EOFException malformed) {
+      throw invalidArtifact();
+    }
+  }
+
+  private static SystemDomainPaths resolveSystemDomainPaths(BackupManifest manifest,
+      SnapshotProof proof, Map<String, Path> artifactPaths, SystemTableBinding binding)
+      throws IOException {
     Artifact closure = findArtifact(manifest, proof.closureArtifactId(), ArtifactKind.REFERENCE_CLOSURE);
     Artifact auxiliary = findArtifact(manifest, proof.auxiliaryArtifactId(), ArtifactKind.AUXILIARY_DATA);
     Artifact events = findArtifact(manifest, proof.eventArtifactId(), ArtifactKind.EVENT_DATA);
@@ -212,61 +252,66 @@ final class SnapshotRecordArtifactWriter {
     Path auxPath = requireArtifactPath(artifactPaths, auxiliary.artifactId());
     Path eventPath = requireArtifactPath(artifactPaths, events.artifactId());
     Path systemPath = null;
+    TableSnapshotProof systemProof = null;
     for (TableSnapshotProof table : proof.tables()) {
       Path tablePath = requireArtifactPath(artifactPaths, table.tableArtifactId());
-      if (table.physicalName().equals(binding.table().getNameAsString())) systemPath = tablePath;
-      else verifyTableArtifact(manifest, proof, table, tablePath, binding);
+      if (table.physicalName().equals(binding.table().getNameAsString())) {
+        systemPath = tablePath;
+        systemProof = table;
+      } else {
+        verifyTableArtifact(manifest, proof, table, tablePath, binding);
+      }
     }
-    if (systemPath == null) throw invalidArtifact();
-    try (var table = openRows(systemPath, ArtifactKind.TABLE_DATA, manifest,
-             proof.tables().stream().filter(item -> item.physicalName().equals(
-                 binding.table().getNameAsString())).findFirst().orElseThrow(), proof, binding);
-        var closureReader = openDomainRows(closurePath, ArtifactKind.REFERENCE_CLOSURE,
-            manifest, proof, binding);
-        var auxReader = openDomainRows(auxPath, ArtifactKind.AUXILIARY_DATA,
-            manifest, proof, binding);
-        var eventReader = openDomainRows(eventPath, ArtifactKind.EVENT_DATA,
-            manifest, proof, binding)) {
-      long closureCount = 0;
-      long auxCount = 0;
-      long eventCount = 0;
-      EventRevisionCoverage eventRevisions = new EventRevisionCoverage(cutFromManifest(manifest, proof));
-      Row physical;
-      while ((physical = table.next()) != null) {
-        SystemRecordKeyCodec.DecodedKey decoded = binding.keyCodec().decode(physical.key());
-        if (!RETAINED_SYSTEM_RECORD_TYPES.contains(decoded.type())) throw invalidArtifact();
-        DomainRecord closureRecord = closureReader.next();
-        if (closureRecord == null || !sameRow(physical, closureRecord.row())
-            || !decoded.equals(closureRecord.decoded())) throw invalidArtifact();
-        closureCount++;
-        DomainRecord expectedAuxiliary = isAuxiliary(decoded.type())
-            ? new DomainRecord(decoded, physical) : null;
-        if (expectedAuxiliary != null) {
-          DomainRecord actual = auxReader.next();
-          if (actual == null || !sameRow(physical, actual.row())
-              || !decoded.equals(actual.decoded())) throw invalidArtifact();
-          auxCount++;
-        }
-        if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) {
-          DomainRecord actual = eventReader.next();
-          if (actual == null || !sameRow(physical, actual.row())
-              || !decoded.equals(actual.decoded())) throw invalidArtifact();
-          eventCount++;
-        }
-        if (decoded.type() == SystemRecordType.EVENT_REVISION_INDEX) {
-          verifyEventIndex(physical, decoded.identity().bytes(),
-              cutFromManifest(manifest, proof), eventRevisions, binding);
-        }
-      }
-      if (closureReader.next() != null || auxReader.next() != null || eventReader.next() != null
-          || closureCount != proof.closureRecordCount()
-          || closureCount != manifest.referenceClosure().referenceCount()
-          || auxCount != proof.auxiliaryRecordCount() || eventCount != proof.eventRecordCount()) {
-        throw invalidArtifact();
-      }
-      verifyRetainedEventCoverage(cutFromManifest(manifest, proof), eventRevisions);
-    } catch (IllegalArgumentException | EOFException malformed) {
+    if (systemPath == null || systemProof == null) throw invalidArtifact();
+    return new SystemDomainPaths(systemProof, systemPath, closurePath, auxPath, eventPath);
+  }
+
+  private static DomainVerificationCounts verifySystemDomainRows(TableReader table,
+      DomainReader closureReader, DomainReader auxReader, DomainReader eventReader,
+      HBaseBackupCutReader.PersistedCut cut, EventRevisionCoverage eventRevisions,
+      SystemTableBinding binding) throws IOException {
+    DomainVerificationCounts counts = new DomainVerificationCounts();
+    Row physical;
+    while ((physical = table.next()) != null) {
+      verifySystemDomainRow(physical, closureReader, auxReader, eventReader, cut,
+          eventRevisions, binding, counts);
+    }
+    if (closureReader.next() != null || auxReader.next() != null || eventReader.next() != null) {
       throw invalidArtifact();
+    }
+    return counts;
+  }
+
+  private static void verifySystemDomainRow(Row physical, DomainReader closureReader,
+      DomainReader auxReader, DomainReader eventReader, HBaseBackupCutReader.PersistedCut cut,
+      EventRevisionCoverage eventRevisions, SystemTableBinding binding,
+      DomainVerificationCounts counts) throws IOException {
+    SystemRecordKeyCodec.DecodedKey decoded = binding.keyCodec().decode(physical.key());
+    if (!RETAINED_SYSTEM_RECORD_TYPES.contains(decoded.type())) throw invalidArtifact();
+    requireMatchingDomainRecord(physical, decoded, closureReader.next());
+    counts.closure = Math.addExact(counts.closure, 1);
+    if (isAuxiliary(decoded.type())) {
+      requireMatchingDomainRecord(physical, decoded, auxReader.next());
+      counts.auxiliary = Math.addExact(counts.auxiliary, 1);
+    }
+    if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) {
+      requireMatchingDomainRecord(physical, decoded, eventReader.next());
+      counts.events = Math.addExact(counts.events, 1);
+    }
+    verifyEventIndexIfNeeded(physical, decoded, cut, eventRevisions, binding);
+  }
+
+  private static void requireMatchingDomainRecord(Row physical,
+      SystemRecordKeyCodec.DecodedKey decoded, DomainRecord actual) throws IOException {
+    if (actual == null || !sameRow(physical, actual.row())
+        || !decoded.equals(actual.decoded())) throw invalidArtifact();
+  }
+
+  private static void verifyEventIndexIfNeeded(Row row,
+      SystemRecordKeyCodec.DecodedKey decoded, HBaseBackupCutReader.PersistedCut cut,
+      EventRevisionCoverage revisions, SystemTableBinding binding) throws IOException {
+    if (decoded.type() == SystemRecordType.EVENT_REVISION_INDEX) {
+      verifyEventIndex(row, decoded.identity().bytes(), cut, revisions, binding);
     }
   }
 
@@ -792,6 +837,38 @@ final class SnapshotRecordArtifactWriter {
   private static IOException invalidArtifact() { return new IOException("snapshot artifacts do not match their manifest"); }
 
   private static final class Counts { long records; long cells; }
+
+  private record SystemDomainPaths(TableSnapshotProof systemTableProof, Path systemTablePath,
+      Path closurePath, Path auxiliaryPath, Path eventsPath) {}
+
+  private static final class DomainVerificationCounts {
+    private long closure;
+    private long auxiliary;
+    private long events;
+
+    private long closure() { return closure; }
+    private long auxiliary() { return auxiliary; }
+    private long events() { return events; }
+  }
+
+  /** The enclosing writer owns and closes ArtifactOutput; this object owns its domain counts. */
+  private static final class DomainOutput {
+    private final ArtifactOutput output;
+    private final Counts counts;
+
+    private DomainOutput(ArtifactOutput output, Counts counts) {
+      this.output = output;
+      this.counts = counts;
+    }
+
+    private void write(SystemRecordKeyCodec.DecodedKey decoded, Row row) throws IOException {
+      writeDomainRecord(output.data(), decoded, row);
+      counts.records = Math.addExact(counts.records, 1);
+      counts.cells = Math.addExact(counts.cells, row.cells().size());
+    }
+
+    private void finish() throws IOException { writeFooter(output.data(), counts); }
+  }
 
   /** Fixed-size coverage bitmap avoids retaining boxed revision numbers for a large event range. */
   private static final class EventRevisionCoverage {
