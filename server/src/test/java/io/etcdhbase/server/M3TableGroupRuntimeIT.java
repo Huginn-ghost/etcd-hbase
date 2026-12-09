@@ -275,7 +275,7 @@ class M3TableGroupRuntimeIT {
               .get(30, TimeUnit.SECONDS);
           var upgraded = control.read(verify).get(30, TimeUnit.SECONDS)
               .orElseThrow().state();
-          assertEquals(CommitState.EVENT_REGISTRY_FORMAT_VERSION, upgraded.formatVersion());
+          assertEquals(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, upgraded.formatVersion());
           assertTrue(upgraded.supportsEventRevisionIndex());
           assertTrue(upgraded.eventRegistryNamespace().isPresent());
           assertTrue(upgraded.ownerEpoch() > v4OwnerEpoch);
