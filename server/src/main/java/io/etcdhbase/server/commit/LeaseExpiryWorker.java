@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** Runs a single bounded expiry step at a time while this table-group runtime owns M2. */
@@ -43,6 +44,7 @@ public final class LeaseExpiryWorker {
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("m4-expiry-cleanup").start(task);
 
   private final Object lock = new Object();
+  private final Object stepAttemptLock = new Object();
   private final String tableGroup;
   private final ByteKey authorizationDigest;
   private final ByteKey checkpointPrefix = LeaseExpiryCheckpoint.routePrefix();
@@ -63,12 +65,17 @@ public final class LeaseExpiryWorker {
   private final AtomicBoolean clockHealthy = new AtomicBoolean(true);
   private final AtomicBoolean checkpointHealthy = new AtomicBoolean(false);
   private final AtomicLong checkpointOwnerEpoch = new AtomicLong(-1);
+  private final AtomicReference<String> readinessProgress = new AtomicReference<>("not-started");
+  private final AtomicReference<String> lastStepOutcome = new AtomicReference<>("none");
+  private StepAttempt stepAttempt;
   private final CompletableFuture<Void> initialReadiness = new CompletableFuture<>();
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
   private ScheduledFuture<?> scheduled;
   private RequestScope activeScope;
   private boolean cycleOutstanding;
   private boolean running;
+  private boolean initialExpiryClosureComplete;
+  private long initialExpiryClosureOwnerEpoch = -1;
   private long lastIdleWindowStart = -1;
 
   public LeaseExpiryWorker(String tableGroup, ByteKey authorizationDigest, int bucketCount,
@@ -109,6 +116,7 @@ public final class LeaseExpiryWorker {
     synchronized (lock) {
       if (running || drained.isDone()) throw new IllegalStateException("Lease expiry worker cannot start twice");
       running = true;
+      readinessProgress.set("scheduled");
       try {
         scheduleLocked(0);
       } catch (RuntimeException | Error failure) {
@@ -121,24 +129,43 @@ public final class LeaseExpiryWorker {
   /** A clock failure closes readiness because TTL promises and safe expiry depend on this source. */
   public boolean isReady() {
     synchronized (lock) {
-      return clockHealthy.get() && isDataPathReady();
+      return clockHealthy.get() && initialExpiryClosureComplete && isDataPathReady();
     }
   }
 
-  /** Clock-independent operations still require the current owner's verified checkpoint. */
+  /**
+   * Data admission requires startup expiry closure and the current owner's verified checkpoint.
+   * A standby relies on the active owner for expiry mutation, but still requires a healthy clock
+   * before its runtime can serve Lease operations.
+   */
   boolean isDataPathReady() {
     synchronized (lock) {
-      if (!running) return false;
+      if (!running || !initialExpiryClosureComplete) return false;
       Optional<CommitOwnerService.OwnerToken> token = owner.currentToken();
-      return token.isEmpty() || (checkpointHealthy.get()
-          && checkpointOwnerEpoch.get() == token.orElseThrow().epoch());
+      return token.isEmpty() || (initialExpiryClosureOwnerEpoch == token.orElseThrow().epoch()
+          && checkpointHealthy.get() && checkpointOwnerEpoch.get() == token.orElseThrow().epoch());
     }
   }
 
   public boolean isClockHealthy() { return clockHealthy.get(); }
 
+  /** Bounded, non-sensitive startup diagnostics for a failed readiness barrier. */
+  String readinessStatus() {
+    RequestMetrics.LeaseExpirySnapshot snapshot = metrics.leaseExpiry();
+    return readinessProgress.get() + ",checkpointSequence=" + snapshot.checkpointSequence()
+        + ",checkpointWindowStop=" + snapshot.windowStopExclusive()
+        + ",scanRows=" + snapshot.scanRows() + ",candidates=" + snapshot.candidates()
+        + ",revocations=" + snapshot.revocations() + ",retries=" + snapshot.retries()
+        + ",lastStep=" + lastStepOutcome.get();
+  }
+
   /** Completes after the first healthy clock and owner/checkpoint inspection. */
   CompletableFuture<Void> initialReadiness() { return initialReadiness.copy(); }
+
+  /** True only after the startup expiry closure proof succeeded. */
+  boolean initialReadinessSucceeded() {
+    return initialReadiness.isDone() && !initialReadiness.isCompletedExceptionally();
+  }
 
   /** Stops new ticks and cancels only the active unselected owner attempt. */
   public void stop() {
@@ -183,6 +210,7 @@ public final class LeaseExpiryWorker {
   }
 
   private void runCycle() {
+    readinessProgress.set("observing-clock");
     LeaseTimeObservation observation;
     try {
       observation = observeClock();
@@ -201,13 +229,14 @@ public final class LeaseExpiryWorker {
       return;
     }
     Optional<CommitOwnerService.OwnerToken> currentOwner = owner.currentToken();
-    if (currentOwner.isEmpty()) {
+    readinessProgress.set(currentOwner.map(token -> "owner-active-epoch=" + token.epoch())
+        .orElse("owner-standby"));
+    if (currentOwner.isEmpty() && initialExpiryClosureComplete()) {
       clockHealthy.set(true);
       completeInitialReadinessIfReady();
       finishCycle(IDLE_POLL_MILLIS, null, null);
       return;
     }
-    CommitOwnerService.OwnerToken token = currentOwner.orElseThrow();
     RequestScope scope = RequestScope.withTimeout(Duration.ofMillis(timeoutMillis));
     final BudgetManager.Account account;
     try {
@@ -239,12 +268,27 @@ public final class LeaseExpiryWorker {
 
     CompletableFuture<StepOutcome> operation;
     try {
-      operation = inspectCheckpoint(token, observation, scope, account)
-          .thenCompose(status -> dispatchStep(token, status, scope, account));
+      if (currentOwner.isPresent()) {
+        CommitOwnerService.OwnerToken token = currentOwner.orElseThrow();
+        readinessProgress.set("checkpoint-inspection-owner-epoch=" + token.epoch());
+        operation = inspectCheckpoint(token, observation, scope, account)
+            .thenCompose(status -> dispatchStep(token, status, scope, account));
+      } else {
+        readinessProgress.set("standby-checkpoint-inspection");
+        operation = inspectStandbyClosure(observation, scope, account)
+            .thenApply(ignored -> StepOutcome.IDLE);
+      }
     } catch (RuntimeException | Error failure) {
       operation = CompletableFuture.failedFuture(failure);
     }
     operation.whenComplete((outcome, failure) -> {
+      if (failure != null) {
+        readinessProgress.set("retry=" + failureOrigin(failure));
+      } else if (outcome == StepOutcome.RETRY) {
+        readinessProgress.set("step-retry");
+      } else if (initialReadinessSucceeded()) {
+        readinessProgress.set("ready");
+      }
       long delay = failure != null ? RETRY_DELAY_MILLIS
           : outcome == StepOutcome.PROGRESSED ? PROGRESS_DELAY_MILLIS : IDLE_POLL_MILLIS;
       if (failure != null || outcome == StepOutcome.RETRY) metrics.recordLeaseExpiryRetry();
@@ -262,10 +306,24 @@ public final class LeaseExpiryWorker {
         .map(window -> windowMayHaveCandidates(0, window, scope, account))
         .orElseGet(() -> CompletableFuture.completedFuture(true));
     return probe.thenCompose(found -> {
-      if (!found) return CompletableFuture.completedFuture(StepOutcome.IDLE);
+      if (!found) {
+        if (status.idleWindow().isPresent()) {
+          // The durable checkpoint covers everything before this idle window. Its bounded
+          // HBase probe closed the remaining time range without finding an expiry candidate.
+          markInitialExpiryClosureComplete(token.epoch());
+          completeInitialReadinessIfReady();
+          readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
+        }
+        return CompletableFuture.completedFuture(StepOutcome.IDLE);
+      }
       if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
+      readinessProgress.set("j53-step-pending-sequence=" + status.checkpointSequence());
       return sendStep(token, status.checkpointSequence(), scope)
-          .thenApply(sent -> sent ? StepOutcome.PROGRESSED : StepOutcome.RETRY);
+          .thenApply(sent -> {
+            readinessProgress.set("j53-step-" + (sent ? "completed" : "unconfirmed")
+                + "-sequence=" + status.checkpointSequence());
+            return sent ? StepOutcome.PROGRESSED : StepOutcome.RETRY;
+          });
     });
   }
 
@@ -339,6 +397,8 @@ public final class LeaseExpiryWorker {
         return CompletableFuture.completedFuture(new CheckpointStatus(0, false));
       }
       long sequence = state.finalizedSequence();
+      readinessProgress.set("checkpoint-control-owner-epoch=" + token.epoch()
+          + ",finalizedSequence=" + sequence);
       CompletableFuture<Optional<SystemRecordEntry>> latest = sequence == 0
           ? CompletableFuture.completedFuture(Optional.empty())
           : readLatestCheckpoint(sequence, scope, account);
@@ -351,6 +411,71 @@ public final class LeaseExpiryWorker {
         completeInitialReadinessIfReady();
       }
     });
+  }
+
+  /**
+   * A standby cannot run the expiry mutation lane, so it waits until the active owner's durable
+   * checkpoint proves closure through the same healthy inclusive clock lower bound.
+   */
+  private CompletableFuture<Boolean> inspectStandbyClosure(LeaseTimeObservation observation,
+      RequestScope scope, BudgetManager.Account account) {
+    CompletableFuture<Boolean> inspection = readCheckpointControl(scope, account).thenCompose(snapshot -> {
+      if (snapshot.isEmpty()) {
+        return CompletableFuture.failedFuture(
+            new IllegalStateException("Lease expiry control state is missing"));
+      }
+      CommitState state = snapshot.orElseThrow().state();
+      if (!state.supportsLeaseExpiryCheckpoints() || state.ownerInstance().isEmpty()
+          || state.ownerLeaseExpired(clock.millis()) || state.publication().isPresent()) {
+        return CompletableFuture.completedFuture(false);
+      }
+      long finalizedSequence = state.finalizedSequence();
+      if (finalizedSequence == 0) return CompletableFuture.completedFuture(false);
+      return readLatestCheckpoint(finalizedSequence, scope, account)
+          .thenApply(entry -> {
+            boolean closed = standbyCheckpointCovers(entry, finalizedSequence, state, observation);
+            if (closed && owner.currentToken().isEmpty()) {
+              markInitialExpiryClosureComplete(state.ownerEpoch());
+              completeInitialReadinessIfReady();
+            }
+            return closed;
+          });
+    });
+    return inspection.whenComplete((closed, failure) -> {
+      if (failure != null) markCheckpointUnhealthy();
+    });
+  }
+
+  private boolean standbyCheckpointCovers(Optional<SystemRecordEntry> entry,
+      long finalizedSequence, CommitState state, LeaseTimeObservation observation) {
+    if (entry.isEmpty()) return false;
+    final long sequence;
+    final LeaseExpiryCheckpoint checkpoint;
+    try {
+      SystemRecordEntry latest = entry.orElseThrow();
+      sequence = LeaseExpiryCheckpoint.sequence(latest.identity());
+      checkpoint = LeaseExpiryCheckpoint.decode(latest.value());
+      if (checkpoint.sequence() != sequence || sequence > finalizedSequence
+          || checkpoint.bucketCount() != bucketCount || checkpoint.ownerEpoch() > state.ownerEpoch()) {
+        throw new IllegalStateException(
+            "persisted Lease expiry checkpoint failed its owner barrier");
+      }
+    } catch (RuntimeException invalidCheckpoint) {
+      markCheckpointUnhealthy();
+      throw invalidCheckpoint;
+    }
+    if (observation.nowLowerEpochMillis() < checkpoint.trustedTimeLowerEpochMillis()) {
+      clockHealthy.set(false);
+      markCheckpointHealthy(state.ownerEpoch());
+      return false;
+    }
+    clockHealthy.set(observation.healthy());
+    markCheckpointHealthy(state.ownerEpoch());
+    if (!checkpoint.position().idle() || observation.nowLowerEpochMillis() == Long.MAX_VALUE) {
+      return false;
+    }
+    long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(observation.nowLowerEpochMillis());
+    return checkpoint.position().windowStartInclusive() >= closeStop;
   }
 
   private CompletableFuture<Optional<ControlSnapshot>> readCheckpointControl(
@@ -451,7 +576,24 @@ public final class LeaseExpiryWorker {
   }
 
   private void completeInitialReadinessIfReady() {
-    if (isReady()) initialReadiness.complete(null);
+    synchronized (lock) {
+      if (initialExpiryClosureComplete && clockHealthy.get() && isDataPathReady()) {
+        initialReadiness.complete(null);
+      }
+    }
+  }
+
+  private void markInitialExpiryClosureComplete(long ownerEpoch) {
+    synchronized (lock) {
+      initialExpiryClosureComplete = true;
+      initialExpiryClosureOwnerEpoch = ownerEpoch;
+    }
+  }
+
+  private boolean initialExpiryClosureComplete() {
+    synchronized (lock) {
+      return initialExpiryClosureComplete;
+    }
   }
 
   private CheckpointStatus checkpointStatus(Optional<SystemRecordEntry> entry, long finalizedSequence,
@@ -460,6 +602,7 @@ public final class LeaseExpiryWorker {
       metrics.recordLeaseExpiryCheckpoint(token.epoch(), 0, 0);
       clockHealthy.set(observation.healthy());
       markCheckpointHealthy(token.epoch());
+      readinessProgress.set("checkpoint-missing-finalizedSequence=" + finalizedSequence);
       return new CheckpointStatus(0, true);
     }
     final long sequence;
@@ -479,6 +622,11 @@ public final class LeaseExpiryWorker {
     }
     metrics.recordLeaseExpiryCheckpoint(token.epoch(), sequence,
         checkpoint.position().windowStopExclusive());
+    readinessProgress.set("checkpoint-owner-epoch=" + token.epoch() + ",sequence=" + sequence
+        + ",start=" + checkpoint.position().windowStartInclusive()
+        + ",stop=" + checkpoint.position().windowStopExclusive()
+        + ",bucket=" + checkpoint.position().bucket()
+        + ",idle=" + checkpoint.position().idle());
     if (observation.nowLowerEpochMillis() < checkpoint.trustedTimeLowerEpochMillis()) {
       clockHealthy.set(false);
       markCheckpointHealthy(token.epoch());
@@ -488,13 +636,17 @@ public final class LeaseExpiryWorker {
     markCheckpointHealthy(token.epoch());
     if (!checkpoint.position().idle()) return new CheckpointStatus(sequence, true);
     long windowStart = checkpoint.position().windowStartInclusive();
+    long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(observation.nowLowerEpochMillis());
+    if (observation.nowLowerEpochMillis() < Long.MAX_VALUE && windowStart >= closeStop) {
+      markInitialExpiryClosureComplete(token.epoch());
+      return new CheckpointStatus(sequence, false);
+    }
     if (lastIdleWindowStart != windowStart) {
       // Pause between completed expiry windows to leave time for other maintenance.
       // Lease mutations may advance the clock watermark without advancing this scan cursor.
       lastIdleWindowStart = windowStart;
       return new CheckpointStatus(sequence, false);
     }
-    long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(observation.nowLowerEpochMillis());
     if (closeStop <= windowStart) return new CheckpointStatus(sequence, false);
     var idleWindow = bucketCount <= LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BUCKETS
         ? Optional.of(new IdleWindow(windowStart, closeStop)) : Optional.<IdleWindow>empty();
@@ -504,6 +656,8 @@ public final class LeaseExpiryWorker {
   private CompletableFuture<Boolean> windowMayHaveCandidates(int bucket, IdleWindow window,
       RequestScope scope, BudgetManager.Account account) {
     if (bucket == bucketCount) return CompletableFuture.completedFuture(false);
+    readinessProgress.set("idle-window-probe-bucket=" + bucket + "/" + bucketCount
+        + ",start=" + window.start() + ",stop=" + window.stop());
     long maximumBytes = LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES;
     final ReadReservation reservation;
     try {
@@ -537,23 +691,58 @@ public final class LeaseExpiryWorker {
     checkpointOwnerEpoch.set(-1);
   }
 
-  private CompletableFuture<Boolean> sendStep(CommitOwnerService.OwnerToken token,
+  CompletableFuture<Boolean> sendStep(CommitOwnerService.OwnerToken token,
       long checkpointSequence, RequestScope scope) {
-    InvocationId invocation = InvocationId.create();
+    long remaining = Math.min(scope.remainingDeadlineNanos(), MutationForwardRequest.MAX_TIMEOUT_NANOS);
+    if (remaining <= 0) return CompletableFuture.completedFuture(false);
+    StepAttempt attempt = stepAttempt(token, checkpointSequence);
+    InvocationId invocation = attempt.invocationId();
     ByteKey operation = MutationOperationEnvelope.leaseExpiryStep(
         new LeaseExpiryStepCommand(checkpointSequence).encode().bytes());
     ByteKey digest = MutationForwardRequest.digest(tableGroup, operation);
-    long remaining = Math.min(scope.remainingDeadlineNanos(), MutationForwardRequest.MAX_TIMEOUT_NANOS);
-    if (remaining <= 0) return CompletableFuture.completedFuture(false);
     MutationForwardRequest request = new MutationForwardRequest(tableGroup, invocation, digest,
         authorizationDigest, ServiceAuthorizationContextReference.create(identity, authorizationDigest),
         token.epoch(), remaining, 0, operation);
     return relay.forward(request, scope).thenApply(result -> {
       if (result instanceof MutationRelay.KnownResult known) {
-        return java.util.Arrays.equals(known.responseBytes(), invocation.bytes());
+        boolean receiptMatches = java.util.Arrays.equals(known.responseBytes(), invocation.bytes());
+        lastStepOutcome.set("known-receipt-matches=" + receiptMatches
+            + ",sequence=" + checkpointSequence);
+        if (receiptMatches) clearStepAttempt(attempt);
+        return receiptMatches;
       }
+      String detail = result.getClass().getSimpleName();
+      if (result instanceof MutationRelay.KnownRejection rejected) {
+        detail += "/" + rejected.category();
+      } else if (result instanceof MutationRelay.ResultUnknown unknown) {
+        detail += "/" + unknown.category();
+      } else if (result instanceof MutationRelay.LeaseRejection rejected) {
+        detail += "/" + rejected.reason();
+      } else if (result instanceof MutationRelay.SemanticRejection rejected) {
+        detail += "/" + rejected.reason();
+      }
+      lastStepOutcome.set("result=" + detail + ",sequence=" + checkpointSequence);
+      if (!(result instanceof MutationRelay.ResultUnknown)) clearStepAttempt(attempt);
       return false;
     });
+  }
+
+  private StepAttempt stepAttempt(CommitOwnerService.OwnerToken token, long checkpointSequence) {
+    synchronized (stepAttemptLock) {
+      // An indeterminate reply keeps its durable writer ticket keyed by this invocation. The
+      // attempt is worker-local, so a newly opened runtime generation cannot inherit its ID.
+      if (stepAttempt == null || !stepAttempt.matches(token, checkpointSequence)) {
+        stepAttempt = new StepAttempt(token.instance(), token.epoch(), checkpointSequence,
+            InvocationId.create());
+      }
+      return stepAttempt;
+    }
+  }
+
+  private void clearStepAttempt(StepAttempt completed) {
+    synchronized (stepAttemptLock) {
+      if (stepAttempt == completed) stepAttempt = null;
+    }
   }
 
   private boolean sameOwner(CommitOwnerService.OwnerToken token) {
@@ -563,6 +752,19 @@ public final class LeaseExpiryWorker {
 
   private LeaseTimeObservation observeClock() {
     return Objects.requireNonNull(time.observe(), "Lease time observation");
+  }
+
+  private static String failureOrigin(Throwable failure) {
+    Throwable unwrapped = CompletionFailures.unwrapCompletion(failure);
+    for (Throwable cause = unwrapped; cause != null; cause = cause.getCause()) {
+      for (StackTraceElement frame : cause.getStackTrace()) {
+        if (frame.getClassName().startsWith("io.etcdhbase.")) {
+          return cause.getClass().getSimpleName() + "@" + frame.getClassName() + "#"
+              + frame.getMethodName() + ":" + frame.getLineNumber();
+        }
+      }
+    }
+    return unwrapped.getClass().getSimpleName();
   }
 
   private static BackendFailure resourceLimit() {
@@ -576,6 +778,13 @@ public final class LeaseExpiryWorker {
 
   private enum StepOutcome { IDLE, PROGRESSED, RETRY }
   private record IdleWindow(long start, long stop) {}
+  private record StepAttempt(String ownerInstance, long ownerEpoch, long checkpointSequence,
+      InvocationId invocationId) {
+    private boolean matches(CommitOwnerService.OwnerToken owner, long sequence) {
+      return ownerInstance.equals(owner.instance()) && ownerEpoch == owner.epoch()
+          && checkpointSequence == sequence;
+    }
+  }
   private record CheckpointStatus(long checkpointSequence, boolean shouldStep, Optional<IdleWindow> idleWindow) {
     CheckpointStatus(long checkpointSequence, boolean shouldStep) {
       this(checkpointSequence, shouldStep, Optional.empty());

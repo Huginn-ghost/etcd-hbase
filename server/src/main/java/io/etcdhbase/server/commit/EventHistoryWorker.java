@@ -48,6 +48,7 @@ final class EventHistoryWorker {
   private RequestScope service;
   private State state = State.WAITING;
   private Optional<BackendFailure.Category> lastFailure = Optional.empty();
+  private Optional<String> lastFailureOrigin = Optional.empty();
   private Throwable drainFailure;
   private boolean started;
   private boolean running;
@@ -79,6 +80,7 @@ final class EventHistoryWorker {
 
   State state() { synchronized (lock) { return state; } }
   Optional<BackendFailure.Category> lastFailure() { synchronized (lock) { return lastFailure; } }
+  Optional<String> lastFailureOrigin() { synchronized (lock) { return lastFailureOrigin; } }
   CompletableFuture<Void> drained() { return drained.copy(); }
   CompletableFuture<Void> completion() { return complete.copy(); }
   CompletableFuture<Void> initialReadiness() { return initiallyReady.copy(); }
@@ -232,11 +234,13 @@ final class EventHistoryWorker {
               cause.getClass().getSimpleName(), failureLocation(cause));
         }
         lastFailure = Optional.of(category);
+        lastFailureOrigin = Optional.of(failureOrigin(cause));
         metrics.recordEventHistoryFailure(category);
         state = State.RETRYING;
         schedule(RETRY_DELAY_MILLIS);
       } else if (result.finished()) {
         lastFailure = Optional.empty();
+        lastFailureOrigin = Optional.empty();
         state = State.COMPLETE;
         initiallyReady.complete(null);
         successfulCycle = nextSuccessfulCycle;
@@ -244,6 +248,7 @@ final class EventHistoryWorker {
         finished = true;
       } else {
         lastFailure = Optional.empty();
+        lastFailureOrigin = Optional.empty();
         state = State.WAITING;
         initiallyReady.complete(null);
         successfulCycle = nextSuccessfulCycle;
@@ -254,6 +259,19 @@ final class EventHistoryWorker {
     if (successfulCycle != null) successfulCycle.complete(null);
     if (stopped) drainAfterExecutorStops();
     if (finished) complete.complete(null);
+  }
+
+  private static String failureOrigin(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      for (StackTraceElement frame : cause.getStackTrace()) {
+        if (frame.getClassName().startsWith("io.etcdhbase.")
+            && !frame.getClassName().equals(BackendFailure.class.getName())) {
+          return cause.getClass().getSimpleName() + "@" + frame.getClassName() + "#"
+              + frame.getMethodName() + ":" + frame.getLineNumber();
+        }
+      }
+    }
+    return failure.getClass().getSimpleName();
   }
 
   private static Throwable appendFailure(Throwable primary, Throwable additional) {

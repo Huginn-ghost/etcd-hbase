@@ -120,6 +120,7 @@ final class BackupRestoreImportIT {
   private static final String TRUST_DOMAIN = "j57-isolated-it";
 
   @TempDir Path directory;
+  private LeaseState expectedLeaseState;
 
   @Test
   @Timeout(value = 900, unit = TimeUnit.SECONDS)
@@ -164,7 +165,7 @@ final class BackupRestoreImportIT {
             "sha256:" + sourcePlan.source().fingerprint(), identity, provider,
             new io.etcdhbase.core.commit.SnapshotPinConfiguration(2, 16,
                 Duration.ofSeconds(60)));
-        LeaseState expectedLeaseState = LeaseState.grant(new LeaseIdentity(735, 9), 86_400,
+        expectedLeaseState = LeaseState.grant(new LeaseIdentity(735, 9), 86_400,
             Math.addExact(System.currentTimeMillis(), TimeUnit.DAYS.toMillis(2)), 1);
         BackupCut backupCut = establishBackupCut(admin, provider, identity, sourcePlan,
             expectedLeaseState);
@@ -431,7 +432,6 @@ final class BackupRestoreImportIT {
             EventRevisionIndex.fromSelected(decision, root), scope)));
     cas(control, scope, current -> current.finalizePublication(transaction));
     cas(control, scope, current -> current.advanceCompactRevision(2));
-
     ByteKey leaseStateIdentity = LeaseRecordIdentity.stateVersion(
         leaseState.identity().leaseId(), leaseState.sequence());
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
