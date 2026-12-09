@@ -139,6 +139,8 @@ final class EventBackfillCycle {
   }
 
   private CycleResult execute(CommitOwnerService.OwnerToken owner, RequestScope parent) throws Exception {
+    SelectedPublicationRecovery.resumeIfPending(stores.control(), stores.invocations(),
+        stores.finalizer(), owner, clock, parent).join();
     Optional<EventIndexBackfillCheckpoint> current = readCheckpoint(parent);
     try (Child windowScope = new Child(parent)) {
       var account = budgets.admitReserved(tableGroup, windowScope.scope, RESERVATION, READ_LIMITS);

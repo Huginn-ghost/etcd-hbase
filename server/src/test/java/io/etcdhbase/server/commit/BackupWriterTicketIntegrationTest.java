@@ -13,6 +13,8 @@ import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.BackupWriterTicketManager;
 import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.CommitFinalizer;
+import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
@@ -26,6 +28,7 @@ import io.etcdhbase.core.commit.ManifestChildReference;
 import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.OwnerForwarding;
+import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
@@ -44,6 +47,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -107,6 +111,62 @@ class BackupWriterTicketIntegrationTest {
       assertEquals("complete", retried.join());
       assertTrue(control.state.get().backupWriterTickets().isEmpty());
       assertEquals(initialVersion + 2, control.state.get().stateVersion());
+    }
+  }
+
+  @Test
+  void eventBackfillRetryFinalizesPublicationLeftPendingByUnknownOutcome() {
+    var control = new MemoryControl(readyState());
+    CommitState initial = control.state.get();
+    var owner = new CommitOwnerService.OwnerToken("owner", initial.ownerEpoch());
+    var invocationId = InvocationId.create();
+    var transactionId = TransactionId.create();
+    var manifestRoot = ByteKey.copyOf(new byte[] {9});
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
+    var binding = InvocationBinding.begin(invocationId, PROFILE, PROFILE, transactionId,
+        owner.epoch(), initial.publishedSequence(), initial.publishedRevision())
+        .seal(manifestRoot).selected(ByteKey.copyOf(new byte[] {8}));
+    var slot = new PublicationSlot(transactionId, invocationId, owner.epoch(),
+        initial.publishedSequence(), initial.publishedRevision(), initial.publishedSequence() + 1,
+        initial.publishedRevision(), false, manifestRoot, ByteKey.copyOf(new byte[32]));
+    mutate(control, state -> state.publish(slot));
+    InvocationRepository invocations = invocationRepository(binding);
+    var attempts = new AtomicInteger();
+    CommitFinalizer finalizer = (invocation, publication, scope) -> {
+      if (attempts.getAndIncrement() == 0) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      return finalizeSelectedForTest(control, transactionId, publication, scope);
+    };
+
+    try (var failedScope = RequestScope.withoutDeadline()) {
+      var failed = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
+          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", failedScope,
+          admitted -> SelectedPublicationRecovery.resumeIfPending(control, invocations, finalizer,
+              owner, clock, admitted));
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(failed)).category());
+      assertEquals(1, control.state.get().backupWriterTickets().size());
+      assertTrue(control.state.get().publication().isPresent());
+    }
+    mutate(control, state -> state.beginBackupMaintenance(
+        UUID.fromString("00000000-0000-0000-0000-000000000089")));
+    assertTrue(control.state.get().backupMaintenanceFence().orElseThrow().admissionClosed());
+
+    try (var retryScope = RequestScope.withoutDeadline()) {
+      var retried = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
+          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", retryScope,
+          admitted -> SelectedPublicationRecovery.resumeIfPending(control, invocations, finalizer,
+              owner, clock, admitted));
+
+      retried.join();
+      CommitState recovered = control.state.get();
+      assertTrue(recovered.publication().isEmpty());
+      assertEquals(recovered.publishedSequence(), recovered.finalizedSequence());
+      assertEquals(recovered.publishedRevision(), recovered.finalizedRevision());
+      assertTrue(recovered.backupWriterTickets().isEmpty());
+      assertEquals(2, attempts.get());
     }
   }
 
@@ -323,6 +383,42 @@ class BackupWriterTicketIntegrationTest {
         .reserveEventRegistry("owner", 5, 15, namespace)
         .upgradeEventRegistryFormat("owner", 6, 16, namespace)
         .enableAuthorizationBarrier("owner", 7, 17);
+  }
+
+  private static InvocationRepository invocationRepository(InvocationBinding binding) {
+    return new InvocationRepository() {
+      @Override public CompletableFuture<Optional<InvocationBinding>> read(
+          InvocationId invocationId, RequestScope scope) {
+        return CompletableFuture.completedFuture(binding.invocationId().equals(invocationId)
+            ? Optional.of(binding) : Optional.empty());
+      }
+      @Override public CompletableFuture<SystemRecordStore.CreateResult> createIfAbsent(
+          InvocationBinding proposed, RequestScope scope) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+      }
+      @Override public CompletableFuture<Boolean> compareAndSet(
+          InvocationBinding expected, InvocationBinding replacement, RequestScope scope) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+      }
+    };
+  }
+
+  private static CompletableFuture<CommitOutcomeResolver.Resolution> finalizeSelectedForTest(
+      MemoryControl control, TransactionId transactionId,
+      CommitOutcomeResolver.Resolution publication, RequestScope scope) {
+    var ticket = scope.backupWriterTicket().orElseThrow();
+    return new BackupWriterTicketManager(control).isAdmitted(ticket, scope).thenCompose(admitted -> {
+      assertTrue(admitted, "the pre-freeze worker ticket must remain admitted for finalization");
+      return control.read(scope).thenCompose(found -> {
+        CommitState state = found.orElseThrow().state();
+        CommitState finalized = state.finalizePublication(transactionId);
+        return control.compareAndSet(found.orElseThrow(), finalized, scope).thenApply(updated -> {
+          assertTrue(updated);
+          return new CommitOutcomeResolver.Resolution(CommitOutcomeResolver.State.SELECTED_FINALIZED,
+              publication.decision(), Optional.empty());
+        });
+      });
+    });
   }
 
   private static Throwable failure(CompletableFuture<?> future) {
