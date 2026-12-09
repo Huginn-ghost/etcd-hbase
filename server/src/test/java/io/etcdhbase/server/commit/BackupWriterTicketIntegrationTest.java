@@ -11,6 +11,7 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.BackupMaintenanceFence;
 import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.BackupWriterTicketManager;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.CommitDecision;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitFinalizer;
@@ -39,6 +40,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -53,6 +55,34 @@ import org.junit.jupiter.api.Test;
 
 class BackupWriterTicketIntegrationTest {
   private static final ByteKey PROFILE = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void publicationHandoffTransfersNonMutationTicketToDetachedServiceScope() throws Exception {
+    var control = new MemoryControl(readyState());
+    var initial = control.state.get();
+    var owner = new CommitOwnerService.OwnerToken("owner", initial.ownerEpoch());
+    var ticketId = UUID.fromString("00000000-0000-0000-0000-000000000091");
+    var invocation = new InvocationId(ticketId);
+    var binding = InvocationBinding.begin(invocation, PROFILE, PROFILE, TransactionId.create(),
+        owner.epoch(), initial.publishedSequence(), initial.publishedRevision());
+    var handoff = new BoundedPublicationHandoff(1, 1, Duration.ofSeconds(5));
+    try (var scope = RequestScope.withoutDeadline()) {
+      var operation = BackupWriterTicketWork.run(control, "table-group", owner,
+          BackupWriterTicket.Kind.LEASE_RENEWAL, ticketId, scope, admitted ->
+              handoff.transfer(binding, admitted, serviceScope ->
+                  BackupWriterTicketWork.runForCurrentOwner(control, "table-group",
+                      BackupWriterTicket.Kind.OWNER_MUTATION, ticketId, serviceScope,
+                      transferred -> CompletableFuture.completedFuture(
+                          transferred.backupWriterTicket().orElseThrow().kind()))));
+
+      assertEquals(BackupWriterTicket.Kind.LEASE_RENEWAL, operation.join());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    } finally {
+      handoff.close();
+      handoff.drained().get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertTrue(handoff.awaitTermination(Duration.ofSeconds(5)));
+    }
+  }
 
   @Test
   void backgroundWriterTicketRemainsUntilPhysicalProducerDrain() {
