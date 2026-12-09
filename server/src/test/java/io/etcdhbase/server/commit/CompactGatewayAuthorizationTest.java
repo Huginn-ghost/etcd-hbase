@@ -341,6 +341,7 @@ class CompactGatewayAuthorizationTest {
     }
 
     private void configureControl() {
+      when(control.tableGroupId()).thenReturn(Optional.of(GROUP));
       when(control.read(any())).thenAnswer(ignored -> CompletableFuture.completedFuture(Optional.of(
           new ControlSnapshot(state.get(), ByteBuffer.allocate(8).putLong(state.get().stateVersion()).array()))));
       when(control.compareAndSet(any(), any(), any())).thenAnswer(call -> CompletableFuture.completedFuture(
