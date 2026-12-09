@@ -26,6 +26,7 @@ import io.etcdhbase.core.auth.TargetConfigurationBarriers;
 import io.etcdhbase.core.auth.AuthSessionException;
 import io.etcdhbase.core.auth.AuthSessionStore;
 import io.etcdhbase.core.auth.AuthSlot;
+import io.etcdhbase.core.auth.AuthToken;
 import io.etcdhbase.core.auth.CredentialEnvelope;
 import io.etcdhbase.core.auth.SubjectAuthority;
 import io.etcdhbase.core.bytes.ByteKey;
@@ -1645,6 +1646,86 @@ class AuthSessionServiceTest {
     var failure = assertThrows(java.util.concurrent.ExecutionException.class,
         () -> service.resolve(token.tokenForResponse(), request).toCompletableFuture().get());
     assertEquals(reason, ((AuthSessionException) failure.getCause()).reason());
+  }
+
+  static void verifyRestoredGenerationIdentity(Path temporary) throws Exception {
+    AuthSessionServiceTest fixture = new AuthSessionServiceTest();
+    fixture.temporary = temporary;
+    FakeStore store = new FakeStore();
+    FakeIdentityManager identities = new FakeIdentityManager();
+    ByteKey targetDataset = key(32, 42);
+    String targetTrustDomain = "restore-target-trust";
+    String targetIdentityDomain = "restore-target-identity";
+    var targetGroup = familyGroup(SCOPE, targetDataset, targetIdentityDomain);
+
+    try (var keys = fixture.keyProvider("key-1", temporary.resolve("restore-identity-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var sourceCredentials = credentials();
+        var invalidCredentials = credentials();
+        var retryCredentials = credentials()) {
+      var protector = new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom());
+      var sourceBarriers = new TargetAuthorizationBarriers(store, "milvus", Map.of("group",
+          new TargetAuthorizationBarriers.Group("hbase-provider", SCOPE, DATASET, store.installer)));
+      AuthSessionService source = familyService(store, protector, identities, SCOPE, DATASET,
+          "realm", sourceBarriers);
+      try {
+        var sourceToken = source.authenticate(sourceCredentials, request).toCompletableFuture().get();
+        ByteKey sourceTokenDigest;
+        try (AuthToken parsed = AuthToken.parse(sourceToken.tokenForResponse())) {
+          sourceTokenDigest = parsed.digest();
+        }
+        AuthSession sourceSession = store.sessions.get(sourceTokenDigest);
+        var oldReference = io.etcdhbase.server.commit.SessionAuthorizationContextReference
+            .fromSession(sourceSession);
+
+        store.registry.current = AuthDeploymentRegistry.initial(targetTrustDomain, List.of(targetGroup));
+        var targetBarriers = new TargetAuthorizationBarriers(store, targetTrustDomain,
+            Map.of("group", new TargetAuthorizationBarriers.Group(
+                "hbase-provider", SCOPE, targetDataset, store.installer)));
+        AuthSessionService target = new AuthSessionService(store, protector, identities,
+            targetTrustDomain, "hbase-provider", SCOPE, targetDataset, Duration.ofMinutes(5), 8,
+            Clock.systemUTC(), new SecureRandom(), store.registry, targetBarriers,
+            targetIdentityDomain, targetGroup.configurationDigest());
+        try {
+          var oldTokenFailure = assertThrows(java.util.concurrent.ExecutionException.class,
+              () -> target.resolve(sourceToken.tokenForResponse(), request).toCompletableFuture().get());
+          assertEquals(AuthSessionException.Reason.INVALID_TOKEN,
+              ((AuthSessionException) oldTokenFailure.getCause()).reason());
+          var oldReferenceFailure = assertThrows(java.util.concurrent.ExecutionException.class,
+              () -> target.resolveByDigest(oldReference.tokenDigest(), request).toCompletableFuture().get());
+          assertEquals(AuthSessionException.Reason.INVALID_TOKEN,
+              ((AuthSessionException) oldReferenceFailure.getCause()).reason());
+
+          identities.rejectCredentials = true;
+          var rejected = assertThrows(java.util.concurrent.ExecutionException.class,
+              () -> target.authenticate(invalidCredentials, request).toCompletableFuture().get());
+          assertEquals(AuthSessionException.Reason.INVALID_CREDENTIALS,
+              ((AuthSessionException) rejected.getCause()).reason());
+          identities.rejectCredentials = false;
+          identities.authentication = CompletableFuture.failedFuture(
+              new BackendIdentityException(BackendIdentityException.Reason.BACKEND_UNAVAILABLE));
+          var unavailable = assertThrows(java.util.concurrent.ExecutionException.class,
+              () -> target.authenticate(retryCredentials, request).toCompletableFuture().get());
+          assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+              ((AuthSessionException) unavailable.getCause()).reason());
+
+          identities.authentication = null;
+          var freshToken = target.authenticate(retryCredentials, request)
+              .toCompletableFuture().get();
+          var resolved = target.resolve(freshToken.tokenForResponse(), request)
+              .toCompletableFuture().get();
+          assertEquals(targetDataset, resolved.session().datasetDigest());
+          assertEquals(targetTrustDomain, resolved.session().trustDomain());
+          assertNotEquals(sourceSession.sessionId(), resolved.session().sessionId());
+          resolved.release().toCompletableFuture().get();
+          assertResolutionRejected(target, sourceToken, request, AuthSessionException.Reason.INVALID_TOKEN);
+        } finally {
+          target.close();
+        }
+      } finally {
+        source.close();
+      }
+    }
   }
 
   private AuthSessionService service(FakeStore store, AesGcmCredentialEnvelopeProtector protector,
