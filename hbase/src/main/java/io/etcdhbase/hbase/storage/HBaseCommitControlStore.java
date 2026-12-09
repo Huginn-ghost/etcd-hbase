@@ -195,13 +195,18 @@ public final class HBaseCommitControlStore implements CommitControlStore {
 
   /** Rejects decoded replacements unless they are exact, legal maintenance state transitions. */
   static boolean isValidBackupMaintenanceTransition(CommitState observed, CommitState replacement) {
-    boolean backupStateUnchanged = observed.backupMaintenanceFence().equals(replacement.backupMaintenanceFence())
+    boolean backupStateUnchanged = observed.backupMaintenanceFence()
+        .equals(replacement.backupMaintenanceFence())
         && observed.backupWriterTickets().equals(replacement.backupWriterTickets())
         && observed.backupFenceGeneration() == replacement.backupFenceGeneration();
-    boolean remainsBeforeBackupFormat = observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
-        && replacement.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION;
+    // Control formats 1 through 6 predate durable backup-maintenance state. Ordinary, separately
+    // validated format upgrades must be allowed while those backup-specific fields remain absent.
     if (backupStateUnchanged
-        && (observed.formatVersion() == replacement.formatVersion() || remainsBeforeBackupFormat)) return true;
+        && observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        && replacement.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {
+      return true;
+    }
+    if (observed.formatVersion() == replacement.formatVersion() && backupStateUnchanged) return true;
     try {
       if (observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
           && replacement.formatVersion() == CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {
@@ -234,16 +239,6 @@ public final class HBaseCommitControlStore implements CommitControlStore {
       if (removed.size() == 1 && replacement.backupWriterTickets().size()
           == observed.backupWriterTickets().size() - 1) {
         return sameControlState(replacement, observed.releaseBackupWriter(removed.getFirst().ticketId()));
-      }
-      List<BackupWriterTicket> rebound = replacement.backupWriterTickets().stream()
-          .filter(candidate -> observed.backupWriterTickets().stream()
-              .anyMatch(existing -> existing.ticketId().equals(candidate.ticketId())
-                  && !existing.equals(candidate)))
-          .toList();
-      if (rebound.size() == 1
-          && replacement.backupWriterTickets().size() == observed.backupWriterTickets().size()) {
-        return sameControlState(replacement,
-            observed.rebindSelectedPublicationWriter(rebound.getFirst()));
       }
       if (replacement.backupMaintenanceFence().isEmpty()) return false;
       BackupMaintenanceFence fence = replacement.backupMaintenanceFence().orElseThrow();

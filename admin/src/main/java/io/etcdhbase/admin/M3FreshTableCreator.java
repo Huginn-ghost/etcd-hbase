@@ -198,7 +198,7 @@ final class M3FreshTableCreator {
     }
   }
 
-  private static PlannedHBaseTable planned(M3TableGroupPlan plan,
+  static PlannedHBaseTable planned(M3TableGroupPlan plan,
       TableSchemaCandidate table, String clusterId) {
     PlannedHBaseTable base = PlannedHBaseTable.from(plan.source(), table, clusterId);
     return addStorageAttributes(plan, table, base);

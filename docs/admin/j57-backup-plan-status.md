@@ -6,6 +6,8 @@ J57.1 提供 version 1 的备份 `manifest` 格式、严格的 `plan` 命令和�
 
 `coverage.event_from_revision_exclusive` 是事件覆盖的 exclusive 下界，`event_through_revision_inclusive` 是 inclusive 上界。为保留仍可 Watch 回放的压缩边界事件 C，连续覆盖的 exclusive 下界必须是 `max(0, C - 1)`；C=0 时覆盖所有正 revision，C=R 时区间只覆盖边界 revision C。COMPLETE 清单要求 R 为正数；INCOMPLETE plan 的边界仍按其独立规则校验，可以保留尚未建立的零值。
 
+J57.3 snapshot proof 还绑定一致切点的原始 `owner_epoch` 和 `state_version`。逻辑 artifact 格式版本 3 将这两个值写入每个 artifact 头；旧格式不能提供 J53 `RestoreRoot.SourceCut` 所需的完整来源切点，不能作为 J57.4 导入输入。
+
 ## 1. Plan
 
 输入必须是一个现存的普通 `manifest` 文件，最终路径不能是符号链接。`plan` 只接受当前格式版本和 `INCOMPLETE` 清单，并检查 `operation`、`table`、`format profile`、`salt` 参数、边界、`coverage`、`artifact` 引用及资源限制。它不会创建目录、`checkpoint`、锁或 `artifact`，也不会启动备份。
@@ -34,3 +36,20 @@ scripts/dev/admin-command.sh \
 `status` 固定输出 `checkpoint_state` 为 `NOT_READ`，`artifact_contents` 为 `NOT_VERIFIED`，`consistent_cut`、`immutable_artifact_binding` 和 `recovery_readiness` 均为 `NOT_ESTABLISHED`。它不会读取或创建 `checkpoint`，也不执行快照、导入或恢复。
 
 两个命令通过 `scripts/dev/admin-command.sh` 运行。该开发包装脚本会先构建 admin reactor 的 `package`；构建命令可能执行模块测试，不能把它当成无副作用的单元测试命令。
+
+## 3. Restore import
+
+`restore` 只接受已验证的 COMPLETE J57.3 manifest 和完整 artifact 集。目标使用新的恢复 operation ID、物理表名、generation 和逻辑 cluster ID；target salt profile 必须与来源不同。导入先将 artifact 流写入恢复 operation 专属的 staging 表，再调用 J53 importer 重编码表绑定、系统记录、索引和 guard。只有 restore-root 与目标 selected 校验都持久成功后才报告 `TARGET_VERIFIED`。来源物理表只作为 artifact 和绑定校验的身份，不会被写入。缺少 `owner_epoch/state_version` 的旧 snapshot proof 可以被解析，但不能建立 J53 SourceCut，因此会在建表前拒绝导入。
+
+```sh
+scripts/dev/admin-command.sh \
+  io.etcdhbase.admin.BackupRestoreImportCommand \
+  restore --initialization /absolute/path/to/initialization.json \
+  --operator /absolute/path/to/operator.json \
+  --table-group dataset --history-layout SEPARATE_HISTORY_TABLE \
+  --target-salt-profile salt-v2 \
+  --backup-directory /absolute/path/to/operation-directory \
+  --restore-operation-id 3d638ab8-35d2-4a11-bfae-09e11b536e78
+```
+
+如果进程退出或 ACK 未知，修正环境后使用同一个 restore operation ID 续跑；不要复用来源备份的 operation ID。已存在但不属于该 operation 的目标表会使导入失败，保留其 descriptor。成功输出包含目标 generation、cluster ID、selected layout 和 restore-root 摘要。
