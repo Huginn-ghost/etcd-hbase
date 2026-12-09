@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -76,8 +77,12 @@ class CompactGatewayAuthorizationTest {
     for (int scenario = 0; scenario < 4; scenario++) {
       var fixture = new Fixture();
       int selected = scenario;
-      fixture.permissions = attempt -> CompletableFuture.completedFuture(
-          List.of(selected != 1 && (selected != 2 || attempt == 1), true, true));
+      fixture.permissions = attempt -> CompletableFuture.completedFuture(List.of(
+          switch (selected) {
+            case 1 -> false; // Reject before durable ticket admission.
+            case 2 -> attempt == 1; // Reject before creating the compaction operation.
+            default -> true;
+          }, true, true));
       if (scenario == 3) fixture.revalidation = attempt -> attempt < 3
           ? CompletableFuture.completedFuture(fixture.resolved())
           : CompletableFuture.failedFuture(invalidToken());
@@ -103,11 +108,26 @@ class CompactGatewayAuthorizationTest {
           assertEquals(AuthorizationScopeDigest.fromIdentity(USER),
               CompactionOperation.decode(ByteKey.copyOf(completed.operationResult())).authorizationDigest());
           assertEquals(5, fixture.state.get().compactRevision());
-          assertEquals(2, fixture.permissionChecks.get());
+          assertEquals(3, fixture.permissionChecks.get());
+          assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
         } else {
           assertInstanceOf(io.etcdhbase.core.commit.OwnerForwarding.Unknown.class, reply);
-          if (scenario == 1) fixture.requireUnchanged();
-          else fixture.requirePreparedWithoutSelection();
+          switch (scenario) {
+            case 1 -> {
+              assertEquals(1, fixture.permissionChecks.get());
+              fixture.requireUnchanged();
+            }
+            case 2 -> {
+              assertEquals(2, fixture.permissionChecks.get());
+              fixture.requireRejectedBeforeOperationCreation();
+            }
+            case 3 -> {
+              assertEquals(2, fixture.permissionChecks.get());
+              assertEquals(3, fixture.sessionChecks.get());
+              fixture.requireForwardedPreparedWithoutSelection();
+            }
+            default -> throw new AssertionError("unexpected authorization scenario");
+          }
         }
         verify(fixture.connections, never()).connectionFor(SERVICE);
       } finally {
@@ -406,6 +426,28 @@ class CompactGatewayAuthorizationTest {
           CompactionOperation.decode(values.values().iterator().next()).stage());
       assertSame(initialState, state.get());
       verify(control, never()).compareAndSet(any(), any(), any());
+    }
+
+    private void requireForwardedPreparedWithoutSelection() {
+      assertEquals(1, values.size());
+      assertEquals(CompactionOperation.Stage.PREPARED,
+          CompactionOperation.decode(values.values().iterator().next()).stage());
+      requireCompactionUnselectedAndTicketSettled();
+      verify(control, times(2)).compareAndSet(any(), any(), any());
+    }
+
+    private void requireRejectedBeforeOperationCreation() {
+      assertTrue(values.isEmpty());
+      verify(records, never()).createIfAbsent(any(), any(), any(), any());
+      requireCompactionUnselectedAndTicketSettled();
+      verify(control, times(2)).compareAndSet(any(), any(), any());
+    }
+
+    private void requireCompactionUnselectedAndTicketSettled() {
+      assertEquals(initialState.compactRevision(), state.get().compactRevision());
+      assertEquals(initialState.compactOperationId(), state.get().compactOperationId());
+      assertTrue(state.get().backupWriterTickets().isEmpty());
+      assertEquals(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, state.get().formatVersion());
     }
   }
 
