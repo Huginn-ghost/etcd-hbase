@@ -8,7 +8,8 @@ import java.util.Optional;
 
 /**
  * Bounded scan result in storage order. The exclusive cursor is the last inspected identity, including
- * retired rows that have no live entry. Encoded bytes include those inspected retirement records.
+ * retired rows that have no live entry. Identity order follows the storage codec, not necessarily
+ * {@link ByteKey}'s natural order. Encoded bytes include inspected retirement records.
  */
 public record SystemRecordPage(List<SystemRecordEntry> entries,
     Optional<ByteKey> lastIdentity, boolean exhausted, long encodedBytes,
@@ -47,14 +48,11 @@ public record SystemRecordPage(List<SystemRecordEntry> entries,
       throw new IllegalArgumentException("invalid system record page");
     }
     var identities = new HashSet<ByteKey>();
-    ByteKey previous = null;
     for (var identity : inspectedIdentities) {
       Objects.requireNonNull(identity, "inspected identity");
-      if (identity.length() == 0 || !identities.add(identity)
-          || previous != null && previous.compareTo(identity) >= 0) {
-        throw new IllegalArgumentException("system record page identities are not strictly ordered");
+      if (identity.length() == 0 || !identities.add(identity)) {
+        throw new IllegalArgumentException("system record page identities are empty or duplicated");
       }
-      previous = identity;
     }
     for (var entry : entries) {
       if (!inspectedIdentities.isEmpty() && !identities.contains(entry.identity())) {

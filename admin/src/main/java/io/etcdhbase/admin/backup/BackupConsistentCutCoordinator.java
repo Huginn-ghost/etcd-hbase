@@ -19,12 +19,6 @@ public final class BackupConsistentCutCoordinator {
   private final Duration drainTimeout;
   private final long pollMillis;
 
-  /** Fail-closed constructor retained for callers that have not assembled a table-group verifier. */
-  public BackupConsistentCutCoordinator(BackupMaintenanceOperationStore operations) {
-    this(operations, (request, scope) -> CompletableFuture.failedFuture(
-        new BackendFailure(BackendFailure.Category.UNAVAILABLE)), Duration.ofSeconds(30), 25);
-  }
-
   public BackupConsistentCutCoordinator(BackupMaintenanceOperationStore operations,
       BackupClosureVerifier closureVerifier) {
     this(operations, closureVerifier, Duration.ofSeconds(30), 25);

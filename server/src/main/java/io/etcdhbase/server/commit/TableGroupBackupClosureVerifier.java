@@ -209,6 +209,31 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
         : CompletableFuture.completedFuture(null);
   }
 
+  static void validatePageCursor(Optional<ByteKey> after, SystemRecordPage page) {
+    Objects.requireNonNull(after, "after");
+    Objects.requireNonNull(page, "page");
+    if (page.inspectedIdentities().size() < page.entries().size()
+        || page.physicalRows() < page.inspectedIdentities().size()
+        || page.physicalRows() > page.inspectedIdentities().size() + (page.exhausted() ? 0 : 1)
+        || page.physicalRows() > PAGE_ROWS + 1L || page.encodedBytes() > PAGE_BYTES
+        || page.exhausted() && page.physicalRows() != page.inspectedIdentities().size()
+        || page.entries().size() > PAGE_ROWS
+        || !page.exhausted() && page.inspectedIdentities().isEmpty()
+        || !page.exhausted() && page.lastIdentity().isEmpty()
+        || !page.inspectedIdentities().isEmpty()
+            && !page.lastIdentity().equals(Optional.of(
+                page.inspectedIdentities().get(page.inspectedIdentities().size() - 1)))
+        // The storage codec orders encoded row keys; logical identities need not share that order.
+        || after.isPresent() && page.lastIdentity().filter(after.orElseThrow()::equals).isPresent()) {
+      throw new IllegalStateException("system-record closure page violates its bounded cursor contract");
+    }
+    for (SystemRecordEntry entry : page.entries()) {
+      if (!page.inspectedIdentities().contains(entry.identity())) {
+        throw new IllegalStateException("system-record page entry is missing from its inspected cursor");
+      }
+    }
+  }
+
   private CompletableFuture<Void> validatePinRoots(Boundaries boundaries,
       Walk walk) {
     return validatePinRoots(pinProtections(boundaries), walk.roots, walk.verifiedEventRoots);
@@ -381,7 +406,7 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
       }
       return records.scanBucket(type, bucket, after, PAGE_ROWS, PAGE_BYTES, scope)
           .thenComposeAsync(found -> {
-            validatePage(type, bucket, after, found);
+            validatePageCursor(after, found);
             rows = Math.addExact(rows, found.inspectedIdentities().size());
             bytes = Math.addExact(bytes, found.encodedBytes());
             rowsByType.merge(type, (long) found.inspectedIdentities().size(), Math::addExact);
@@ -445,100 +470,162 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
 
     private CompletableFuture<Void> validateLive(SystemRecordType type, SystemRecordEntry entry) {
       try {
-        switch (type) {
-          case INVOCATION -> {
-            InvocationBinding binding = InvocationMessages.decode(entry.value().bytes());
-            if (!entry.identity().equals(ByteKey.copyOf(binding.invocationId().bytes()))) {
-              return failed("invocation row identity differs from its payload");
-            }
-            return verifyInvocation(binding);
-          }
-          case DECISION -> {
-            CommitDecision decision = CommitDecisionMessages.decode(entry.value().bytes());
-            if (entry.identity().length() != Long.BYTES
-                || ByteBuffer.wrap(entry.identity().bytes()).getLong() != decision.sequence()) {
-              return failed("decision row identity differs from its payload");
-            }
-            return verifyDecision(decision);
-          }
-          case EVENT_REVISION_INDEX -> {
-            EventRevisionIndex index = EventRevisionIndexMessages.decode(entry.value().bytes());
-            if (entry.identity().length() != Long.BYTES
-                || ByteBuffer.wrap(entry.identity().bytes()).getLong() != index.decision().revision()) {
-              return failed("event index row identity differs from its payload");
-            }
-            return verifyEventIndex(index);
-          }
+        return switch (type) {
+          case INVOCATION -> validateInvocationRecord(entry);
+          case DECISION -> validateDecisionRecord(entry);
+          case EVENT_REVISION_INDEX -> validateEventRevisionIndex(entry);
           case MANIFEST -> validateManifest(entry);
-          case CANDIDATE -> {
-            var candidate = ManifestMessages.decodeCandidate(entry.value().bytes());
-            if (!candidate.systemIdentity().equals(entry.identity())) {
-              return failed("candidate payload differs from its row identity");
-            }
-          }
-          case EVENT -> {
-            var event = ManifestMessages.decodeEvent(entry.value().bytes());
-            if (!event.systemIdentity().equals(entry.identity())) {
-              return failed("event payload differs from its row identity");
-            }
-          }
+          case CANDIDATE -> validateCandidate(entry);
+          case EVENT -> validateEvent(entry);
           case RESULT -> validateResult(entry);
           case AUXILIARY -> validateAuxiliary(entry);
-          case LEASE_STATE -> {
-            LeaseState state = LeaseStateMessages.decode(entry.value());
-            if (LeaseRecordIdentity.sequence(entry.identity()) != state.sequence()) {
-              return failed("Lease state row sequence differs from its payload");
-            }
-          }
-          case LEASE_ENUMERATION -> LeaseEnumerationPointer.decode(entry.value());
-          case EXPIRY_CANDIDATE -> {
-            ExpiryCandidateIdentity.decode(entry.identity());
-            ExpiryCandidateRecord.decode(entry.value());
-          }
-          case LEASE_BINDING -> {
-            var identity = LeaseBindingIdentity.decode(entry.identity());
-            var binding = LeaseBindingMessages.decode(entry.value());
-            if (identity.leaseId() != binding.identity().leaseId()
-                || identity.incarnation() != binding.identity().incarnation()
-                || !identity.key().equals(binding.key()) || identity.sequence() != binding.sequence()) {
-              return failed("Lease binding row identity differs from its payload");
-            }
-          }
-          case LEASE_RESULT -> LeaseGrantResultMessages.decode(entry.value());
-          case LEASE_EXPIRY_CHECKPOINT -> LeaseExpiryCheckpoint.decode(entry.value());
-          case EVENT_INDEX_BACKFILL_CHECKPOINT -> {
-            var checkpoint = EventIndexBackfillCheckpoint.decode(entry.value());
-            if (EventIndexBackfillCheckpoint.sequence(entry.identity()) != checkpoint.sequence()) {
-              return failed("event backfill row identity differs from its payload");
-            }
-          }
-          case RECOVERY_CHECKPOINT -> validateRecoveryCheckpoint(entry.value());
-          case COMPACTION -> CompactionOperation.decode(entry.value());
-          case TABLE_GROUP_IDENTITY -> validateTableIdentity(entry);
-          case ROW_FENCE -> RowFenceMessages.decode(entry.value().bytes());
-          case MAINTENANCE_ALARM -> MaintenanceAlarmMessages.decode(entry.value().bytes());
-          case DEPLOYMENT_BINDING -> DeploymentBindingMessages.decode(entry.value().bytes());
+          case LEASE_STATE -> validateLeaseState(entry);
+          case LEASE_ENUMERATION -> validateLeaseEnumeration(entry);
+          case EXPIRY_CANDIDATE -> validateExpiryCandidate(entry);
+          case LEASE_BINDING -> validateLeaseBinding(entry);
+          case LEASE_RESULT -> validateLeaseResult(entry);
+          case LEASE_EXPIRY_CHECKPOINT -> validateLeaseExpiryCheckpoint(entry);
+          case EVENT_INDEX_BACKFILL_CHECKPOINT -> validateEventIndexBackfillCheckpoint(entry);
+          case RECOVERY_CHECKPOINT -> validateRecoveryCheckpointRecord(entry);
+          case COMPACTION -> validateCompaction(entry);
+          case TABLE_GROUP_IDENTITY -> validateTableIdentityRecord(entry);
+          case ROW_FENCE -> validateRowFence(entry);
+          case MAINTENANCE_ALARM -> validateMaintenanceAlarm(entry);
+          case DEPLOYMENT_BINDING -> validateDeploymentBinding(entry);
           case CONTROL -> throw new IllegalStateException("control rows require the authoritative control reader");
-          case SNAPSHOT_PIN -> {
-            boolean knownKv = pins.validatesBackupRecord(entry.identity(), entry.value());
-            boolean knownWatch = eventPins.filter(manager ->
-                manager.validatesBackupRecord(entry.identity(), entry.value())).isPresent();
-            if (!knownKv && !knownWatch) {
-              return failed("snapshot-pin row is outside the selected KV and Watch registries");
-            }
-          }
-          case MATERIALIZATION -> {
-            return failed("materialization record has no current read-only closure decoder");
-          }
-          case WORKSET -> {
-            return worksets.verify(entry.identity(), entry.value());
-          }
+          case SNAPSHOT_PIN -> validateSnapshotPin(entry);
+          case MATERIALIZATION -> failed("materialization record has no current read-only closure decoder");
+          case WORKSET -> worksets.verify(entry.identity(), entry.value());
           default -> throw new IllegalStateException("unverified system-record domain: " + type);
-        }
-        return CompletableFuture.completedFuture(null);
+        };
       } catch (RuntimeException failure) {
         return CompletableFuture.failedFuture(failure);
       }
+    }
+
+    private CompletableFuture<Void> validateInvocationRecord(SystemRecordEntry entry) {
+      InvocationBinding binding = InvocationMessages.decode(entry.value().bytes());
+      if (!entry.identity().equals(ByteKey.copyOf(binding.invocationId().bytes()))) {
+        return failed("invocation row identity differs from its payload");
+      }
+      return verifyInvocation(binding);
+    }
+
+    private CompletableFuture<Void> validateDecisionRecord(SystemRecordEntry entry) {
+      CommitDecision decision = CommitDecisionMessages.decode(entry.value().bytes());
+      if (entry.identity().length() != Long.BYTES
+          || ByteBuffer.wrap(entry.identity().bytes()).getLong() != decision.sequence()) {
+        return failed("decision row identity differs from its payload");
+      }
+      return verifyDecision(decision);
+    }
+
+    private CompletableFuture<Void> validateEventRevisionIndex(SystemRecordEntry entry) {
+      EventRevisionIndex index = EventRevisionIndexMessages.decode(entry.value().bytes());
+      if (entry.identity().length() != Long.BYTES
+          || ByteBuffer.wrap(entry.identity().bytes()).getLong() != index.decision().revision()) {
+        return failed("event index row identity differs from its payload");
+      }
+      return verifyEventIndex(index);
+    }
+
+    private CompletableFuture<Void> validateCandidate(SystemRecordEntry entry) {
+      var candidate = ManifestMessages.decodeCandidate(entry.value().bytes());
+      return candidate.systemIdentity().equals(entry.identity())
+          ? CompletableFuture.completedFuture(null)
+          : failed("candidate payload differs from its row identity");
+    }
+
+    private CompletableFuture<Void> validateEvent(SystemRecordEntry entry) {
+      var event = ManifestMessages.decodeEvent(entry.value().bytes());
+      return event.systemIdentity().equals(entry.identity())
+          ? CompletableFuture.completedFuture(null)
+          : failed("event payload differs from its row identity");
+    }
+
+    private CompletableFuture<Void> validateLeaseState(SystemRecordEntry entry) {
+      LeaseState state = LeaseStateMessages.decode(entry.value());
+      return LeaseRecordIdentity.sequence(entry.identity()) == state.sequence()
+          ? CompletableFuture.completedFuture(null)
+          : failed("Lease state row sequence differs from its payload");
+    }
+
+    private CompletableFuture<Void> validateLeaseEnumeration(SystemRecordEntry entry) {
+      LeaseEnumerationPointer.decode(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateExpiryCandidate(SystemRecordEntry entry) {
+      ExpiryCandidateIdentity.decode(entry.identity());
+      ExpiryCandidateRecord.decode(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateLeaseBinding(SystemRecordEntry entry) {
+      var identity = LeaseBindingIdentity.decode(entry.identity());
+      var binding = LeaseBindingMessages.decode(entry.value());
+      if (identity.leaseId() != binding.identity().leaseId()
+          || identity.incarnation() != binding.identity().incarnation()
+          || !identity.key().equals(binding.key()) || identity.sequence() != binding.sequence()) {
+        return failed("Lease binding row identity differs from its payload");
+      }
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateLeaseResult(SystemRecordEntry entry) {
+      LeaseGrantResultMessages.decode(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateLeaseExpiryCheckpoint(SystemRecordEntry entry) {
+      LeaseExpiryCheckpoint.decode(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateEventIndexBackfillCheckpoint(SystemRecordEntry entry) {
+      var checkpoint = EventIndexBackfillCheckpoint.decode(entry.value());
+      return EventIndexBackfillCheckpoint.sequence(entry.identity()) == checkpoint.sequence()
+          ? CompletableFuture.completedFuture(null)
+          : failed("event backfill row identity differs from its payload");
+    }
+
+    private CompletableFuture<Void> validateRecoveryCheckpointRecord(SystemRecordEntry entry) {
+      validateRecoveryCheckpoint(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateCompaction(SystemRecordEntry entry) {
+      CompactionOperation.decode(entry.value());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateTableIdentityRecord(SystemRecordEntry entry) {
+      validateTableIdentity(entry);
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateRowFence(SystemRecordEntry entry) {
+      RowFenceMessages.decode(entry.value().bytes());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateMaintenanceAlarm(SystemRecordEntry entry) {
+      MaintenanceAlarmMessages.decode(entry.value().bytes());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateDeploymentBinding(SystemRecordEntry entry) {
+      DeploymentBindingMessages.decode(entry.value().bytes());
+      return CompletableFuture.completedFuture(null);
+    }
+
+    private CompletableFuture<Void> validateSnapshotPin(SystemRecordEntry entry) {
+      boolean knownKv = pins.validatesBackupRecord(entry.identity(), entry.value());
+      boolean knownWatch = eventPins.filter(manager ->
+          manager.validatesBackupRecord(entry.identity(), entry.value())).isPresent();
+      return knownKv || knownWatch
+          ? CompletableFuture.completedFuture(null)
+          : failed("snapshot-pin row is outside the selected KV and Watch registries");
     }
 
     private CompletableFuture<Void> validateManifest(SystemRecordEntry entry) {
@@ -574,40 +661,52 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
       };
     }
 
-    private void validateResult(SystemRecordEntry entry) {
+    private CompletableFuture<Void> validateResult(SystemRecordEntry entry) {
       byte[] identity = entry.identity().bytes();
       if (identity.length < 17) throw new IllegalArgumentException("result row identity is truncated");
       switch (identity[16]) {
         case 7 -> {
           var page = ResultMessages.decodePage(entry.value().bytes());
-          if (!page.systemIdentity().equals(entry.identity())) throw new IllegalArgumentException("result page identity mismatch");
+          if (!page.systemIdentity().equals(entry.identity())) {
+            throw new IllegalArgumentException("result page identity mismatch");
+          }
         }
         case 8 -> {
           var directory = ResultMessages.decodeDirectory(entry.value().bytes());
-          if (!directory.systemIdentity().equals(entry.identity())) throw new IllegalArgumentException("result directory identity mismatch");
+          if (!directory.systemIdentity().equals(entry.identity())) {
+            throw new IllegalArgumentException("result directory identity mismatch");
+          }
         }
         default -> throw new IllegalArgumentException("unknown result row kind in the J52 closure scan");
       }
+      return CompletableFuture.completedFuture(null);
     }
 
-    private void validateAuxiliary(SystemRecordEntry entry) {
+    private CompletableFuture<Void> validateAuxiliary(SystemRecordEntry entry) {
       byte[] identity = entry.identity().bytes();
       if (identity.length < 17) throw new IllegalArgumentException("auxiliary row identity is truncated");
       switch (identity[16]) {
         case 9 -> {
           var record = ManifestMessages.decodeAuxiliaryRecord(entry.value().bytes());
-          if (!record.systemIdentity().equals(entry.identity())) throw new IllegalArgumentException("auxiliary record identity mismatch");
+          if (!record.systemIdentity().equals(entry.identity())) {
+            throw new IllegalArgumentException("auxiliary record identity mismatch");
+          }
         }
         case 10 -> {
           var page = ManifestMessages.decodeAuxiliaryPage(entry.value().bytes());
-          if (!page.systemIdentity().equals(entry.identity())) throw new IllegalArgumentException("auxiliary page identity mismatch");
+          if (!page.systemIdentity().equals(entry.identity())) {
+            throw new IllegalArgumentException("auxiliary page identity mismatch");
+          }
         }
         case 11 -> {
           var directory = ManifestMessages.decodeAuxiliaryDirectory(entry.value().bytes());
-          if (!directory.systemIdentity().equals(entry.identity())) throw new IllegalArgumentException("auxiliary directory identity mismatch");
+          if (!directory.systemIdentity().equals(entry.identity())) {
+            throw new IllegalArgumentException("auxiliary directory identity mismatch");
+          }
         }
         default -> throw new IllegalArgumentException("unknown auxiliary row kind in the J52 closure scan");
       }
+      return CompletableFuture.completedFuture(null);
     }
 
     private CompletableFuture<Void> verifyInvocation(InvocationBinding binding) {
@@ -762,36 +861,6 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
       }
     }
 
-    private void validatePage(SystemRecordType type, int bucket, Optional<ByteKey> after,
-        SystemRecordPage page) {
-      if (page.inspectedIdentities().size() < page.entries().size()
-          || page.physicalRows() < page.inspectedIdentities().size()
-          || page.physicalRows() > page.inspectedIdentities().size() + (page.exhausted() ? 0 : 1)
-          || page.physicalRows() > PAGE_ROWS + 1L || page.encodedBytes() > PAGE_BYTES
-          || page.exhausted() && page.physicalRows() != page.inspectedIdentities().size()
-          || page.entries().size() > PAGE_ROWS
-          || !page.exhausted() && page.inspectedIdentities().isEmpty()
-          || !page.exhausted() && page.lastIdentity().isEmpty()
-          || !page.inspectedIdentities().isEmpty()
-              && !page.lastIdentity().equals(Optional.of(
-                  page.inspectedIdentities().get(page.inspectedIdentities().size() - 1)))
-          || after.isPresent() && page.lastIdentity().isPresent()
-              && after.orElseThrow().compareTo(page.lastIdentity().orElseThrow()) >= 0) {
-        throw new IllegalStateException("system-record closure page violates its bounded cursor contract");
-      }
-      ByteKey previous = after.orElse(null);
-      for (ByteKey identity : page.inspectedIdentities()) {
-        if (previous != null && previous.compareTo(identity) >= 0) {
-          throw new IllegalStateException("system-record closure cursor did not advance");
-        }
-        previous = identity;
-      }
-      for (SystemRecordEntry entry : page.entries()) {
-        if (!page.inspectedIdentities().contains(entry.identity())) {
-          throw new IllegalStateException("system-record page entry is missing from its inspected cursor");
-        }
-      }
-    }
   }
 
   static boolean requiresRetainedEventIndex(CommitState state, CommitDecision decision) {

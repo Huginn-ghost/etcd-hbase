@@ -116,7 +116,7 @@ class PagedWorksetIndexTest {
       var second = index(identity(), records, scope);
       second.begin().join();
       assertTrue(second.find(0, key("a")).join().isEmpty());
-      records.corruptFirstPage();
+      records.corruptCheckpointRootPage();
       assertThrows(CompletionException.class, () -> first.find(0, key("a")).join());
     }
   }
@@ -195,7 +195,7 @@ class PagedWorksetIndexTest {
           events.add(ref(ordinal % 4, String.format("verify-%04d", ordinal), ordinal));
         }
         index.commitOperation(AsyncCursor.fromIterator(events.iterator())).join();
-        if (corrupt) records.corruptFirstPage();
+        if (corrupt) records.corruptCheckpointRootPage();
 
         var verifier = PagedWorksetIndex.BackupRecordVerifier.open(records, scope);
         CompletableFuture<Void> verification = CompletableFuture.completedFuture(null);
@@ -229,9 +229,11 @@ class PagedWorksetIndexTest {
   private static String text(ByteKey value) { return new String(value.bytes(), StandardCharsets.UTF_8); }
 
   private static final class MemoryRecords implements SystemRecordStore {
+    private static final int PAGE_IDENTITY_BYTES = 16 + 1 + Long.BYTES + Integer.BYTES;
     private final Map<ByteKey, ByteKey> rows = new HashMap<>();
     private int maximumRecordBytes;
     private int readCalls;
+    private ByteKey latestPageIdentity;
     private CompletableFuture<Optional<ByteKey>> blockedRead;
     private ByteKey blockedIdentity;
 
@@ -249,6 +251,10 @@ class PagedWorksetIndexTest {
         SystemRecordType type, ByteKey identity, ByteKey value, RequestScope scope) {
       maximumRecordBytes = Math.max(maximumRecordBytes, value.length());
       ByteKey existing = rows.putIfAbsent(identity, value);
+      if (existing == null && type == SystemRecordType.WORKSET
+          && identity.length() == PAGE_IDENTITY_BYTES) {
+        latestPageIdentity = identity;
+      }
       return CompletableFuture.completedFuture(existing == null ? CreateResult.CREATED
           : existing.equals(value) ? CreateResult.ALREADY_PRESENT : CreateResult.CONFLICT);
     }
@@ -256,11 +262,13 @@ class PagedWorksetIndexTest {
         Optional<ByteKey> expected, ByteKey replacement, RequestScope scope) {
       return CompletableFuture.failedFuture(new UnsupportedOperationException());
     }
-    private void corruptFirstPage() {
-      var entry = rows.entrySet().stream().filter(row -> row.getKey().length() == 29).findFirst().orElseThrow();
-      byte[] bytes = entry.getValue().bytes();
+    private void corruptCheckpointRootPage() {
+      if (latestPageIdentity == null) throw new IllegalStateException("workset root page was not created");
+      ByteKey value = rows.get(latestPageIdentity);
+      if (value == null) throw new IllegalStateException("workset checkpoint root page is missing");
+      byte[] bytes = value.bytes();
       bytes[bytes.length - 1] ^= 1;
-      entry.setValue(ByteKey.copyOf(bytes));
+      rows.put(latestPageIdentity, ByteKey.copyOf(bytes));
     }
     private void blockNextRead() {
       blockedRead = new CompletableFuture<>();

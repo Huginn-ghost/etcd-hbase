@@ -22,9 +22,12 @@ import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.ManifestChildReference;
 import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
+import io.etcdhbase.core.commit.SystemRecordEntry;
+import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -142,6 +145,24 @@ class BackupWriterTicketIntegrationTest {
         () -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(true, false).join());
     assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(true, true).join());
     assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.requireWatchPinRegistry(false, false).join());
+  }
+
+  @Test
+  void closureCursorAcceptsPhysicalLengthFramedOrderAndRejectsNoProgress() {
+    var shortIdentity = ByteKey.copyOf(new byte[] {9});
+    var longIdentity = ByteKey.copyOf(new byte[] {1, 1});
+    var shortEntry = new SystemRecordEntry(shortIdentity, ByteKey.copyOf(new byte[] {1}));
+    var longEntry = new SystemRecordEntry(longIdentity, ByteKey.copyOf(new byte[] {2}));
+    var firstPage = new SystemRecordPage(List.of(shortEntry), Optional.of(shortIdentity), false,
+        2, 1, 1, List.of(shortIdentity));
+    var secondPage = new SystemRecordPage(List.of(longEntry), Optional.of(longIdentity), true,
+        2, 1, 1, List.of(longIdentity));
+
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.validatePageCursor(Optional.empty(), firstPage));
+    assertDoesNotThrow(() -> TableGroupBackupClosureVerifier.validatePageCursor(
+        Optional.of(shortIdentity), secondPage));
+    assertThrows(IllegalStateException.class, () -> TableGroupBackupClosureVerifier.validatePageCursor(
+        Optional.of(longIdentity), secondPage));
   }
 
   @Test
