@@ -228,8 +228,8 @@ final class EventHistoryWorker {
         BackendFailure.Category category = cause instanceof BackendFailure backend
             ? backend.category() : BackendFailure.Category.UNKNOWN;
         if (lastFailure.filter(category::equals).isEmpty()) {
-          LOG.warn("event history cycle paused for retry: {} cause={} at={}", category,
-              cause.getClass().getSimpleName(), failureLocation(cause));
+          LOG.warn("event history cycle paused for retry: {} cause={} at={} readiness={}", category,
+              cause.getClass().getSimpleName(), failureLocation(cause), readinessFailure(cause));
         }
         lastFailure = Optional.of(category);
         metrics.recordEventHistoryFailure(category);
@@ -271,6 +271,14 @@ final class EventHistoryWorker {
       }
     }
     return "unavailable";
+  }
+
+  private static String readinessFailure(Throwable failure) {
+    if (failure instanceof BackendFailure backend
+        && backend.getCause() instanceof EventBackfillCycle.ReadinessFailure readiness) {
+      return readiness.code().name();
+    }
+    return "not-applicable";
   }
 
   private void drainAfterExecutorStops() {

@@ -1066,8 +1066,10 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         var gcDispatcher = new GcCycleDispatcher(gcCycle::run, preparationGcCycle::run);
         var fencedGc = (java.util.function.Function<RequestScope,
             CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
-                .map(token -> BackupWriterTicketGuard.run(stores.control(), plan.source().tableGroupId(), token,
-                    io.etcdhbase.core.commit.BackupWriterTicket.Kind.GC, scope, gcDispatcher::run))
+                .map(token -> BackupWriterTicketGuard.runForWorker(stores.control(),
+                    plan.source().tableGroupId(), token,
+                    io.etcdhbase.core.commit.BackupWriterTicket.Kind.GC, "gc-checkpoint",
+                    scope, gcDispatcher::run))
                 .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
         pending.installGcWorker(new GcCheckpointWorker(pending.worker, pending.timers(),
             Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedGc, business.metrics()));
@@ -1221,8 +1223,10 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var maintenance = new PhysicalGcMaintenanceCycle(cycle, summary);
     var fencedMaintenance = (java.util.function.Function<RequestScope,
         CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
-            .map(token -> BackupWriterTicketGuard.run(stores.control(), plan.source().tableGroupId(), token,
-                io.etcdhbase.core.commit.BackupWriterTicket.Kind.PHYSICAL_GC, scope, maintenance::run))
+            .map(token -> BackupWriterTicketGuard.runForWorker(stores.control(),
+                plan.source().tableGroupId(), token,
+                io.etcdhbase.core.commit.BackupWriterTicket.Kind.PHYSICAL_GC,
+                "physical-gc-maintenance", scope, maintenance::run))
             .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
     var completion = new PhysicalCompactionWaiter(plan.source().tableGroupId(), budgets,
         pending.timers(), pending.worker, Duration.ofMillis(limits.requestDeadlineMs()),

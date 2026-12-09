@@ -80,6 +80,37 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void periodicWorkerRetryReusesTicketAfterUnknownOutcome() {
+    var control = new MemoryControl(readyState());
+    var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    long initialVersion = control.state.get().stateVersion();
+    var ticketId = BackupWriterTicketGuard.workerTicketId("table-group", owner,
+        BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill");
+
+    try (var failedScope = RequestScope.withoutDeadline()) {
+      var failed = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
+          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", failedScope,
+          ignored -> CompletableFuture.failedFuture(
+              new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(failed)).category());
+      assertEquals(List.of(ticketId), control.state.get().backupWriterTickets().stream()
+          .map(BackupWriterTicket::ticketId).toList());
+    }
+
+    try (var retryScope = RequestScope.withoutDeadline()) {
+      var retried = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
+          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill",
+          retryScope, ignored -> CompletableFuture.completedFuture("complete"));
+
+      assertEquals("complete", retried.join());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+      assertEquals(initialVersion + 2, control.state.get().stateVersion());
+    }
+  }
+
+  @Test
   void forwardedReplyDoesNotWaitForPhysicalDrainButTicketDoes() {
     var control = new MemoryControl(readyState());
     var producer = new CompletableFuture<Void>();

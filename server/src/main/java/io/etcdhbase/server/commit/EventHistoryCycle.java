@@ -37,8 +37,9 @@ final class EventHistoryCycle {
     Objects.requireNonNull(scope, "scope");
     if (backfillComplete.get() || owner.isEmpty()) return tailer.run(owner, scope);
     var token = owner.orElseThrow();
-    return BackupWriterTicketGuard.run(control, tableGroup, token, BackupWriterTicket.Kind.EVENT_BACKFILL,
-        scope, admitted -> backfill.run(token, admitted)).handle((result, failure) -> {
+    return BackupWriterTicketGuard.runForWorker(control, tableGroup, token,
+        BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", scope,
+        admitted -> backfill.run(token, admitted)).handle((result, failure) -> {
       if (failure != null) {
         Throwable cause = failure;
         while ((cause instanceof CompletionException || cause instanceof java.util.concurrent.ExecutionException)

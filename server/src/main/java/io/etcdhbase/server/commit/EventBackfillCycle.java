@@ -47,6 +47,36 @@ final class EventBackfillCycle {
   record CycleResult(boolean progressed, boolean complete) {}
   record PublicationPlan(EventIndexBackfillCheckpoint checkpoint, InvocationBinding invocation) {}
 
+  enum ReadinessFailureCode {
+    EVENT_INDEX_UNSUPPORTED,
+    AUTHORIZATION_BARRIER_UNSUPPORTED,
+    EVENT_REGISTRY_NAMESPACE_MISMATCH,
+    CHECKPOINT_REGISTRY_MISMATCH,
+    OWNER_EPOCH_MISMATCH,
+    OWNER_INSTANCE_MISMATCH,
+    OWNER_LEASE_EXPIRED,
+    PUBLICATION_IN_FLIGHT,
+    PUBLISHED_FINALIZED_SEQUENCE_MISMATCH,
+    PUBLISHED_FINALIZED_REVISION_MISMATCH,
+    SEQUENCE_EXHAUSTED,
+    COMPACTION_CHECKPOINT_MISMATCH,
+    FINALIZED_SEQUENCE_BELOW_PROTECTED_CHECKPOINT,
+    FINALIZED_SEQUENCE_BELOW_CHECKPOINT,
+    FINALIZED_REVISION_BELOW_CHECKPOINT
+  }
+
+  static final class ReadinessFailure extends Exception {
+    private static final long serialVersionUID = 1L;
+    private final ReadinessFailureCode code;
+
+    ReadinessFailure(ReadinessFailureCode code) {
+      super(Objects.requireNonNull(code, "code").name());
+      this.code = code;
+    }
+
+    ReadinessFailureCode code() { return code; }
+  }
+
   private final String tableGroup;
   private final SerialMutationQueue ownerLane;
   private final TableGroupStores stores;
@@ -225,25 +255,51 @@ final class EventBackfillCycle {
     return stores.control().read(scope).thenApply(found -> {
       CommitState state = found.orElseThrow(
           () -> new IllegalStateException("backfill control row is missing")).state();
-      long minimumFinalizedSequence = initialCapture ? checkpoint.upperSequence() : protectedCheckpoint.sequence();
-      if (!state.supportsEventRevisionIndex()
-          || !state.supportsAuthorizationBarrier()
-          || !pins.namespace().equals(state.eventRegistryNamespace())
-          || !checkpoint.registryIdentity().equals(pins.registryIdentity())
-          || state.ownerEpoch() != owner.epoch()
-          || state.ownerInstance().filter(owner.instance()::equals).isEmpty()
-          || state.ownerLeaseExpired(clock.millis()) || state.publication().isPresent()
-          || state.publishedSequence() != state.finalizedSequence()
-          || state.publishedRevision() != state.finalizedRevision()
-          || state.publishedSequence() == Long.MAX_VALUE
-          || state.compactRevision() != checkpoint.compactRevision()
-          || state.finalizedSequence() < minimumFinalizedSequence
-          || state.finalizedSequence() < checkpoint.upperSequence()
-          || state.finalizedRevision() < checkpoint.upperRevision()) {
-        throw new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-      }
+      ReadinessFailureCode failureCode = readinessFailureCode(
+          state, owner, checkpoint, protectedCheckpoint, initialCapture);
+      if (failureCode != null) throw new CompletionException(new BackendFailure(
+          BackendFailure.Category.UNAVAILABLE, new ReadinessFailure(failureCode)));
       return state;
     });
+  }
+
+  private ReadinessFailureCode readinessFailureCode(CommitState state,
+      CommitOwnerService.OwnerToken owner, EventIndexBackfillCheckpoint checkpoint,
+      EventIndexBackfillCheckpoint protectedCheckpoint, boolean initialCapture) {
+    if (!state.supportsEventRevisionIndex()) return ReadinessFailureCode.EVENT_INDEX_UNSUPPORTED;
+    if (!state.supportsAuthorizationBarrier()) return ReadinessFailureCode.AUTHORIZATION_BARRIER_UNSUPPORTED;
+    if (!pins.namespace().equals(state.eventRegistryNamespace())) {
+      return ReadinessFailureCode.EVENT_REGISTRY_NAMESPACE_MISMATCH;
+    }
+    if (!checkpoint.registryIdentity().equals(pins.registryIdentity())) {
+      return ReadinessFailureCode.CHECKPOINT_REGISTRY_MISMATCH;
+    }
+    if (state.ownerEpoch() != owner.epoch()) return ReadinessFailureCode.OWNER_EPOCH_MISMATCH;
+    if (state.ownerInstance().filter(owner.instance()::equals).isEmpty()) {
+      return ReadinessFailureCode.OWNER_INSTANCE_MISMATCH;
+    }
+    if (state.ownerLeaseExpired(clock.millis())) return ReadinessFailureCode.OWNER_LEASE_EXPIRED;
+    if (state.publication().isPresent()) return ReadinessFailureCode.PUBLICATION_IN_FLIGHT;
+    if (state.publishedSequence() != state.finalizedSequence()) {
+      return ReadinessFailureCode.PUBLISHED_FINALIZED_SEQUENCE_MISMATCH;
+    }
+    if (state.publishedRevision() != state.finalizedRevision()) {
+      return ReadinessFailureCode.PUBLISHED_FINALIZED_REVISION_MISMATCH;
+    }
+    if (state.publishedSequence() == Long.MAX_VALUE) return ReadinessFailureCode.SEQUENCE_EXHAUSTED;
+    if (state.compactRevision() != checkpoint.compactRevision()) {
+      return ReadinessFailureCode.COMPACTION_CHECKPOINT_MISMATCH;
+    }
+    if (!initialCapture && state.finalizedSequence() < protectedCheckpoint.sequence()) {
+      return ReadinessFailureCode.FINALIZED_SEQUENCE_BELOW_PROTECTED_CHECKPOINT;
+    }
+    if (state.finalizedSequence() < checkpoint.upperSequence()) {
+      return ReadinessFailureCode.FINALIZED_SEQUENCE_BELOW_CHECKPOINT;
+    }
+    if (state.finalizedRevision() < checkpoint.upperRevision()) {
+      return ReadinessFailureCode.FINALIZED_REVISION_BELOW_CHECKPOINT;
+    }
+    return null;
   }
 
   static PublicationPlan publicationPlan(CommitOwnerService.OwnerToken owner,
