@@ -206,6 +206,10 @@ public final class BoundedPublicationHandoff implements PublicationHandoff, Auto
       RequestScope serviceScope;
       try {
         serviceScope = requestScope.forkWithTimeout(serviceDeadline);
+        // The detached continuation has independent cancellation, but its writes are still part
+        // of the invocation admitted by the caller. Keep that exact durable ticket through
+        // publication/finalization instead of reacquiring the same invocation under another kind.
+        requestScope.backupWriterTicket().ifPresent(serviceScope::attachBackupWriterTicket);
       } catch (RuntimeException failure) {
         reject(failure);
         return;

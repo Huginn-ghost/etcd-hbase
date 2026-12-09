@@ -20,6 +20,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Processes one internal expiry step on the same fenced mutation lane as user writes. */
@@ -31,12 +32,22 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
   private final LeaseExpiryStepExecutor executor;
   private final CommitOutcomeResolver outcomes;
   private final LeaseOwnerRejectionRecorder rejections;
+  private final Consumer<String> diagnostic;
 
   public LeaseExpiryStepOwnerProcessor(String tableGroup,
       Supplier<Optional<CommitOwnerService.OwnerToken>> owner,
       BudgetManager budgets, BudgetManager.Reservation reservation,
       LeaseExpiryStepExecutor executor, CommitOutcomeResolver outcomes,
       InvocationService invocations, Clock clock) {
+    this(tableGroup, owner, budgets, reservation, executor, outcomes, invocations, clock,
+        ignored -> { });
+  }
+
+  LeaseExpiryStepOwnerProcessor(String tableGroup,
+      Supplier<Optional<CommitOwnerService.OwnerToken>> owner,
+      BudgetManager budgets, BudgetManager.Reservation reservation,
+      LeaseExpiryStepExecutor executor, CommitOutcomeResolver outcomes,
+      InvocationService invocations, Clock clock, Consumer<String> diagnostic) {
     this.tableGroup = Objects.requireNonNull(tableGroup, "tableGroup");
     this.owner = Objects.requireNonNull(owner, "owner");
     this.budgets = Objects.requireNonNull(budgets, "budgets");
@@ -46,6 +57,7 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
     this.rejections = new LeaseOwnerRejectionRecorder(outcomes,
         Objects.requireNonNull(invocations, "invocations"), owner,
         Objects.requireNonNull(clock, "clock"));
+    this.diagnostic = Objects.requireNonNull(diagnostic, "diagnostic");
     if (tableGroup.isBlank()) throw new IllegalArgumentException("table group is required");
   }
 
@@ -57,9 +69,10 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
     Objects.requireNonNull(binding, "binding");
     Objects.requireNonNull(authorization, "authorization");
     Objects.requireNonNull(scope, "scope");
+    recordDiagnostic("processor-enter");
     AuthorizedBackendIdentity identity = authorization.identity();
     Optional<CommitOwnerService.OwnerToken> currentOwner = owner.get();
-    if (currentOwner.isEmpty()) return unknown(BackendFailure.Category.UNAVAILABLE);
+    if (currentOwner.isEmpty()) return unknown("processor-owner-not-active", BackendFailure.Category.UNAVAILABLE);
     CommitOwnerService.OwnerToken activeOwner = currentOwner.orElseThrow();
     if (!tableGroup.equals(request.tableGroupId())
         || request.expectedOwnerEpoch() != activeOwner.epoch()
@@ -68,10 +81,10 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
         || !request.authorizationScopeDigest().equals(binding.authorizationScopeDigest())
         || !identity.scope().tableGroupId().equals(tableGroup)
         || !identity.allowedTableGroupIds().contains(tableGroup)) {
-      return unknown(BackendFailure.Category.PERMISSION);
+      return unknown("processor-request-or-owner-mismatch", BackendFailure.Category.PERMISSION);
     }
     if (scope.isClosed() || scope.isDeadlineExceeded()) {
-      return unknown(scope.isDeadlineExceeded()
+      return unknown("processor-scope-closed", scope.isDeadlineExceeded()
           ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED);
     }
     final LeaseExpiryStepCommand command;
@@ -79,32 +92,42 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
       command = LeaseExpiryStepCommand.decode(ByteKey.copyOf(
           MutationOperationEnvelope.leaseExpiryStepBytes(request.operationBytes())));
     } catch (IllegalArgumentException malformed) {
-      return unknown(BackendFailure.Category.UNKNOWN);
+      return unknown("processor-command-malformed", BackendFailure.Category.UNKNOWN);
     }
     if (binding.state() == InvocationBinding.State.SELECTED
         || binding.state() == InvocationBinding.State.SEALED) {
+      recordDiagnostic("processor-resolve-selected-invocation");
       return outcomes.resolve(binding, scope).handle((resolution, failure) ->
-          failure == null && resolution.state() == CommitOutcomeResolver.State.SELECTED_FINALIZED
-              ? receipt(request) : unknownReply(failure));
+          {
+            boolean finalized = failure == null
+                && resolution.state() == CommitOutcomeResolver.State.SELECTED_FINALIZED;
+            recordDiagnostic(finalized ? "processor-selected-receipt"
+                : "processor-selected-outcome-unresolved");
+            return finalized ? receipt(request) : unknownReply(failure);
+          });
     }
     if (binding.state() == InvocationBinding.State.NO_CHANGES) {
+      recordDiagnostic("processor-no-change-receipt");
       return CompletableFuture.completedFuture(receipt(request));
     }
     if (binding.state() == InvocationBinding.State.NOT_SELECTED
         || binding.state() == InvocationBinding.State.WINDOW_CLOSED) {
+      recordDiagnostic("processor-known-rejection:" + binding.state());
       return CompletableFuture.completedFuture(
           new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE));
     }
     if (binding.state() != InvocationBinding.State.PREPARING) {
-      return unknown(BackendFailure.Category.UNKNOWN);
+      return unknown("processor-unexpected-binding-state:" + binding.state(),
+          BackendFailure.Category.UNKNOWN);
     }
     final BudgetManager.Account account;
     try {
       account = budgets.admitReserved(tableGroup, scope, reservation,
           new BudgetManager.ReadLimits(20_000, 64L << 20, 64, 64, 20_000));
     } catch (BackendFailure failure) {
-      return unknown(failure.category());
+      return unknown("processor-budget-admission", failure.category());
     }
+    recordDiagnostic("processor-executor-dispatch");
     return executor.executeNew(command, binding, activeOwner, identity,
         authorization.publicationProof(), scope, account)
         .handle((invocation, failure) -> handleOutcome(request, binding, invocation, failure, scope))
@@ -114,27 +137,62 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
   private CompletableFuture<OwnerForwarding.Reply> handleOutcome(MutationForwardRequest request,
       InvocationBinding binding, InvocationId invocation, Throwable failure, RequestScope scope) {
     if (failure == null) {
-      return CompletableFuture.completedFuture(request.invocationId().equals(invocation)
+      boolean matches = request.invocationId().equals(invocation);
+      recordDiagnostic(matches ? "processor-executor-receipt" : "processor-receipt-id-mismatch");
+      return CompletableFuture.completedFuture(matches
           ? receipt(request) : new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
     }
     Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    BackendFailure.Category category = cause instanceof BackendFailure backend
+        ? backend.category() : BackendFailure.Category.UNAVAILABLE;
+    recordDiagnostic("processor-executor-failure:" + category + ":"
+        + cause.getClass().getSimpleName() + "@" + failureOrigin(cause));
     if (Boolean.getBoolean("etcdhbase.m4.debug.failures")) {
       System.err.println("[M4 diagnostic] Lease expiry step owner failure: " + cause.getClass().getName());
       cause.printStackTrace(System.err);
     }
-    BackendFailure.Category category = cause instanceof BackendFailure backend
-        ? backend.category() : BackendFailure.Category.UNAVAILABLE;
-    return rejections.persist(binding, scope).<OwnerForwarding.Reply>thenApply(persisted -> persisted
-        ? new OwnerForwarding.Rejected(category)
-        : new OwnerForwarding.Unknown(category)).exceptionally(ignored -> unknownReply(cause));
+    return rejections.persist(binding, scope).handle((persisted, persistFailure) -> {
+      if (persistFailure != null) {
+        Throwable persistCause = CompletionFailures.unwrapCompletion(persistFailure);
+        recordDiagnostic("processor-rejection-persist-failed:" + persistCause.getClass().getSimpleName());
+        return (OwnerForwarding.Reply) unknownReply(cause);
+      }
+      recordDiagnostic(Boolean.TRUE.equals(persisted)
+          ? "processor-known-rejection-persisted:" + category
+          : "processor-rejection-not-proven:" + category);
+      return Boolean.TRUE.equals(persisted)
+          ? new OwnerForwarding.Rejected(category)
+          : new OwnerForwarding.Unknown(category);
+    });
   }
 
   private static OwnerForwarding.Completed receipt(MutationForwardRequest request) {
     return new OwnerForwarding.Completed(request.invocationId().bytes());
   }
 
-  private static CompletableFuture<OwnerForwarding.Reply> unknown(BackendFailure.Category category) {
+  private CompletableFuture<OwnerForwarding.Reply> unknown(String stage, BackendFailure.Category category) {
+    recordDiagnostic(stage + ":" + category);
     return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(category));
+  }
+
+  private void recordDiagnostic(String stage) {
+    try {
+      diagnostic.accept(stage);
+    } catch (RuntimeException ignored) {
+      // Diagnostic collection must not alter expiry processing.
+    }
+  }
+
+  private static String failureOrigin(Throwable failure) {
+    for (StackTraceElement frame : failure.getStackTrace()) {
+      if (frame.getClassName().startsWith("io.etcdhbase.")) {
+        String className = frame.getClassName();
+        int packageSeparator = className.lastIndexOf('.');
+        String simpleName = packageSeparator < 0 ? className : className.substring(packageSeparator + 1);
+        return simpleName + "." + frame.getMethodName() + ":" + frame.getLineNumber();
+      }
+    }
+    return "unknown-origin";
   }
 
   private static OwnerForwarding.Unknown unknownReply(Throwable failure) {

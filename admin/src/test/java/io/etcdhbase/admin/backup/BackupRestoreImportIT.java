@@ -42,6 +42,12 @@ import io.etcdhbase.core.commit.PreparedEvent;
 import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
+import io.etcdhbase.core.lease.ExpiryCandidateRecord;
+import io.etcdhbase.core.lease.LeaseEnumerationPointer;
+import io.etcdhbase.core.lease.LeaseIdentity;
+import io.etcdhbase.core.lease.LeaseRecordIdentity;
+import io.etcdhbase.core.lease.LeaseState;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StorageMetadata;
 import io.etcdhbase.core.storage.StoredRecord;
@@ -50,6 +56,7 @@ import io.etcdhbase.hbase.api.HBaseUserContext;
 import io.etcdhbase.hbase.backup.HBaseBackupCutReader;
 import io.etcdhbase.hbase.backup.TemporaryExportHBaseClusterProcess;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
+import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
@@ -58,9 +65,11 @@ import io.etcdhbase.hbase.storage.HBaseInvocationRepository;
 import io.etcdhbase.hbase.storage.HBaseManifestRepository;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
+import io.etcdhbase.hbase.storage.SystemTableBinding;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendCredentials;
+import io.etcdhbase.spi.salt.HashSaltStrategy;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -111,6 +120,7 @@ final class BackupRestoreImportIT {
   private static final String TRUST_DOMAIN = "j57-isolated-it";
 
   @TempDir Path directory;
+  private LeaseState expectedLeaseState;
 
   @Test
   @Timeout(value = 900, unit = TimeUnit.SECONDS)
@@ -153,7 +163,10 @@ final class BackupRestoreImportIT {
             records = backupStores.records();
             materialization = await(HBaseMaterializationStore.open(provider, identity,
                 sourcePlan.primary(), sourcePlan.current(), scope));
-            seedSelectedSource(control, records, materialization, sourcePlan, scope);
+            expectedLeaseState = LeaseState.grant(new LeaseIdentity(735, 9), 86_400,
+                Math.addExact(System.currentTimeMillis(), TimeUnit.DAYS.toMillis(2)), 1);
+            seedSelectedSource(control, records, materialization, sourcePlan,
+                expectedLeaseState, scope);
             var status = await(new BackupConsistentCutCoordinator(
                 new BackupMaintenanceOperationStore(control),
                 (request, closureScope) -> materialization.verifyBackupPhysicalClosure(closureScope))
@@ -203,6 +216,8 @@ final class BackupRestoreImportIT {
                 initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
                 TRUST_DOMAIN, operationDirectory, crashOperation, OPERATION_TIMEOUT);
             assertVerifiedRestore(resumed, complete, sourceTables, admin);
+            assertRestoredLeaseState(resumed, initialization, sourcePlan, provider, identity,
+                expectedLeaseState);
           }
 
           UUID unknownAckOperation = UUID.randomUUID();
@@ -216,6 +231,8 @@ final class BackupRestoreImportIT {
                 TRUST_DOMAIN, operationDirectory, unknownAckOperation, OPERATION_TIMEOUT);
             assertTrue(ackLost.get(), "the fault was injected after a successful real HBase mutation");
             assertVerifiedRestore(restored, complete, sourceTables, admin);
+            assertRestoredLeaseState(restored, initialization, sourcePlan, provider, identity,
+                expectedLeaseState);
           }
 
           verifyCorruptAndMissingArtifactsFailBeforeDdl(connection, administrator,
@@ -327,7 +344,7 @@ final class BackupRestoreImportIT {
 
   private static void seedSelectedSource(HBaseCommitControlStore control,
       HBaseSystemRecordStore records, HBaseMaterializationStore materialization,
-      M3TableGroupPlan plan, RequestScope scope) throws Exception {
+      M3TableGroupPlan plan, LeaseState leaseState, RequestScope scope) throws Exception {
     CommitState state = await(control.read(scope)).orElseThrow().state();
     String owner = state.ownerInstance().orElseThrow();
     long epoch = state.ownerEpoch();
@@ -362,6 +379,61 @@ final class BackupRestoreImportIT {
             EventRevisionIndex.fromSelected(decision, root), scope)));
     cas(control, scope, current -> current.finalizePublication(transaction));
     cas(control, scope, current -> current.advanceCompactRevision(2));
+    ByteKey leaseStateIdentity = LeaseRecordIdentity.stateVersion(
+        leaseState.identity().leaseId(), leaseState.sequence());
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(records.createIfAbsent(SystemRecordType.LEASE_STATE, leaseStateIdentity,
+            LeaseStateMessages.encode(leaseState), scope)));
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(records.createIfAbsent(SystemRecordType.LEASE_ENUMERATION,
+            LeaseRecordIdentity.enumeration(leaseState.identity().leaseId()),
+            new LeaseEnumerationPointer(leaseState.sequence()).encode(), scope)));
+    var expiryCandidate = new ExpiryCandidateIdentity(leaseState.deadlineEpochMillis(),
+        leaseState.identity().leaseId(), leaseState.identity().incarnation(),
+        leaseState.renewalGeneration());
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(records.createIfAbsent(SystemRecordType.EXPIRY_CANDIDATE, expiryCandidate.encode(),
+            new ExpiryCandidateRecord(leaseState.sequence()).encode(), scope)));
+  }
+
+  private static void assertRestoredLeaseState(RestoreResult restored,
+      InitializationConfiguration initialization, M3TableGroupPlan sourcePlan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
+      LeaseState expected) throws Exception {
+    var targetSalt = initialization.saltProfiles().stream()
+        .filter(profile -> profile.id().equals("target-salt")).findFirst().orElseThrow();
+    var targetSaltStrategy = new HashSaltStrategy(new io.etcdhbase.spi.salt.SaltProfile(
+        targetSalt.strategyId(), targetSalt.encodingVersion(), targetSalt.bucketCount(),
+        targetSalt.saltWidthBytes()));
+    TableName targetSystemTable = restoreTableName(sourcePlan.source().namespace(),
+        restored.operationId(), "t", "system");
+    assertTrue(restored.targetTables().contains(targetSystemTable),
+        "Lease assertions must read the system table returned by the actual restore result");
+    SystemTableBinding targetSystem = new SystemTableBinding(targetSystemTable,
+        sourcePlan.system().family(), sourcePlan.source().tableGroupId(), targetSalt.id(),
+        targetSaltStrategy);
+    try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      HBaseSystemRecordStore records = await(HBaseSystemRecordStore.open(
+          provider, identity, targetSystem, scope));
+      ByteKey leaseStateIdentity = LeaseRecordIdentity.stateVersion(
+          expected.identity().leaseId(), expected.sequence());
+      LeaseState restoredState = LeaseStateMessages.decode(await(records.read(
+          SystemRecordType.LEASE_STATE, leaseStateIdentity, scope)).orElseThrow());
+      assertEquals(expected.identity(), restoredState.identity());
+      assertEquals(expected.grantedTtlSeconds(), restoredState.grantedTtlSeconds());
+      assertEquals(expected.deadlineEpochMillis(), restoredState.deadlineEpochMillis());
+      assertEquals(expected.renewalGeneration(), restoredState.renewalGeneration());
+      assertEquals(expected.sequence(), restoredState.sequence());
+      assertEquals(new LeaseEnumerationPointer(expected.sequence()),
+          LeaseEnumerationPointer.decode(await(records.read(SystemRecordType.LEASE_ENUMERATION,
+              LeaseRecordIdentity.enumeration(expected.identity().leaseId()), scope)).orElseThrow()));
+      var candidate = new ExpiryCandidateIdentity(expected.deadlineEpochMillis(),
+          expected.identity().leaseId(), expected.identity().incarnation(),
+          expected.renewalGeneration());
+      assertEquals(new ExpiryCandidateRecord(expected.sequence()),
+          ExpiryCandidateRecord.decode(await(records.read(SystemRecordType.EXPIRY_CANDIDATE,
+              candidate.encode(), scope)).orElseThrow()));
+    }
   }
 
   private static void cas(HBaseCommitControlStore control, RequestScope scope,

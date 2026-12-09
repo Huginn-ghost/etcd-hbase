@@ -2,6 +2,7 @@ package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -39,6 +40,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -57,6 +59,74 @@ import java.util.concurrent.LinkedBlockingQueue;
 import org.junit.jupiter.api.Test;
 
 class LeaseExpiryWorkerTest {
+  @Test
+  void unresolvedJ53StepReusesItsInvocationOnlyWithinTheSameOwnerAndCheckpoint() {
+    var token = new CommitOwnerService.OwnerToken("owner-a", 7);
+    var nextOwner = new CommitOwnerService.OwnerToken("owner-b", 8);
+    var requests = new ArrayList<MutationForwardRequest>();
+    var calls = new AtomicInteger();
+    var relay = mock(MutationRelay.class);
+    when(relay.forward(any(), any())).thenAnswer(call -> {
+      MutationForwardRequest request = call.getArgument(0);
+      requests.add(request);
+      if (calls.incrementAndGet() == 3) {
+        return CompletableFuture.completedFuture(
+            new MutationRelay.KnownResult(request.invocationId().bytes()));
+      }
+      return CompletableFuture.completedFuture(
+          new MutationRelay.ResultUnknown(BackendFailure.Category.UNAVAILABLE));
+    });
+    var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
+        new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
+    var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, mock(CommitControlStore.class), mock(SystemRecordStore.class), mock(M3OwnerLease.class),
+        relay, identity, () -> new LeaseTimeObservation(1_000, 1_000, true), regularWorkerBudgets(),
+        LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, mock(ScheduledExecutorService.class),
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+
+    try (RequestScope scope = RequestScope.withoutDeadline()) {
+      assertFalse(worker.sendStep(token, 0, scope).join());
+      assertFalse(worker.sendStep(token, 0, scope).join());
+      assertEquals(requests.get(0).invocationId(), requests.get(1).invocationId(),
+          "an unknown owner result must retry the same durable invocation and writer ticket");
+      assertEquals(requests.get(0).requestDigest(), requests.get(1).requestDigest());
+      assertEquals(requests.get(0).operationBytes(), requests.get(1).operationBytes());
+
+      assertTrue(worker.sendStep(token, 0, scope).join(), "a matching receipt confirms the J53 step");
+      assertEquals(requests.get(0).invocationId(), requests.get(2).invocationId());
+      assertFalse(worker.sendStep(token, 0, scope).join());
+      assertNotEquals(requests.get(2).invocationId(), requests.get(3).invocationId(),
+          "a confirmed no-op must not pin a completed invocation");
+
+      assertFalse(worker.sendStep(token, 1, scope).join());
+      assertNotEquals(requests.get(3).invocationId(), requests.get(4).invocationId(),
+          "a new checkpoint sequence is a distinct J53 step");
+      assertFalse(worker.sendStep(nextOwner, 1, scope).join());
+      assertNotEquals(requests.get(4).invocationId(), requests.get(5).invocationId(),
+          "a new owner epoch must not inherit the previous attempt");
+    }
+
+    var nextGenerationRequests = new ArrayList<MutationForwardRequest>();
+    var nextGenerationRelay = mock(MutationRelay.class);
+    when(nextGenerationRelay.forward(any(), any())).thenAnswer(call -> {
+      MutationForwardRequest request = call.getArgument(0);
+      nextGenerationRequests.add(request);
+      return CompletableFuture.completedFuture(
+          new MutationRelay.ResultUnknown(BackendFailure.Category.UNAVAILABLE));
+    });
+    var nextGeneration = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, mock(CommitControlStore.class), mock(SystemRecordStore.class), mock(M3OwnerLease.class),
+        nextGenerationRelay, identity, () -> new LeaseTimeObservation(1_000, 1_000, true),
+        regularWorkerBudgets(), LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run,
+        mock(ScheduledExecutorService.class), Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC),
+        new RequestMetrics());
+    try (RequestScope scope = RequestScope.withoutDeadline()) {
+      assertFalse(nextGeneration.sendStep(nextOwner, 1, scope).join());
+      assertNotEquals(requests.get(5).invocationId(), nextGenerationRequests.getFirst().invocationId(),
+          "a runtime generation starts with a new process-local expiry invocation");
+    }
+  }
+
   @Test
   void completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain() throws Exception {
     assertIdleWindowCadence(1_000);
@@ -218,13 +288,19 @@ class LeaseExpiryWorkerTest {
     when(owner.currentToken()).thenReturn(Optional.of(token));
     CommitControlStore control = mock(CommitControlStore.class);
     SystemRecordStore records = mock(SystemRecordStore.class);
-    CommitState initialState = checkpointState(0);
-    CommitState advancedState = checkpointState(1);
+    CommitState initialState = checkpointState(1);
+    CommitState advancedState = checkpointState(2);
     when(control.read(any(RequestScope.class))).thenReturn(
         CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(initialState, new byte[] {1}))),
         CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(advancedState, new byte[] {2}))));
+    var closedCheckpoint = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001));
     when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
-        any(ByteKey.class), eq(1L), any(RequestScope.class)))
+        any(ByteKey.class), eq(1L), any(RequestScope.class))).thenReturn(
+            CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+                LeaseExpiryCheckpoint.versionIdentity(1), closedCheckpoint.encode()))));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(2L), any(RequestScope.class)))
         .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("checkpoint read failed")));
     ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
     ScheduledFuture<?> scheduledTick = mock(ScheduledFuture.class);
@@ -273,10 +349,10 @@ class LeaseExpiryWorkerTest {
     var token = new CommitOwnerService.OwnerToken("owner-a", 7);
     M3OwnerLease owner = mock(M3OwnerLease.class);
     when(owner.currentToken()).thenReturn(Optional.of(token));
-    CommitState pending = checkpointState(0);
+    CommitState pending = checkpointState(1);
     when(pending.publication()).thenReturn(Optional.of(mock(PublicationSlot.class)));
-    CommitState stable = checkpointState(0);
-    CommitState otherOwner = checkpointState(0);
+    CommitState stable = checkpointState(1);
+    CommitState otherOwner = checkpointState(1);
     when(otherOwner.ownerEpoch()).thenReturn(8L);
     CommitControlStore control = mock(CommitControlStore.class);
     when(control.read(any(RequestScope.class))).thenReturn(
@@ -285,6 +361,12 @@ class LeaseExpiryWorkerTest {
         CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(pending, new byte[] {3}))),
         CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(otherOwner, new byte[] {4}))));
     SystemRecordStore records = mock(SystemRecordStore.class);
+    var checkpoint = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(1L), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+            LeaseExpiryCheckpoint.versionIdentity(1), checkpoint.encode()))));
     ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
     when(timer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
         .thenReturn(mock(ScheduledFuture.class));
@@ -310,7 +392,8 @@ class LeaseExpiryWorkerTest {
       worker.inspectCheckpoint(token, observation, scope, account).join();
       assertFalse(worker.isReady(), "an owner epoch mismatch must invalidate the proof");
       assertFalse(worker.isDataPathReady(), "an owner epoch mismatch must revoke data admission");
-      verify(records, never()).latestAtOrBefore(any(), any(), anyLong(), any());
+      verify(records).latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+          any(ByteKey.class), eq(1L), any(RequestScope.class));
     } finally {
       worker.stop();
     }
@@ -398,30 +481,108 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void healthyStandbyWorkerSignalsInitialReadinessWithoutAnOwnerCheckpoint() throws Exception {
+  void standbyWaitsForTheActiveOwnersDurableExpiryClosure() throws Exception {
     M3OwnerLease owner = mock(M3OwnerLease.class);
     when(owner.currentToken()).thenReturn(Optional.empty());
+    CommitControlStore control = mock(CommitControlStore.class);
+    CommitState activeOwnerState = checkpointState(1);
+    when(control.read(any(RequestScope.class))).thenReturn(CompletableFuture.completedFuture(
+        Optional.of(new ControlSnapshot(activeOwnerState, new byte[] {1}))));
+    SystemRecordStore records = mock(SystemRecordStore.class);
+    var checkpoint = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(1L), any(RequestScope.class))).thenReturn(
+            CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+                LeaseExpiryCheckpoint.versionIdentity(1), checkpoint.encode()))));
     AuthorizedBackendIdentity identity = new AuthorizedBackendIdentity("test-provider", "test-subject",
         "fixture-context", new AuthenticationScope("test-group", "test-profile"),
         Set.of("test-group"), 0);
     LeaseTimeObservation observation = new LeaseTimeObservation(1_000, 1_000, true);
+    BudgetManager budgets = reservedWorkerBudgets();
     try (ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1)) {
       var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
-          10_000, mock(CommitControlStore.class), mock(SystemRecordStore.class), owner,
+          10_000, control, records, owner,
           mock(MutationRelay.class), identity, (LeaseTimeSource) () -> observation,
-          mock(BudgetManager.class), new BudgetManager.Reservation(1, 1, 1, 1, 1),
+          budgets, LeaseBudgetProfile.EXPIRY_WORKER_MEMORY,
           Runnable::run, timer, Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC),
           new RequestMetrics());
 
       worker.start();
       try {
-        worker.initialReadiness().get(1, TimeUnit.SECONDS);
+        worker.initialReadiness().get(5, TimeUnit.SECONDS);
+        assertTrue(worker.initialReadinessSucceeded());
         assertTrue(worker.isReady(),
-            "a healthy standby may serve local protocol paths without owning expiry mutations");
+            "a standby may serve after the active owner checkpoint covers the trusted lower bound");
+        verify(control).read(any(RequestScope.class));
+        verify(records).latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+            any(ByteKey.class), eq(1L), any(RequestScope.class));
       } finally {
         worker.stop();
-        worker.drained().get(1, TimeUnit.SECONDS);
+        worker.drained().get(5, TimeUnit.SECONDS);
       }
+    }
+  }
+
+  @Test
+  void startupReadinessRequiresCheckpointToCoverTheInclusiveTrustedClockLowerBound() throws Exception {
+    CommitOwnerService.OwnerToken token = new CommitOwnerService.OwnerToken("owner-a", 7);
+    M3OwnerLease owner = mock(M3OwnerLease.class);
+    when(owner.currentToken()).thenReturn(Optional.of(token));
+    CommitControlStore control = mock(CommitControlStore.class);
+    CommitState beforeState = checkpointState(1);
+    CommitState coveredState = checkpointState(2);
+    when(control.read(any(RequestScope.class))).thenReturn(
+        CompletableFuture.completedFuture(Optional.of(
+            new ControlSnapshot(beforeState, new byte[] {1}))),
+        CompletableFuture.completedFuture(Optional.of(
+            new ControlSnapshot(coveredState, new byte[] {2}))));
+    SystemRecordStore records = mock(SystemRecordStore.class);
+    LeaseExpiryCheckpoint beforeLowerBound = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_000));
+    LeaseExpiryCheckpoint throughLowerBound = new LeaseExpiryCheckpoint(7, 2, 4, 1, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(1L), any(RequestScope.class))).thenReturn(
+            CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+                LeaseExpiryCheckpoint.versionIdentity(1), beforeLowerBound.encode()))));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(2L), any(RequestScope.class))).thenReturn(
+            CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+                LeaseExpiryCheckpoint.versionIdentity(2), throughLowerBound.encode()))));
+    ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
+    when(timer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenReturn(mock(ScheduledFuture.class));
+    LeaseTimeObservation observation = new LeaseTimeObservation(1_000, 1_000, true);
+    AuthorizedBackendIdentity identity = new AuthorizedBackendIdentity("test-provider", "test-subject",
+        "fixture-context", new AuthenticationScope("test-group", "test-profile"),
+        Set.of("test-group"), 0);
+    BudgetManager budgets = regularWorkerBudgets();
+    var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, owner, mock(MutationRelay.class), identity,
+        (LeaseTimeSource) () -> observation, budgets,
+        LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, timer,
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+    CompletableFuture<Void> initialReadiness = worker.initialReadiness();
+    worker.start();
+    try (RequestScope scope = RequestScope.withoutDeadline();
+         BudgetManager.Account account = budgets.admit("test-group", scope,
+             LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, LeaseBudgetProfile.EXPIRY_WORKER_READ_LIMITS)) {
+      assertFalse(worker.initialReadinessSucceeded(),
+          "event-history startup must remain gated while expiry coverage is unproven");
+      worker.inspectCheckpoint(token, observation, scope, account).join();
+      assertFalse(initialReadiness.isDone(),
+          "an idle checkpoint ending at the lower bound excludes that deadline");
+      assertFalse(worker.initialReadinessSucceeded());
+      assertFalse(worker.isDataPathReady(), "target data admission must remain closed while the boundary is uncovered");
+
+      worker.inspectCheckpoint(token, observation, scope, account).join();
+      initialReadiness.join();
+      assertTrue(worker.initialReadinessSucceeded());
+      assertTrue(worker.isDataPathReady(),
+          "the exclusive stop must be lower-bound + 1 before startup readiness opens");
+    } finally {
+      worker.stop();
     }
   }
 

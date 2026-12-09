@@ -110,6 +110,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   private static final BudgetManager.Reservation RECOVERY_MEMORY =
       LeaseBudgetProfile.RECOVERY_MEMORY;
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("m3-runtime-cleanup").start(task);
+  private static final Consumer<String> NO_DIAGNOSTIC = ignored -> { };
   private static final BiFunction<Long, Integer, LeaseTimeSource> SYSTEM_LEASE_TIME_SOURCE =
       (uncertaintyMillis, maximumDriftPpm) -> new BoundedSystemLeaseTimeSource(
           Clock.systemUTC(), uncertaintyMillis, maximumDriftPpm);
@@ -440,7 +441,14 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           services.maintenanceService(), leaseTime, stores.clusterId(), activation.memberIdBits(),
           business.metrics(), memberAdvertisement, memberAdvertisement == null ? null : identity);
       servicesReady.accept(runtime);
-      await(pending.initialReadiness(), startup);
+      try {
+        await(pending.initialReadiness(), startup);
+      } catch (TimeoutException timeout) {
+        TimeoutException diagnostic = new TimeoutException(
+            "M3 startup readiness timed out: " + pending.readinessStatus());
+        diagnostic.initCause(timeout);
+        throw diagnostic;
+      }
       if (!runtimeReady(owner.isReady(), leaseTime) || !pending.isReady()) {
         throw new java.util.concurrent.CompletionException(
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
@@ -517,9 +525,14 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       throw new IllegalStateException("table-group control format cannot be activated for M4");
     }
 
-    // Descriptor and control-format capabilities advance separately. Publish the descriptor
-    // marker first, then reopen the CAS adapter so it validates the capability snapshot it uses.
-    await(ensureAuxiliaryDescriptor(plan, connections, identity, startup), startup);
+    // HBase can interrupt system-row RPCs while a descriptor is modified. Fence that DDL against
+    // periodic owner heartbeats, then verify the same owner through the updated table descriptor.
+    // Descriptor and control-format capabilities advance separately, so reopen the CAS adapter
+    // after each schema change to validate the capability snapshot it uses.
+    CommitOwnerService initialOwners = new CommitOwnerService(stores.control());
+    await(ownerLease.transitionFence(initialOwners,
+        owner -> ensureAuxiliaryDescriptor(plan, connections, identity, startup)
+            .thenApply(ignored -> owner), startup), startup);
     HBaseCommitControlStore auxiliaryControl = await(
         HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
     if (!auxiliaryControl.supportsAuxiliary()) {
@@ -540,7 +553,9 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       throw new IllegalStateException("table-group control format cannot be activated for M4");
     }
 
-    await(ensureLeaseBindingDescriptor(plan, connections, identity, startup), startup);
+    await(ownerLease.transitionFence(auxiliaryOwners,
+        owner -> ensureLeaseBindingDescriptor(plan, connections, identity, startup)
+            .thenApply(ignored -> owner), startup), startup);
     HBaseCommitControlStore bindingControl = await(
         HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
     if (!bindingControl.supportsAuxiliary() || !bindingControl.supportsLeaseBindings()) {
@@ -617,7 +632,12 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     if (!ownerLease.isReady()) {
       throw new BackendFailure(BackendFailure.Category.UNAVAILABLE);
     }
-    await(ensureLeaseExpiryDescriptor(plan, connections, identity, startup), startup);
+    HBaseCommitControlStore currentControl = await(
+        HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
+    CommitOwnerService currentOwners = new CommitOwnerService(currentControl);
+    await(ownerLease.transitionFence(currentOwners,
+        owner -> ensureLeaseExpiryDescriptor(plan, connections, identity, startup)
+            .thenApply(ignored -> owner), startup), startup);
     HBaseCommitControlStore expiryControl = await(
         HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
     if (!expiryControl.supportsAuxiliary() || !expiryControl.supportsLeaseBindings()
@@ -689,7 +709,12 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
       M3OwnerLease ownerLease, RequestScope startup) throws Exception {
     if (!ownerLease.isReady()) throw new BackendFailure(BackendFailure.Category.UNAVAILABLE);
-    await(ensureEventIndexDescriptor(plan, connections, identity, startup), startup);
+    HBaseCommitControlStore currentControl = await(
+        HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
+    CommitOwnerService currentOwners = new CommitOwnerService(currentControl);
+    await(ownerLease.transitionFence(currentOwners,
+        owner -> ensureEventIndexDescriptor(plan, connections, identity, startup)
+            .thenApply(ignored -> owner), startup), startup);
     HBaseCommitControlStore control = await(
         HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
     if (!control.supportsEventRevisionIndex()) {
@@ -901,7 +926,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         mutationPreparation, publisher, revocationExecutor, metrics);
     var expiryStepProcessor = new LeaseExpiryStepOwnerProcessor(plan.source().tableGroupId(),
         owner::currentToken, budgets, revocationReservation, expiryStepExecutor, stores.outcomes(),
-        invocations, Clock.systemUTC());
+        invocations, Clock.systemUTC(), pending::recordExpiryStepPipeline);
     return new LeaseComponents(processor, renewalProcessor, revocationProcessor,
         expiryStepProcessor, leaseReads, enumeration, bindings,
         time, bindingPlanner);
@@ -1016,11 +1041,13 @@ public final class M3TableGroupRuntime implements AutoCloseable {
               authorization, peer -> owner.currentToken()
                   .map(token -> token.instance().equals(peer)).orElse(false)),
           (request, binding, verified, scope) ->
-              lease.expiryStepProcessor().process(request, binding, verified, scope));
+              lease.expiryStepProcessor().process(request, binding, verified, scope),
+          pending::recordExpiryStepPipeline);
       var localExpiryLane = new MutationOwnerLane(plan.source().tableGroupId(), pending.queue,
-          localExpiryReceiver, business.metrics());
+          localExpiryReceiver, business.metrics(), pending::recordExpiryStepPipeline);
       MutationRelay localExpiryRelay = localOwnerRelay(
-          plan.source().tableGroupId(), stores.control(), owner, localExpiryLane);
+          plan.source().tableGroupId(), stores.control(), owner, localExpiryLane,
+          pending::recordExpiryStepPipeline);
       var leaseGateway = new LeaseGateway(plan.source().tableGroupId(), identity, authorization,
           stores.clusterId(), activation.memberIdBits(), activation.maxEtcdRequestBytes(),
           stores.control(), relay, stores.invocationResults(), stores.views(), lease.readView(),
@@ -1076,8 +1103,15 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         pending.installGcWorker(new GcCheckpointWorker(pending.worker, pending.timers(),
             Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedGc, business.metrics()));
       }
+      // The expiry closure can publish J53 revoke events and checkpoint sequences. Start
+      // backfill/tailing from that final selected state instead of racing those owner commits.
       pending.installEventHistoryWorker(new EventHistoryWorker(
-          pending.timers(), owner::currentToken, history::run, business.metrics()));
+          pending.timers(), owner::currentToken, (currentOwner, scope) ->
+              expiryWorker.initialReadinessSucceeded()
+                  ? history.run(currentOwner, scope)
+                  : CompletableFuture.completedFuture(
+                      new EventHistoryWorker.CycleResult(false, false)),
+          business.metrics()));
       var selectedEvents = new SelectedSequenceReader(pending.eventPins, stores.control(),
           stores.decisions(), stores.manifestRepository(), stores.eventIndexes());
       var watchGateway = new WatchGateway(plan.source().tableGroupId(), pending,
@@ -1288,21 +1322,45 @@ public final class M3TableGroupRuntime implements AutoCloseable {
 
   static MutationRelay localOwnerRelay(String tableGroupId, CommitControlStore control,
       M3OwnerLease owner, MutationOwnerLane lane) {
+    return localOwnerRelay(tableGroupId, control, owner, lane, NO_DIAGNOSTIC);
+  }
+
+  static MutationRelay localOwnerRelay(String tableGroupId, CommitControlStore control,
+      M3OwnerLease owner, MutationOwnerLane lane, Consumer<String> diagnostic) {
     return new MutationRelay(control,
-        (group, instanceId, epoch) -> owner.currentToken()
-            .filter(token -> group.equals(tableGroupId) && token.instance().equals(instanceId)
-                && token.epoch() == epoch)
-            .<CompletableFuture<OwnerForwarding.Route>>map(token -> CompletableFuture.completedFuture(
-                new OwnerForwarding.Route(token.instance(), token.epoch(), token.instance(), token.instance())))
-            .orElseGet(() -> CompletableFuture.failedFuture(
-                new BackendFailure(BackendFailure.Category.UNAVAILABLE))),
-        (route, request, scope) -> owner.currentToken()
-            .filter(token -> route.ownerInstance().equals(token.instance())
-                && route.ownerEpoch() == token.epoch())
-            .<CompletableFuture<OwnerForwarding.Reply>>map(token ->
-                lane.receive(token.instance(), request, scope))
-            .orElseGet(() -> CompletableFuture.failedFuture(
-                new BackendFailure(BackendFailure.Category.UNAVAILABLE))));
+        (group, instanceId, epoch) -> {
+          Optional<CommitOwnerService.OwnerToken> current = owner.currentToken()
+              .filter(token -> group.equals(tableGroupId) && token.instance().equals(instanceId)
+                  && token.epoch() == epoch);
+          recordDiagnostic(diagnostic, current.isPresent()
+              ? "local-relay-route-owner-verified" : "local-relay-route-owner-missing");
+          return current
+              .<CompletableFuture<OwnerForwarding.Route>>map(token -> CompletableFuture.completedFuture(
+                  new OwnerForwarding.Route(token.instance(), token.epoch(), token.instance(), token.instance())))
+              .orElseGet(() -> CompletableFuture.failedFuture(
+                  new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+        },
+        (route, request, scope) -> {
+          Optional<CommitOwnerService.OwnerToken> current = owner.currentToken()
+              .filter(token -> route.ownerInstance().equals(token.instance())
+                  && route.ownerEpoch() == token.epoch());
+          recordDiagnostic(diagnostic, current.isPresent()
+              ? "local-relay-channel-owner-verified" : "local-relay-channel-owner-missing");
+          return current
+              .<CompletableFuture<OwnerForwarding.Reply>>map(token ->
+                  lane.receive(token.instance(), request, scope))
+              .orElseGet(() -> CompletableFuture.failedFuture(
+                  new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+        }, diagnostic);
+  }
+
+  private static void recordDiagnostic(Consumer<String> diagnostic, String stage) {
+    if (diagnostic == NO_DIAGNOSTIC) return;
+    try {
+      diagnostic.accept(stage);
+    } catch (RuntimeException ignored) {
+      // Diagnostics must not alter lease expiry processing.
+    }
   }
 
   public KvService kvService() { return kvService; }
@@ -1473,6 +1531,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     private volatile LeaseExpiryWorker expiryWorker;
     private volatile EventHistoryWorker eventHistoryWorker;
     private volatile boolean leaseEnabled;
+    private volatile String expiryStepPipeline = "not-started";
     private boolean ownerLost;
 
     Pending(RequestScope startup, ScheduledExecutorService leaseTimers) {
@@ -1706,6 +1765,43 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         return history.readinessAfterCurrentCycle();
       });
       return CompletableFuture.allOf(current.initialReadiness(), historyReady, tailerReady);
+    }
+
+    private synchronized String readinessStatus() {
+      LeaseExpiryWorker expiry = expiryWorker;
+      EventHistoryWorker history = eventHistoryWorker;
+      return "expiry=" + (expiry == null ? "missing" : futureState(expiry.initialReadiness())
+          + ",ready=" + expiry.isReady() + ",clockHealthy=" + expiry.isClockHealthy()
+          + ",worker=" + expiry.readinessStatus())
+          + ",history=" + (history == null ? "missing" : futureState(history.initialReadiness())
+              + ",ready=" + history.isReady() + ",state=" + history.state()
+              + ",lastFailure=" + history.lastFailure()
+              + ",failureOrigin=" + history.lastFailureOrigin())
+          + ",eventTailer=" + futureState(eventTailerReady)
+          + ",ownerLost=" + ownerLost
+          + ",expiryStepPipeline=" + expiryStepPipeline;
+    }
+
+    synchronized void recordExpiryStepPipeline(String stage) {
+      Objects.requireNonNull(stage, "stage");
+      String safeStage = stage.length() <= 128 ? stage : stage.substring(0, 128);
+      if (safeStage.equals("relay-control-read")) {
+        expiryStepPipeline = safeStage;
+        return;
+      }
+      String next = expiryStepPipeline.equals("not-started")
+          ? safeStage : expiryStepPipeline + ">" + safeStage;
+      if (next.length() > 768) {
+        int start = next.indexOf('>', next.length() - 512);
+        expiryStepPipeline = start >= 0 ? next.substring(start + 1) : safeStage;
+      } else {
+        expiryStepPipeline = next;
+      }
+    }
+
+    private static String futureState(CompletableFuture<?> future) {
+      if (future.isCompletedExceptionally()) return "failed";
+      return future.isDone() ? "ready" : "pending";
     }
 
     synchronized void ownerLost() {

@@ -24,10 +24,12 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /** Revalidates a forwarded request at the owner before dispatching it to the commit kernel. */
 public final class MutationForwardReceiver {
   private static final long MAX_LOCAL_TIMEOUT_NANOS = MutationForwardRequest.MAX_TIMEOUT_NANOS;
+  private static final Consumer<String> NO_DIAGNOSTIC = ignored -> { };
 
   public record VerifiedAuthorization(
       AuthorizedBackendIdentity identity, ByteKey authorizationScopeDigest,
@@ -81,13 +83,20 @@ public final class MutationForwardReceiver {
   private final MutationProcessor processor;
   private final Clock clock;
   private final BackupWriterTicketManager backupWriterTickets;
+  private final Consumer<String> diagnostic;
+  private final boolean diagnosticEnabled;
 
   public MutationForwardReceiver(
       CommitControlStore control,
       InvocationService invocations,
       AuthorizationResolver authorizations,
       MutationProcessor processor) {
-    this(control, invocations, authorizations, processor, Clock.systemUTC());
+    this(control, invocations, authorizations, processor, Clock.systemUTC(), NO_DIAGNOSTIC);
+  }
+
+  MutationForwardReceiver(CommitControlStore control, InvocationService invocations,
+      AuthorizationResolver authorizations, MutationProcessor processor, Consumer<String> diagnostic) {
+    this(control, invocations, authorizations, processor, Clock.systemUTC(), diagnostic);
   }
 
   MutationForwardReceiver(
@@ -96,11 +105,23 @@ public final class MutationForwardReceiver {
       AuthorizationResolver authorizations,
       MutationProcessor processor,
       Clock clock) {
+    this(control, invocations, authorizations, processor, clock, NO_DIAGNOSTIC);
+  }
+
+  private MutationForwardReceiver(
+      CommitControlStore control,
+      InvocationService invocations,
+      AuthorizationResolver authorizations,
+      MutationProcessor processor,
+      Clock clock,
+      Consumer<String> diagnostic) {
     this.control = Objects.requireNonNull(control, "control");
     this.invocations = Objects.requireNonNull(invocations, "invocations");
     this.authorizations = Objects.requireNonNull(authorizations, "authorizations");
     this.processor = Objects.requireNonNull(processor, "processor");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.diagnostic = Objects.requireNonNull(diagnostic, "diagnostic");
+    this.diagnosticEnabled = diagnostic != NO_DIAGNOSTIC;
     this.backupWriterTickets = new BackupWriterTicketManager(control);
   }
 
@@ -111,6 +132,7 @@ public final class MutationForwardReceiver {
       String authenticatedPeerIdentity, MutationForwardRequest request, RequestScope scope) {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(scope, "scope");
+    recordDiagnostic("receiver-enter");
     long requestBudget = Math.min(request.remainingTimeoutNanos(), MAX_LOCAL_TIMEOUT_NANOS);
     RequestScope effectiveScope = scope.childWithTimeoutNanos(requestBudget);
     CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(
@@ -132,6 +154,7 @@ public final class MutationForwardReceiver {
     }
     return execution.handle((reply, failure) -> new ForwardResult(reply, failure))
         .thenCompose(result -> {
+          if (result.failure() != null) recordFailure("receiver-execution", result.failure());
           Throwable cleanupFailure = null;
           try {
             closeScopeRegistration(parentRegistration);
@@ -153,14 +176,26 @@ public final class MutationForwardReceiver {
                     : releaseTicket(ticketReference.get(), scope);
                 return release
                   .handle((ignored, releaseFailure) -> {
+                    if (releaseFailure != null) recordFailure("receiver-ticket-release", releaseFailure);
                     Throwable failure = operationFailure;
                     failure = combine(failure, closeFailure);
                     failure = combine(failure, drainFailure);
                     failure = combine(failure, releaseFailure == null ? null
                         : CompletionFailures.unwrapCompletion(releaseFailure));
-                    if (failure != null) return (OwnerForwarding.Reply) new OwnerForwarding.Unknown(
-                        category(failure));
-                    return Objects.requireNonNull(result.reply(), "owner returned no reply");
+                    if (failure != null) {
+                      BackendFailure.Category failureCategory = category(failure);
+                      recordDiagnostic("receiver-final-unknown:" + failureCategory);
+                      return (OwnerForwarding.Reply) new OwnerForwarding.Unknown(failureCategory);
+                    }
+                    OwnerForwarding.Reply reply = Objects.requireNonNull(result.reply(), "owner returned no reply");
+                    if (diagnosticEnabled && reply instanceof OwnerForwarding.Unknown unknown) {
+                      recordDiagnostic("receiver-final-unknown:" + unknown.category());
+                    } else {
+                      if (diagnosticEnabled) {
+                        recordDiagnostic("receiver-final-reply:" + reply.getClass().getSimpleName());
+                      }
+                    }
+                    return reply;
                   });
               });
         });
@@ -171,21 +206,33 @@ public final class MutationForwardReceiver {
       AtomicReference<BackupWriterTicket> ticketReference) {
     if (!validPeerIdentity(authenticatedPeerIdentity)
         || request.hopCount() != MutationForwardRequest.MAX_HOPS) {
+      recordDiagnostic("receiver-peer-or-hop-rejected");
       return unknown(BackendFailure.Category.PERMISSION);
     }
     if (scope.isDeadlineExceeded() || scope.isClosed()) {
+      recordDiagnostic("receiver-scope-inactive");
       return unknown(scopeFailureCategory(scope));
     }
+    recordDiagnostic("receiver-control-read");
     return control.read(scope).handle((snapshot, failure) -> new ControlRead(snapshot, failure))
         .thenCompose(read -> {
           if (scope.isDeadlineExceeded() || scope.isClosed()) {
             return unknown(scopeFailureCategory(scope));
           }
-          if (read.failure() != null) return unknown(category(read.failure()));
-          if (read.snapshot().isEmpty()) return unknown(BackendFailure.Category.UNAVAILABLE);
+          if (read.failure() != null) {
+            recordFailure("receiver-control-read", read.failure());
+            return unknown(category(read.failure()));
+          }
+          if (read.snapshot().isEmpty()) {
+            recordDiagnostic("receiver-control-row-missing");
+            return unknown(BackendFailure.Category.UNAVAILABLE);
+          }
           CommitState state = read.snapshot().orElseThrow().state();
           if (!isCurrentOwner(state, request.expectedOwnerEpoch())
               || state.publication().isPresent()) {
+            recordDiagnostic(!isCurrentOwner(state, request.expectedOwnerEpoch())
+                ? "receiver-owner-epoch-or-lease-rejected"
+                : "receiver-publication-barrier-rejected");
             return unknown(BackendFailure.Category.UNAVAILABLE);
           }
           return authorizeAndBind(authenticatedPeerIdentity, request, scope, state, ticketReference);
@@ -205,22 +252,35 @@ public final class MutationForwardReceiver {
       }
       authorization = authorizationReference.get();
     } catch (RuntimeException failure) {
+      recordFailure("receiver-authorization-start", failure);
       return unknown(scope.isDeadlineExceeded() || scope.isClosed()
           ? scopeFailureCategory(scope) : category(failure));
     }
-    if (authorization == null) return unknown(BackendFailure.Category.UNKNOWN);
+    if (authorization == null) {
+      recordDiagnostic("receiver-authorization-missing-future");
+      return unknown(BackendFailure.Category.UNKNOWN);
+    }
     return authorization.handle((verified, failure) -> new AuthorizationResult(verified, failure))
         .thenCompose(result -> {
           if (scope.isDeadlineExceeded() || scope.isClosed()) {
             return unknown(scopeFailureCategory(scope));
           }
-          if (result.failure() != null) return unknown(category(result.failure()));
+          if (result.failure() != null) {
+            recordFailure("receiver-authorization-resolution", result.failure());
+            return unknown(category(result.failure()));
+          }
           if (!matchesAuthorization(request, result.authorization())
               || result.authorization().publicationProof().authorizationBarrierGeneration()
                   != observed.authorizationBarrierGeneration()) {
+            recordDiagnostic("receiver-authorization-mismatch");
             return unknown(BackendFailure.Category.PERMISSION);
           }
+          recordDiagnostic("receiver-authorization-verified");
           return acquireWriterTicket(request, scope, observed, ticketReference)
+              .whenComplete((ignored, failure) -> {
+                if (failure != null) recordFailure("receiver-writer-ticket", failure);
+                else recordDiagnostic("receiver-writer-ticket-admitted");
+              })
               .thenCompose(ignored -> {
                 InvocationBinding proposed = InvocationBinding.begin(
                     request.invocationId(), request.requestDigest(),
@@ -251,15 +311,20 @@ public final class MutationForwardReceiver {
       if (!ticket.tableGroupId().equals(request.tableGroupId()) || ticket.kind() != ticketKind
           || observed.ownerInstance().filter(ticket.ownerInstance()::equals).isEmpty()
           || ticket.ownerEpoch() != observed.ownerEpoch()) {
+        recordDiagnostic("receiver-inherited-writer-ticket-owner-or-kind-mismatch");
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
-      return backupWriterTickets.isAdmitted(ticket, scope).thenCompose(admitted -> admitted
-          ? CompletableFuture.completedFuture(null)
-          : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+      return backupWriterTickets.isAdmitted(ticket, scope).thenCompose(admitted -> {
+        recordDiagnostic(admitted ? "receiver-inherited-writer-ticket-admitted"
+            : "receiver-inherited-writer-ticket-not-admitted");
+        return admitted ? CompletableFuture.completedFuture(null)
+            : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      });
     }
     if (observed.ownerInstance().isEmpty()) {
       return unknown(BackendFailure.Category.UNAVAILABLE).thenApply(ignored -> null);
     }
+    recordDiagnostic("receiver-writer-ticket-acquire-start");
     return backupWriterTickets.acquire(
         BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()), request.tableGroupId(),
         ticketKind,
@@ -326,17 +391,29 @@ public final class MutationForwardReceiver {
       }
       bound = bindingReference.get();
     } catch (RuntimeException failure) {
+      recordFailure("receiver-invocation-bind-start", failure);
       return unknown(scope.isDeadlineExceeded() || scope.isClosed()
           ? scopeFailureCategory(scope) : category(failure));
     }
-    if (bound == null) return unknown(BackendFailure.Category.UNKNOWN);
+    if (bound == null) {
+      recordDiagnostic("receiver-invocation-bind-missing-future");
+      return unknown(BackendFailure.Category.UNKNOWN);
+    }
+    recordDiagnostic("receiver-invocation-bind-start");
     return bound.handle((binding, failure) -> new BindingResult(binding, failure))
         .thenCompose(result -> {
           if (scope.isDeadlineExceeded() || scope.isClosed()) {
             return unknown(scopeFailureCategory(scope));
           }
-          if (result.failure() != null) return unknown(category(result.failure()));
+          if (result.failure() != null) {
+            recordFailure("receiver-invocation-bind", result.failure());
+            return unknown(category(result.failure()));
+          }
+          if (diagnosticEnabled) {
+            recordDiagnostic("receiver-invocation-binding:" + result.binding().state());
+          }
           if (!bindingBelongsToObservedAttempt(result.binding(), observed)) {
+            recordDiagnostic("receiver-binding-base-mismatch");
             return unknown(BackendFailure.Category.UNAVAILABLE);
           }
           return verifyOwnerBeforeDispatch(request, scope, observed, authorization, result.binding());
@@ -367,14 +444,21 @@ public final class MutationForwardReceiver {
           if (scope.isDeadlineExceeded() || scope.isClosed()) {
             return unknown(scopeFailureCategory(scope));
           }
-          if (read.failure() != null) return unknown(category(read.failure()));
-          if (read.snapshot().isEmpty()) return unknown(BackendFailure.Category.UNAVAILABLE);
+          if (read.failure() != null) {
+            recordFailure("receiver-pre-dispatch-control-read", read.failure());
+            return unknown(category(read.failure()));
+          }
+          if (read.snapshot().isEmpty()) {
+            recordDiagnostic("receiver-pre-dispatch-control-row-missing");
+            return unknown(BackendFailure.Category.UNAVAILABLE);
+          }
           CommitState current = read.snapshot().orElseThrow().state();
           if (!isCurrentOwner(current, request.expectedOwnerEpoch())
               || !current.ownerInstance().equals(observed.ownerInstance())
               || current.publication().isPresent()
               || current.publishedSequence() != observed.publishedSequence()
               || current.publishedRevision() != observed.publishedRevision()) {
+            recordDiagnostic("receiver-pre-dispatch-owner-or-base-changed");
             return unknown(BackendFailure.Category.UNAVAILABLE);
           }
           // Only PREPARING work can still be dispatched as a new mutation. A non-preparing
@@ -382,8 +466,10 @@ public final class MutationForwardReceiver {
           if (binding.state() == InvocationBinding.State.PREPARING
               && authorization.publicationProof().authorizationBarrierGeneration()
                   != current.authorizationBarrierGeneration()) {
+            recordDiagnostic("receiver-pre-dispatch-auth-barrier-changed");
             return unknown(BackendFailure.Category.PERMISSION);
           }
+          recordDiagnostic("receiver-processor-dispatch");
           var processingReference = new AtomicReference<CompletableFuture<OwnerForwarding.Reply>>();
           try {
             if (!scope.startIfOpen(() -> processingReference.set(processor.process(
@@ -396,9 +482,17 @@ public final class MutationForwardReceiver {
           }
           CompletableFuture<OwnerForwarding.Reply> processing = processingReference.get();
           if (processing == null) {
+            recordDiagnostic("receiver-processor-missing-future");
             return unknown(BackendFailure.Category.UNKNOWN);
           }
-          return processing;
+          return processing.whenComplete((reply, failure) -> {
+            if (failure != null) recordFailure("receiver-processor", failure);
+            else if (diagnosticEnabled && reply instanceof OwnerForwarding.Unknown unknown) {
+              recordDiagnostic("receiver-processor-unknown:" + unknown.category());
+            } else if (diagnosticEnabled) {
+              recordDiagnostic("receiver-processor-reply:" + reply.getClass().getSimpleName());
+            }
+          });
         });
   }
 
@@ -424,8 +518,24 @@ public final class MutationForwardReceiver {
         && identity.codePoints().noneMatch(Character::isISOControl);
   }
 
-  private static CompletableFuture<OwnerForwarding.Reply> unknown(BackendFailure.Category category) {
+  private CompletableFuture<OwnerForwarding.Reply> unknown(BackendFailure.Category category) {
+    recordDiagnostic("receiver-unknown:" + category);
     return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(category));
+  }
+
+  private void recordDiagnostic(String stage) {
+    if (!diagnosticEnabled) return;
+    try {
+      diagnostic.accept(stage);
+    } catch (RuntimeException ignored) {
+      // Diagnostic collection must not alter forwarded mutation behavior.
+    }
+  }
+
+  private void recordFailure(String stage, Throwable failure) {
+    Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    recordDiagnostic(stage + "-failure:" + category(cause) + ":"
+        + cause.getClass().getSimpleName());
   }
 
   private static void closeScopeRegistration(RequestScope.ScopedCleanup registration) {

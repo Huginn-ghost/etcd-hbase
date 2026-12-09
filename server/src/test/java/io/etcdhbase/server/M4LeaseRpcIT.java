@@ -2264,11 +2264,12 @@ class M4LeaseRpcIT {
       M3RuntimeConfiguration secondActivation = activation("2");
       try (RuntimeServer restarted = RuntimeServer.startM3(configuration, secondActivation)) {
         assertTrue(restarted.dataReady());
-        awaitKeysAbsent(restarted, firstKey, secondKey);
+        assertKeysAbsentImmediately(restarted, firstKey, secondKey);
         CommitState afterExpiry = controlSnapshot(plan, initializer, identity).state();
         assertEquals(beforeRestart.publishedRevision() + 1, afterExpiry.publishedRevision(),
             "a resumed expiry scan must atomically delete the full Lease binding set");
         assertTrue(afterExpiry.publishedSequence() > beforeRestart.publishedSequence());
+        assertExpiryDeleteEvents(plan, initializer, identity, afterExpiry, firstKey, secondKey);
         assertEquals(-1, timeToLive(restarted, leaseId, true).getTTL());
         LeaseExpiryCheckpoint checkpoint = latestExpiryCheckpoint(plan, initializer, identity,
             afterExpiry.finalizedSequence());
@@ -2278,6 +2279,63 @@ class M4LeaseRpcIT {
             || (layout.equals("NATIVE") && layoutFile.equals("native-cell-versions.json")),
             "checkpoint recovery must exercise the named HBase history layout");
       }
+    }
+  }
+
+  private static void assertExpiryDeleteEvents(M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      CommitState afterExpiry, byte[] firstKey, byte[] secondKey) throws Exception {
+    try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var records = HBaseSystemRecordStore.open(provider, identity, plan.system(), scope).join();
+      var index = new HBaseEventRevisionIndexRepository(records)
+          .read(afterExpiry.publishedRevision(), scope).join().orElseThrow();
+      var archivedDecision = new HBaseCommitDecisionRepository(records)
+          .read(index.decision().sequence(), scope).join().orElseThrow();
+      assertEquals(archivedDecision, index.decision(),
+          "the revision index must name the exact selected revoke decision");
+      assertTrue(archivedDecision.containsKeyChanges());
+      assertEquals(afterExpiry.publishedRevision(), archivedDecision.revision(),
+          "the indexed revoke must be the revision that deleted the expired Lease keys");
+      assertTrue(archivedDecision.sequence() <= afterExpiry.publishedSequence(),
+          "later checkpoint-only publications may advance sequence without advancing revision");
+      var manifests = new HBaseManifestRepository(records);
+      var root = manifests.readRoot(archivedDecision.manifestRoot(), scope).join().orElseThrow();
+      assertEquals(archivedDecision.manifestDigest(), root.digest());
+      var eventReference = root.eventDirectory().orElseThrow(
+          () -> new IllegalStateException("atomic Lease revoke must publish DELETE events"));
+      assertEquals(0, eventReference.level());
+      var page = manifests.readEventPage(eventReference.identity(), scope).join().orElseThrow();
+      assertEquals(eventReference.digest(), page.digest());
+      assertEquals(2, page.events().size(),
+          "the atomic revoke must publish exactly one DELETE for each Lease-bound key");
+      var deletedKeys = new java.util.HashSet<ByteKey>();
+      for (var eventReferenceOnPage : page.events()) {
+        var event = manifests.readEvent(eventReferenceOnPage.identity(), scope).join().orElseThrow();
+        assertEquals(io.etcdhbase.core.commit.PreparedEvent.Kind.DELETE, event.kind());
+        assertEquals(archivedDecision.revision(),
+            event.current().metadata().modificationRevision());
+        deletedKeys.add(event.current().key());
+      }
+      assertEquals(java.util.Set.of(ByteKey.copyOf(firstKey), ByteKey.copyOf(secondKey)), deletedKeys);
+    }
+  }
+
+  private static void assertKeysAbsentImmediately(RuntimeServer server, byte[]... keys)
+      throws Exception {
+    var channel = NettyChannelBuilder.forAddress(
+        "127.0.0.1", server.boundListeners().getFirst().port()).usePlaintext().build();
+    try {
+      var stub = KVGrpc.newBlockingStub(channel);
+      for (byte[] key : keys) {
+        Rpc.RangeResponse response = stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+            .range(Rpc.RangeRequest.newBuilder().setKey(ByteString.copyFrom(key)).build());
+        assertEquals(0, response.getKvsCount(),
+            "startup readiness must wait until J53 revoke removes expired Lease-bound keys");
+      }
+    } finally {
+      channel.shutdownNow();
+      assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
     }
   }
 

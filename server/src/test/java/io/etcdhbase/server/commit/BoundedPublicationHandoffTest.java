@@ -7,6 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
+import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.TransactionId;
@@ -14,6 +20,7 @@ import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -159,6 +166,50 @@ class BoundedPublicationHandoffTest {
       assertEquals(PUBLISHED_OBSERVATION, result.get(5, TimeUnit.SECONDS));
       assertEquals(new RequestScope.StorageCostSnapshot(1, 41),
           requestScope.storageCostSnapshot().minus(before));
+    } finally {
+      requestScope.close();
+      handoff.close();
+      handoff.drained().get(5, TimeUnit.SECONDS);
+      assertTrue(handoff.awaitTermination(Duration.ofSeconds(5)));
+    }
+  }
+
+  @Test
+  void transferredServiceScopeRetainsTheAdmittedTicketForTheSameInvocation() throws Exception {
+    var invocation = invocation();
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(invocation.invocationId());
+    ByteKey profile = ByteKey.copyOf(new byte[32]);
+    CommitState base = readyState(profile);
+    BackupWriterTicket ticket = new BackupWriterTicket(ticketId, "table-group", profile, 1,
+        "owner", base.ownerEpoch(), BackupWriterTicket.Kind.LEASE_EXPIRY);
+    CommitState admitted = base.admitBackupWriter(ticket);
+    CommitControlStore control = new CommitControlStore() {
+      @Override public Optional<String> tableGroupId() { return Optional.of("table-group"); }
+      @Override public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
+        return CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(admitted, new byte[] {1})));
+      }
+      @Override public CompletableFuture<Boolean> initializeIfAbsent(CommitState ignored,
+          RequestScope scope) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+      }
+      @Override public CompletableFuture<Boolean> compareAndSet(ControlSnapshot ignored,
+          CommitState replacement, RequestScope scope) {
+        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+      }
+    };
+    var handoff = handoff();
+    var requestScope = RequestScope.withoutDeadline();
+    requestScope.attachBackupWriterTicket(ticket);
+    try {
+      CompletableFuture<String> result = handoff.transfer(invocation, requestScope, serviceScope ->
+          BackupWriterTicketWork.runForCurrentOwner(control, "table-group",
+              BackupWriterTicket.Kind.OWNER_MUTATION, ticketId, serviceScope,
+              admittedScope -> {
+                assertEquals(Optional.of(ticket), admittedScope.backupWriterTicket());
+                return CompletableFuture.completedFuture("finalized");
+              }));
+
+      assertEquals("finalized", result.get(5, TimeUnit.SECONDS));
     } finally {
       requestScope.close();
       handoff.close();
@@ -507,6 +558,18 @@ class BoundedPublicationHandoffTest {
   private static InvocationBinding invocation() {
     return InvocationBinding.begin(new InvocationId(UUID.randomUUID()), digest(1), digest(2),
         TransactionId.create(), 1, 0, 1);
+  }
+
+  private static CommitState readyState(ByteKey profile) {
+    ByteKey namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.initial(profile, 7).claimOwner("owner", 10, 50)
+        .upgradeAuxiliaryFormat("owner", 1, 11)
+        .upgradeLeaseBindingFormat("owner", 2, 12)
+        .upgradeLeaseExpiryFormat("owner", 3, 13)
+        .upgradeEventIndexFormat("owner", 4, 14)
+        .reserveEventRegistry("owner", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner", 7, 17);
   }
 
   private static ByteKey digest(int marker) {

@@ -55,3 +55,9 @@ scripts/dev/admin-command.sh \
 ```
 
 如果进程退出或 ACK 未知，修正环境后使用同一个 restore operation ID 续跑；不要复用来源备份的 operation ID。已存在但不属于该 operation 的目标表会使导入失败，保留其 descriptor。成功输出包含目标 generation、cluster ID、selected layout、目标物理表名和 restore-root 摘要；据此准备指向目标表组的运行配置，再从独立受控来源配置 auth-control、密钥与后台身份。配置及 registry 激活完成前目标保持不可用。
+
+## 4. Lease 激活
+
+恢复保留每个 Lease 的绝对 `deadline`、`incarnation`、renewal generation 和到期候选，不按恢复时刻重新授予完整 TTL。目标运行时只有在健康时间源下确认 expiry checkpoint 已覆盖 `nowLowerEpochMillis`（包含该边界），或通过真实 HBase bucket 探测闭合了剩余时间窗后，才开放 data path。旧 checkpoint、缺失 checkpoint、逾期候选都会沿用 J53 有界 expiry step；已到期 Lease 通过同一原子 revoke publication 删除绑定 key，并选择对应的 DELETE 事件。
+
+时间观察、checkpoint 读取或 revoke publication 失败时，启动不会开放目标 data path；修复原因后可用同一目标配置重试。重试仍依据恢复的原始 deadline 和 incarnation 计算剩余 TTL，不延长 Lease。目标恢复及启动期间只访问独立的目标表，不写入来源表。
