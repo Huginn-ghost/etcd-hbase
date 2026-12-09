@@ -30,14 +30,14 @@ while (($#)); do
       package_request="$2"; seen_package=true; shift 2 ;;
     --help)
       cat <<'USAGE'
-用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
+用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3|J57 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 && "$task" != J56 && "$task" != J56.2 && "$task" != J56.3 ) || "$seen_scope" != true || \
+if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 && "$task" != J56 && "$task" != J56.2 && "$task" != J56.3 && "$task" != J57 ) || "$seen_scope" != true || \
       "$seen_task" != true || "$seen_artifact" != true ]]; then
   echo 'M5 public verification requires a supported task, --scope public, and --artifact-root' >&2
   exit 2
@@ -227,6 +227,17 @@ elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
       scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j56.2-public \
         "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
         "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
+
+elif [[ "$task" == J57 ]]; then
+  [[ -z "$failsafe_selector" ]] || { echo 'J57 restore gate must run its registered real HBase scenarios directly' >&2; exit 2; }
+  mkdir -m 700 "$artifact_root/measurements"
+  candidate_head="$(git rev-parse HEAD)"
+  candidate_tree="$(git rev-parse 'HEAD^{tree}')"
+  run_logged maven-test maven.log maven.stderr \
+    scripts/dev/mvn21.sh -B -ntp -pl admin -am test \
+      "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
+      "-Dj57.measurement-directory=$artifact_root/measurements" \
+      "-Dj57.candidate-head=$candidate_head" "-Dj57.candidate-tree=$candidate_tree"
 
 else
   [[ -n "$failsafe_selector" ]] || { echo "$task integration selector is missing" >&2; exit 2; }

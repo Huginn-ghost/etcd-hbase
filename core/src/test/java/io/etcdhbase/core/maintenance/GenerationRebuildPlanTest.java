@@ -131,6 +131,24 @@ class GenerationRebuildPlanTest {
   }
 
   @Test
+  void j57RestorePolicyExcludesInvocationAndResultWithoutChangingOrdinaryRebuildPolicy() {
+    var restoreTypes = GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES;
+    assertEquals(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES.size() - 2,
+        restoreTypes.size());
+    assertFalse(restoreTypes.contains(SystemRecordType.INVOCATION));
+    assertFalse(restoreTypes.contains(SystemRecordType.RESULT));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
+        .contains(SystemRecordType.INVOCATION));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
+        .contains(SystemRecordType.RESULT));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(restoreTypes));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES));
+    assertFalse(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        List.of(SystemRecordType.INVOCATION)));
+  }
+
+  @Test
   void rejectsInvalidAndDuplicateTableIdentities() {
     assertThrows(IllegalArgumentException.class,
         () -> generation(0, SOURCE_PROFILE, List.of(name("ns:data"))));

@@ -191,6 +191,66 @@ public final class BackupRestoreImporter {
         plan.rebuild().progress().table());
   }
 
+  /** Read-only strong verification of an already restored target operation. */
+  public static RestoreResult verify(Connection connection, AsyncConnection asyncConnection,
+      InitializationConfiguration initialization, String tableGroupId,
+      HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
+      Path backupDirectory, UUID restoreOperationId, Duration timeout) throws Exception {
+    validateArguments(connection, asyncConnection, initialization, selectedLayout,
+        backupDirectory, restoreOperationId, timeout);
+    ValidatedBackup backup = validateBackup(initialization, tableGroupId, selectedLayout,
+        expectedTrustDomain, backupDirectory, restoreOperationId);
+    RestorePlan plan = planRestore(connection, initialization, selectedLayout,
+        targetSaltProfileId, restoreOperationId, timeout, backup);
+
+    try (Admin admin = connection.getAdmin()) {
+      ProgressTablePlan progress = plan.rebuild().progress();
+      verifyExistingRestoreTable(admin, progress.table(), progress.planned());
+      for (TableInput input : plan.tables().inputs()) {
+        verifyExistingRestoreTable(admin, input.stagePhysical(),
+            plan.tables().stageDescriptors().get(input.stagePhysical()));
+        verifyExistingRestoreTable(admin, input.targetPhysical(),
+            plan.tables().targetDescriptors().get(input.targetPhysical()));
+      }
+    }
+    for (TableInput input : plan.tables().inputs()) {
+      PlannedHBaseTable stage = plan.tables().stageDescriptors().get(input.stagePhysical());
+      boolean systemTable = input.sourcePhysical().equals(backup.sourcePlan().system().table());
+      verifyMaterializedTable(connection, input.stagePhysical(), onlyFamily(stage.descriptor()),
+          backup.manifest(), backup.artifacts(), input.artifactProof(),
+          plan.tables().stagePlan().system(), systemTable);
+    }
+
+    ProgressTablePlan progress = plan.rebuild().progress();
+    HBaseGenerationRebuildProgressStore progressStore =
+        new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(), timeout);
+    CommitState baseline = restoredControlBaselineForSourceCut(
+        plan.tables().targetPlan().system(), backup.sourceCut());
+    RestoreRoot restoreRoot = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
+        plan.rebuild().limits()).verifyImportedPlanned(plan.rebuild().plan(), backup.sourceCut(),
+            plan.rebuild().storagePairs(), plan.tables().stagePlan().system(),
+            plan.tables().targetPlan().system(), plan.tables().stageDescriptors(),
+            plan.tables().targetDescriptors(),
+            ByteKey.copyOf(CommitControlMessages.encode(baseline)));
+    restoreRoot.verify(plan.rebuild().plan(), backup.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(asyncConnection, plan.tables().targetPlan().system(), scope),
+          timeout);
+      CommitState observed = HBaseOperationAwaiter.await(control.read(scope), timeout)
+          .orElseThrow(() -> new IOException("verified restore CONTROL baseline is missing"))
+          .state();
+      if (!Arrays.equals(CommitControlMessages.encode(baseline),
+          CommitControlMessages.encode(observed))) {
+        throw new IOException("verified restore CONTROL baseline differs from the source cut");
+      }
+    }
+    return new RestoreResult(plan.operationId(), plan.rebuild().targetGeneration(),
+        plan.rebuild().targetClusterId(), plan.selectedLayout(), restoreRoot,
+        plan.tables().inputs().stream().map(TableInput::targetPhysical).toList(),
+        plan.rebuild().progress().table());
+  }
+
   private static void validateArguments(Connection connection, AsyncConnection asyncConnection,
       InitializationConfiguration initialization, HistoryLayout selectedLayout,
       Path backupDirectory, UUID restoreOperationId, Duration timeout) {
@@ -556,6 +616,17 @@ public final class BackupRestoreImporter {
     }
   }
 
+  private static void verifyExistingRestoreTable(Admin admin, TableName name,
+      PlannedHBaseTable planned) throws IOException {
+    if (!admin.tableExists(name)) {
+      throw new IOException("verified restore operation is missing a planned table");
+    }
+    TableDescriptor actual = admin.getDescriptor(name);
+    if (!planned.matches(actual) || !planned.matchesInitialRegions(admin.getRegions(name))) {
+      throw new IOException("verified restore table differs from its planned descriptor or regions");
+    }
+  }
+
   private static void initializeRestoredControlBaseline(AsyncConnection connection,
       SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
     CommitState baseline = restoredControlBaseline(targetSystem, root.sourceCut());
@@ -563,6 +634,22 @@ public final class BackupRestoreImporter {
       HBaseCommitControlStore control = HBaseOperationAwaiter.await(
           HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
       HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, scope), timeout);
+    }
+  }
+
+  private static void verifyRestoredControlBaseline(AsyncConnection connection,
+      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
+    CommitState expected = restoredControlBaseline(targetSystem, root.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
+      CommitState actual = HBaseOperationAwaiter.await(control.read(scope), timeout)
+          .orElseThrow(() -> new IOException("verified restore CONTROL baseline is missing"))
+          .state();
+      if (!Arrays.equals(CommitControlMessages.encode(expected),
+          CommitControlMessages.encode(actual))) {
+        throw new IOException("verified restore CONTROL baseline differs from the source cut");
+      }
     }
   }
 
