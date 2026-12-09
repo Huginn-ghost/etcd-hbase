@@ -40,6 +40,24 @@ class CompactOwnerLaneTest {
   }
 
   @Test
+  void managementPermissionIsCheckedBeforeDurableWriterTicketAdmission() throws Exception {
+    try (var fixture = new Fixture(); var scope = RequestScope.withoutDeadline()) {
+      when(fixture.management.verifyManagement(any(), any()))
+          .thenReturn(CompletableFuture.failedFuture(
+              new BackendFailure(BackendFailure.Category.PERMISSION)));
+
+      var reply = assertInstanceOf(OwnerForwarding.Unknown.class,
+          fixture.lane.receive("trusted", request("group", 7, 1, REFERENCE), scope)
+              .get(5, TimeUnit.SECONDS));
+
+      assertEquals(BackendFailure.Category.PERMISSION, reply.category());
+      verify(fixture.management).verifyManagement(any(), any());
+      verify(fixture.control, never()).compareAndSet(any(), any(), any());
+      verifyNoInteractions(fixture.compactions);
+    }
+  }
+
+  @Test
   void peerContextGroupHopAndEpochAreCheckedBeforeSelection() throws Exception {
     for (int invalid = 0; invalid < 5; invalid++) {
       try (var fixture = new Fixture(); var scope = RequestScope.withoutDeadline()) {
@@ -97,7 +115,12 @@ class CompactOwnerLaneTest {
       when(state.publishedSequence()).thenReturn(8L);
       when(state.authorizationBarrierGeneration()).thenReturn(11L);
       when(state.publication()).thenReturn(Optional.empty());
+      when(state.profileFingerprint()).thenReturn(DIGEST);
+      when(state.backupWriterTickets()).thenReturn(java.util.List.of());
+      when(state.admitBackupWriter(any())).thenReturn(state);
       when(control.read(any())).thenReturn(CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+      when(control.tableGroupId()).thenReturn(Optional.of("group"));
+      when(control.compareAndSet(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(true));
       var identity = new AuthorizedBackendIdentity("provider", "manager", "context",
           new AuthenticationScope("group", "profile"), Set.of("group"), 1);
       var verified = new MutationForwardReceiver.VerifiedAuthorization(identity, DIGEST, proof);
@@ -108,6 +131,7 @@ class CompactOwnerLaneTest {
             : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION));
       });
       when(management.captureProof(verified)).thenReturn(proof);
+      when(management.verifyManagement(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
       when(compactions.compact(anyLong(), any(), any(), any(), any())).thenAnswer(call -> {
         InvocationBinding binding = call.getArgument(1);
         return CompletableFuture.completedFuture(new CompactionOperation(binding.invocationId(),

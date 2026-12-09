@@ -983,11 +983,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       ownerForwarding.register(plan.source().tableGroupId(), (peer, request, scope) -> {
         try {
           return MutationOperationEnvelope.kind(request.operationBytes()) == MutationOperationEnvelope.Kind.COMPACT
-              ? owner.currentToken().map(token -> BackupWriterTicketGuard.run(stores.control(),
-                  plan.source().tableGroupId(), token,
-                  io.etcdhbase.core.commit.BackupWriterTicket.Kind.COMPACTION, scope,
-                  admitted -> compactLane.receive(peer, request, admitted)))
-                  .orElseGet(() -> compactLane.receive(peer, request, scope))
+              ? compactLane.receive(peer, request, scope)
               : lane.receive(peer, request, scope);
         } catch (IllegalArgumentException malformed) {
           return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));

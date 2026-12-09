@@ -1,5 +1,7 @@
 package io.etcdhbase.server.commit;
 
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitState;
@@ -77,12 +79,18 @@ final class CompactOwnerLane {
                 || !verified.authorizationScopeDigest().equals(request.authorizationScopeDigest())
                 || verified.publicationProof().authorizationBarrierGeneration()
                     != state.authorizationBarrierGeneration()) return unknown(BackendFailure.Category.PERMISSION);
-            var binding = InvocationBinding.begin(request.invocationId(), request.requestDigest(),
-                verified.authorizationScopeDigest(), TransactionId.create(), state.ownerEpoch(),
-                state.publishedSequence(), state.publishedRevision());
-            return compactions.compact(revision, binding, token.orElseThrow(),
-                management.captureProof(verified), scope)
-                .thenApply(operation -> new OwnerForwarding.Completed(operation.encode().bytes()));
+            var currentOwner = token.orElseThrow();
+            return management.verifyManagement(verified.identity(), scope).thenCompose(ignored -> {
+              var binding = InvocationBinding.begin(request.invocationId(), request.requestDigest(),
+                  verified.authorizationScopeDigest(), TransactionId.create(), state.ownerEpoch(),
+                  state.publishedSequence(), state.publishedRevision());
+              return BackupWriterTicketGuard.run(control, group, currentOwner,
+                  BackupWriterTicket.Kind.COMPACTION,
+                  BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()), scope,
+                  admitted -> compactions.compact(revision, binding, currentOwner,
+                      management.captureProof(verified), admitted)
+                      .thenApply(operation -> new OwnerForwarding.Completed(operation.encode().bytes())));
+            });
           });
     });
   }
