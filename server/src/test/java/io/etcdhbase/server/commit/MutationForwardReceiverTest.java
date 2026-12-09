@@ -186,7 +186,8 @@ class MutationForwardReceiverTest {
         (peer, request, barrierGeneration, scope) -> CompletableFuture.completedFuture(
             verifiedAuthorization(barrierGeneration)),
         (request, binding, authorization, scope) -> CompletableFuture.completedFuture(
-            new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN)));
+            new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN)),
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC));
 
     try (var scope = RequestScope.withoutDeadline()) {
       var reply = assertInstanceOf(OwnerForwarding.Unknown.class,
