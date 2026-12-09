@@ -1,8 +1,10 @@
 package io.etcdhbase.core.maintenance;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SystemRecordType;
@@ -110,6 +112,24 @@ class GenerationRebuildPlanTest {
         source, target, List.of(mappings().getFirst(),
             new GenerationRebuildPlan.TableMapping("system", name("ns:system"),
                 name("ns:new-system"), List.of())), systemMapping()));
+  }
+
+  @Test
+  void j57RestorePolicyExcludesInvocationAndResultWithoutChangingOrdinaryRebuildPolicy() {
+    var restoreTypes = GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES;
+    assertEquals(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES.size() - 2,
+        restoreTypes.size());
+    assertFalse(restoreTypes.contains(SystemRecordType.INVOCATION));
+    assertFalse(restoreTypes.contains(SystemRecordType.RESULT));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
+        .contains(SystemRecordType.INVOCATION));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
+        .contains(SystemRecordType.RESULT));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(restoreTypes));
+    assertTrue(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES));
+    assertFalse(GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        List.of(SystemRecordType.INVOCATION)));
   }
 
   @Test

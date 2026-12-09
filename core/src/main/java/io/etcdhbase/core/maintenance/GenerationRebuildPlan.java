@@ -91,6 +91,10 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
         SystemRecordType.LEASE_RESULT,
         SystemRecordType.LEASE_BINDING,
         SystemRecordType.EVENT_REVISION_INDEX);
+    /** J57 restore preserves data closure but deliberately does not replay old invocations/results. */
+    public static final List<SystemRecordType> RESTORE_RETAINED_RECORD_TYPES =
+        RETAINED_RECORD_TYPES.stream().filter(type -> type != SystemRecordType.INVOCATION
+            && type != SystemRecordType.RESULT).toList();
 
     public SystemTableMapping {
       Objects.requireNonNull(tableId, "tableId");
@@ -109,10 +113,14 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
       }
       Objects.requireNonNull(retainedRecordTypes, "retainedRecordTypes");
       retainedRecordTypes = List.copyOf(retainedRecordTypes);
-      if (!retainedRecordTypes.equals(RETAINED_RECORD_TYPES)) {
+      if (!isSupportedRetainedRecordPolicy(retainedRecordTypes)) {
         throw new IllegalArgumentException(
             "system import must use the versioned retained-record type policy");
       }
+    }
+
+    public static boolean isSupportedRetainedRecordPolicy(List<SystemRecordType> types) {
+      return RETAINED_RECORD_TYPES.equals(types) || RESTORE_RETAINED_RECORD_TYPES.equals(types);
     }
   }
 

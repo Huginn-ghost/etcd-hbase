@@ -1,0 +1,55 @@
+{
+  "schema": "etcd-hbase-m5-task/v1",
+  "task": "J57",
+  "status": "executable",
+  "scope": "public",
+  "execution_profile": "m5-j57-hbase-public",
+  "maven_reactor": "admin",
+  "maven_profiles": [],
+  "backend_adapters": [
+    "acl-enabled-temporary-minidfs-hbase"
+  ],
+  "layouts": [
+    "SEPARATE_HISTORY_TABLE",
+    "NATIVE_CELL_VERSIONS"
+  ],
+  "scenarios": [
+    "real-hbase-snapshot-export-and-acl-denial",
+    "isolated-target-import-on-separate-history-layout",
+    "isolated-target-import-on-native-cell-version-layout",
+    "same-operation-recovery-after-process-loss-before-first-write",
+    "recovery-after-real-hbase-write-with-lost-acknowledgement",
+    "read-only-verify-rechecks-artifacts-progress-root-and-control-without-writes",
+    "missing-corrupt-legacy-unsupported-schema-and-name-conflict-rejections",
+    "source-cut-closure-includes-history-lease-event-index-and-compact-boundary",
+    "candidate-bound-measured-rpo-and-rto-by-layout"
+  ],
+  "tests": [
+    {
+      "module": "admin",
+      "kind": "surefire",
+      "class": "io.etcdhbase.admin.backup.BackupRestoreOperationsTest",
+      "methods": [
+        "rebuildsSeparateHistoryTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto",
+        "rebuildsNativeVersionsTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "surefire",
+      "class": "io.etcdhbase.admin.backup.BackupSnapshotExportIT",
+      "methods": [
+        "executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "surefire",
+      "class": "io.etcdhbase.admin.BackupRestoreImportTest",
+      "methods": [
+        "parserRequiresExplicitNewOperationAndSelectedJ55Layout",
+        "verifyActionRequiresTheSameExplicitOperationAndSelectedLayout"
+      ]
+    }
+  ]
+}

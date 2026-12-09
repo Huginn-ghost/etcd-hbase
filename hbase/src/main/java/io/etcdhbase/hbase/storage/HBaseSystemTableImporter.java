@@ -79,8 +79,8 @@ public final class HBaseSystemTableImporter {
         || !source.tableGroupId().equals(target.tableGroupId())) {
       throw new IllegalArgumentException("system table mapping differs from its HBase bindings");
     }
-    if (!mapping.retainedRecordTypes().equals(
-        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES)) {
+    if (!GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        mapping.retainedRecordTypes())) {
       throw new IllegalArgumentException("system import policy differs from its versioned contract");
     }
     source.validate(sourceDescriptor);

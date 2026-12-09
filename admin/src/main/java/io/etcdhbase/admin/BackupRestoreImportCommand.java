@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 
-/** Executes one new J57.4 isolated import using the configured target management identity. */
+/** Restores or read-only verifies one J57 isolated import using a configured HBase identity. */
 public final class BackupRestoreImportCommand {
   private BackupRestoreImportCommand() {}
 
@@ -54,12 +54,18 @@ public final class BackupRestoreImportCommand {
           (connection, user, configuration) -> {
             var future = ConnectionFactory.createAsyncConnection(configuration, user);
             try (var async = future.get(120, TimeUnit.SECONDS)) {
-              RestoreResult restored = BackupRestoreImporter.restore(connection, async,
-                  initialization, sourcePlan.source().tableGroupId(), sourcePlan.source().historyLayout(),
-                  options.targetSaltProfile(), operator.authControl().trustDomain(),
-                  options.backupDirectory(), options.restoreOperationId(),
-                  HBaseOperationAwaiter.OPERATION_TIMEOUT);
-              output.println("restore_state: TARGET_VERIFIED");
+              RestoreResult restored = options.action().equals("verify")
+                  ? BackupRestoreImporter.verify(connection, async, initialization,
+                      sourcePlan.source().tableGroupId(), sourcePlan.source().historyLayout(),
+                      options.targetSaltProfile(), operator.authControl().trustDomain(),
+                      options.backupDirectory(), options.restoreOperationId(),
+                      HBaseOperationAwaiter.OPERATION_TIMEOUT)
+                  : BackupRestoreImporter.restore(connection, async, initialization,
+                      sourcePlan.source().tableGroupId(), sourcePlan.source().historyLayout(),
+                      options.targetSaltProfile(), operator.authControl().trustDomain(),
+                      options.backupDirectory(), options.restoreOperationId(),
+                      HBaseOperationAwaiter.OPERATION_TIMEOUT);
+              output.println(options.action() + "_state: TARGET_VERIFIED");
               output.println("restore_operation_id: " + restored.operationId());
               output.println("target_generation: " + restored.targetGeneration());
               output.println("target_cluster_id: " + restored.targetClusterId());
@@ -75,20 +81,20 @@ public final class BackupRestoreImportCommand {
       return 0;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      error.println("backup restore-import: interrupted; outcome may be unknown; resume the same restore operation after inspection");
+      error.println("backup restore-import: interrupted; outcome may be unknown; resume or verify the same restore operation after inspection");
       return 4;
     } catch (Exception failure) {
       var classified = HBaseFailures.classify(failure);
       error.println("backup restore-import: " + classified.category() + ": "
-          + classified.safeMessage() + "; outcome may be unknown; resume the same restore operation after inspection");
+          + classified.safeMessage() + "; outcome may be unknown; use the same restore operation ID to resume or verify");
       return 4;
     }
   }
 
   static Options parse(String[] args) {
     Objects.requireNonNull(args, "args");
-    if (args.length == 0 || !"restore".equals(args[0])) {
-      throw new IllegalArgumentException("restore action is required");
+    if (args.length == 0 || !Set.of("restore", "verify").contains(args[0])) {
+      throw new IllegalArgumentException("restore or verify action is required");
     }
     Map<String, String> values = new HashMap<>();
     Set<String> known = Set.of("--initialization", "--operator", "--table-group",
@@ -111,7 +117,7 @@ public final class BackupRestoreImportCommand {
       HistoryLayout layout = HistoryLayout.valueOf(values.get("--history-layout"));
       if (layout == HistoryLayout.UNDECIDED) throw new IllegalArgumentException("restore layout must be selected");
       UUID operation = UUID.fromString(values.get("--restore-operation-id"));
-      return new Options(initialization, operator, group, layout, salt, backup, operation);
+      return new Options(args[0], initialization, operator, group, layout, salt, backup, operation);
     } catch (RuntimeException invalid) {
       throw new IllegalArgumentException("restore options are invalid", invalid);
     }
@@ -130,7 +136,7 @@ public final class BackupRestoreImportCommand {
     return value;
   }
 
-  record Options(Path initialization, Path operator, String tableGroup,
+  record Options(String action, Path initialization, Path operator, String tableGroup,
       HistoryLayout historyLayout, String targetSaltProfile, Path backupDirectory,
       UUID restoreOperationId) {}
 }

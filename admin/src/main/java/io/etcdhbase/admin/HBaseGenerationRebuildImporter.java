@@ -110,6 +110,41 @@ public final class HBaseGenerationRebuildImporter {
         Optional.of(expectedRestoreControlState));
   }
 
+  /**
+   * Verifies an already restored target without changing progress, rows, or descriptors. The
+   * durable receipts must already reach TARGET_VERIFIED; this is an operator read-only check,
+   * not a way to finish or resume an incomplete restore.
+   */
+  RestoreRoot verifyImportedPlanned(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
+      List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
+      SystemTableBinding targetSystem, Map<TableName, PlannedHBaseTable> plannedSourceTables,
+      Map<TableName, PlannedHBaseTable> plannedTargetTables,
+      ByteKey expectedRestoreControlState) throws IOException {
+    Objects.requireNonNull(plannedSourceTables, "plannedSourceTables");
+    Objects.requireNonNull(plannedTargetTables, "plannedTargetTables");
+    Objects.requireNonNull(expectedRestoreControlState, "expectedRestoreControlState");
+    ImportContext context = prepareImportContext(plan, sourceCut, storagePairs, sourceSystem,
+        targetSystem, new DescriptorExpectations(plannedSourceTables, plannedTargetTables),
+        Optional.of(expectedRestoreControlState));
+    GenerationRebuildProgress progress = progressStore.load(plan, sourceCut)
+        .orElseThrow(() -> new IOException("verified restore progress is missing"));
+    if (!progress.isBoundTo(plan, sourceCut)
+        || progress.completedStage().orElse(null)
+            != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
+      throw new IOException("restore progress has not reached TARGET_VERIFIED");
+    }
+    RestoreRoot root = progressStore.loadRoot(plan, sourceCut)
+        .orElseThrow(() -> new IOException("verified restore root is missing"));
+    root.verify(plan, sourceCut);
+    if (!progress.targetVerified(root).sameState(progress)) {
+      throw new IOException("restore progress receipts do not match the durable restore root");
+    }
+    requireImportedProofsMatchRoot(context, root);
+    readAndValidateDescriptors(plan, context.mappings(), context.orderedPairs(),
+        context.sourceSystem(), context.targetSystem(), context.descriptorExpectations());
+    return root;
+  }
+
   private RestoreRoot importAndVerify(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
       SystemTableBinding targetSystem, DescriptorExpectations descriptorExpectations,

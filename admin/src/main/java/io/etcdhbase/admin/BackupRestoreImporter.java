@@ -108,6 +108,26 @@ public final class BackupRestoreImporter {
       InitializationConfiguration initialization, String tableGroupId,
       HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
       Path backupDirectory, UUID restoreOperationId, Duration timeout) throws Exception {
+    return execute(connection, asyncConnection, initialization, tableGroupId, selectedLayout,
+        targetSaltProfileId, expectedTrustDomain, backupDirectory, restoreOperationId, timeout,
+        false);
+  }
+
+  /** Read-only strong verification of an already restored, unopened target operation. */
+  public static RestoreResult verify(Connection connection, AsyncConnection asyncConnection,
+      InitializationConfiguration initialization, String tableGroupId,
+      HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
+      Path backupDirectory, UUID restoreOperationId, Duration timeout) throws Exception {
+    return execute(connection, asyncConnection, initialization, tableGroupId, selectedLayout,
+        targetSaltProfileId, expectedTrustDomain, backupDirectory, restoreOperationId, timeout,
+        true);
+  }
+
+  private static RestoreResult execute(Connection connection, AsyncConnection asyncConnection,
+      InitializationConfiguration initialization, String tableGroupId,
+      HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
+      Path backupDirectory, UUID restoreOperationId, Duration timeout,
+      boolean verificationOnly) throws Exception {
     Objects.requireNonNull(connection, "connection");
     Objects.requireNonNull(asyncConnection, "asyncConnection");
     Objects.requireNonNull(initialization, "initialization");
@@ -210,7 +230,7 @@ public final class BackupRestoreImporter {
             physical(stagePlan.system().table()), physical(targetPlan.system().table()),
             stagePlan.system().profileFingerprint(), targetPlan.system().profileFingerprint(),
             stagePlan.system().keyCodec().formatVersion(), targetPlan.system().keyCodec().formatVersion(),
-            GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES);
+            GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES);
     GenerationRebuildPlan rebuildPlan = new GenerationRebuildPlan(restoreOperationId,
         ByteKey.copyOf(stagePlan.source().tableGroupId().getBytes(StandardCharsets.UTF_8)), source,
         target, mappings, systemMapping);
@@ -236,22 +256,32 @@ public final class BackupRestoreImporter {
     PlannedHBaseTable plannedProgress = new PlannedHBaseTable(progressDescriptor, new byte[0][]);
 
     try (Admin admin = connection.getAdmin()) {
-      preflightOrReject(admin, progressTable, progressDescriptor, plannedProgress);
-      for (TableInput input : inputs) {
-        PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
-        PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
-        preflightOrReject(admin, input.stagePhysical(), stage.descriptor(), stage);
-        preflightOrReject(admin, input.targetPhysical(), targetTable.descriptor(), targetTable);
-      }
-      createOrResume(admin, progressTable, progressDescriptor, plannedProgress, restoreOperationId,
-          restorePlanIdentity);
-      for (TableInput input : inputs) {
-        PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
-        PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
-        createOrResume(admin, input.stagePhysical(), stage.descriptor(), stage,
-            restoreOperationId, null);
-        createOrResume(admin, input.targetPhysical(), targetTable.descriptor(), targetTable,
-            restoreOperationId, null);
+      if (verificationOnly) {
+        verifyExistingRestoreTable(admin, progressTable, plannedProgress);
+        for (TableInput input : inputs) {
+          verifyExistingRestoreTable(admin, input.stagePhysical(),
+              stageDescriptors.get(input.stagePhysical()));
+          verifyExistingRestoreTable(admin, input.targetPhysical(),
+              targetDescriptors.get(input.targetPhysical()));
+        }
+      } else {
+        preflightOrReject(admin, progressTable, progressDescriptor, plannedProgress);
+        for (TableInput input : inputs) {
+          PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
+          PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
+          preflightOrReject(admin, input.stagePhysical(), stage.descriptor(), stage);
+          preflightOrReject(admin, input.targetPhysical(), targetTable.descriptor(), targetTable);
+        }
+        createOrResume(admin, progressTable, progressDescriptor, plannedProgress, restoreOperationId,
+            restorePlanIdentity);
+        for (TableInput input : inputs) {
+          PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
+          PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
+          createOrResume(admin, input.stagePhysical(), stage.descriptor(), stage,
+              restoreOperationId, null);
+          createOrResume(admin, input.targetPhysical(), targetTable.descriptor(), targetTable,
+              restoreOperationId, null);
+        }
       }
     }
 
@@ -259,16 +289,18 @@ public final class BackupRestoreImporter {
       PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
       byte[] family = onlyFamily(stage.descriptor());
       boolean systemTable = input.sourcePhysical().equals(configuredSource.system().table());
-      // Keep the artifact-to-HBase path streaming; the single strong table scan below verifies
-      // every materialized row and rejects missing or unplanned cells after acknowledged writes.
-      // Invocation and result records remain covered by the artifact digest but never enter stage.
-      SnapshotRecordArtifactRestorer.streamTable(manifest, input.artifactProof(),
-          requireArtifact(artifacts, input.artifactProof().tableArtifactId()), stagePlan.system(),
-          (row, cells) -> {
-            if (!isExcludedFromRestoreStage(row, stagePlan.system(), systemTable)) {
-              materializeRow(connection, input.stagePhysical(), family, row, cells, timeout);
-            }
-          });
+      if (!verificationOnly) {
+        // Keep the artifact-to-HBase path streaming; the strong table scan below verifies every
+        // materialized row and rejects missing or unplanned cells after acknowledged writes.
+        // Invocation and result records remain covered by the artifact digest but never enter stage.
+        SnapshotRecordArtifactRestorer.streamTable(manifest, input.artifactProof(),
+            requireArtifact(artifacts, input.artifactProof().tableArtifactId()), stagePlan.system(),
+            (row, cells) -> {
+              if (!isExcludedFromRestoreStage(row, stagePlan.system(), systemTable)) {
+                materializeRow(connection, input.stagePhysical(), family, row, cells, timeout);
+              }
+            });
+      }
       verifyMaterializedTable(connection, input.stagePhysical(), family, manifest, artifacts,
           input.artifactProof(), stagePlan.system(), systemTable);
     }
@@ -280,19 +312,41 @@ public final class BackupRestoreImporter {
             new HBaseGenerationRebuildImporter.StorageTablePair(pair.tableId(), pair.source(),
                 pair.target())).toList();
     CommitState restoredControlBaseline = restoredControlBaseline(targetPlan.system(), sourceCut);
-    RestoreRoot rootProof = new HBaseGenerationRebuildImporter(asyncConnection, progressStore, limits)
-        .importAndVerifyPlanned(rebuildPlan, sourceCut, storagePairs, stagePlan.system(),
-            targetPlan.system(), stageDescriptors, targetDescriptors,
-            ByteKey.copyOf(CommitControlMessages.encode(restoredControlBaseline)));
+    HBaseGenerationRebuildImporter generationImporter =
+        new HBaseGenerationRebuildImporter(asyncConnection, progressStore, limits);
+    ByteKey encodedControlBaseline = ByteKey.copyOf(
+        CommitControlMessages.encode(restoredControlBaseline));
+    RestoreRoot rootProof = verificationOnly
+        ? generationImporter.verifyImportedPlanned(rebuildPlan, sourceCut, storagePairs,
+            stagePlan.system(), targetPlan.system(), stageDescriptors, targetDescriptors,
+            encodedControlBaseline)
+        : generationImporter.importAndVerifyPlanned(rebuildPlan, sourceCut, storagePairs,
+            stagePlan.system(), targetPlan.system(), stageDescriptors, targetDescriptors,
+            encodedControlBaseline);
     rootProof.verify(rebuildPlan, sourceCut);
-    if (!progressStore.load(rebuildPlan, sourceCut).orElseThrow()
-        .completedStage().filter(stage -> stage == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
-        .isPresent()) {
-      throw new IOException("restore target has not reached the selected verified stage");
+    if (verificationOnly) {
+      verifyRestoredControlBaseline(asyncConnection, targetPlan.system(), rootProof, timeout);
+    } else {
+      if (!progressStore.load(rebuildPlan, sourceCut).orElseThrow()
+          .completedStage().filter(stage -> stage == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
+          .isPresent()) {
+        throw new IOException("restore target has not reached the selected verified stage");
+      }
+      initializeRestoredControlBaseline(asyncConnection, targetPlan.system(), rootProof, timeout);
     }
-    initializeRestoredControlBaseline(asyncConnection, targetPlan.system(), rootProof, timeout);
     return new RestoreResult(restoreOperationId, targetGeneration, targetCluster, selectedLayout,
         rootProof, inputs.stream().map(TableInput::targetPhysical).toList(), progressTable);
+  }
+
+  private static void verifyExistingRestoreTable(Admin admin, TableName name,
+      PlannedHBaseTable planned) throws IOException {
+    if (!admin.tableExists(name)) {
+      throw new IOException("verified restore operation is missing a planned table");
+    }
+    TableDescriptor actual = admin.getDescriptor(name);
+    if (!planned.matches(actual) || !planned.matchesInitialRegions(admin.getRegions(name))) {
+      throw new IOException("verified restore table differs from its planned descriptor or regions");
+    }
   }
 
   private static void initializeRestoredControlBaseline(AsyncConnection connection,
@@ -302,6 +356,22 @@ public final class BackupRestoreImporter {
       HBaseCommitControlStore control = HBaseOperationAwaiter.await(
           HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
       HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, scope), timeout);
+    }
+  }
+
+  private static void verifyRestoredControlBaseline(AsyncConnection connection,
+      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
+    CommitState expected = restoredControlBaseline(targetSystem, root.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
+      CommitState actual = HBaseOperationAwaiter.await(control.read(scope), timeout)
+          .orElseThrow(() -> new IOException("verified restore CONTROL baseline is missing"))
+          .state();
+      if (!Arrays.equals(CommitControlMessages.encode(expected),
+          CommitControlMessages.encode(actual))) {
+        throw new IOException("verified restore CONTROL baseline differs from the source cut");
+      }
     }
   }
 

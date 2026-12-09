@@ -33,6 +33,8 @@ TASK_KEYS = {
 J56_TASK_KEYS = {"schema", "task", "status", "scope", "execution_profile", "maven_reactor", "package_contract"}
 TEST_KEYS = {"module", "kind", "class", "methods"}
 COMMANDS = {"registry-check", "report-tests", "maven-verify", "report-verify"}
+J57_TASK_PATH = Path(__file__).resolve().with_name("j57-task.json")
+J57_COMMANDS = {"registry-check", "report-tests", "maven-test", "report-verify"}
 J56_PACKAGE_COMMANDS = {
     "registry-check", "report-tests", "package-build", "package-stage",
     "packaged-runtime", "runtime-image", "report-verify",
@@ -386,7 +388,8 @@ def _legal_task(task_id: object) -> str:
 
 def _load_task(task_id: str, registry: Path = REGISTRY) -> dict[str, object]:
     task_id = _legal_task(task_id)
-    path = registry / f"{task_id}.json"
+    path = (registry.parents[2] / "scripts/verify/j57-task.json"
+            if task_id == "J57" else registry / f"{task_id}.json")
     task = _read_json(path)
     _validate_task(task, path, registry.parents[2])
     return task
@@ -412,6 +415,12 @@ def _validate_registry(registry: Path = REGISTRY) -> dict[str, dict[str, object]
             raise ReportError(f"registry filename and task ID disagree: {path.name}")
         _validate_task(task, path, registry.parents[2])
         result[task_id] = task
+    if registry.resolve() == REGISTRY.resolve():
+        task = _read_json(J57_TASK_PATH)
+        if task.get("task") != "J57":
+            raise ReportError("J57 task contract filename and task ID disagree")
+        _validate_task(task, J57_TASK_PATH, registry.parents[2])
+        result["J57"] = task
     return result
 
 
@@ -424,6 +433,9 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         raise ReportError(f"task metadata is invalid in {path.name}")
     if task_id == "J56":
         _validate_j56(task)
+        return
+    if task_id == "J57":
+        _validate_j57(task, repo)
         return
     if task_id == "J56.3":
         if (task.get("maven_reactor") != "server"
@@ -452,6 +464,46 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         _validate_j56_2(task, repo)
     else:
         raise ReportError(f"registered task lacks an implemented verifier contract: {task_id}")
+
+
+J57_SCENARIOS = {
+    "real-hbase-snapshot-export-and-acl-denial",
+    "isolated-target-import-on-separate-history-layout",
+    "isolated-target-import-on-native-cell-version-layout",
+    "same-operation-recovery-after-process-loss-before-first-write",
+    "recovery-after-real-hbase-write-with-lost-acknowledgement",
+    "read-only-verify-rechecks-artifacts-progress-root-and-control-without-writes",
+    "missing-corrupt-legacy-unsupported-schema-and-name-conflict-rejections",
+    "source-cut-closure-includes-history-lease-event-index-and-compact-boundary",
+    "candidate-bound-measured-rpo-and-rto-by-layout",
+}
+J57_REQUIRED_TESTS = {
+    ("admin", "surefire", "io.etcdhbase.admin.backup.BackupRestoreOperationsTest"):
+        {"rebuildsSeparateHistoryTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto",
+         "rebuildsNativeVersionsTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto"},
+    ("admin", "surefire", "io.etcdhbase.admin.backup.BackupSnapshotExportIT"):
+        {"executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission"},
+    ("admin", "surefire", "io.etcdhbase.admin.BackupRestoreImportTest"):
+        {"parserRequiresExplicitNewOperationAndSelectedJ55Layout",
+         "verifyActionRequiresTheSameExplicitOperationAndSelectedLayout"},
+}
+
+
+def _validate_j57(task: dict[str, object], repo: Path) -> None:
+    if (task.get("execution_profile") != "m5-j57-hbase-public"
+            or task.get("maven_reactor") != "admin"
+            or task.get("backend_adapters") != ["acl-enabled-temporary-minidfs-hbase"]
+            or task.get("layouts") != ["SEPARATE_HISTORY_TABLE", "NATIVE_CELL_VERSIONS"]
+            or task.get("maven_profiles") != []):
+        raise ReportError("J57 must use the admin reactor, actual ACL-enabled MiniDFS/HBase, and both layouts")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J57_SCENARIOS):
+        raise ReportError("J57 restore, failure, and measurement scenarios are incomplete")
+    found = _validate_suites(task, repo, "J57", J57_REQUIRED_TESTS, {"admin"})
+    required = set(J57_REQUIRED_TESTS)
+    if found.keys() != required or any(kind != "surefire" for _module, kind, _class in found):
+        raise ReportError("J57 must run exactly the registered admin restore and real snapshot suites")
 
 
 def _validate_j56(task: dict[str, object]) -> None:
@@ -1669,14 +1721,15 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id in ({"J52", "J53", "J54", "J55"} | J56_RUNTIME_PACKAGE_TASKS):
+    if task_id in ({"J52", "J53", "J54", "J55", "J57"} | J56_RUNTIME_PACKAGE_TASKS):
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")
             if report.is_symlink():
                 raise ReportError(f"{task_id} selected report must not be a symbolic link")
             report.unlink(missing_ok=True)
-    registry_path = repo / "testkit/cases/m5" / f"{task_id}.json"
+    registry_path = (repo / "scripts/verify/j57-task.json" if task_id == "J57"
+                     else repo / "testkit/cases/m5" / f"{task_id}.json")
     if task_id == "J56":
         run = {
             "schema": RUN_SCHEMA,
@@ -1757,6 +1810,12 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "J56.3c complete resource release, late resource cleanup, and provider retirement",
             "Kubernetes shutdown, rolling behavior, and target-environment acceptance",
         ]
+    if task_id == "J57":
+        run["unverified"] = [
+            "production wall-clock RPO under active writes; this gate measures lost finalized revisions at the closed cut",
+            "production restore RTO, data volume, cluster topology, storage throughput, and endpoint cutover time",
+            "deployment-specific ACL, HDFS permissions, fencing of every external writer, and operator failover procedure",
+        ]
     _write_json(artifact_root / "run.json", run)
 
 
@@ -1767,6 +1826,7 @@ def record_command(run_file: Path, name: str, exit_code: int,
         raise ReportError("M5 command cannot be attached to a non-running report")
     task_id = _legal_task(run.get("task"))
     allowed_commands = (J56_PACKAGE_COMMANDS if task_id == "J56"
+                        else J57_COMMANDS if task_id == "J57"
                         else COMMANDS | {"native-oracle", "etcdctl-install", "etcdctl-version"})
     if task_id in J56_RUNTIME_PACKAGE_TASKS:
         allowed_commands |= J56_RUNTIME_PACKAGE_COMMANDS
@@ -2105,6 +2165,74 @@ def _verify_j56_2_package_input(repo: Path, run: dict[str, object],
     _verify_j56_package_input(repo, run, package_root, "J56.2")
 
 
+def _verify_j57_measurements(repo: Path, run: dict[str, object],
+                            artifact_root: Path) -> list[dict[str, object]]:
+    source = run.get("source")
+    if not isinstance(source, dict):
+        raise ReportError("J57 candidate source binding is missing")
+    current_source = _source_snapshot(repo)
+    if current_source != source:
+        raise ReportError("J57 source changed after the measured candidate started")
+    if source.get("working_tree_clean") is not True and not source.get("changed_files"):
+        raise ReportError("J57 source snapshot has an inconsistent dirty-tree binding")
+    measurement_directory = artifact_root / "measurements"
+    if measurement_directory.is_symlink() or not measurement_directory.is_dir():
+        raise ReportError("J57 measured RPO/RTO directory is missing or unsafe")
+    expected = {
+        "separate_history_table.json": "SEPARATE_HISTORY_TABLE",
+        "native_cell_versions.json": "NATIVE_CELL_VERSIONS",
+    }
+    entries = list(measurement_directory.iterdir())
+    if {entry.name for entry in entries} != set(expected) or any(
+            entry.is_symlink() or not entry.is_file() for entry in entries):
+        raise ReportError("J57 must produce exactly one safe measurement for each history layout")
+    duration_fields = (
+        "cut_establishment_nanos", "snapshot_export_nanos",
+        "crash_injection_attempt_nanos", "same_operation_resume_to_verified_nanos",
+        "read_only_verify_nanos", "crash_to_owner_takeover_nanos",
+        "lost_ack_to_owner_takeover_nanos",
+    )
+    records: list[dict[str, object]] = []
+    for filename, layout in expected.items():
+        path = measurement_directory / filename
+        measurement = _read_json(path)
+        required_keys = {
+            "schema", "candidate_head", "candidate_tree", "history_layout",
+            "backup_operation_id", "source_cut_sequence", "source_finalized_revision",
+            "restored_finalized_revision", "rpo_lost_finalized_revisions",
+            "wall_clock_rpo_measured", *duration_fields,
+        }
+        if set(measurement) != required_keys:
+            raise ReportError(f"J57 measurement fields are incomplete or unknown: {filename}")
+        if (measurement.get("schema") != "etcd-hbase-j57-measurement/v1"
+                or measurement.get("candidate_head") != source.get("head")
+                or measurement.get("candidate_tree") != source.get("tree")
+                or measurement.get("history_layout") != layout
+                or measurement.get("wall_clock_rpo_measured") is not False):
+            raise ReportError(f"J57 measurement is not bound to this candidate and layout: {filename}")
+        for key in ("source_cut_sequence", "source_finalized_revision",
+                    "restored_finalized_revision", "rpo_lost_finalized_revisions", *duration_fields):
+            if type(measurement.get(key)) is not int:
+                raise ReportError(f"J57 measurement is not an integer: {key}")
+        if (measurement["source_cut_sequence"] <= 0
+                or measurement["source_finalized_revision"] <= 0
+                or measurement["restored_finalized_revision"] != measurement["source_finalized_revision"]
+                or measurement["rpo_lost_finalized_revisions"] != 0
+                or any(measurement[key] <= 0 for key in duration_fields)):
+            raise ReportError(f"J57 measured cut RPO or phase duration is invalid: {filename}")
+        records.append({
+            "history_layout": layout,
+            "source_cut_sequence": measurement["source_cut_sequence"],
+            "source_finalized_revision": measurement["source_finalized_revision"],
+            "restored_finalized_revision": measurement["restored_finalized_revision"],
+            "rpo_lost_finalized_revisions": measurement["rpo_lost_finalized_revisions"],
+            "wall_clock_rpo_measured": False,
+            **{key: measurement[key] for key in duration_fields},
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        })
+    return records
+
+
 def verify_reports(repo: Path, task_id: str, artifact_root: Path,
                    package_root: Path | None = None) -> None:
     task = _load_task(task_id, repo / "testkit/cases/m5")
@@ -2122,9 +2250,12 @@ def verify_reports(repo: Path, task_id: str, artifact_root: Path,
     commands = run.get("commands")
     if not isinstance(commands, list):
         raise ReportError("M5 run has no verification command records")
-    maven_commands = [entry for entry in commands if entry.get("name") == "maven-verify"]
+    maven_command_name = "maven-test" if task_id == "J57" else "maven-verify"
+    maven_commands = [entry for entry in commands if entry.get("name") == maven_command_name]
     if len(maven_commands) != 1 or maven_commands[0].get("exit_code") != 0:
         raise ReportError("M5 test reports cannot be accepted without a successful Maven command")
+    if task_id == "J57":
+        run["rpo_rto_measurements"] = _verify_j57_measurements(repo, run, artifact_root)
     if task_id == "J52":
         _verify_j52_oracle(commands, artifact_root)
     reports_root = artifact_root / "reports"
@@ -2206,7 +2337,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
         if exit_code == 0 and not succeeded:
             raise ReportError("J56 package run cannot pass with missing or misleading evidence")
         return
-    required_commands = COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set())
+    required_commands = (J57_COMMANDS if task_id == "J57" else
+                         COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set()))
     if run.get("task") == "J54":
         required_commands |= {"etcdctl-install", "etcdctl-version"}
     if task_id in J56_RUNTIME_PACKAGE_TASKS:
