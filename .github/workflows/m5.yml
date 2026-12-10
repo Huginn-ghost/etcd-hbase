@@ -548,11 +548,14 @@ jobs:
         run: python3 scripts/dev/download-locked-jdk.py --output "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
       - name: Verify the locked Temurin JDK archive checksum
         run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
-        with:
-          distribution: jdkfile
-          java-version: '21'
-          jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+      - name: 安装锁定的 Temurin Java 21
+        run: |
+          JDK_HOME="$RUNNER_TEMP/locked-temurin-jdk"
+          mkdir -p "$JDK_HOME"
+          tar -xzf "$RUNNER_TEMP/locked-temurin-jdk.tar.gz" -C "$JDK_HOME" --strip-components=1
+          test -x "$JDK_HOME/bin/java"
+          echo "JAVA_HOME=$JDK_HOME" >> "$GITHUB_ENV"
+          echo "$JDK_HOME/bin" >> "$GITHUB_PATH"
       - name: 验证 J58.3 provider TCK、HBase identity lifecycle 与 M3 runtime groups
         run: |
           : "${JAVA_HOME:?locked Java 21 was not installed}"
