@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import runpy
 import tempfile
 import unittest
 
@@ -187,11 +186,16 @@ class ScenarioReportTest(unittest.TestCase):
             verify.validate_report(unexpected, "f" * 40, provenance)
 
     def test_failure_report_preserves_pinned_pr_identity(self):
-        runner = runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
-        report = runner["_failure_report"]("f" * 40)
+        report = verify.failure_report("f" * 40, "package-runtime", "fixture")
         self.assertEqual(verify.J591_PR, report["j591_pr"])
-        with self.assertRaisesRegex(verify.E2EError, "invalid or stale status"):
+        self.assertEqual("failed", report["status"])
+        self.assertEqual("package-runtime", report["failure_stage"])
+        self.assertEqual("fixture", report["failure_class"])
+        with self.assertRaisesRegex(verify.E2EError, "failed at package-runtime \\(fixture\\)"):
             verify.validate_report(report, "f" * 40, _provenance())
+        unsafe = {**report, "failure_class": "token=/private/secret"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
 
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

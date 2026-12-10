@@ -91,7 +91,7 @@ jobs:
           report="${task_root}/report.json"
           if [[ ! -f "${report}" ]]; then
             cat > "${report}" <<EOF
-          {"candidate_sha":"${GITHUB_SHA}","j591_pr":93,"j591_head":"e2edb0a300ad55fcdf66656f46fa5b857e88f251","workflow_run_id":48540973738,"artifact_name":"j59-1-public-build-48540973738-1","artifact_digest":"sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0","j592_head":"1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0","status":"failed"}
+          {"candidate_sha":"${GITHUB_SHA}","j591_pr":93,"j591_head":"e2edb0a300ad55fcdf66656f46fa5b857e88f251","workflow_run_id":48540973738,"artifact_name":"j59-1-public-build-48540973738-1","artifact_digest":"sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0","j592_head":"1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0","status":"failed","failure_stage":"workflow-fallback","failure_class":"not-run"}
           EOF
           fi
           if [[ -f "${RUNNER_TEMP}/j59-3/input/provenance.json" ]]; then
