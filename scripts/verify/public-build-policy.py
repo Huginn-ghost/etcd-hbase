@@ -32,8 +32,9 @@ CI_WORKFLOW_CALL_ORDER = (
     "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
-MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 9})
-MAVEN_VALIDATION_JOB_COUNT = 37
+MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 10})
+MAVEN_VALIDATION_JOB_COUNT = 38
+SUMMARY_ONLY_JOBS_BEFORE = {"m5.yml": {"j58_4": ("j58_3",)}}
 
 # Keep CI Action pins outside the Maven dependency lock so they do not invalidate its cache key.
 
@@ -134,7 +135,9 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     required = {
         "m3.yml": ["j28-history", "j30", "j31", "j32", "j33", "j34", "j35"],
         "m4.yml": ["j40", "j41", "j42", "j43", "j44", "j45", "j46", "j47"],
-        "m5.yml": ["j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2", "j56_3"],
+        "m5.yml": [
+            "j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2", "j56_3", "j58_4",
+        ],
     }
     if workflow.name not in required:
         return
@@ -143,7 +146,12 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     summary = workflow_job_blocks(content).get("summary")
     if not summary:
         raise ValueError(f"{workflow.name} is missing its inner-job summary")
-    require_status_summary(summary, validation_job_ids, workflow.name)
+    summary_job_ids = []
+    required_before = SUMMARY_ONLY_JOBS_BEFORE.get(workflow.name, {})
+    for job_id in validation_job_ids:
+        summary_job_ids.extend(required_before.get(job_id, ()))
+        summary_job_ids.append(job_id)
+    require_status_summary(summary, summary_job_ids, workflow.name)
 
 
 def maven_cache_policy(workflow, content):

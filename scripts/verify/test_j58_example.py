@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Fail-closed regression checks for the isolated J58 example verifier."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("j58_example", ROOT / "scripts/verify/j58-example.py")
+VERIFY = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(VERIFY)
+
+
+class J58ExamplePolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".artifacts")
+        self.directory = Path(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def write_jar(self, descriptor, version=VERIFY.EXPECTED_VERSION, include_service=True):
+        jar = self.directory / "minimal-provider.jar"
+        with zipfile.ZipFile(jar, "w") as archive:
+            if include_service:
+                archive.writestr(VERIFY.SERVICE_PATH, descriptor)
+            archive.writestr(
+                "META-INF/maven/io.etcdhbase.examples/minimal-provider/pom.properties",
+                f"version={version}\n")
+        return jar
+
+    def report(self, tests=1, failures=0, errors=0, skipped=0, output=None,
+               include_test=True):
+        report_directory = self.directory / "reports"
+        report_directory.mkdir(exist_ok=True)
+        output = output or "\n".join((VERIFY.SUCCESS_MARKER,
+                                      f"J58_PROVIDER_JAR_SHA256={'a' * 64}"))
+        suite = ET.Element("testsuite", tests=str(tests), failures=str(failures),
+                           errors=str(errors), skipped=str(skipped))
+        if include_test:
+            ET.SubElement(suite, "testcase", name=VERIFY.EXPECTED_TEST)
+        ET.SubElement(suite, "system-out").text = output
+        ET.ElementTree(suite).write(report_directory / "TEST-minimal.xml")
+        return report_directory
+
+    def test_provider_archive_requires_one_expected_service_and_candidate_version(self):
+        jar = self.write_jar(VERIFY.FACTORY_CLASS + "\n")
+        digest = VERIFY.verify_provider_jar(jar)
+        self.assertEqual(64, len(digest))
+
+    def test_provider_archive_rejects_missing_or_duplicate_service_entries(self):
+        with self.assertRaisesRegex(VERIFY.VerificationError, "descriptor"):
+            VERIFY.verify_provider_jar(self.write_jar(""))
+        with self.assertRaisesRegex(VERIFY.VerificationError, "descriptor"):
+            VERIFY.verify_provider_jar(self.write_jar("", include_service=False))
+        with self.assertRaisesRegex(VERIFY.VerificationError, "duplicate"):
+            VERIFY.verify_provider_jar(self.write_jar(
+                VERIFY.FACTORY_CLASS + "\n" + VERIFY.FACTORY_CLASS + "\n"))
+
+    def test_provider_archive_rejects_version_mismatch(self):
+        jar = self.write_jar(VERIFY.FACTORY_CLASS + "\n", version="0.2.0")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "version"):
+            VERIFY.verify_provider_jar(jar)
+
+    def test_consumer_report_requires_real_non_skipped_tck_and_matching_digest(self):
+        report_directory = self.report()
+        VERIFY.verify_surefire_report(report_directory, "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "skipped"):
+            VERIFY.verify_surefire_report(self.report(skipped=1), "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "digest"):
+            VERIFY.verify_surefire_report(
+                self.report(output=VERIFY.SUCCESS_MARKER + "\nJ58_PROVIDER_JAR_SHA256=" + "b" * 64),
+                "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "empty"):
+            VERIFY.verify_surefire_report(self.report(tests=0), "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "unexpected"):
+            VERIFY.verify_surefire_report(self.report(include_test=False), "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "empty, skipped, failed"):
+            VERIFY.verify_surefire_report(self.report(failures=1), "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "empty, skipped, failed"):
+            VERIFY.verify_surefire_report(self.report(errors=1), "a" * 64)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "secure HBase"):
+            VERIFY.verify_surefire_report(
+                self.report(output="J58_PROVIDER_JAR_SHA256=" + "a" * 64), "a" * 64)
+
+    def test_maven_phase_failure_is_not_silently_accepted(self):
+        log_directory = self.directory / "logs"
+        log_directory.mkdir()
+        with patch.object(VERIFY.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+            with self.assertRaisesRegex(VERIFY.VerificationError, "phase failed"):
+                VERIFY.run_phase("phase", ["mvn"], log_directory, {}, 1)
+
+    def test_fixture_install_skips_unrelated_unit_and_integration_suites(self):
+        command = VERIFY.provider_fixture_install_command("mvn", self.directory / "repository")
+        self.assertIn("-DskipTests", command)
+        self.assertIn("-DskipITs", command)
+        self.assertIn("-pl", command)
+        self.assertEqual("server,hbase,testkit", command[command.index("-pl") + 1])
+
+    def test_hbase_server_protobuf_is_staged_next_to_the_installed_fixture_jar(self):
+        repository = self.directory / "repository"
+        artifact_directory = repository / "io/etcdhbase/hbase/0.1.0-SNAPSHOT"
+        artifact_directory.mkdir(parents=True)
+        (artifact_directory / "hbase-0.1.0-SNAPSHOT-tests.jar").write_bytes(b"fixture")
+        source = self.directory / "protobuf-java-server.jar"
+        source.write_bytes(b"locked legacy protobuf")
+        expected_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+        VERIFY.stage_hbase_fixture_sidecar(repository, source, expected_digest)
+
+        sidecar = artifact_directory / "server-libs/protobuf-java-server.jar"
+        self.assertEqual(source.read_bytes(), sidecar.read_bytes())
+
+    def test_hbase_server_protobuf_fixture_rejects_missing_or_unlocked_artifacts(self):
+        repository = self.directory / "repository"
+        artifact_directory = repository / "io/etcdhbase/hbase/0.1.0-SNAPSHOT"
+        artifact_directory.mkdir(parents=True)
+        source = self.directory / "protobuf-java-server.jar"
+        source.write_bytes(b"fixture")
+        expected_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(VERIFY.VerificationError, "test fixture jar"):
+            VERIFY.stage_hbase_fixture_sidecar(repository, source, expected_digest)
+
+        (artifact_directory / "hbase-0.1.0-SNAPSHOT-tests.jar").write_bytes(b"fixture")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "differs from the locked artifact"):
+            VERIFY.stage_hbase_fixture_sidecar(repository, source, "0" * 64)
+
+    def test_poms_keep_extension_out_of_reactor_and_test_dependencies_separate(self):
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        root_modules = [module.text for module in
+                        ET.parse(ROOT / "pom.xml").findall("m:modules/m:module", namespace)]
+        self.assertNotIn("examples/extensions/minimal-provider", root_modules)
+        provider_pom = ET.parse(VERIFY.PROVIDER / "pom.xml")
+        self.assertEqual("", provider_pom.findtext("m:parent/m:relativePath", namespaces=namespace))
+        provider_dependencies = provider_pom.findall("m:dependencies/m:dependency", namespace)
+        self.assertEqual(["spi"], [item.findtext("m:artifactId", namespaces=namespace)
+                                   for item in provider_dependencies])
+        consumer_pom = ET.parse(VERIFY.CONSUMER / "pom.xml")
+        consumer_dependencies = consumer_pom.findall("m:dependencies/m:dependency", namespace)
+        surefire = next(plugin for plugin in consumer_pom.findall(
+            "m:build/m:plugins/m:plugin", namespace)
+            if plugin.findtext("m:artifactId", namespaces=namespace) == "maven-surefire-plugin")
+        self.assertEqual("-Dj58.fork.number=${surefire.forkNumber}",
+                         surefire.findtext("m:configuration/m:argLine", namespaces=namespace))
+        test_dependencies = {
+            item.findtext("m:artifactId", namespaces=namespace):
+            item.findtext("m:scope", "compile", namespace)
+            for item in consumer_dependencies
+        }
+        for artifact in ("testkit", "server", "hbase-testing-util", "hadoop-minikdc",
+                         "junit-jupiter"):
+            self.assertEqual("test", test_dependencies[artifact])
+
+    def test_extension_production_sources_use_only_jdk_and_public_spi_types(self):
+        for source in (VERIFY.PROVIDER / "src/main/java").rglob("*.java"):
+            for line in source.read_text(encoding="utf-8").splitlines():
+                if not line.startswith("import "):
+                    continue
+                imported = line.removeprefix("import ").removesuffix(";")
+                self.assertTrue(imported.startswith("java.")
+                                or imported.startswith("io.etcdhbase.spi."),
+                                f"production extension imported a non-public API: {imported}")
+
+
+if __name__ == "__main__":
+    unittest.main()

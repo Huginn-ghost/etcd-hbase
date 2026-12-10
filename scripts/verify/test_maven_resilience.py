@@ -47,8 +47,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(16, result["maven_consumer_workflows"])
-        self.assertEqual(37, result["maven_validation_jobs"])
-        self.assertEqual(39, result["locked_jdk_archive_jobs"])
+        self.assertEqual(38, result["maven_validation_jobs"])
+        self.assertEqual(40, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -117,6 +117,27 @@ class MavenCachePolicyTest(unittest.TestCase):
                     Path(".github/workflows/m5.yml"),
                     content[:job_start] + damaged + content[summary_start:],
                 )
+
+    def test_m5_j58_4_uses_shared_preparation_and_is_required(self):
+        content = (ROOT / ".github/workflows/m5.yml").read_text()
+        jobs = POLICY.workflow_job_blocks(content)
+        job = jobs["j58_4"]
+        summary = jobs["summary"]
+        self.assertIn('run: test "$PREPARATION_RESULT" = success', job)
+        self.assertIn(
+            'ETCD_HBASE_JDK21_HOME="$JAVA_HOME" python3 -B scripts/verify/j58-example.py', job)
+        self.assertIn("      - j58_4\n", summary)
+        self.assertIn("      - j58_3\n", summary)
+        self.assertIn("J58_4_RESULT: ${{ needs.j58_4.result }}", summary)
+        self.assertIn('"j58_4=$J58_4_RESULT"', summary)
+
+    def test_m5_j58_3_ci_repair_is_preserved_without_a_second_maven_cache_consumer(self):
+        content = (ROOT / ".github/workflows/m5.yml").read_text()
+        jobs = POLICY.workflow_job_blocks(content)
+        j58_3 = jobs["j58_3"]
+        self.assertIn("name: 安装锁定的 Temurin Java 21", j58_3)
+        self.assertIn('ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/mvn21.sh', j58_3)
+        self.assertNotIn("cache: maven\n", j58_3)
 
     def test_consumer_rejects_incomplete_keys_and_failed_preparation_bypass(self):
         workflow = ROOT / ".github/workflows/m3.yml"

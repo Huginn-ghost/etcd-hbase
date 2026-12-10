@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>io.etcdhbase</groupId>
+    <artifactId>etcd-hbase-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <relativePath/>
+  </parent>
+  <groupId>io.etcdhbase.examples</groupId>
+  <artifactId>minimal-provider</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <name>minimal-provider</name>
+  <description>Minimal SPI-only provider that decorates a host supplied provider.</description>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.etcdhbase</groupId>
+      <artifactId>spi</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+  </dependencies>
+</project>
