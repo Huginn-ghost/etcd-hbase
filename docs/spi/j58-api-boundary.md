@@ -4,7 +4,7 @@
 
 ## 前置候选与增量边界
 
-本候选以 [PR #103](https://github.com/Reidddddd/etcd-hbase/pull/103) 发布的 head <code>0950173cd4257ba54b62fef8568281cc2b8cbc3b</code> 为起点；该 PR 的 base 是 <code>main</code>，当时的 base SHA 为 <code>df9bcbd17b85fecd5cb6022415367522f77af063</code>。PR #103 仍是 J57.6 候选。J58.1 的独立增量只有本文、<code>scripts/verify/j58-api-boundary.py</code> 和 <code>scripts/verify/test_j58_api_boundary.py</code>；继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
+本候选以 [PR #103](https://github.com/Reidddddd/etcd-hbase/pull/103) 发布的 head <code>0950173cd4257ba54b62fef8568281cc2b8cbc3b</code> 为起点；该 PR 的 base 是 <code>main</code>，当时的 base SHA 为 <code>df9bcbd17b85fecd5cb6022415367522f77af063</code>。截至本候选复核时，PR #103 仍 open，作为 J57.6 候选。J58.1 的独立增量只有本文、<code>scripts/verify/j58-api-boundary.py</code> 和 <code>scripts/verify/test_j58_api_boundary.py</code>；继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
 
 ## 1. 公共边界
 
@@ -14,7 +14,7 @@
 | HBase API | <code>hbase</code> 模块中的 <code>io.etcdhbase.hbase.api</code> 包 | 包内四个公开类型只使用 <code>java.*</code>、<code>spi</code>、HBase client/security 类型及 <code>org.apache.hadoop.conf.Configuration</code>；未批准的 <code>javax.*</code> 引用也会被拒绝。没有把 HBase 类型放进通用 SPI。 |
 | HBase artifact | <code>io.etcdhbase:hbase</code> | 这是包含实现代码的模块，不是只含 API 的独立 artifact；直接生产依赖为 <code>core</code>、<code>spi</code>、<code>protobuf-java</code>、Hadoop common 和 HBase shaded client。包边界通过不代表整个 artifact 与实现模块隔离。 |
 
-Maven POM 的项目内依赖方向为 <code>core → spi</code>、<code>hbase → core + spi</code>、<code>server → admin + core + grpc + hbase</code>；<code>spi</code> 不依赖其他项目模块。第三方若只需通用 provider 契约可仅引用 SPI；当前 HBase API 仍随整个 <code>hbase</code> artifact 一起打包。
+Maven POM 的项目内依赖方向（箭头从消费者指向依赖）为 <code>core → spi</code>、<code>hbase → core + spi</code>、<code>server → admin + core + grpc + hbase</code>；<code>spi</code> 不依赖其他项目模块。第三方若只需通用 provider 契约可仅引用 SPI；当前 HBase API 仍随整个 <code>hbase</code> artifact 一起打包。
 
 当前 SPI 有 10 个公开二进制类型，来自 9 个 Java 源文件：
 
@@ -54,13 +54,13 @@ Maven POM 的项目内依赖方向为 <code>core → spi</code>、<code>hbase �
 | <code>BackendIdentityBorrow</code> | <code>identity()</code>；<code>release(): CompletionStage&lt;Void&gt;</code> |
 | <code>BackendIdentityException</code> | 构造器 <code>(Reason)</code>；<code>reason()</code> |
 | <code>BackendIdentityException$Reason</code> | <code>INVALID_CREDENTIALS</code>、<code>INSUFFICIENT_PERMISSION</code>、<code>RESOURCE_LIMIT</code>、<code>TIMEOUT</code>、<code>CANCELLED</code>、<code>BACKEND_UNAVAILABLE</code> |
-| <code>BackendIdentityProvider</code> | <code>DEVELOPMENT_NO_AUTH_PROVIDER_ID</code>；<code>providerId()</code>、<code>authenticate(...)</code>、<code>borrow(...)</code>、<code>retire(...)</code>、<code>close()</code> |
+| <code>BackendIdentityProvider</code> | <code>DEVELOPMENT_NO_AUTH_PROVIDER_ID</code>；<code>providerId()</code>、<code>authenticate(...)</code>、<code>borrow(...)</code>（throws <code>BackendIdentityException</code>）、<code>retire(...)</code>、<code>close()</code> |
 | <code>HashSaltStrategy</code> | <code>STRATEGY_ID</code>、<code>MAX_BUCKET_COUNT</code>、<code>PUBLIC_PROFILE</code>；无参及 <code>SaltProfile</code> 构造器；<code>id()</code>、<code>profile()</code>、<code>salt(byte[])</code>、<code>splitKeys()</code> |
 | <code>SaltProfile</code> | record 构造器 <code>(String, int, int, int)</code>；<code>encodeBucket(int)</code> 和四个 record accessor |
 | <code>SaltStrategy</code> | <code>id()</code>、<code>profile()</code>、<code>salt(byte[])</code>、<code>splitKeys()</code> |
 | <code>HBaseAccessVerifier</code> | <code>verify(AsyncConnection, AuthenticationScope): CompletionStage&lt;Void&gt;</code> |
 | <code>HBaseConnectionFactory</code> | <code>connectionFor(AuthorizedBackendIdentity): CompletionStage&lt;AsyncConnection&gt;</code>；<code>close()</code> |
-| <code>HBaseCredentialAuthenticator</code> | <code>SIMPLE_FALLBACK</code>；<code>authenticate(BackendCredentials, AuthenticationScope)</code>；<code>validateConfiguration(Configuration)</code> |
+| <code>HBaseCredentialAuthenticator</code> | <code>SIMPLE_FALLBACK</code>；<code>authenticate(BackendCredentials, AuthenticationScope)</code>（throws <code>Exception</code>）；<code>validateConfiguration(Configuration)</code> |
 | <code>HBaseUserContext</code> | <code>user()</code>、<code>credentialGeneration(): OptionalLong</code>、<code>close(): void throws IOException</code> |
 
 没有可用于对比的前一正式公共 artifact，因此“前版 source/binary 比较”记为 <code>not-applicable</code>；这不是兼容通过。当前两个 JAR 和完整 <code>javap</code> 输出构成本轮可重建的签名基线。尚无正式发行决定，版本仍为 <code>0.1.0-SNAPSHOT</code>。
