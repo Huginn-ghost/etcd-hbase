@@ -21,6 +21,7 @@ from typing import BinaryIO
 from urllib.parse import urlsplit
 
 
+J591_PR = 93
 J591_RUN_ID = 48540973738
 J591_HEAD = "e2edb0a300ad55fcdf66656f46fa5b857e88f251"
 J591_ARTIFACT = "j59-1-public-build-48540973738-1"
@@ -346,7 +347,7 @@ def validate_report(
         raise E2EError("J59.1 provenance contains missing or unapproved fields")
     expected_identity = {
         "candidate_sha": candidate_sha,
-        "j591_pr": 93,
+        "j591_pr": J591_PR,
         "j591_head": J591_HEAD,
         "workflow_run_id": J591_RUN_ID,
         "artifact_name": J591_ARTIFACT,
@@ -532,7 +533,7 @@ def fetch_artifact(repository: str, output: Path, token: str) -> dict[str, objec
     root = _locate_artifact_root(extracted)
     package = validate_runtime_package(root)
     record = {
-        "j591_pr": 93,
+        "j591_pr": J591_PR,
         "j591_head": J591_HEAD,
         "workflow_run_id": J591_RUN_ID,
         "artifact_name": J591_ARTIFACT,

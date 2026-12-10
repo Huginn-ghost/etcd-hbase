@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 
@@ -185,6 +186,13 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved evidence fields"):
             verify.validate_report(unexpected, "f" * 40, provenance)
 
+    def test_failure_report_preserves_pinned_pr_identity(self):
+        runner = runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
+        report = runner["_failure_report"]("f" * 40)
+        self.assertEqual(verify.J591_PR, report["j591_pr"])
+        with self.assertRaisesRegex(verify.E2EError, "invalid or stale status"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -286,7 +294,7 @@ def _candidate_report() -> dict[str, object]:
     return {
         **_complete_evidence(),
         "candidate_sha": "f" * 40,
-        "j591_pr": 93,
+        "j591_pr": verify.J591_PR,
         "j591_head": verify.J591_HEAD,
         "workflow_run_id": verify.J591_RUN_ID,
         "artifact_name": verify.J591_ARTIFACT,
@@ -306,7 +314,7 @@ def _endpoints() -> tuple[str, str]:
 
 def _provenance() -> dict[str, object]:
     return {
-        "j591_pr": 93,
+        "j591_pr": verify.J591_PR,
         "j591_head": verify.J591_HEAD,
         "workflow_run_id": verify.J591_RUN_ID,
         "artifact_name": verify.J591_ARTIFACT,
