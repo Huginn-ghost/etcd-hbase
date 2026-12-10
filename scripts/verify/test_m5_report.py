@@ -1103,6 +1103,34 @@ class M5J56PackageReportTest(unittest.TestCase):
 
 
 class M5J52ReportTest(unittest.TestCase):
+    def test_j57_page_suites_are_required_by_j52_case_registry(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J52.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        required = {
+            "io.etcdhbase.core.commit.PagedWorksetIndexTest":
+                m5_report.J52_REQUIRED_TESTS[
+                    ("core", "surefire", "io.etcdhbase.core.commit.PagedWorksetIndexTest")
+                ],
+            "io.etcdhbase.core.commit.SystemRecordPageTest":
+                m5_report.J52_REQUIRED_TESTS[
+                    ("core", "surefire", "io.etcdhbase.core.commit.SystemRecordPageTest")
+                ],
+        }
+        for class_name, methods in required.items():
+            for method in methods:
+                self._assert_j52_page_test_is_required(original, path, repo, class_name, method)
+
+    def _assert_j52_page_test_is_required(
+        self, original: dict[str, object], path: Path, repo: Path,
+        class_name: str, method: str,
+    ) -> None:
+        task = json.loads(json.dumps(original))
+        suite = next(test for test in task["tests"] if test["class"] == class_name)
+        suite["methods"].remove(method)
+        with self.assertRaises(m5_report.ReportError):
+            m5_report._validate_task(task, path, repo)
+
     def test_storage_gate_requires_retention_descriptor_suite_and_each_method(self) -> None:
         repo = Path(__file__).parents[2]
         path = repo / "testkit/cases/m5/J52.json"

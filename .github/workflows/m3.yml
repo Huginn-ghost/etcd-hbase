@@ -6,6 +6,10 @@ on:
         description: Result of the shared Maven preparation job.
         required: true
         type: string
+      selected_tasks:
+        description: JSON task IDs selected by the shared CI impact map.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   j28-history:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}
     name: J28.2 · Go 客户端并发历史与进程故障恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -59,7 +63,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J28.2 --artifact-root .artifacts/m3/ci
   j30:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J30') }}
     name: J30 · 原生 etcd 对照、真实 HBase 与恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -104,7 +108,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J30 --artifact-root .artifacts/m3/ci
   j31:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J31') }}
     name: J31 · 事务对照、真实 HBase 与恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -149,7 +153,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J31 --artifact-root .artifacts/m3/ci
   j32:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J32') }}
     name: J32 · 嵌套事务、分页工作集与真实 HBase 验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -194,7 +198,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J32 --artifact-root .artifacts/m3/ci
   j33:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J33') }}
     name: J33 · 删除对照、有界准备与故障恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -239,7 +243,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J33 --artifact-root .artifacts/m3/ci
   j34:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J34') }}
     name: J34 · Range 选项与原生协议对照验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -284,7 +288,7 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J34 --artifact-root .artifacts/m3/ci
   j35:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J35') }}
     name: J35 · 全局升降序与反向存储扫描验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -342,8 +346,9 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: 检查全部任务均已执行并成功
+      - name: 检查选中任务成功且未选任务跳过
         env:
+          SELECTED_TASKS: ${{ inputs.selected_tasks }}
           J28_HISTORY_RESULT: ${{ needs.j28-history.result }}
           J30_RESULT: ${{ needs.j30.result }}
           J31_RESULT: ${{ needs.j31.result }}
@@ -353,19 +358,22 @@ jobs:
           J35_RESULT: ${{ needs.j35.result }}
         run: |
           set -u
+          selected_tasks="$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ["SELECTED_TASKS"])))')"
           failed=0
           for check in \
-            "j28-history=$J28_HISTORY_RESULT" \
-            "j30=$J30_RESULT" \
-            "j31=$J31_RESULT" \
-            "j32=$J32_RESULT" \
-            "j33=$J33_RESULT" \
-            "j34=$J34_RESULT" \
-            "j35=$J35_RESULT"
+            "J28.2=j28-history=$J28_HISTORY_RESULT" \
+            "J30=j30=$J30_RESULT" \
+            "J31=j31=$J31_RESULT" \
+            "J32=j32=$J32_RESULT" \
+            "J33=j33=$J33_RESULT" \
+            "J34=j34=$J34_RESULT" \
+            "J35=j35=$J35_RESULT"
           do
-            IFS='=' read -r check_id result <<< "$check"
-            printf '%s: %s\n' "$check_id" "$result"
-            if [[ "$result" != success ]]; then
+            IFS='=' read -r task_id check_id result <<< "$check"
+            expected=skipped
+            if [[ " $selected_tasks " == *" $task_id "* ]]; then expected=success; fi
+            printf '%s: expected %s, received %s\n' "$check_id" "$expected" "$result"
+            if [[ "$result" != "$expected" ]]; then
               failed=1
             fi
           done

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import uuid
 from typing import Iterable
 
 
@@ -17,21 +18,135 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_GROUPS = (
     "j03", "j04", "j05", "j06", "j07", "j08", "j09", "j10", "j11",
     "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
+    "j56-kubernetes", "j57-backup",
 )
-MAVEN_GROUPS = frozenset(WORKFLOW_GROUPS) - {"j09"}
+STAGE_FINAL_TASKS = {
+    "M0": "J09", "M1": "J19", "M2": "J29", "M3": "J36",
+    "M4": "J47", "M5": "J59.5",
+}
+STAGE_FINAL_CHECKS = {
+    "M0": "j09", "M1": "m1", "M2": "m2", "M3": "j36-proof",
+    "M4": "m4", "M5": "m5",
+}
+STAGE_REQUIRED_TASKS = {
+    "M0": ("J09",),
+    "M1": ("J19",),
+    "M2": ("J29",),
+    "M3": ("J36",),
+    "M4": ("J47",),
+    "M5": ("J57", "J59.4", "J59.5"),
+}
+STAGE_TASKS = {
+    "m3": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35"],
+    "m4": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
+    "m5": ["J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3"],
+}
+WORKFLOW_TASK_REGISTRY = {
+    "j09": ("J09",),
+    "j36-proof": ("J36",),
+    "m3": tuple(STAGE_TASKS["m3"]),
+    "m4": tuple(STAGE_TASKS["m4"]),
+    "m5": tuple(STAGE_TASKS["m5"]),
+    "j57-backup": ("J57.1",),
+}
+ALL_MAVEN_MODULES = ["protocol", "spi", "core", "hbase", "grpc", "server", "admin", "testkit"]
+GROUP_MODULES = {
+    "j03": ("protocol", "grpc", "server", "testkit"),
+    "j04": ("hbase", "server"),
+    "j05": ("hbase", "server"),
+    "j06": ("grpc", "hbase", "server"),
+    "j07": ("protocol", "grpc", "server", "testkit"),
+    "j08": ("spi", "core", "hbase", "testkit"),
+    "j09": (),
+    "j10": ("core", "hbase", "server"),
+    "j11": ("core", "hbase", "server"),
+    "j23": ("protocol", "grpc", "core", "hbase", "server"),
+    "j24": ("protocol", "grpc", "core", "hbase", "server"),
+    "j36-proof": ("core", "hbase", "server"),
+    "m1": ("core", "hbase", "server"),
+    "m3": tuple(ALL_MAVEN_MODULES),
+    "m4": tuple(ALL_MAVEN_MODULES),
+    "m5": tuple(ALL_MAVEN_MODULES),
+    "j53-1": ("core", "hbase", "admin", "server"),
+    "j56-kubernetes": (),
+    "j57-backup": ("admin",),
+}
+MAVEN_GROUPS = frozenset(WORKFLOW_GROUPS) - {"j09", "j56-kubernetes"}
 PROTOCOL_DEPENDENT_GROUPS = frozenset({"j03", "j04", "j06", "j07", "j23", "j24", "m3", "m4", "m5"})
 GO_JAVA_INTEROP_GROUPS = frozenset({"j03", "j06", "j07", "m3", "m4", "m5"})
 FULL_PATH_PREFIXES = (
-    ".github/workflows/", ".github/actions/", ".mvn/", "build/", "scripts/",
-    "hbase/", "spi/",
+    ".github/workflows/", ".github/actions/", ".mvn/", "build/", "hbase/", "spi/",
 )
 HIGH_RISK_CORE_PACKAGES = ("bytes", "commit", "kv", "storage")
+TASK_WORKFLOW_GROUPS = {".github/workflows/j56-kubernetes.yml": frozenset({"j56-kubernetes"})}
+TASK_SCRIPT_GROUPS = {
+    "scripts/dev/admin-command.sh": frozenset({"j09", "m3", "j57-backup"}),
+    "scripts/dev/m0-admin.sh": frozenset({"j09"}),
+    "scripts/dev/m3-admin.sh": frozenset({"m3"}),
+    "scripts/verify/j03.sh": frozenset({"j03"}),
+    "scripts/verify/j05.sh": frozenset({"j05"}),
+    "scripts/verify/j06-report.py": frozenset({"j06"}),
+    "scripts/verify/j06.sh": frozenset({"j06"}),
+    "scripts/verify/j07-report.py": frozenset({"j07"}),
+    "scripts/verify/j07.sh": frozenset({"j07"}),
+    "scripts/verify/j08-report.py": frozenset({"j08"}),
+    "scripts/verify/j08.sh": frozenset({"j08"}),
+    "scripts/verify/j09-locked.py": frozenset({"m5"}),
+    "scripts/verify/m0.py": frozenset({"j09"}),
+    "scripts/verify/m0.sh": frozenset({"j09"}),
+    "scripts/verify/report-index.py": frozenset({"j09"}),
+    "scripts/verify/j10.sh": frozenset({"j10"}),
+    "scripts/verify/j11-report.py": frozenset({"j11"}),
+    "scripts/verify/j11.sh": frozenset({"j11"}),
+    "scripts/verify/j23.sh": frozenset({"j23"}),
+    "scripts/verify/j24-report.py": frozenset({"j24"}),
+    "scripts/verify/j24.sh": frozenset({"j24"}),
+    "scripts/verify/m1-report.py": frozenset({"m1"}),
+    "scripts/verify/m1.sh": frozenset({"m1"}),
+    "scripts/verify/test_m1_report.py": frozenset({"m1"}),
+    "scripts/verify/m3-report.py": frozenset({"m3"}),
+    "scripts/verify/m3.sh": frozenset({"m3"}),
+    "scripts/verify/test_m3_report.py": frozenset({"m3"}),
+    "scripts/verify/m4-report.py": frozenset({"m4"}),
+    "scripts/verify/m4.sh": frozenset({"m4"}),
+    "scripts/verify/test_m4_report.py": frozenset({"m4"}),
+    "scripts/verify/m5-report.py": frozenset({"m5"}),
+    "scripts/verify/m5.sh": frozenset({"m5"}),
+    "scripts/verify/test_m5_report.py": frozenset({"m5"}),
+    "scripts/verify/j36-proof-report.py": frozenset({"j36-proof"}),
+    "scripts/verify/j36-proof.sh": frozenset({"j36-proof"}),
+    "scripts/verify/j53_1_report.py": frozenset({"j53-1"}),
+    "scripts/verify/j53_1.sh": frozenset({"j53-1"}),
+    "scripts/verify/j56_kubernetes_chart.py": frozenset({"j56-kubernetes"}),
+    "scripts/verify/j56_kubernetes_cluster.py": frozenset({"j56-kubernetes"}),
+    "scripts/verify/test_j56_kubernetes_cluster.py": frozenset({"j56-kubernetes"}),
+    "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
+}
+J57_1_MANIFEST_PATHS = frozenset({
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifest.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestFileReader.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestJsonReader.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestJsonWriter.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestLimits.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestValidationException.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestValidator.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupPlanCommand.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java",
+    "admin/src/main/java/io/etcdhbase/admin/backup/VerifiedBackupManifest.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonReaderTest.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonWriterTest.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupPlanCommandTest.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupStatusCommandTest.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/VerifiedBackupManifestTest.java",
+})
 
 
 def all_checks(reason: str, include_docs: bool = False) -> dict[str, object]:
     return {
         "full": True,
         "groups": list(WORKFLOW_GROUPS),
+        "tasks": {name: list(tasks) for name, tasks in STAGE_TASKS.items()},
+        "modules": list(ALL_MAVEN_MODULES),
         "maven": True,
         "docs": include_docs,
         "reason": reason,
@@ -48,6 +163,8 @@ def _normalize_path(path: str) -> str | None:
 
 
 def _requires_full_validation(path: str) -> bool:
+    if path in TASK_WORKFLOW_GROUPS:
+        return False
     if path.startswith(FULL_PATH_PREFIXES):
         return True
     if path == "pom.xml" or path.endswith("/pom.xml"):
@@ -65,14 +182,24 @@ def _requires_full_validation(path: str) -> bool:
 
 
 def _groups_for_path(path: str) -> frozenset[str] | None:
+    if path in TASK_WORKFLOW_GROUPS:
+        return TASK_WORKFLOW_GROUPS[path]
+    if path in TASK_SCRIPT_GROUPS:
+        return TASK_SCRIPT_GROUPS[path]
     if path.startswith(("protocol/src/", "grpc/src/")):
         return PROTOCOL_DEPENDENT_GROUPS
     if path.startswith("testkit/src/"):
         return frozenset({"j08"})
+    if path.startswith("testkit/cases/m5/"):
+        return frozenset({"m5"})
+    if path in J57_1_MANIFEST_PATHS:
+        return frozenset({"j57-backup"})
+    if path.startswith(("deploy/kubernetes/", "testkit/go/cmd/j56k8s/")):
+        return frozenset({"j56-kubernetes"})
 
     core_prefix = "/io/etcdhbase/core/"
     if path.startswith("core/src/") and core_prefix in f"/{path}":
-        if any(f"{core_prefix}{package}/" in f"/{path}" for package in ("lease", "watch")):
+        if f"{core_prefix}lease/" in f"/{path}" or f"{core_prefix}watch/" in f"/{path}":
             return frozenset({"m4"})
         if f"{core_prefix}request/" in f"/{path}":
             return frozenset({"j06", "m4", "m5"})
@@ -115,6 +242,16 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
     if not paths:
         return all_checks("no-changed-paths")
 
+    if any(path in {
+        "testkit/cases/m5/J59.json",
+        "testkit/cases/m5/J59.4.json",
+        "testkit/cases/m5/J59.5.json",
+    }
+           for path in paths):
+        selection = all_checks("unregistered-m5-stage-final-task", include_docs=True)
+        selection["stage_valid"] = False
+        return selection
+
     include_docs = any(path.lower().endswith(".md") for path in paths)
     selected_groups: set[str] = set()
     for path in paths:
@@ -131,6 +268,8 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
         return {
             "full": False,
             "groups": [],
+            "tasks": {name: [] for name in STAGE_TASKS},
+            "modules": [],
             "maven": False,
             "docs": True,
             "reason": "documentation-only",
@@ -139,13 +278,82 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
         return all_checks("no-classifiable-changes", include_docs)
 
     ordered_groups = [group for group in WORKFLOW_GROUPS if group in selected_groups]
+    task_selection = _tasks_for_paths(paths, ordered_groups)
     return {
         "full": False,
         "groups": ordered_groups,
+        "tasks": task_selection,
+        "modules": _maven_modules_for_groups(ordered_groups),
         "maven": any(group in MAVEN_GROUPS for group in ordered_groups),
         "docs": include_docs,
         "reason": "dependency-impact-map",
     }
+
+
+def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
+    file_name = Path(path).name
+    if stage == "m3" and path.startswith("testkit/go/"):
+        if file_name == "m3_put.go":
+            return ["J30"]
+        if file_name == "m3_txn.go":
+            return ["J31", "J32"]
+        if file_name == "m3_nested_txn.go":
+            return ["J32"]
+        if file_name == "m3_delete.go":
+            return ["J33"]
+        if file_name == "m3_range.go":
+            return ["J34", "J35"]
+        return None
+    if stage == "m4":
+        if "/io/etcdhbase/core/lease/" in f"/{path}" or "m4_lease" in file_name:
+            return ["J40", "J41", "J42", "J43"]
+        if ("/io/etcdhbase/core/watch/" in f"/{path}"
+                or "m4_watch" in file_name):
+            return ["J44", "J45", "J46", "J47"]
+        return None
+    if stage == "m5" and path.startswith("testkit/cases/m5/") and file_name.endswith(".json"):
+        task = file_name[:-5]
+        if task in STAGE_TASKS["m5"]:
+            return [task]
+    return None
+
+
+def _tasks_for_paths(paths: list[str], groups: list[str]) -> dict[str, list[str]]:
+    selected = {name: set() for name in STAGE_TASKS}
+    unmapped = {name: False for name in STAGE_TASKS}
+    for stage in STAGE_TASKS:
+        if stage not in groups:
+            continue
+        for path in paths:
+            if path.lower().endswith(".md"):
+                continue
+            if stage not in (_groups_for_path(path) or ()):
+                continue
+            task_ids = _task_ids_for_path(path, stage)
+            if task_ids is None:
+                unmapped[stage] = True
+                continue
+            selected[stage].update(task_ids)
+    for stage in STAGE_TASKS:
+        if stage in groups and (unmapped[stage] or not selected[stage]):
+            selected[stage].update(STAGE_TASKS[stage])
+    _include_required_m5_tasks(selected["m5"])
+    return {
+        stage: [task for task in task_list if task in selected[stage]]
+        for stage, task_list in STAGE_TASKS.items()
+    }
+
+
+def _include_required_m5_tasks(selected: set[str]) -> None:
+    if "J56.2" in selected or "J56.3" in selected:
+        selected.add("J56")
+    if "J56.3" in selected:
+        selected.add("J56.2")
+
+
+def _maven_modules_for_groups(groups: list[str]) -> list[str]:
+    modules = {module for group in groups for module in GROUP_MODULES[group]}
+    return [module for module in ALL_MAVEN_MODULES if module in modules]
 
 
 def git_changed_paths(base_sha: str, head_sha: str, root: Path = ROOT) -> list[str] | None:
@@ -172,27 +380,75 @@ def classify_event(
     base_sha: str = "",
     head_sha: str = "",
     root: Path = ROOT,
+    stage: str = "",
+    final_task: str = "",
+    candidate_sha: str = "",
 ) -> dict[str, object]:
+    if event_name == "workflow_dispatch":
+        selection = all_checks("stage-candidate", include_docs=True)
+        selection.update({
+            "stage": stage,
+            "final_task": final_task,
+            "candidate_sha": candidate_sha,
+            "stage_valid": not stage_declaration_error(
+                event_name, stage, final_task, candidate_sha, head_sha
+            ),
+        })
+        return selection
     if event_name == "push":
         paths = git_changed_paths(base_sha, head_sha, root)
-        include_docs = any(path.lower().endswith(".md") for path in paths) if paths is not None else True
-        return all_checks("main-push", include_docs=include_docs)
-    if event_name == "merge_group":
+        selection = (all_checks("changed-path-diff-incomplete", include_docs=True)
+                     if paths is None else classify_paths(paths))
+    elif event_name == "merge_group":
         paths = git_changed_paths(base_sha, head_sha, root)
         include_docs = any(path.lower().endswith(".md") for path in paths) if paths is not None else True
-        return all_checks("merge-group", include_docs=include_docs)
-    if event_name != "pull_request":
-        return all_checks("unsupported-event")
-    paths = git_changed_paths(base_sha, head_sha, root)
-    if paths is None:
-        return all_checks("changed-path-diff-incomplete", include_docs=True)
-    return classify_paths(paths)
+        selection = all_checks("merge-group", include_docs=include_docs)
+    elif event_name == "pull_request":
+        paths = git_changed_paths(base_sha, head_sha, root)
+        selection = (all_checks("changed-path-diff-incomplete", include_docs=True)
+                     if paths is None else classify_paths(paths))
+    else:
+        selection = all_checks("unsupported-event")
+    selection.update({"stage": "", "final_task": "", "candidate_sha": ""})
+    selection.setdefault("stage_valid", True)
+    return selection
+
+
+def stage_declaration_error(
+    event_name: str,
+    stage: str,
+    final_task: str,
+    candidate_sha: str,
+    head_sha: str,
+) -> str:
+    if event_name != "workflow_dispatch":
+        return "stage declaration is only valid for workflow_dispatch"
+    expected_task = STAGE_FINAL_TASKS.get(stage)
+    if expected_task is None:
+        return "stage is missing or unsupported"
+    if final_task != expected_task:
+        return f"{stage} must declare final task {expected_task}"
+    if not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha):
+        return "candidate SHA must be a full lowercase Git object ID"
+    if candidate_sha != head_sha:
+        return "candidate SHA does not match the dispatched checkout"
+    final_check = STAGE_FINAL_CHECKS[stage]
+    if final_check not in WORKFLOW_GROUPS:
+        return f"{stage} final check group {final_check} is not registered"
+    missing_tasks = [
+        task for task in STAGE_REQUIRED_TASKS[stage]
+        if task not in WORKFLOW_TASK_REGISTRY.get(final_check, ())
+    ]
+    if missing_tasks:
+        return f"{stage} required tasks have no registered CI check: {', '.join(missing_tasks)}"
+    return ""
 
 
 def validate_results(
     plan_result: str,
     selection: dict[str, object],
     statuses: dict[str, str],
+    stage_error: str = "",
 ) -> list[str]:
     issues = []
     if plan_result != "success":
@@ -204,15 +460,55 @@ def validate_results(
     if len(groups) != len(set(groups)):
         return ["selection output contains duplicate groups"]
 
+    expected_full = groups == list(WORKFLOW_GROUPS)
+    if selection.get("full") is not expected_full:
+        issues.append("selection full flag does not match the selected validation groups")
+    if selection.get("stage_valid") is not True or stage_error:
+        issues.append(stage_error or "stage candidate declaration is invalid")
+
     expected_maven = any(group in MAVEN_GROUPS for group in groups)
     if selection.get("maven") is not expected_maven:
         issues.append("selection Maven flag does not match the selected groups")
+    modules = selection.get("modules")
+    if modules != _maven_modules_for_groups(groups):
+        issues.append("shared unit-test module selection does not match the validation groups")
+    task_selection = selection.get("tasks")
+    if not isinstance(task_selection, dict):
+        issues.append("selected task map is missing or invalid")
+    else:
+        workflow_task_inputs = selection.get("workflow_task_inputs")
+        if not isinstance(workflow_task_inputs, dict):
+            issues.append("reusable workflow task inputs are missing or invalid")
+        for stage, task_ids in STAGE_TASKS.items():
+            selected_tasks = task_selection.get(stage)
+            if (not isinstance(selected_tasks, list)
+                    or any(task not in task_ids for task in selected_tasks)
+                    or len(selected_tasks) != len(set(selected_tasks))):
+                issues.append(f"{stage} task selection is missing, invalid, or duplicated")
+                continue
+            if (stage in groups) != bool(selected_tasks):
+                issues.append(f"{stage} task selection does not match the selected validation group")
+            if expected_full and selected_tasks != task_ids:
+                issues.append(f"full validation omitted one or more {stage} tasks")
+            if isinstance(workflow_task_inputs, dict):
+                workflow_tasks = workflow_task_inputs.get(stage)
+                if workflow_tasks != selected_tasks:
+                    issues.append(
+                        f"{stage} reusable workflow task input does not match the selected task map"
+                    )
+        m5_tasks = task_selection.get("m5", [])
+        if isinstance(m5_tasks, list):
+            expanded_m5_tasks = set(m5_tasks)
+            _include_required_m5_tasks(expanded_m5_tasks)
+            if expanded_m5_tasks != set(m5_tasks):
+                issues.append("M5 task selection omitted a required packaged-task prerequisite")
     expected_docs = selection.get("docs")
     if not isinstance(expected_docs, bool):
         issues.append("selection docs flag is missing or invalid")
 
     required = {
         "maven-dependencies": expected_maven,
+        "shared-unit-tests": expected_maven,
         "docs-validation": expected_docs is True,
     }
     required.update({group: group in groups for group in WORKFLOW_GROUPS})
@@ -231,13 +527,31 @@ def _read_bool_environment(name: str) -> bool:
     return value == "true"
 
 
+def _read_json_environment(name: str) -> object:
+    try:
+        return json.loads(os.environ.get(name, ""))
+    except json.JSONDecodeError:
+        return None
+
+
 def check_results_from_environment() -> int:
     try:
         groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
         selection = {
             "groups": groups,
+            "full": _read_bool_environment("RUN_FULL"),
+            "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
+            "modules": json.loads(os.environ.get("MAVEN_MODULES", "")),
+            "workflow_task_inputs": {
+                stage: _read_json_environment(f"{stage.upper()}_TASKS")
+                for stage in STAGE_TASKS
+            },
             "maven": _read_bool_environment("RUN_MAVEN"),
             "docs": _read_bool_environment("RUN_DOCS"),
+            "stage": os.environ.get("STAGE", ""),
+            "final_task": os.environ.get("FINAL_TASK", ""),
+            "candidate_sha": os.environ.get("CANDIDATE_SHA", ""),
+            "stage_valid": _read_bool_environment("STAGE_VALID"),
         }
     except (json.JSONDecodeError, ValueError) as exc:
         print(f"invalid CI selection output: {exc}", file=sys.stderr)
@@ -245,34 +559,120 @@ def check_results_from_environment() -> int:
 
     statuses = {
         "maven-dependencies": os.environ.get("MAVEN_RESULT", ""),
+        "shared-unit-tests": os.environ.get("SHARED_UNIT_TESTS_RESULT", ""),
         "docs-validation": os.environ.get("DOCS_RESULT", ""),
     }
     for group in WORKFLOW_GROUPS:
         env_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
         statuses[group] = os.environ.get(env_name, "")
 
-    issues = validate_results(os.environ.get("PLAN_RESULT", ""), selection, statuses)
+    event_name = os.environ.get("EVENT_NAME", "")
+    stage_error = ""
+    if event_name == "workflow_dispatch":
+        stage_error = stage_declaration_error(
+            event_name,
+            str(selection["stage"]),
+            str(selection["final_task"]),
+            str(selection["candidate_sha"]),
+            os.environ.get("HEAD_SHA", ""),
+        )
+    elif any(selection[name] for name in ("stage", "final_task", "candidate_sha")):
+        stage_error = "non-dispatch event contains a stage candidate declaration"
+
+    issues = validate_results(
+        os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error
+    )
     for check_id, status in statuses.items():
         print(f"{check_id}: {status or 'missing'}")
     if issues:
         for issue in issues:
             print(f"ERROR: {issue}", file=sys.stderr)
+        if event_name == "workflow_dispatch":
+            write_stage_evidence(
+                selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
+                status="blocked", errors=issues,
+            )
         return 1
     print("all selected validation groups succeeded; unselected groups were skipped")
+    if event_name == "workflow_dispatch":
+        write_stage_evidence(
+            selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
+            status="passed", errors=[],
+        )
     return 0
+
+
+def write_stage_evidence(
+    selection: dict[str, object], statuses: dict[str, str], output_path: Path,
+    status: str, errors: list[str],
+) -> None:
+    stage = str(selection["stage"])
+    final_task = str(selection["final_task"])
+    candidate_sha = str(selection["candidate_sha"])
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    server_url = os.environ.get("GITHUB_SERVER_URL", "")
+    evidence = {
+        "schema": "etcd-hbase-ci-stage-candidate/v1",
+        "status": status,
+        "summary_errors": errors,
+        "stage": stage,
+        "final_task": final_task,
+        "stage_required_tasks": list(STAGE_REQUIRED_TASKS.get(stage, ())),
+        "candidate_sha": candidate_sha,
+        "full": selection["full"],
+        "groups": selection["groups"],
+        "tasks": selection["tasks"],
+        "modules": selection["modules"],
+        "statuses": statuses,
+        "run_id": run_id,
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        "repository": repository,
+        "run_url": f"{server_url}/{repository}/actions/runs/{run_id}",
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def run_shared_unit_tests(modules: list[str]) -> int:
+    if not modules or any(module not in ALL_MAVEN_MODULES for module in modules):
+        print("shared unit-test module selection is empty or invalid", file=sys.stderr)
+        return 2
+    command = [
+        str(ROOT / "scripts/dev/mvn21.sh"), "-B", "-ntp", "-pl", ",".join(modules),
+        "-am", "-DskipITs", "test",
+    ]
+    try:
+        result = subprocess.run(command, cwd=ROOT, check=False)
+    except OSError as exc:
+        print(f"cannot start shared unit-test command: {exc}", file=sys.stderr)
+        return 2
+    return result.returncode
 
 
 def write_github_outputs(selection: dict[str, object], output_path: Path) -> None:
     values = {
         "groups": json.dumps(selection["groups"], separators=(",", ":")),
+        "tasks": json.dumps(selection["tasks"], separators=(",", ":")),
+        "m3_tasks": json.dumps(selection["tasks"]["m3"], separators=(",", ":")),
+        "m4_tasks": json.dumps(selection["tasks"]["m4"], separators=(",", ":")),
+        "m5_tasks": json.dumps(selection["tasks"]["m5"], separators=(",", ":")),
+        "modules": json.dumps(selection["modules"], separators=(",", ":")),
         "full": str(selection["full"]).lower(),
         "maven": str(selection["maven"]).lower(),
         "docs": str(selection["docs"]).lower(),
         "reason": str(selection["reason"]),
+        "stage": str(selection.get("stage", "")),
+        "final_task": str(selection.get("final_task", "")),
+        "candidate_sha": str(selection.get("candidate_sha", "")),
+        "stage_valid": str(selection.get("stage_valid", True)).lower(),
     }
     with output_path.open("a", encoding="utf-8") as output:
         for name, value in values.items():
-            output.write(f"{name}={value}\n")
+            delimiter = f"CI_IMPACT_{uuid.uuid4().hex}"
+            while delimiter in value:
+                delimiter = f"CI_IMPACT_{uuid.uuid4().hex}"
+            output.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -294,15 +694,61 @@ def main() -> int:
     parser.add_argument("--event", help="GitHub event name")
     parser.add_argument("--base", default="", help="base commit SHA for pull_request")
     parser.add_argument("--head", default="", help="head commit SHA for pull_request")
+    parser.add_argument("--stage", default="", help="stage name for workflow_dispatch")
+    parser.add_argument("--final-task", default="", help="stage final task declaration")
+    parser.add_argument("--candidate-sha", default="", help="full candidate commit SHA")
+    parser.add_argument("--modules-json", default="", help="shared unit-test modules from CI selection")
     parser.add_argument("--output", type=Path, help="GITHUB_OUTPUT path")
+    parser.add_argument("--print-selection", action="store_true",
+                        help="print the selection without writing GitHub outputs")
     parser.add_argument("--check-results", action="store_true", help="validate workflow job results")
+    parser.add_argument("--run-shared-unit-tests", action="store_true",
+                        help="run shared unit tests for the selected validation groups")
     arguments = parser.parse_args()
 
     if arguments.check_results:
         return check_results_from_environment()
+    if arguments.run_shared_unit_tests:
+        if not arguments.event:
+            parser.error("--event is required with --run-shared-unit-tests")
+        selection = classify_event(
+            arguments.event, arguments.base, arguments.head,
+            stage=arguments.stage, final_task=arguments.final_task,
+            candidate_sha=arguments.candidate_sha,
+        )
+        if not selection["maven"]:
+            print("no Maven validation groups are selected")
+            return 0
+        if arguments.modules_json:
+            try:
+                supplied_modules = json.loads(arguments.modules_json)
+            except json.JSONDecodeError as exc:
+                print(f"invalid shared unit-test module selection: {exc}", file=sys.stderr)
+                return 2
+            if supplied_modules != selection["modules"]:
+                print("shared unit-test modules differ from the changed-path selection", file=sys.stderr)
+                return 2
+        return run_shared_unit_tests(selection["modules"])
+    if arguments.print_selection:
+        if not arguments.event:
+            parser.error("--event is required with --print-selection")
+        selection = classify_event(
+            arguments.event, arguments.base, arguments.head,
+            stage=arguments.stage, final_task=arguments.final_task,
+            candidate_sha=arguments.candidate_sha,
+        )
+        print(json.dumps(selection, ensure_ascii=True, sort_keys=True))
+        return 0
     if not arguments.event or not arguments.output:
         parser.error("--event and --output are required unless --check-results is used")
-    selection = classify_event(arguments.event, arguments.base, arguments.head)
+    selection = classify_event(
+        arguments.event,
+        arguments.base,
+        arguments.head,
+        stage=arguments.stage,
+        final_task=arguments.final_task,
+        candidate_sha=arguments.candidate_sha,
+    )
     write_github_outputs(selection, arguments.output)
     print(json.dumps(selection, ensure_ascii=True))
     return 0
