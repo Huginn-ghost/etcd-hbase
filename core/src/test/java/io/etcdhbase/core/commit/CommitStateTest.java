@@ -318,6 +318,35 @@ class CommitStateTest {
   }
 
   @Test
+  void ownerTakeoverRetainsOutstandingTicketAndRejectsOldOwnerAdmission() {
+    CommitState ready = backupReadyState();
+    long generation = ready.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        ? 1 : ready.backupFenceGeneration();
+    var ticket = new BackupWriterTicket(UUID.fromString(
+        "00000000-0000-0000-0000-000000000108"), "table-group", FINGERPRINT,
+        generation, ready.ownerInstance().orElseThrow(), ready.ownerEpoch(),
+        BackupWriterTicket.Kind.GC);
+    CommitState admitted = ready.admitBackupWriter(ticket);
+
+    CommitState takeover = admitted.claimOwner("owner-b", 100, 200);
+
+    assertEquals(ready.ownerEpoch() + 1, takeover.ownerEpoch());
+    assertEquals(ticket, takeover.backupWriterTickets().getFirst());
+    assertThrows(IllegalStateException.class, () -> takeover.admitBackupWriter(
+        new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000109"),
+            "table-group", FINGERPRINT, generation, ticket.ownerInstance(), ticket.ownerEpoch(),
+            BackupWriterTicket.Kind.GC)));
+  }
+
+  @Test
+  void activeBackupMaintenanceStillPreventsOwnerTakeover() {
+    CommitState frozen = backupReadyState().beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-00000000010a"));
+
+    assertThrows(IllegalStateException.class, () -> frozen.claimOwner("owner-b", 100, 200));
+  }
+
+  @Test
   void restoreRejectsBrokenOwnerWatermarkAndPublicationInvariants() {
     assertThrows(IllegalArgumentException.class,
         () -> CommitState.restore(ByteKey.copyOf(new byte[31]), Optional.empty(), 0, 0,

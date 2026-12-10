@@ -458,6 +458,33 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void ownerTakeoverFencesStaleTicketAndKeepsBackupClosureBlockedUntilRelease() {
+    var control = new MemoryControl(readyState());
+    var oldOwner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    var tickets = new BackupWriterTicketManager(control);
+    UUID ticketId = UUID.fromString("00000000-0000-0000-0000-0000000000a1");
+    UUID operationId = UUID.fromString("00000000-0000-0000-0000-0000000000a2");
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      BackupWriterTicket ticket = tickets.acquire(ticketId, "table-group",
+          BackupWriterTicket.Kind.GC, oldOwner.instance(), oldOwner.epoch(), scope).join();
+      mutate(control, state -> state.claimOwner("next-owner", 100, 200));
+
+      assertFalse(tickets.isAdmitted(ticket, scope).join());
+      assertTrue(control.state.get().backupWriterTickets().contains(ticket));
+
+      mutate(control, state -> state.beginBackupMaintenance(operationId).markBackupDraining(operationId));
+      assertThrows(IllegalStateException.class,
+          () -> control.state.get().beginBackupClosure(operationId));
+
+      tickets.release(ticket, scope).join();
+      mutate(control, state -> state.beginBackupClosure(operationId));
+      assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE,
+          control.state.get().backupMaintenanceFence().orElseThrow().phase());
+    }
+  }
+
+  @Test
   void closureRejectsMissingIndexForEveryRetainedKeyChangingDecision() {
     var state = readyState(10);
     var transaction = new TransactionId(

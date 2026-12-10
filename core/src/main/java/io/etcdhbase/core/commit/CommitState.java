@@ -639,9 +639,6 @@ public final class CommitState {
         .isPresent()) {
       throw new IllegalStateException("commit owner cannot change while backup maintenance is active");
     }
-    if (!backupWriterTickets.isEmpty()) {
-      throw new IllegalStateException("commit owner cannot change while backup writer tickets are outstanding");
-    }
     if (ownerEpoch > 0 && !ownerLeaseExpired(nowEpochMillis)) {
       throw new IllegalStateException("current commit owner lease is still active");
     }
