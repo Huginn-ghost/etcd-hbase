@@ -221,6 +221,7 @@ final class EventHistoryWorker {
   private static boolean isPublicationInFlight(Throwable failure) {
     Throwable cause = CompletionFailures.unwrapCompletionPreservingSuppressed(failure);
     if (!(cause instanceof BackendFailure backend)
+        || cause.getSuppressed().length != 0
         || !(backend.getCause() instanceof EventBackfillCycle.ReadinessFailure readiness)) return false;
     return readiness.code() == EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT;
   }

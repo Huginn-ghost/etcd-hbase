@@ -6,6 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.BackupMaintenanceFence;
@@ -37,6 +43,7 @@ import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Clock;
@@ -141,6 +148,49 @@ class BackupWriterTicketIntegrationTest {
       assertEquals("complete", retried.join());
       assertTrue(control.state.get().backupWriterTickets().isEmpty());
       assertEquals(initialVersion + 2, control.state.get().stateVersion());
+    }
+  }
+
+  @Test
+  void publicationInFlightBackfillReleasesTicketOnlyAfterCleanDrain() {
+    var control = new MemoryControl(readyState());
+    var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    var backfill = mock(EventBackfillCycle.class);
+    var tailer = mock(EventTailerCycle.class);
+    var publicationInFlight = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
+        new EventBackfillCycle.ReadinessFailure(
+            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
+    when(backfill.run(eq(owner), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.failedFuture(publicationInFlight));
+    var cycle = new EventHistoryCycle("table-group", backfill, tailer, control, new RequestMetrics());
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var result = cycle.run(Optional.of(owner), scope).join();
+
+      assertFalse(result.progressed());
+      assertFalse(result.finished());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+      verify(tailer, never()).run(any(), any());
+    }
+
+    var uncertainControl = new MemoryControl(readyState());
+    var uncertainOwner = new CommitOwnerService.OwnerToken("owner", uncertainControl.state.get().ownerEpoch());
+    var uncertainBackfill = mock(EventBackfillCycle.class);
+    var cleanupFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
+        new EventBackfillCycle.ReadinessFailure(
+            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
+    cleanupFailure.addSuppressed(new IllegalStateException("backfill cleanup failed"));
+    when(uncertainBackfill.run(eq(uncertainOwner), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.failedFuture(cleanupFailure));
+    var uncertainCycle = new EventHistoryCycle("table-group", uncertainBackfill,
+        mock(EventTailerCycle.class), uncertainControl, new RequestMetrics());
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var failure = failure(uncertainCycle.run(Optional.of(uncertainOwner), scope));
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure).category());
+      assertEquals(1, uncertainControl.state.get().backupWriterTickets().size());
     }
   }
 

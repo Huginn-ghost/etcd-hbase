@@ -295,6 +295,38 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
   }
 
   @Test
+  void publicationInFlightWithCleanupFailureDoesNotMakeWorkerReady() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attemptStarted = new CountDownLatch(1);
+    var owner = new CommitOwnerService.OwnerToken("owner", 1);
+    var publicationInFlight = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
+        new EventBackfillCycle.ReadinessFailure(
+            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
+    publicationInFlight.addSuppressed(new IllegalStateException("backfill cleanup failed"));
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      attemptStarted.countDown();
+      return CompletableFuture.failedFuture(publicationInFlight);
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      assertTrue(attemptStarted.await(5, TimeUnit.SECONDS));
+      long failureDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (worker.lastFailure().isEmpty() && System.nanoTime() < failureDeadline) {
+        TimeUnit.MILLISECONDS.sleep(1);
+      }
+
+      assertEquals(Optional.of(BackendFailure.Category.UNAVAILABLE), worker.lastFailure());
+      assertFalse(worker.isReady());
+      assertFalse(worker.initialReadiness().isDone());
+    } finally {
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void readinessRequiresEventPinsAHealthyWorkerAndAnOpenTailer() {
     var history = mock(EventHistoryWorker.class);
     var tailer = mock(SharedEventTailer.class);
