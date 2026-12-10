@@ -16,9 +16,15 @@ VERIFY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFY)
 
 
+def create_temporary_artifact_directory(root):
+    artifact_root = root / ".artifacts"
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=artifact_root)
+
+
 class J58DefaultIsolationTest(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".artifacts")
+        self.temporary = create_temporary_artifact_directory(ROOT)
         self.directory = Path(self.temporary.name)
         self.runtime_count = 0
 
@@ -133,6 +139,17 @@ class J58DefaultIsolationTest(unittest.TestCase):
         self.assertIn(
             'echo "ETCD_HBASE_JDK21_HOME=$jdk_home" >> "$GITHUB_ENV"', workflow)
         self.assertIn('echo "$jdk_home/bin" >> "$GITHUB_PATH"', workflow)
+
+    def test_temporary_artifact_directory_creates_missing_parent_and_cleans_up(self):
+        fresh_checkout = self.directory / "fresh-checkout"
+        fresh_checkout.mkdir()
+
+        with create_temporary_artifact_directory(fresh_checkout) as temporary:
+            temporary_path = Path(temporary)
+            self.assertTrue(temporary_path.is_dir())
+            self.assertEqual(fresh_checkout / ".artifacts", temporary_path.parent)
+
+        self.assertFalse(temporary_path.exists())
 
     def test_default_runtime_rejects_example_classes_and_test_identity_files(self):
         for path in ("io/etcdhbase/example/minimal/MinimalProvider.class",
