@@ -112,6 +112,7 @@ import org.junit.jupiter.api.io.TempDir;
 @Timeout(600)
 class M4LeaseRpcIT {
   private static final int MAX_DRIVER_DIAGNOSTIC_BYTES = 8 * 1024;
+  private static final int OWNER_RECOVERY_READINESS_TIMEOUT_SECONDS = 30;
   private static final int MIXED_LOAD_KEEPALIVE_RESPONSE_TIMEOUT_SECONDS = 60;
   private static final int MIXED_LOAD_WORKER_BASE_TIMEOUT_SECONDS = 30;
   private static final int MIXED_LOAD_WORKER_TIMEOUT_PER_ITERATION_SECONDS = 5;
@@ -895,6 +896,8 @@ class M4LeaseRpcIT {
               ownerA.close();
               M3TableGroupRuntimeIT.waitForLeaseExpiry(plan, initializer, identity);
               CommitState newOwner = awaitOwner(plan, initializer, identity, "owner-b", selectedOwnerEpoch);
+              newOwner = awaitOwnerDataPathReady(ownerB, plan, initializer, identity,
+                  "owner-b", newOwner.ownerEpoch());
               ForwardMutationRequest retry = keepAliveForwardRequest(
                   source.tableGroupId(), runtimeForwardingIdentity, keepAlive, invocation, newOwner.ownerEpoch());
               ForwardMutationResponse recoveredReply = forwardMutation(
@@ -2821,6 +2824,50 @@ class M4LeaseRpcIT {
     }
     throw new AssertionError("owner did not advance to " + expectedOwner
         + " with a new epoch; last state=" + observed);
+  }
+
+  private static CommitState awaitOwnerDataPathReady(RuntimeServer runtime,
+      M3TableGroupPlan plan, HBaseBackendIdentityProvider provider,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      String expectedOwner, long expectedEpoch) throws Exception {
+    long deadline = System.nanoTime()
+        + TimeUnit.SECONDS.toNanos(OWNER_RECOVERY_READINESS_TIMEOUT_SECONDS);
+    while (System.nanoTime() < deadline) {
+      if (runtime.dataReady()) {
+        CommitState observed = controlSnapshot(plan, provider, identity).state();
+        if (isOwnerForPeer(observed, expectedOwner) && observed.ownerEpoch() == expectedEpoch) {
+          return observed;
+        }
+      }
+      TimeUnit.MILLISECONDS.sleep(50);
+    }
+    CommitState observed = controlSnapshot(plan, provider, identity).state();
+    throw new AssertionError("new owner data path did not become ready within "
+        + OWNER_RECOVERY_READINESS_TIMEOUT_SECONDS + " seconds; "
+        + ownerReadinessDiagnostic(runtime, plan, observed, expectedOwner, expectedEpoch));
+  }
+
+  private static String ownerReadinessDiagnostic(RuntimeServer runtime,
+      M3TableGroupPlan plan, CommitState state, String expectedOwner, long expectedEpoch)
+      throws Exception {
+    var groupRuntime = runtime.tableGroupRuntime(plan.source().tableGroupId());
+    var ticketStates = state.backupWriterTickets().stream()
+        .map(ticket -> ticket.kind() + "@" + ticket.ownerEpoch() + "/" + ticket.generation())
+        .toList();
+    return "runtimeDataReady=" + runtime.dataReady()
+        + ", groupDataPathReady=" + groupRuntime.isDataPathReady()
+        + ", groupReady=" + groupRuntime.isReady()
+        + ", ownerMatches=" + isOwnerForPeer(state, expectedOwner)
+        + ", ownerEpoch=" + state.ownerEpoch()
+        + ", expectedOwnerEpoch=" + expectedEpoch
+        + ", ownerLeaseExpired=" + state.ownerLeaseExpired(System.currentTimeMillis())
+        + ", controlFormat=" + state.formatVersion()
+        + ", eventRegistryPresent=" + state.eventRegistryNamespace().isPresent()
+        + ", publishedSequence=" + state.publishedSequence()
+        + ", finalizedSequence=" + state.finalizedSequence()
+        + ", publicationPresent=" + state.publication().isPresent()
+        + ", backupFenceGeneration=" + state.backupFenceGeneration()
+        + ", backupWriterTickets=" + ticketStates;
   }
 
   private static void assertRejectedStaleOwner(
