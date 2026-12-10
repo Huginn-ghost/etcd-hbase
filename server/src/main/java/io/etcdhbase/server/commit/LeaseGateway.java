@@ -485,14 +485,30 @@ public final class LeaseGateway {
 
   static void validateKeepAliveLease(LeaseState state, LeaseRenewalVersion expectedVersion,
       long responseTtlSeconds, LeaseTimeObservation observedTime) {
-    if (!expectedVersion.matches(state)
+    // A Revoke may follow this durable renewal while the stream waits for outbound readiness.
+    if (!sameRenewal(state, expectedVersion)
         || state.grantedTtlSeconds() != responseTtlSeconds) {
       throw new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
     }
-    long remainingMillis = LeaseTimeRules.remainingTtlMillis(state, observedTime);
+    long remainingMillis = state.status() == LeaseState.Status.ACTIVE
+        ? LeaseTimeRules.remainingTtlMillis(state, observedTime)
+        : remainingTtlMillisForRevokedState(state, observedTime);
     if (!LeaseKeepAliveTiming.canSendPositiveResponse(responseTtlSeconds, remainingMillis)) {
       throw new CompletionException(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
     }
+  }
+
+  private static boolean sameRenewal(LeaseState state, LeaseRenewalVersion expectedVersion) {
+    return expectedVersion.identity().equals(state.identity())
+        && expectedVersion.renewalGeneration() == state.renewalGeneration();
+  }
+
+  private static long remainingTtlMillisForRevokedState(
+      LeaseState state, LeaseTimeObservation observedTime) {
+    if (!observedTime.healthy()) throw new LeaseFailure(LeaseFailure.Reason.CLOCK_UNHEALTHY);
+    long remainingMillis = state.deadlineEpochMillis() - observedTime.nowUpperEpochMillis();
+    long grantedTtlMillis = Math.multiplyExact(state.grantedTtlSeconds(), 1_000L);
+    return Math.min(remainingMillis, grantedTtlMillis);
   }
 
   private void completeKeepAliveDelivery(Rpc.LeaseKeepAliveResponse response,
