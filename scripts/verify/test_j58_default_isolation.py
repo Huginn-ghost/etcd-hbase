@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Unit checks for fail-closed J58.5 package and release evidence policies."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "j58_default_isolation", ROOT / "scripts/verify/j58-default-isolation.py")
+VERIFY = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(VERIFY)
+
+
+class J58DefaultIsolationTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".artifacts")
+        self.directory = Path(self.temporary.name)
+        self.runtime_count = 0
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def write_runtime(self, extra_entry=None):
+        self.runtime_count += 1
+        runtime = self.directory / f"runtime-{self.runtime_count}"
+        library_directory = runtime / "lib"
+        library_directory.mkdir(parents=True)
+        entries = []
+        for module in sorted(VERIFY.RUNTIME_MODULES):
+            jar_path = library_directory / f"{module}-0.1.0-SNAPSHOT.jar"
+            with zipfile.ZipFile(jar_path, "w") as archive:
+                if module == "server":
+                    providers = "\n".join(sorted(VERIFY.BUILTIN_PROVIDERS)) + "\n"
+                    archive.writestr(VERIFY.PROVIDER_SERVICE, providers)
+                if module == "admin" and extra_entry:
+                    archive.writestr(extra_entry, b"synthetic fixture")
+            entries.append("lib/" + jar_path.name)
+        (runtime / "classpath.txt").write_text(
+            os.pathsep.join(entries) + "\n", encoding="utf-8")
+        manifest = {"project_modules": sorted(VERIFY.RUNTIME_MODULES), "formal_release": False}
+        (runtime / "runtime-dependencies.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        return runtime
+
+    def release_metadata(self):
+        expected = VERIFY.EXPECTED_ARTIFACT
+        return (
+            {"id": expected["id"], "name": expected["name"],
+             "digest": expected["digest"], "expired": False,
+             "workflow_run": {"id": expected["run_id"],
+                              "run_attempt": expected["run_attempt"],
+                              "head_sha": expected["head_sha"]}},
+            {"id": expected["run_id"], "run_attempt": expected["run_attempt"],
+             "head_sha": expected["head_sha"],
+             "status": "completed", "conclusion": "success",
+             "repository": {"full_name": "Reidddddd/etcd-hbase"},
+             "pull_requests": [{"number": expected["pull_request_number"]}]},
+            [{"name": expected["check_name"], "conclusion": "success"}],
+        )
+
+    def test_default_runtime_accepts_builtin_provider_set_without_example_or_fixture(self):
+        VERIFY.verify_default_runtime(self.write_runtime())
+
+    def test_root_maven_reactor_keeps_the_provider_example_separate(self):
+        VERIFY.verify_root_reactor_boundary()
+
+    def test_clean_root_build_source_allows_only_isolation_file_changes(self):
+        VERIFY.validate_build_source_scope(
+            VERIFY.BUILD_INDEPENDENT_PATHS,
+            ("docs/progress/local-report.md",))
+
+    def test_clean_root_build_source_rejects_modified_build_inputs(self):
+        with self.assertRaisesRegex(VERIFY.VerificationError, "build inputs are modified"):
+            VERIFY.validate_build_source_scope(("pom.xml",), ())
+
+    def test_clean_root_build_source_rejects_untracked_build_inputs(self):
+        with self.assertRaisesRegex(VERIFY.VerificationError, "untracked build inputs"):
+            VERIFY.validate_build_source_scope((), ("server/src/main/java/Local.java",))
+
+    def test_default_runtime_probe_discards_inherited_runtime_overrides(self):
+        environment = {
+            "ETCD_HBASE_JDK21_HOME": "/locked-jdk",
+            "ETCD_HBASE_MAVEN_REPOSITORY": "/locked-repository",
+            "ETCD_HBASE_LISTENER_PORT": "invalid-override",
+            "JAVA_HOME": "/locked-jdk",
+        }
+        self.assertEqual(
+            {"ETCD_HBASE_JDK21_HOME": "/locked-jdk",
+             "ETCD_HBASE_MAVEN_REPOSITORY": "/locked-repository",
+             "JAVA_HOME": "/locked-jdk"},
+            VERIFY.default_runtime_environment(environment))
+
+    def test_full_mode_preserves_extension_startup_and_provider_scenarios(self):
+        required = {
+            "pinned-release-artifact",
+            "independent-extension-tck",
+            "default-runtime-startup",
+            "explicit-provider-errors",
+        }
+        self.assertTrue(required.issubset(VERIFY.verification_phases("full")))
+        self.assertTrue(required.issubset(set(VERIFY.unrun_phases("local"))))
+
+    def test_local_mode_runs_offline_package_checks_without_claiming_full_validation(self):
+        phases = VERIFY.verification_phases("local")
+        self.assertTrue(VERIFY.LOCAL_MODE_PHASES.issubset(phases))
+        self.assertFalse(VERIFY.FULL_MODE_ONLY_PHASES.intersection(phases))
+        self.assertIn("NOT RUN (requires --mode full)",
+                      (ROOT / "scripts/verify/j58-default-isolation.py").read_text())
+
+    def test_dedicated_workflow_explicitly_invokes_full_mode(self):
+        workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
+        self.assertIn("--mode full", workflow)
+        self.assertIn("--release-artifact-dir", workflow)
+
+    def test_default_runtime_rejects_example_classes_and_test_identity_files(self):
+        for path in ("io/etcdhbase/example/minimal/MinimalProvider.class",
+                     "credentials/test-account.keytab"):
+            with self.subTest(path=path):
+                with self.assertRaises(VERIFY.VerificationError):
+                    VERIFY.verify_default_runtime(self.write_runtime(path))
+
+    def test_default_runtime_rejects_non_builtin_service_provider(self):
+        runtime = self.write_runtime()
+        server_jar = runtime / "lib/server-0.1.0-SNAPSHOT.jar"
+        with zipfile.ZipFile(server_jar, "w") as archive:
+            archive.writestr(VERIFY.PROVIDER_SERVICE,
+                             "io.etcdhbase.example.minimal.MinimalProviderFactory\n")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "non-built-in provider"):
+            VERIFY.verify_default_runtime(runtime)
+
+    def test_default_runtime_rejects_test_sasl_provider_descriptor(self):
+        runtime = self.write_runtime()
+        server_jar = runtime / "lib/server-0.1.0-SNAPSHOT.jar"
+        with zipfile.ZipFile(server_jar, "w") as archive:
+            archive.writestr(VERIFY.PROVIDER_SERVICE,
+                             "\n".join(sorted(VERIFY.BUILTIN_PROVIDERS)) + "\n")
+            archive.writestr("META-INF/services/javax.security.sasl.SaslClientFactory",
+                             "org.example.TestSaslFactory\n")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "test SASL provider"):
+            VERIFY.verify_default_runtime(runtime)
+
+    def test_release_metadata_requires_exact_run_head_and_passed_check(self):
+        artifact, run, jobs = self.release_metadata()
+        VERIFY.verify_release_metadata(artifact, run, jobs)
+        run["head_sha"] = "0" * 40
+        with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
+            VERIFY.verify_release_metadata(artifact, run, jobs)
+
+    def test_release_metadata_rejects_missing_or_failed_package_check(self):
+        artifact, run, jobs = self.release_metadata()
+        with self.assertRaisesRegex(VERIFY.VerificationError, "check is missing"):
+            VERIFY.verify_release_metadata(artifact, run, [])
+        jobs[0]["conclusion"] = "failure"
+        with self.assertRaisesRegex(VERIFY.VerificationError, "check is missing"):
+            VERIFY.verify_release_metadata(artifact, run, jobs)
+
+    def test_release_metadata_rejects_changed_artifact_digest(self):
+        artifact, run, jobs = self.release_metadata()
+        artifact["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(VERIFY.VerificationError, "identity differs"):
+            VERIFY.verify_release_metadata(artifact, run, jobs)
+
+    def test_archive_validation_rejects_path_traversal_and_corrupt_zip(self):
+        archive_path = self.directory / "release.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("../escape.txt", "unsafe")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "unsafe path"):
+            VERIFY.verify_safe_archive(archive_path)
+        archive_path.write_bytes(b"not a zip archive")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "not a readable ZIP"):
+            VERIFY.verify_safe_archive(archive_path)
+
+    def test_release_archive_digest_rejects_a_different_artifact(self):
+        archive_path = self.directory / "release.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("runtime/manifest.json", "{}")
+        with self.assertRaisesRegex(VERIFY.VerificationError, "digest does not match"):
+            VERIFY.verify_release_archive_digest(archive_path)
+
+    def test_startup_error_match_requires_failure_and_exact_message(self):
+        message = "backend identity provider factory is not available: minimal-example"
+        output = "J58_PROVIDER_STARTUP_ERROR=" + message
+        self.assertTrue(VERIFY.startup_error_matches(1, output, message))
+        self.assertFalse(VERIFY.startup_error_matches(0, output, message))
+        self.assertFalse(VERIFY.startup_error_matches(1, output, "different provider error"))
+
+    def test_expected_artifact_digest_is_a_sha256_value(self):
+        digest = VERIFY.EXPECTED_ARTIFACT["digest"].removeprefix("sha256:")
+        self.assertEqual(64, len(digest))
+        self.assertEqual(digest.lower(), digest)
+        self.assertNotEqual(hashlib.sha256(b"unrelated artifact").hexdigest(), digest)
+
+
+if __name__ == "__main__":
+    unittest.main()
