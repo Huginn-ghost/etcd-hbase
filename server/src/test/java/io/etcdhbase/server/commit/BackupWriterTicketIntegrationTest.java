@@ -152,6 +152,40 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void legacyBackgroundWorkerRunsWithoutAUnsupportedBackupTicket() {
+    CommitState legacy = CommitState.initial(PROFILE, 1).claimOwner("owner", 10, 50)
+        .enableAuthorizationBarrier("owner", 1, 11);
+    var control = new MemoryControl(legacy);
+    var owner = new CommitOwnerService.OwnerToken("owner", legacy.ownerEpoch());
+    var staleOwner = new CommitOwnerService.OwnerToken("owner", legacy.ownerEpoch() - 1);
+    var invoked = new java.util.concurrent.atomic.AtomicBoolean();
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var stale = BackupWriterTicketGuard.runForWorker(control, "table-group", staleOwner,
+          BackupWriterTicket.Kind.PHYSICAL_GC, "physical-gc-maintenance", scope,
+          ignored -> {
+            invoked.set(true);
+            return CompletableFuture.completedFuture("must not run");
+          });
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(stale)).category());
+      assertFalse(invoked.get());
+    }
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var progress = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
+          BackupWriterTicket.Kind.PHYSICAL_GC, "physical-gc-maintenance", scope,
+          ignored -> CompletableFuture.completedFuture("progressed"));
+
+      assertEquals("progressed", progress.join());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+      assertThrows(IllegalStateException.class, () -> control.state.get().beginBackupMaintenance(
+          UUID.fromString("00000000-0000-0000-0000-000000000094")));
+    }
+  }
+
+  @Test
   void publicationInFlightBackfillReleasesTicketOnlyAfterCleanDrain() {
     var control = new MemoryControl(readyState());
     var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());

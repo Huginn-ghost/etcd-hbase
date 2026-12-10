@@ -30,7 +30,7 @@ final class BackupWriterTicketGuard {
   static <T> CompletableFuture<T> runForWorker(CommitControlStore control, String tableGroupId,
       OwnerToken owner, BackupWriterTicket.Kind kind, String workerName, RequestScope scope,
       Function<RequestScope, CompletableFuture<T>> operation) {
-    return run(control, tableGroupId, owner, kind,
+    return BackupWriterTicketWork.runForWorker(control, tableGroupId, owner, kind,
         workerTicketId(tableGroupId, owner, kind, workerName), scope, operation);
   }
 

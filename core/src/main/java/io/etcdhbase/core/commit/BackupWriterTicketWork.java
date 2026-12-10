@@ -37,6 +37,33 @@ public final class BackupWriterTicketWork {
     return run(control, tableGroupId, owner, kind, ticketId, parent, operation, ignored -> true);
   }
 
+  /** Runs legacy workers until the control format can durably admit J57.2 writer tickets. */
+  public static <T> CompletableFuture<T> runForWorker(CommitControlStore control,
+      String tableGroupId, CommitOwnerService.OwnerToken owner, BackupWriterTicket.Kind kind,
+      UUID ticketId, RequestScope parent, Function<RequestScope, CompletableFuture<T>> operation) {
+    Objects.requireNonNull(control, "control");
+    Objects.requireNonNull(tableGroupId, "tableGroupId");
+    Objects.requireNonNull(owner, "owner");
+    Objects.requireNonNull(kind, "kind");
+    Objects.requireNonNull(ticketId, "ticketId");
+    Objects.requireNonNull(parent, "parent");
+    Objects.requireNonNull(operation, "operation");
+    if (parent.backupWriterTicket().isPresent()) {
+      return run(control, tableGroupId, owner, kind, ticketId, parent, operation);
+    }
+    return control.read(parent).thenCompose(found -> {
+      if (found.isEmpty()) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      CommitState state = found.orElseThrow().state();
+      if (!owns(state, owner)) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      if (!supportsWriterTickets(state)) return invoke(operation, parent);
+      return run(control, tableGroupId, owner, kind, ticketId, parent, operation);
+    });
+  }
+
   /**
    * Uses a durable completion predicate when the result may describe work that remains selected.
    * A false predicate returns the observation while retaining its ticket for a stable retry.
@@ -124,6 +151,16 @@ public final class BackupWriterTicketWork {
           state.ownerInstance().orElseThrow(), state.ownerEpoch()), kind, ticketId, parent, operation,
           releaseWhenComplete);
     });
+  }
+
+  private static boolean owns(CommitState state, CommitOwnerService.OwnerToken owner) {
+    return state.ownerInstance().filter(owner.instance()::equals).isPresent()
+        && state.ownerEpoch() == owner.epoch();
+  }
+
+  private static boolean supportsWriterTickets(CommitState state) {
+    return state.formatVersion() >= CommitState.EVENT_REGISTRY_FORMAT_VERSION
+        && state.supportsAuthorizationBarrier();
   }
 
   private static <T> CompletableFuture<T> invoke(Function<RequestScope, CompletableFuture<T>> operation,
