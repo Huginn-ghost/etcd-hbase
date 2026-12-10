@@ -415,6 +415,20 @@ class RunnerFixture(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         observer_invocations = []
         profile_invocations = []
+        clock = {"timestamp": 1_800_000_000_000_000_000}
+
+        def next_timestamp():
+            timestamp = clock["timestamp"]
+            clock["timestamp"] += 10_000_000_000
+            return timestamp
+
+        def stamp_evidence(profile, profile_root):
+            timestamp = clock["timestamp"] - 5_000_000_000
+            paths, _, _ = runner.evidence_paths(profile)
+            for relative in paths:
+                path = Path(profile_root) / relative
+                if path.is_file():
+                    os.utime(path, ns=(timestamp, timestamp))
 
         def fake_producer(command, log_path, cwd, *, timeout, environment, stderr_path, termination_grace):
             if len(command) > 1 and Path(command[1]).name == Path(runner.RUNTIME_IMAGE_OBSERVER_PATH).name:
@@ -433,10 +447,23 @@ class RunnerFixture(unittest.TestCase):
                     "source_commit": environment["M5_SOURCE_COMMIT"],
                     "source_tree": environment["M5_SOURCE_TREE"],
                 }), encoding="utf-8")
+                runtime_image = next(
+                    profile for task in registry["tasks"] if task["id"] == environment["M5_TASK_ID"]
+                    for profile in task["profiles"] if profile["id"] == environment["M5_PROFILE_ID"]
+                )["runtime_image"]
+                timestamp = clock["timestamp"] - 5_000_000_000
+                for relative in (runtime_image["archive"], runtime_image["observation"]):
+                    path = Path(environment["M5_PROFILE_ROOT"]) / relative
+                    os.utime(path, ns=(timestamp, timestamp))
                 observer_invocations.append({"command": command, "environment": environment.copy()})
                 return observer_exit
             profile_invocations.append(environment["M5_TASK_ID"])
             write_profile_evidence(environment, registry)
+            profile = next(
+                profile for task in registry["tasks"] if task["id"] == environment["M5_TASK_ID"]
+                for profile in task["profiles"] if profile["id"] == environment["M5_PROFILE_ID"]
+            )
+            stamp_evidence(profile, environment["M5_PROFILE_ROOT"])
             if producer_error is not None:
                 raise producer_error
             return producer_exit
@@ -447,6 +474,7 @@ class RunnerFixture(unittest.TestCase):
         with mock.patch.object(runner, "ROOT", self.root), \
              mock.patch.object(runner, "candidate_source_identity", return_value=CANDIDATE), \
              mock.patch.object(runner, "run_logged", side_effect=fake_producer), \
+             mock.patch.object(runner.time, "time_ns", side_effect=next_timestamp), \
              mock.patch.dict(os.environ, {"M5_TEST_REPORT_MODE": report_mode}, clear=False), \
              redirect_stdout(stdout), redirect_stderr(stderr):
             result = runner.main([

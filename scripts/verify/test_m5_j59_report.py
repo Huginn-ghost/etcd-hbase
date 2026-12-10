@@ -104,6 +104,14 @@ def task_profile(task_id):
     }
 
 
+def pending_registry():
+    return {
+        "schema": "etcd-hbase-m5-case-registry/v1",
+        "tasks": [{"id": task_id, "profiles": []} for task_id in sorted(m5.TASKS)],
+        "stage_requirements": sorted(m5.REQUIREMENTS),
+    }
+
+
 def task_summary(registry, task_id, commit, tree, run_id):
     selected = next(task for task in registry["tasks"] if task["id"] == task_id)
     selected_requirements = {
@@ -147,9 +155,9 @@ def write_predecessor_summary_bundle(run_root, registry, commit, tree):
 
 class RegistryTest(unittest.TestCase):
     def setUp(self):
-        self.registry = m5.read_json(m5.REGISTRY)
+        self.registry = pending_registry()
 
-    def test_current_registry_lists_every_task_and_marks_everything_pending(self):
+    def test_pending_registry_fixture_lists_every_task_and_marks_everything_pending(self):
         summary = m5.pending_summary(self.registry)
         self.assertEqual("pending", summary["status"])
         self.assertEqual(m5.TASKS, set(summary["tasks"]))
@@ -192,7 +200,7 @@ class RegistryTest(unittest.TestCase):
 
 class TaskSelectorTest(unittest.TestCase):
     def setUp(self):
-        self.registry = copy.deepcopy(m5.read_json(m5.REGISTRY))
+        self.registry = pending_registry()
         self.profile = task_profile("J59")
         next(task for task in self.registry["tasks"] if task["id"] == "J59")["profiles"] = [self.profile]
         self.document = {
@@ -291,7 +299,7 @@ class PredecessorSummaryTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.summary_root = self.root / "inputs"
         self.summary_root.mkdir()
-        self.registry = copy.deepcopy(m5.read_json(m5.REGISTRY))
+        self.registry = pending_registry()
         for task_id in m5.PREDECESSOR_TASKS:
             next(task for task in self.registry["tasks"] if task["id"] == task_id)["profiles"] = [
                 task_profile(task_id),
@@ -388,7 +396,7 @@ class ArtifactTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "run-1"
         self.root.mkdir()
-        self.registry = copy.deepcopy(m5.read_json(m5.REGISTRY))
+        self.registry = pending_registry()
         self.profile = {"id": "fixture", "selector": "fixture-selector",
             "producer": {"path": "scripts/verify/fixture-producer.sh", "args": [],
                          "timeout_seconds": 60}, "suites": [
@@ -738,7 +746,7 @@ class RuntimeImageArtifactTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "runtime-run"
         self.root.mkdir()
-        self.registry = copy.deepcopy(m5.read_json(m5.REGISTRY))
+        self.registry = pending_registry()
         self.commit = "a" * 40
         self.tree = "b" * 40
         self.registry_digest = "c" * 64
