@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import runpy
+import stat
+import sys
 import tempfile
 import unittest
 
@@ -209,6 +212,28 @@ class ScenarioReportTest(unittest.TestCase):
                 "--candidate-sha", "f" * 40,
             ])
             self.assertEqual(0, result)
+
+
+class RuntimeFixtureSetupTest(unittest.TestCase):
+    def test_private_logs_are_created_after_the_workspace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime_root = root / "artifact"
+            runtime = runtime_root / "runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "etcd-hbase").write_text("runtime", encoding="utf-8")
+            workspace = root / "run"
+            original_path = sys.path[:]
+            try:
+                runner = runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
+            finally:
+                sys.path[:] = original_path
+            fixture = runner["SecureRuntimeFixture"](
+                workspace, runtime_root, "f" * 40, root / "provenance.json",
+            )
+            self.assertFalse(workspace.exists())
+            fixture._prepare_paths()
+            self.assertEqual(0o700, stat.S_IMODE(fixture.logs.stat().st_mode))
 
 
 class WorkflowContractTest(unittest.TestCase):
