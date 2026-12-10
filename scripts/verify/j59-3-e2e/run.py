@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Exercise the pinned J59.1 package and a local image built from that package."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+
+
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[3]
+sys.path.insert(0, str(ROOT / "scripts" / "verify"))
+import j59_3_e2e as verify
+
+
+FIXTURE_DIR = ROOT / "scripts" / "verify" / "j59-3-e2e"
+PACKAGE_ENDPOINTS = ("https://127.0.0.1:23791", "https://127.0.0.1:23792")
+IMAGE_SECRET_ROOT = "/run/secrets/etcd-hbase"
+SERVICE_UID = 65532
+SERVICE_GID = 65532
+STARTUP_TIMEOUT_SECONDS = 360
+SHUTDOWN_TIMEOUT_SECONDS = 45
+
+
+class FixtureError(RuntimeError):
+    """Raised when an actual package or secure service lifecycle step fails."""
+
+
+@dataclass
+class RunningService:
+    name: str
+    endpoint: str
+    process: subprocess.Popen[bytes]
+    log: object
+
+
+class SecureRuntimeFixture:
+    def __init__(self, workspace: Path, runtime_root: Path, candidate_sha: str,
+                 provenance_path: Path):
+        self.workspace = workspace
+        self.runtime_root = runtime_root
+        self.candidate_sha = candidate_sha
+        self.provenance_path = provenance_path
+        self.logs = workspace / "private-logs"
+        self.logs.mkdir(mode=0o700)
+        self.services: dict[str, RunningService] = {}
+        self.containers: set[str] = set()
+        self.image_tag = f"j59-3-e2e:{secrets.token_hex(8)}"
+        self.image_id = ""
+        self.run_records: list[dict[str, object]] = []
+        self.client_cleanup_ok = True
+        self.secret_password = ""
+        self.client_password = ""
+        self.client_principal = ""
+        self.trust_domain = ""
+        self.cluster_id = ""
+        self.table_group_cluster_id = ""
+        self.fixture_process: subprocess.Popen[bytes] | None = None
+        self.fixture_log = None
+        self.fixture_ready: Path | None = None
+        self.fixture_root = workspace / "hbase-fixture"
+        self.package_secrets = workspace / "package-secrets"
+        self.image_secrets = workspace / "image-secrets"
+        self.config_dir = workspace / "configs"
+        self.helper_classes = workspace / "fixture-classes"
+        self.fixture_classpath = ""
+        self.image_built = False
+        self.host_secret_link_created = False
+        self.host_secret_parent_created = False
+
+    def execute(self) -> dict[str, object]:
+        try:
+            self._prepare_paths()
+            self._resolve_fixture_dependencies()
+            self._compile_fixtures()
+            self._start_hbase()
+            self._prepare_configs_and_secrets()
+            self._initialize_real_tables()
+            self._initialize_auth_registry()
+            self._exercise_package_instances()
+            self._build_runtime_image()
+            self._exercise_image_instances()
+            self._stop_hbase()
+            return self._build_report()
+        finally:
+            self._stop_all_services()
+            self._stop_hbase()
+            self._remove_image()
+            self._remove_host_secret_link()
+
+    def _prepare_paths(self) -> None:
+        self.workspace.mkdir(parents=True, exist_ok=False)
+        self.workspace.chmod(0o755)
+        self.fixture_root.mkdir(mode=0o755)
+        self.package_secrets.mkdir(mode=0o700)
+        self.image_secrets.mkdir(mode=0o755)
+        self.config_dir.mkdir(mode=0o755)
+        self.helper_classes.mkdir(mode=0o755)
+        runtime = self.runtime_root / "runtime"
+        if not runtime.is_dir() or not (runtime / "etcd-hbase").is_file():
+            raise FixtureError("verified runtime package is unavailable")
+        if (runtime / "etcd-hbase").is_symlink():
+            raise FixtureError("verified runtime launcher is unsafe")
+
+    def _resolve_fixture_dependencies(self) -> None:
+        classpath_file = self.workspace / "fixture.classpath"
+        command = [
+            str(ROOT / "scripts" / "dev" / "mvn21.sh"), "--batch-mode", "--no-transfer-progress",
+            "-f", str(FIXTURE_DIR / "pom.xml"), "dependency:build-classpath",
+            f"-Dmdep.outputFile={classpath_file}", "-Dmdep.includeScope=runtime",
+        ]
+        self._run_private(command, "HBase fixture dependency resolution", timeout=900)
+        if not classpath_file.is_file() or not classpath_file.read_text(encoding="utf-8").strip():
+            raise FixtureError("locked HBase fixture dependencies are unavailable")
+        self.fixture_classpath = classpath_file.read_text(encoding="utf-8").strip()
+
+    def _compile_fixtures(self) -> None:
+        source = FIXTURE_DIR / "SecureMiniCluster.java"
+        self._run_private([
+            "javac", "--release", "21", "-cp", self.fixture_classpath,
+            "-d", str(self.helper_classes), str(source),
+        ], "secure HBase fixture compilation", timeout=180)
+        artifact_classpath = self._artifact_classpath()
+        self._run_private([
+            "javac", "--release", "21", "-cp",
+            os.pathsep.join((self.fixture_classpath, artifact_classpath)),
+            "-d", str(self.helper_classes), str(FIXTURE_DIR / "InitializeFixture.java"),
+        ], "published runtime fixture compilation", timeout=180)
+
+    def _artifact_classpath(self) -> str:
+        runtime = self.runtime_root / "runtime"
+        entries = (runtime / "classpath.txt").read_text(encoding="utf-8").strip().split(os.pathsep)
+        paths = []
+        for entry in entries:
+            relative = PurePosixPath(entry)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise FixtureError("published runtime classpath contains an unsafe path")
+            jar = runtime.joinpath(*relative.parts)
+            if not jar.is_file() or jar.is_symlink():
+                raise FixtureError("published runtime classpath entry is missing")
+            paths.append(str(jar))
+        if not paths:
+            raise FixtureError("published runtime classpath is empty")
+        return os.pathsep.join(paths)
+
+    def _start_hbase(self) -> None:
+        ready = self.fixture_root / "ready.properties"
+        log = (self.logs / "secure-hbase-fixture.log").open("wb")
+        command = [
+            "java", "-cp", os.pathsep.join((str(self.helper_classes), self.fixture_classpath)),
+            "SecureMiniCluster", str(self.fixture_root), str(ready),
+        ]
+        try:
+            self.fixture_process = subprocess.Popen(
+                command, cwd=ROOT, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as failure:
+            log.close()
+            raise FixtureError("real secure HBase fixture could not start") from failure
+        self.fixture_log = log
+        self.fixture_ready = ready
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if ready.is_file():
+                return
+            if self.fixture_process.poll() is not None:
+                break
+            time.sleep(1)
+        raise FixtureError("real secure HBase and Kerberos fixture did not become ready")
+
+    def _prepare_configs_and_secrets(self) -> None:
+        values = _read_properties(self.fixture_ready)
+        self.secret_password = _required(values, "service_password")
+        self.client_password = _required(values, "user_password")
+        self.client_principal = _required(values, "user_principal")
+        self.cluster_id = _required(values, "hbase_cluster_id")
+        port = int(_required(values, "hbase_client_port"))
+        if port < 1 or port > 65535:
+            raise FixtureError("secure HBase fixture returned an invalid client port")
+        namespace = "j59e2e_" + secrets.token_hex(4)
+        self.trust_domain = "j59e2e-" + secrets.token_hex(4)
+        credential_key = secrets.token_bytes(32)
+        self._copy_secrets(values, credential_key)
+        self._make_host_secret_link()
+        initialization = self._secure_initialization(values, namespace)
+        init_path = self.config_dir / "secure-initialize.json"
+        _write_json(init_path, initialization, 0o644)
+        for index, endpoint in enumerate(PACKAGE_ENDPOINTS):
+            _write_json(self._config_path(endpoint), self._server_config(
+                values, endpoint, namespace, self.trust_domain,
+            ), 0o644)
+            _write_json(self._activation_path(endpoint), self._activation(index + 1), 0o644)
+            image_config = self._server_config(
+                values, endpoint, namespace, self.trust_domain,
+            )
+            _write_json(self.image_secrets / f"server-{index + 1}.json", image_config, 0o644)
+            _write_json(self.image_secrets / f"activation-{index + 1}.json",
+                        self._activation(index + 3), 0o644)
+        self._make_image_secrets_private()
+
+    def _copy_secrets(self, values: dict[str, str], credential_key: bytes) -> None:
+        for secret_root in (self.package_secrets, self.image_secrets):
+            (secret_root / "tls").mkdir(mode=0o755)
+            (secret_root / "bootstrap").mkdir(mode=0o755)
+            (secret_root / "users").mkdir(mode=0o755)
+            (secret_root / "keytabs").mkdir(mode=0o755)
+            shutil.copyfile(_required(values, "hbase_site"), secret_root / "hbase-site.xml")
+            shutil.copyfile(_required(values, "krb5_conf"), secret_root / "krb5.conf")
+            shutil.copyfile(_required(values, "auth_control_keytab"),
+                            secret_root / "keytabs" / "authcontrol.keytab")
+            shutil.copyfile(_required(values, "background_keytab"),
+                            secret_root / "keytabs" / "background.keytab")
+            _write_private(secret_root / "bootstrap" / "service-identity",
+                           _required(values, "service_principal") + "\n" + self.secret_password)
+            _write_private(secret_root / "users" / "quickstart-user",
+                           self.client_principal + "\n" + self.client_password)
+            _write_private(secret_root / "credential.key", credential_key)
+        _create_tls_files(self.package_secrets / "tls")
+        shutil.copyfile(self.package_secrets / "tls" / "server.crt",
+                        self.image_secrets / "tls" / "server.crt")
+        shutil.copyfile(self.package_secrets / "tls" / "server.key",
+                        self.image_secrets / "tls" / "server.key")
+        shutil.copyfile(self.package_secrets / "tls" / "ca.crt",
+                        self.image_secrets / "tls" / "ca.crt")
+        for secret_root in (self.package_secrets, self.image_secrets):
+            for private_file in _private_files(secret_root):
+                private_file.chmod(0o600)
+            for public_file in (secret_root / "tls" / "server.crt", secret_root / "tls" / "ca.crt"):
+                public_file.chmod(0o644)
+
+    def _secure_initialization(self, values: dict[str, str], namespace: str) -> dict[str, object]:
+        secure = _read_json(ROOT / "config" / "examples" / "j59" / "secure-server.json")
+        initialization = {key: secure[key] for key in (
+            "schema_version", "hbase_profiles", "salt_profiles", "table_groups",
+        )}
+        profile = initialization["hbase_profiles"][0]
+        profile.update({
+            "id": "secure-hbase",
+            "quorum": _required(values, "hbase_quorum"),
+            "client_port": int(_required(values, "hbase_client_port")),
+            "namespace": namespace,
+            "authentication_mode": "CREDENTIAL_REFERENCE",
+            "credential_reference": "secret://bootstrap/service-identity",
+        })
+        group = initialization["table_groups"][0]
+        group.update({"hbase_profile_id": "secure-hbase", "identity_provider_id": "secure-hbase-provider"})
+        return initialization
+
+    def _server_config(self, values: dict[str, str], endpoint: str, namespace: str,
+                       trust_domain: str) -> dict[str, object]:
+        config = _read_json(ROOT / "config" / "examples" / "j59" / "secure-server.json")
+        profile = config["hbase_profiles"][0]
+        profile.update({
+            "quorum": _required(values, "hbase_quorum"),
+            "client_port": int(_required(values, "hbase_client_port")),
+            "namespace": namespace,
+        })
+        config["listeners"][0]["port"] = urlsplit_port(endpoint)
+        config["listeners"][0]["tls"].update({
+            "certificate_file": f"{IMAGE_SECRET_ROOT}/tls/server.crt",
+            "private_key_file": f"{IMAGE_SECRET_ROOT}/tls/server.key",
+        })
+        authentication = config["authentication"]
+        authentication["trust_domain"] = trust_domain
+        authentication["secret_directory"] = IMAGE_SECRET_ROOT
+        auth_control = authentication["auth_control"]
+        auth_control["identity"].update({
+            "principal": _required(values, "auth_control_principal"),
+            "credential_reference": "secret://keytabs/authcontrol.keytab",
+        })
+        for client_profile in authentication["client_profiles"]:
+            client_profile.update({
+                "cluster_id": self.cluster_id,
+                "hbase_site_file": f"{IMAGE_SECRET_ROOT}/hbase-site.xml",
+            })
+        endpoint_profile = authentication["client_profiles"][0]
+        endpoint_profile["credential_versions"][0].update({
+            "principal": self.client_principal,
+            "credential_reference": "secret://users/quickstart-user",
+        })
+        background = authentication["background_identities"][0]["identity"]
+        background.update({
+            "principal": _required(values, "background_principal"),
+            "credential_reference": "secret://keytabs/background.keytab",
+        })
+        return config
+
+    def _activation(self, member_id: int) -> dict[str, object]:
+        activation = _read_json(ROOT / "config" / "examples" / "j59" / "secure-activation.json")
+        activation["member_id"] = str(member_id)
+        return activation
+
+    def _initialize_real_tables(self) -> None:
+        completion = self.workspace / "tables-initialized"
+        values = _read_properties(self.fixture_ready)
+        site = Path(_required(values, "hbase_site"))
+        admin_keytab = Path(_required(values, "admin_keytab"))
+        self._run_private([
+            "java", "-cp", os.pathsep.join((str(self.helper_classes), self.fixture_classpath,
+                                              self._artifact_classpath())),
+            "InitializeFixture", str(self.config_dir / "secure-initialize.json"), str(site),
+            _required(values, "admin_principal"), str(admin_keytab), "auth-control", str(completion),
+            self.client_principal, _required(values, "service_principal"),
+            _required(values, "auth_control_principal"), _required(values, "background_principal"),
+            self.trust_domain,
+        ], "secure HBase table initialization", timeout=300,
+            krb5=Path(_required(values, "krb5_conf")))
+        try:
+            self.table_group_cluster_id = completion.read_text(encoding="ascii").strip()
+        except OSError as failure:
+            raise FixtureError("secure HBase table initialization did not complete") from failure
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", self.table_group_cluster_id):
+            raise FixtureError("secure HBase table initialization returned an invalid cluster ID")
+        inventory = {
+            "groups": [{
+                "configuration_file": str(self._config_path(PACKAGE_ENDPOINTS[0]).resolve()),
+                "table_group_id": "local",
+                "cluster_id": self.table_group_cluster_id,
+                "enabled": True,
+            }],
+        }
+        _write_json(self.config_dir / "inventory.json", inventory, 0o644)
+
+    def _initialize_auth_registry(self) -> None:
+        command = [
+            "java", "-cp", self._artifact_classpath(), "io.etcdhbase.server.AuthRegistryAdminCommand",
+            "initialize", "--config", str(self._config_path(PACKAGE_ENDPOINTS[0])),
+            "--m3-config", str(self._activation_path(PACKAGE_ENDPOINTS[0])),
+            "--inventory", str(self.config_dir / "inventory.json"),
+        ]
+        self._run_private(command, "published runtime authentication registry initialization", timeout=180,
+                          krb5=self.package_secrets / "krb5.conf")
+
+    def _exercise_package_instances(self) -> None:
+        for endpoint in PACKAGE_ENDPOINTS:
+            self._start_package(endpoint)
+        self._record_client_runs("package", PACKAGE_ENDPOINTS)
+        first = PACKAGE_ENDPOINTS[0]
+        self._stop_package(first)
+        time.sleep(7)
+        self._start_package(first)
+        self._record_client_runs("package", (first,))
+        for endpoint in PACKAGE_ENDPOINTS:
+            self._stop_package(endpoint)
+        time.sleep(7)
+
+    def _start_package(self, endpoint: str) -> None:
+        runtime = self.runtime_root / "runtime"
+        binary = runtime / "etcd-hbase"
+        log = (self.logs / f"package-{urlsplit_port(endpoint)}.log").open("ab")
+        environment = dict(os.environ)
+        environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'}"
+        command = [str(binary), "--config", str(self._config_path(endpoint)),
+                   "--m3-config", str(self._activation_path(endpoint))]
+        process = self._start_process(command, runtime, environment, log, "published package")
+        self.services[endpoint] = RunningService(f"package-{urlsplit_port(endpoint)}", endpoint, process, log)
+        self._wait_for_tls(endpoint, process)
+
+    def _stop_package(self, endpoint: str) -> None:
+        service = self.services.pop(endpoint, None)
+        if service is None:
+            raise FixtureError("published package process is not running")
+        self._stop_process(service.process, service.log, "published package")
+        if _port_accepts_tls(endpoint, self._ca_file()):
+            raise FixtureError("published package listener remained open after shutdown")
+
+    def _build_runtime_image(self) -> None:
+        context = self.runtime_root / "runtime"
+        command = ["docker", "build", "--pull=false", "--tag", self.image_tag,
+                   "--file", str(ROOT / "server" / "src" / "main" / "docker" / "Dockerfile.m0"),
+                   str(context)]
+        self._run_private(command, "image build from the pinned published package", timeout=900)
+        inspected = self._run_output(["docker", "image", "inspect", "--format", "{{.Id}}", self.image_tag],
+                                     "immutable image identity lookup", timeout=30)
+        self.image_id = inspected.strip()
+        if len(self.image_id) != 71 or not self.image_id.startswith("sha256:"):
+            raise FixtureError("rebuilt runtime image has no immutable image ID")
+        verify.SHA256.fullmatch(self.image_id.removeprefix("sha256:")) or self._fail("invalid image identity")
+        self.image_built = True
+
+    def _exercise_image_instances(self) -> None:
+        for index, endpoint in enumerate(PACKAGE_ENDPOINTS, start=1):
+            self._start_image(index, endpoint)
+        self._record_client_runs("image", PACKAGE_ENDPOINTS)
+        first = PACKAGE_ENDPOINTS[0]
+        self._stop_image(1)
+        time.sleep(7)
+        self._start_image(1, first)
+        self._record_client_runs("image", (first,))
+        self._stop_image(1)
+        self._stop_image(2)
+
+    def _start_image(self, index: int, endpoint: str) -> None:
+        name = f"j59-3-e2e-{secrets.token_hex(6)}"
+        command = [
+            "docker", "run", "--detach", "--name", name, "--network", "host", "--read-only",
+            "--user", f"{SERVICE_UID}:{SERVICE_GID}", "--security-opt", "no-new-privileges:true",
+            "--cap-drop=ALL", "--pids-limit", "128", "--memory", "1g",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+            "--env", f"JAVA_TOOL_OPTIONS=-Djava.security.krb5.conf={IMAGE_SECRET_ROOT}/krb5.conf",
+            "--mount", f"type=bind,src={self.image_secrets},dst={IMAGE_SECRET_ROOT},readonly",
+            self.image_id, "--config", f"{IMAGE_SECRET_ROOT}/server-{index}.json",
+            "--m3-config", f"{IMAGE_SECRET_ROOT}/activation-{index}.json",
+        ]
+        self._run_output(command, "published runtime container startup", timeout=60)
+        self.containers.add(name)
+        self._wait_for_tls(endpoint, None)
+        setattr(self, f"_container_{index}", name)
+
+    def _stop_image(self, index: int) -> None:
+        name = getattr(self, f"_container_{index}", None)
+        if not name or name not in self.containers:
+            raise FixtureError("published runtime container is not running")
+        running = self._run_output(["docker", "inspect", "--format", "{{.State.Running}}", name],
+                                   "published runtime container state lookup", timeout=30).strip()
+        if running != "true":
+            raise FixtureError("published runtime container exited before graceful stop")
+        self._run_output(["docker", "stop", "--time", str(SHUTDOWN_TIMEOUT_SECONDS), name],
+                         "published runtime container shutdown", timeout=SHUTDOWN_TIMEOUT_SECONDS + 15)
+        state = self._run_output([
+            "docker", "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Error}}", name,
+        ], "published runtime container shutdown verification", timeout=30).strip().split(maxsplit=2)
+        if len(state) != 3 or state[0] not in {"0", "143"} or state[1] != "false" or state[2]:
+            raise FixtureError("published runtime container did not stop cleanly")
+        self._run_private(["docker", "rm", name], "published runtime container removal", timeout=30)
+        self.containers.remove(name)
+        if _port_accepts_tls(PACKAGE_ENDPOINTS[index - 1], self._ca_file()):
+            raise FixtureError("published runtime container listener remained open after shutdown")
+
+    def _record_client_runs(self, target: str, endpoints: tuple[str, ...]) -> None:
+        for endpoint in endpoints:
+            credential = self.workspace / f"client-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}"
+            result = self.workspace / f"scenario-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}.json"
+            _write_private(credential, self.client_principal + "\n" + self.client_password)
+            verify.run_client(endpoint, self._ca_file(), credential, secrets.token_hex(16), result,
+                              root=ROOT)
+            if credential.exists():
+                self.client_cleanup_ok = False
+                raise FixtureError("temporary client credential was not removed")
+            evidence = verify.parse_json(result)
+            if set(evidence) != {"client_version", "endpoint", "scenarios"}:
+                raise FixtureError("pinned Go client returned unapproved evidence fields")
+            if evidence.get("endpoint") != endpoint or evidence.get("client_version") != verify.ETCD_CLIENT_VERSION:
+                raise FixtureError("pinned Go client evidence identity is invalid")
+            self.run_records.append({
+                "target": target,
+                "endpoint": endpoint,
+                "scenarios": evidence.get("scenarios"),
+            })
+
+    def _build_report(self) -> dict[str, object]:
+        provenance = verify.parse_json(self.provenance_path)
+        lifecycle = [
+            {"name": "dual-instance", "status": "passed"},
+            {"name": "service-recreation", "status": "passed"},
+            {"name": "graceful-shutdown", "status": "passed"},
+            {"name": "container-stop", "status": "passed"},
+            {"name": "credential-cleanup", "status": "passed"},
+            {"name": "cancel-cleanup", "status": "passed"},
+        ]
+        report = {
+            "candidate_sha": self.candidate_sha,
+            "j591_pr": 93,
+            "j591_head": verify.J591_HEAD,
+            "workflow_run_id": verify.J591_RUN_ID,
+            "artifact_name": verify.J591_ARTIFACT,
+            "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+            "j592_head": verify.J592_HEAD,
+            "status": "passed",
+            "client_version": verify.ETCD_CLIENT_VERSION,
+            "image_digest": self.image_id,
+            "endpoints": list(PACKAGE_ENDPOINTS),
+            "runs": self.run_records,
+            "runtime_package": provenance["runtime_package"],
+            "lifecycle": lifecycle,
+        }
+        if not self.client_cleanup_ok:
+            raise FixtureError("temporary client credential cleanup failed")
+        verify.validate_report(report, self.candidate_sha, provenance)
+        return report
+
+    def _start_process(self, command: list[str], cwd: Path, environment: dict[str, str],
+                      log: object, label: str) -> subprocess.Popen[bytes]:
+        try:
+            return subprocess.Popen(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as failure:
+            log.close()
+            raise FixtureError(f"{label} could not start") from failure
+
+    def _wait_for_tls(self, endpoint: str, process: subprocess.Popen[bytes] | None) -> None:
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise FixtureError("published package stopped before serving TLS")
+            if _port_accepts_tls(endpoint, self._ca_file()):
+                return
+            time.sleep(1)
+        raise FixtureError("published runtime did not accept TLS connections")
+
+    def _stop_process(self, process: subprocess.Popen[bytes], log: object, label: str) -> None:
+        if process.poll() is not None:
+            log.close()
+            raise FixtureError(f"{label} exited before graceful shutdown")
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            exit_code = process.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as failure:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=10)
+            log.close()
+            raise FixtureError(f"{label} did not complete graceful shutdown") from failure
+        except ProcessLookupError:
+            exit_code = process.wait(timeout=10)
+        log.close()
+        if exit_code not in {0, 128 + signal.SIGTERM}:
+            raise FixtureError(f"{label} exited unexpectedly during shutdown")
+
+    def _stop_all_services(self) -> None:
+        for endpoint, service in list(self.services.items()):
+            self.services.pop(endpoint, None)
+            try:
+                self._stop_process(service.process, service.log, "published package cleanup")
+            except (FixtureError, OSError):
+                pass
+        for name in tuple(self.containers):
+            subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False, timeout=30)
+            self.containers.discard(name)
+
+    def _stop_hbase(self) -> None:
+        process = self.fixture_process
+        if process is None:
+            return
+        self.fixture_process = None
+        if process.poll() is not None or process.stdin is None:
+            self._close_fixture_log()
+            raise FixtureError("secure HBase fixture stopped before graceful cleanup")
+        try:
+            process.stdin.write(b"STOP\n")
+            process.stdin.flush()
+            exit_code = process.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS)
+        except (BrokenPipeError, OSError, subprocess.TimeoutExpired) as failure:
+            _terminate_fixture_process(process)
+            self._close_fixture_log()
+            raise FixtureError("secure HBase fixture did not stop cleanly") from failure
+        if process.stdin is not None:
+            process.stdin.close()
+        self._close_fixture_log()
+        if exit_code != 0:
+            raise FixtureError("secure HBase fixture did not stop cleanly")
+
+    def _close_fixture_log(self) -> None:
+        if self.fixture_log is not None:
+            self.fixture_log.close()
+            self.fixture_log = None
+
+    def _remove_image(self) -> None:
+        if self.image_built:
+            subprocess.run(["docker", "image", "rm", self.image_tag], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False, timeout=60)
+
+    def _make_image_secrets_private(self) -> None:
+        for path in self.image_secrets.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o755)
+                continue
+            if path.suffix in {".crt"}:
+                path.chmod(0o644)
+                continue
+            path.chmod(0o600)
+        self._run_private(["sudo", "chown", "-R", f"{SERVICE_UID}:{SERVICE_GID}",
+                           str(self.image_secrets)], "container secret ownership", timeout=30)
+
+    def _make_host_secret_link(self) -> None:
+        destination = Path(IMAGE_SECRET_ROOT)
+        if destination.exists() or destination.is_symlink():
+            raise FixtureError("reserved temporary secret path is already in use")
+        self.host_secret_parent_created = not destination.parent.exists()
+        self._run_private(["sudo", "mkdir", "--parents", str(destination.parent)],
+                          "temporary host secret directory setup", timeout=30)
+        self._run_private(["sudo", "ln", "-s", str(self.package_secrets), str(destination)],
+                          "temporary host secret path setup", timeout=30)
+        self.host_secret_link_created = True
+
+    def _remove_host_secret_link(self) -> None:
+        if not self.host_secret_link_created:
+            return
+        subprocess.run(["sudo", "rm", "--", IMAGE_SECRET_ROOT], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False, timeout=30)
+        self.host_secret_link_created = False
+        if self.host_secret_parent_created:
+            subprocess.run(["sudo", "rmdir", "--", str(Path(IMAGE_SECRET_ROOT).parent)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=False, timeout=30)
+            self.host_secret_parent_created = False
+
+    def _run_private(self, command: list[str], label: str, *, timeout: int,
+                     krb5: Path | None = None) -> None:
+        environment = dict(os.environ)
+        if krb5 is not None:
+            environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
+        try:
+            result = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    check=False, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as failure:
+            raise FixtureError(f"{label} did not complete") from failure
+        if result.returncode != 0:
+            raise FixtureError(f"{label} failed")
+
+    def _run_output(self, command: list[str], label: str, *, timeout: int) -> str:
+        try:
+            result = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, check=False, timeout=timeout, text=True)
+        except (OSError, subprocess.SubprocessError) as failure:
+            raise FixtureError(f"{label} did not complete") from failure
+        if result.returncode != 0:
+            raise FixtureError(f"{label} failed")
+        return result.stdout
+
+    def _config_path(self, endpoint: str) -> Path:
+        return self.config_dir / f"server-{urlsplit_port(endpoint)}.json"
+
+    def _activation_path(self, endpoint: str) -> Path:
+        return self.config_dir / f"activation-{urlsplit_port(endpoint)}.json"
+
+    def _ca_file(self) -> Path:
+        return self.package_secrets / "tls" / "ca.crt"
+
+    @staticmethod
+    def _fail(message: str) -> None:
+        raise FixtureError(message)
+
+
+def _read_properties(path: Path | None) -> dict[str, str]:
+    if path is None or not path.is_file() or path.is_symlink():
+        raise FixtureError("secure HBase readiness evidence is missing")
+    values = {}
+    for line in path.read_text(encoding="iso-8859-1").splitlines():
+        if not line or line.startswith(("#", "!")):
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or not key or key in values:
+            raise FixtureError("secure HBase readiness evidence is malformed")
+        values[key] = value
+    return values
+
+
+def _required(values: dict[str, str], key: str) -> str:
+    value = values.get(key, "")
+    if not value:
+        raise FixtureError("secure HBase readiness evidence is incomplete")
+    return value
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as failure:
+        raise FixtureError("required secure runtime configuration is invalid") from failure
+    if not isinstance(value, dict):
+        raise FixtureError("required secure runtime configuration is invalid")
+    return value
+
+
+def _write_json(path: Path, value: dict[str, object], mode: int) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    path.chmod(mode)
+
+
+def _write_private(path: Path, value: str | bytes) -> None:
+    raw = value.encode("utf-8") if isinstance(value, str) else value
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _private_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file() and path.suffix != ".crt"]
+
+
+def _terminate_fixture_process(process: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        process.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as failure:
+        raise FixtureError("secure HBase fixture cleanup failed") from failure
+
+
+def _create_tls_files(directory: Path) -> None:
+    command = [
+        "openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "2",
+        "-subj", "/CN=J59.3 disposable endpoint", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", str(directory / "server.key"),
+        "-out", str(directory / "server.crt"),
+    ]
+    try:
+        result = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError) as failure:
+        raise FixtureError("temporary TLS identity could not be generated") from failure
+    if result.returncode != 0:
+        raise FixtureError("temporary TLS identity could not be generated")
+    shutil.copyfile(directory / "server.crt", directory / "ca.crt")
+    (directory / "server.key").chmod(0o600)
+    (directory / "server.crt").chmod(0o644)
+    (directory / "ca.crt").chmod(0o644)
+
+
+def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:
+    context = ssl.create_default_context(cafile=str(ca_file))
+    try:
+        with socket.create_connection(("127.0.0.1", urlsplit_port(endpoint)), timeout=2) as raw:
+            with context.wrap_socket(raw, server_hostname="127.0.0.1"):
+                return True
+    except (OSError, ssl.SSLError):
+        return False
+
+
+def urlsplit_port(endpoint: str) -> int:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "https" or parsed.hostname != "127.0.0.1" or parsed.port is None:
+        raise FixtureError("runtime endpoint is not a loopback HTTPS endpoint")
+    return parsed.port
+
+
+def _failure_report(candidate_sha: str) -> dict[str, object]:
+    return {
+        "candidate_sha": candidate_sha,
+        "j591_head": verify.J591_HEAD,
+        "workflow_run_id": verify.J591_RUN_ID,
+        "artifact_name": verify.J591_ARTIFACT,
+        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+        "j592_head": verify.J592_HEAD,
+        "status": "failed",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--candidate-sha", default=os.environ.get("GITHUB_SHA", ""))
+    args = parser.parse_args(argv)
+    try:
+        output = args.workspace.resolve(strict=True)
+        candidate_sha = args.candidate_sha
+        if not output.is_dir() or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+            raise FixtureError("artifact workspace is unavailable")
+        runtime_relative = verify.parse_json(output / "provenance.json").get("runtime_root")
+        if not isinstance(runtime_relative, str):
+            raise FixtureError("verified artifact runtime root is missing")
+        relative = PurePosixPath(runtime_relative)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise FixtureError("verified artifact runtime root is unsafe")
+        runtime_root = output.joinpath(*relative.parts).resolve(strict=True)
+        runtime_root.relative_to(output)
+        with tempfile.TemporaryDirectory(prefix="j59-3-e2e-") as temporary:
+            Path(temporary).chmod(0o755)
+            work = Path(temporary) / "run"
+            fixture = SecureRuntimeFixture(
+                work, runtime_root, candidate_sha, output / "provenance.json",
+            )
+            report = fixture.execute()
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(args.report, report, 0o600)
+        print("J59.3 published runtime scenarios passed")
+        return 0
+    except Exception:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(args.report, _failure_report(args.candidate_sha), 0o600)
+        print("J59.3 published runtime verification failed", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,273 @@
+"""Fail-closed controls for J59.3 artifact and scenario evidence validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import j59_3_e2e as verify
+
+
+class ArtifactBindingTest(unittest.TestCase):
+    def test_run_requires_exact_id_head_and_success(self):
+        run = {"id": verify.J591_RUN_ID, "head_sha": verify.J591_HEAD,
+               "status": "completed", "conclusion": "success"}
+        verify.validate_run(run, verify.J591_RUN_ID, verify.J591_HEAD)
+        for changed in (
+            {**run, "id": verify.J591_RUN_ID + 1},
+            {**run, "head_sha": "0" * 40},
+            {**run, "conclusion": "failure"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
+                verify.validate_run(changed, verify.J591_RUN_ID, verify.J591_HEAD)
+
+    def test_artifact_requires_pinned_run_name_and_archive_digest(self):
+        artifact = {"id": 12, "name": verify.J591_ARTIFACT, "run_id": verify.J591_RUN_ID,
+                    "expired": False, "digest": f"sha256:{verify.J591_ARCHIVE_SHA256}"}
+        verify.validate_artifact_metadata(
+            artifact, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
+            digest=verify.J591_ARCHIVE_SHA256,
+        )
+        for changed in (
+            {**artifact, "name": "same-label-different-artifact"},
+            {**artifact, "run_id": verify.J591_RUN_ID + 1},
+            {**artifact, "digest": "sha256:" + "0" * 64},
+            {**artifact, "expired": True},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
+                verify.validate_artifact_metadata(
+                    changed, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
+                    digest=verify.J591_ARCHIVE_SHA256,
+                )
+
+    def test_archive_bytes_are_bound_to_the_pinned_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "artifact.zip"
+            archive.write_bytes(b"pinned archive bytes")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            verify.verify_archive_digest(archive, digest)
+            with self.assertRaises(verify.E2EError):
+                verify.verify_archive_digest(archive, "0" * 64)
+
+
+class RuntimePackageTest(unittest.TestCase):
+    def test_package_requires_exact_jar_digests_and_image_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime"
+            (runtime / "lib").mkdir(parents=True)
+            (root / "runtime-image").mkdir()
+            jar_records = []
+            for module in ("protocol", "spi", "core", "hbase", "grpc", "admin", "server"):
+                name = f"{module}-0.1.0-SNAPSHOT.jar"
+                contents = f"{module}-jar".encode()
+                (runtime / "lib" / name).write_bytes(contents)
+                jar_records.append({"file": name, "sha256": hashlib.sha256(contents).hexdigest()})
+            (runtime / "runtime-dependencies.json").write_text(json.dumps({
+                "source_checkout": verify.J591_HEAD,
+                "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
+                "classpath_order": jar_records,
+            }))
+            (runtime / "classpath.txt").write_text(
+                ":".join(f"lib/{item['file']}" for item in jar_records)
+            )
+            (runtime / "etcd-hbase").write_text("runtime")
+            (runtime / "container.json").write_text("runtime")
+            (root / "runtime-image" / "summary.json").write_text(json.dumps({
+                "status": "passed", "image_test_passed": True,
+                "image_id": "sha256:" + "a" * 64,
+            }))
+            result = verify.validate_runtime_package(root)
+            self.assertEqual(7, len(result["jars"]))
+            (runtime / "lib" / "protocol-0.1.0-SNAPSHOT.jar").write_bytes(b"changed")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+
+    def test_package_rejects_unpacked_classpath_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = _runtime_package(Path(temporary))
+            classpath = root / "runtime" / "classpath.txt"
+            classpath.write_text(classpath.read_text() + ":server/target/classes")
+            with self.assertRaisesRegex(verify.E2EError, "unpacked classes"):
+                verify.validate_runtime_package(root)
+
+
+class ScenarioReportTest(unittest.TestCase):
+    def test_required_scenarios_must_pass_for_package_and_image_on_both_instances(self):
+        evidence = _complete_evidence()
+        verify.validate_scenario_evidence(
+            evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+        )
+
+    def test_scenarios_fail_closed_on_skip_missing_report_or_cross_head_image(self):
+        evidence = _complete_evidence()
+        evidence["runs"][0]["scenarios"][0]["status"] = "skipped"
+        with self.assertRaises(verify.E2EError):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+        evidence = _complete_evidence()
+        evidence["runs"].pop()
+        with self.assertRaisesRegex(verify.E2EError, "missing a package/image"):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+        evidence = _complete_evidence()
+        with self.assertRaises(verify.E2EError):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "e" * 64,
+            )
+
+    def test_report_endpoint_rejects_embedded_credentials_and_extra_url_parts(self):
+        for endpoint in (
+            "https://user:password@127.0.0.1:23791",
+            "https://127.0.0.1:23791/private",
+            "https://127.0.0.1:23791?token=hidden",
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertFalse(verify._loopback_endpoint(endpoint))
+
+    def test_scenario_evidence_rejects_duplicate_target_endpoint_records(self):
+        evidence = _complete_evidence()
+        evidence["runs"].append(dict(evidence["runs"][0]))
+        with self.assertRaisesRegex(verify.E2EError, "duplicated"):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+
+    def test_report_rejects_old_candidate_head_and_zero_scenarios(self):
+        report = _candidate_report()
+        provenance = _provenance()
+        verify.validate_report(report, "f" * 40, provenance)
+        stale = {**report, "candidate_sha": "0" * 40}
+        with self.assertRaisesRegex(verify.E2EError, "stale candidate_sha"):
+            verify.validate_report(stale, "f" * 40, provenance)
+        empty = _candidate_report()
+        empty["runs"] = []
+        with self.assertRaises(verify.E2EError):
+            verify.validate_report(empty, "f" * 40, provenance)
+        missing_lifecycle = _candidate_report()
+        missing_lifecycle["lifecycle"] = []
+        with self.assertRaisesRegex(verify.E2EError, "omits a required service lifecycle"):
+            verify.validate_report(missing_lifecycle, "f" * 40, provenance)
+        unverified = _provenance()
+        unverified["status"] = "provenance-verified-by-caller"
+        with self.assertRaisesRegex(verify.E2EError, "not produced by the artifact verifier"):
+            verify.validate_report(_candidate_report(), "f" * 40, unverified)
+        unexpected = _candidate_report()
+        unexpected["password"] = "must never be accepted"
+        with self.assertRaisesRegex(verify.E2EError, "unapproved evidence fields"):
+            verify.validate_report(unexpected, "f" * 40, provenance)
+
+    def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            report = directory / "report.json"
+            provenance = directory / "provenance.json"
+            report.write_text(json.dumps(_candidate_report()), encoding="utf-8")
+            provenance.write_text(json.dumps(_provenance()), encoding="utf-8")
+            result = verify.main([
+                "validate-report", "--report", str(report), "--provenance", str(provenance),
+                "--candidate-sha", "f" * 40,
+            ])
+            self.assertEqual(0, result)
+
+
+class WorkflowContractTest(unittest.TestCase):
+    def test_workflow_is_independent_read_only_and_does_not_fake_an_after_ci_gate(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github" / "workflows" / "j59-3-e2e.yml").read_text(encoding="utf-8")
+        self.assertIn("actions: read", workflow)
+        self.assertNotIn("actions: write", workflow)
+        self.assertNotIn("after_ci", workflow)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", workflow)
+        self.assertIn("j59_3_e2e.py fetch", workflow)
+        verifier = (root / "scripts" / "verify" / "j59_3_e2e.py").read_text(encoding="utf-8")
+        self.assertIn('J591_ARTIFACT = "j59-1-public-build-48540973738-1"', verifier)
+
+
+def _runtime_package(root: Path) -> Path:
+    runtime = root / "runtime"
+    (runtime / "lib").mkdir(parents=True)
+    (root / "runtime-image").mkdir()
+    records = []
+    for module in ("protocol", "spi", "core", "hbase", "grpc", "admin", "server"):
+        contents = (module + " jar").encode()
+        filename = module + "-0.1.0-SNAPSHOT.jar"
+        (runtime / "lib" / filename).write_bytes(contents)
+        records.append({"file": filename, "sha256": hashlib.sha256(contents).hexdigest()})
+    (runtime / "runtime-dependencies.json").write_text(json.dumps({
+        "source_checkout": verify.J591_HEAD,
+        "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
+        "classpath_order": records,
+    }))
+    for filename in verify.REQUIRED_RUNTIME_FILES:
+        path = runtime / filename
+        if filename == "classpath.txt":
+            path.write_text(":".join("lib/" + item["file"] for item in records))
+        elif filename == "runtime-dependencies.json":
+            continue
+        else:
+            path.write_text("runtime")
+    (root / "runtime-image" / "summary.json").write_text(json.dumps({
+        "status": "passed", "image_test_passed": True,
+        "image_id": "sha256:" + "a" * 64,
+    }))
+    return root
+
+
+def _complete_evidence() -> dict[str, object]:
+    runs = []
+    for target in ("package", "image"):
+        for endpoint in _endpoints():
+            scenarios = [{"name": name, "status": "passed"} for name in verify.REQUIRED_SCENARIOS]
+            runs.append({"target": target, "endpoint": endpoint, "scenarios": scenarios})
+    return {"client_version": verify.ETCD_CLIENT_VERSION,
+            "image_digest": "sha256:" + "d" * 64, "runs": runs}
+
+
+def _candidate_report() -> dict[str, object]:
+    return {
+        **_complete_evidence(),
+        "candidate_sha": "f" * 40,
+        "j591_pr": 93,
+        "j591_head": verify.J591_HEAD,
+        "workflow_run_id": verify.J591_RUN_ID,
+        "artifact_name": verify.J591_ARTIFACT,
+        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+        "j592_head": verify.J592_HEAD,
+        "status": "passed",
+        "endpoints": list(_endpoints()),
+        "runtime_package": _provenance()["runtime_package"],
+        "lifecycle": [{"name": name, "status": "passed"}
+                      for name in verify.REQUIRED_LIFECYCLE_SCENARIOS],
+    }
+
+
+def _endpoints() -> tuple[str, str]:
+    return "https://127.0.0.1:23791", "https://127.0.0.1:23792"
+
+
+def _provenance() -> dict[str, object]:
+    return {
+        "j591_pr": 93,
+        "j591_head": verify.J591_HEAD,
+        "workflow_run_id": verify.J591_RUN_ID,
+        "artifact_name": verify.J591_ARTIFACT,
+        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+        "j592_head": verify.J592_HEAD,
+        "runtime_root": "artifact/public-build",
+        "runtime_package": {
+            "package_files": {"runtime/etcd-hbase": "a" * 64},
+            "jars": {"server-0.1.0.jar": "b" * 64},
+            "j591_image_id": "sha256:" + "a" * 64,
+        },
+        "status": "provenance-verified",
+    }
+
+
+if __name__ == "__main__":
+    unittest.main()

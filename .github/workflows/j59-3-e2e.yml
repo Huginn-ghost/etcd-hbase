@@ -1,0 +1,139 @@
+name: J59.3 Published Runtime End-to-End
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  merge_group:
+    types:
+      - checks_requested
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: j59-3-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  published-runtime-e2e:
+    name: J59.3 实际发行工件端到端链路
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: 检出候选并关闭持久凭据
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 验证 fail-closed artifact 与报告约束
+        run: python3 -B scripts/verify/test_j59_3_e2e.py
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+
+      - name: 安装临时 Kerberos KDC 工具
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends krb5-kdc krb5-user
+
+      - name: 下载并校验锁定的 Temurin JDK 21
+        run: |
+          set -euo pipefail
+          task_root="${RUNNER_TEMP}/j59-3"
+          archive="${task_root}/temurin-jdk.tar.gz"
+          java_home="${task_root}/temurin21"
+          mkdir -p "${java_home}"
+          python3 -B scripts/dev/download-locked-jdk.py --output "${archive}"
+          python3 -B scripts/dev/download-locked-jdk.py --verify "${archive}"
+          tar --extract --gzip --file "${archive}" --directory "${java_home}" --strip-components=1 --no-same-owner
+          printf 'ETCD_HBASE_JDK21_HOME=%s\n' "${java_home}" >> "${GITHUB_ENV}"
+
+      - name: 配置锁定的 JDK 工具链
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: jdkfile
+          java-version: '21'
+          jdk-file: ${{ runner.temp }}/j59-3/temurin-jdk.tar.gz
+          cache: maven
+          cache-read-only: true
+          cache-dependency-path: |
+            **/pom.xml
+            .mvn/maven.config
+            .mvn/wrapper/maven-wrapper.properties
+            build/dependency-lock.json
+            build/maven-settings-public.xml
+            scripts/dev/mvn21.sh
+            scripts/dev/maven-repository.sh
+            scripts/dev/prepare-maven-dependencies.py
+
+      - name: 校验固定 J59.1 run、artifact 与发行包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/j59-3"
+          python3 -B scripts/verify/j59_3_e2e.py fetch \
+            --repository "${GITHUB_REPOSITORY}" \
+            --output "${RUNNER_TEMP}/j59-3/input"
+
+      - name: 验证实际发行包与镜像上的安全 etcd API 链路
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          python3 -B scripts/verify/j59-3-e2e/run.py \
+            --workspace "${RUNNER_TEMP}/j59-3/input" \
+            --report "${RUNNER_TEMP}/j59-3/report.json" \
+            --candidate-sha "${GITHUB_SHA}"
+
+      - name: 验证脱敏报告与 artifact provenance
+        if: always()
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          task_root="${RUNNER_TEMP}/j59-3"
+          mkdir -p "${task_root}"
+          report="${task_root}/report.json"
+          if [[ ! -f "${report}" ]]; then
+            cat > "${report}" <<EOF
+          {"candidate_sha":"${GITHUB_SHA}","j591_head":"e2edb0a300ad55fcdf66656f46fa5b857e88f251","workflow_run_id":48540973738,"artifact_name":"j59-1-public-build-48540973738-1","artifact_digest":"sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0","j592_head":"1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0","status":"failed"}
+          EOF
+          fi
+          if [[ -f "${RUNNER_TEMP}/j59-3/input/provenance.json" ]]; then
+            python3 -B -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); p.write_text(json.dumps(d, sort_keys=True, indent=2)+"\n")' \
+              "${RUNNER_TEMP}/j59-3/input/provenance.json"
+            cp "${RUNNER_TEMP}/j59-3/input/provenance.json" "${RUNNER_TEMP}/j59-3/provenance.json"
+          fi
+          python3 -B scripts/verify/j59_3_e2e.py validate-report \
+            --report "${report}" \
+            --provenance "${RUNNER_TEMP}/j59-3/provenance.json" \
+            --candidate-sha "${GITHUB_SHA}"
+
+      - name: 准备只含脱敏结果的 CI artifact
+        if: always()
+        run: |
+          mkdir -p "${RUNNER_TEMP}/j59-3/evidence"
+          cp "${RUNNER_TEMP}/j59-3/report.json" "${RUNNER_TEMP}/j59-3/evidence/report.json"
+          if [[ -f "${RUNNER_TEMP}/j59-3/provenance.json" ]]; then
+            cp "${RUNNER_TEMP}/j59-3/provenance.json" "${RUNNER_TEMP}/j59-3/evidence/provenance.json"
+          fi
+
+      - name: 保存脱敏 J59.3 验收证据
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/j59-3/evidence/
+          if-no-files-found: error
+          retention-days: 14
