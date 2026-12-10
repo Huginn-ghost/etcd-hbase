@@ -400,5 +400,45 @@ class ApiBoundaryTest(unittest.TestCase):
             self.verify_fixture()
 
 
+class VersionMatrixTest(unittest.TestCase):
+    def test_matrix_has_all_required_dimensions_and_statuses(self):
+        document = (
+            Path(__file__).resolve().parents[2] / "docs/spi/j58-api-boundary.md"
+        ).read_text(encoding="utf-8")
+        lines = document.splitlines()
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.startswith("| 维度 | 当前基线 |")
+        )
+        table = []
+        for line in lines[start:]:
+            if not line.startswith("|"):
+                break
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            self.assertEqual(4, len(cells), line)
+            table.append(cells)
+
+        dimensions = {row[0] for row in table[2:]}
+        self.assertEqual(
+            {
+                "App",
+                "SPI",
+                "Provider",
+                "HBase client",
+                "Hadoop",
+                "JDK",
+                "HBase 持久 schema",
+                "外部备份清单格式",
+                "Salt/profile",
+            },
+            dimensions,
+        )
+        for row in table[2:]:
+            self.assertRegex(
+                row[3], r"<code>(?:pending|verified|not-applicable)</code>", row[0]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
