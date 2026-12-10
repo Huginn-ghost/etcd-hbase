@@ -696,6 +696,31 @@ jobs:
           path: .artifacts/m5/j58-example/
           if-no-files-found: warn
           retention-days: 14
+  j59_4:
+    if: ${{ !cancelled() }}
+    name: J59.4 组合 runner 与稳定汇总契约
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 检查稳定入口语法
+        run: |
+          bash -n scripts/verify/m5.sh
+          scripts/verify/m5.sh --help >/dev/null
+      - name: 验证 J59.4 runner、报告与负例
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        working-directory: scripts/verify
+        run: >-
+          python3 -B -m unittest -v
+          test_m5_j59_evidence
+          test_m5_j59_image_observer
+          test_m5_j59_report
+          test_m5_j59_runner
+          test_m5_j59_runner_cleanup
   summary:
     name: M5 required
     needs:
@@ -710,6 +735,7 @@ jobs:
       - j56_3
       - j57
       - j58_4
+      - j59_4
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
@@ -727,11 +753,24 @@ jobs:
           J56_3_RESULT: ${{ needs.j56_3.result }}
           J57_RESULT: ${{ needs.j57.result }}
           J58_4_RESULT: ${{ needs.j58_4.result }}
+          J59_4_RESULT: ${{ needs.j59_4.result }}
         run: |
           set -u
           selected_tasks="$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ["SELECTED_TASKS"])))')"
           failed=0
-          for check in "J50=j50=$J50_RESULT" "J51=j51=$J51_RESULT" "J52=j52=$J52_RESULT" "J53=j53=$J53_RESULT" "J54=j54=$J54_RESULT" "J55=j55=$J55_RESULT" "J56=j56=$J56_RESULT" "J56.2=j56_2=$J56_2_RESULT" "J56.3=j56_3=$J56_3_RESULT" "J57=j57=$J57_RESULT" "J58.4=j58_4=$J58_4_RESULT"
+          for check in \
+            "J50=j50=$J50_RESULT" \
+            "J51=j51=$J51_RESULT" \
+            "J52=j52=$J52_RESULT" \
+            "J53=j53=$J53_RESULT" \
+            "J54=j54=$J54_RESULT" \
+            "J55=j55=$J55_RESULT" \
+            "J56=j56=$J56_RESULT" \
+            "J56.2=j56_2=$J56_2_RESULT" \
+            "J56.3=j56_3=$J56_3_RESULT" \
+            "J57=j57=$J57_RESULT" \
+            "J58.4=j58_4=$J58_4_RESULT" \
+            "J59.4=j59_4=$J59_4_RESULT"
           do
             IFS='=' read -r task_id check_id result <<< "$check"
             expected=skipped
