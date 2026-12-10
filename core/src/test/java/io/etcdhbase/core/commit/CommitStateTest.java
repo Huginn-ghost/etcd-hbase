@@ -408,6 +408,41 @@ class CommitStateTest {
   }
 
   @Test
+  void selectedPublicationTicketCanBeReboundAfterRepeatedOwnerTakeover() {
+    CommitState ready = backupReadyState();
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);
+    var originalTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        writerAdmissionGeneration(ready), "owner-a", ready.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState selected = ready.admitBackupWriter(originalTicket)
+        .publish(slot(0, 7, true, ready.ownerEpoch()));
+
+    CommitState ownerB = selected.claimOwner("owner-b", 100, 200);
+    var ownerBTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        ownerB.backupFenceGeneration(), "owner-b", ownerB.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState reboundByB = ownerB.rebindSelectedPublicationWriter(ownerBTicket);
+    assertEquals(List.of(ownerBTicket), reboundByB.backupWriterTickets());
+    assertEquals(selected.publication(), reboundByB.publication());
+
+    CommitState ownerC = reboundByB.claimOwner("owner-c", 200, 300);
+    var ownerCTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        ownerC.backupFenceGeneration(), "owner-c", ownerC.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState reboundByC = ownerC.rebindSelectedPublicationWriter(ownerCTicket);
+
+    assertEquals(ready.ownerEpoch(), selected.publication().orElseThrow().ownerEpoch());
+    assertEquals(List.of(ownerCTicket), reboundByC.backupWriterTickets());
+    assertEquals(selected.publication(), reboundByC.publication());
+
+    CommitState finalized = reboundByC.finalizePublication(
+        selected.publication().orElseThrow().transactionId());
+    CommitState drained = finalized.releaseBackupWriter(ticketId);
+    assertTrue(drained.publication().isEmpty());
+    assertTrue(drained.backupWriterTickets().isEmpty());
+  }
+
+  @Test
   void selectedPublicationCannotAdoptTicketAlreadyBoundToTheNewOwner() {
     CommitState ready = backupReadyState().claimOwner("owner-b", 100, 200);
     UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);

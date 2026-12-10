@@ -45,6 +45,7 @@ import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
+import io.etcdhbase.core.membership.MemberDirectoryDigests;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
@@ -649,7 +650,7 @@ class BackupWriterTicketIntegrationTest {
         ByteKey.copyOf(new byte[32]));
     var root = new io.etcdhbase.core.membership.MemberDirectoryStore.Root(
         "bound-group", 1, generationId, 1, 1, provisional.expiresAt(),
-        TableGroupBackupClosureVerifier.memberDirectoryDigest(provisional, pages));
+        MemberDirectoryDigests.compute(provisional, pages));
     var pageIdentity = TableGroupBackupClosureVerifier.memberDirectoryPageIdentity(1, generationId, 0);
 
     assertTrue(TableGroupBackupClosureVerifier.memberDirectoryPageMatches(
@@ -657,6 +658,13 @@ class BackupWriterTicketIntegrationTest {
     assertTrue(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, pages, "bound-group"));
     assertFalse(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, List.of(), "bound-group"));
     assertFalse(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, pages, "other-group"));
+    byte[] corruptDigest = root.digest().bytes();
+    corruptDigest[0] ^= 1;
+    var corruptRoot = new io.etcdhbase.core.membership.MemberDirectoryStore.Root(
+        "bound-group", 1, generationId, 1, 1, provisional.expiresAt(),
+        ByteKey.copyOf(corruptDigest));
+    assertFalse(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(
+        corruptRoot, pages, "bound-group"));
   }
 
   @Test

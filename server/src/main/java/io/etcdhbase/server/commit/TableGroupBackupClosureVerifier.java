@@ -41,6 +41,7 @@ import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
 import io.etcdhbase.core.lease.LeaseState;
+import io.etcdhbase.core.membership.MemberDirectoryDigests;
 import io.etcdhbase.core.membership.MemberDirectoryStore;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
@@ -61,9 +62,6 @@ import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -1043,51 +1041,8 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
         previousMemberId = binding.key().memberId();
       }
     }
-    return memberCount == root.memberCount() && memberDirectoryDigest(root, pages).equals(root.digest());
-  }
-
-  static ByteKey memberDirectoryDigest(MemberDirectoryStore.Root root,
-      List<MemberDirectoryStore.Page> pages) {
-    try {
-      var bytes = new ByteArrayOutputStream();
-      try (var output = new DataOutputStream(bytes)) {
-        output.writeInt(1);
-        writeDirectoryString(output, root.tableGroupId());
-        output.writeLong(root.generation());
-        output.write(root.generationId().bytes());
-        output.writeInt(root.pageCount());
-        output.writeInt(root.memberCount());
-        output.writeLong(root.expiresAt().getEpochSecond());
-        output.writeInt(root.expiresAt().getNano());
-        output.writeInt(pages.size());
-        for (MemberDirectoryStore.Page page : pages) {
-          writeDirectoryString(output, page.tableGroupId());
-          output.writeLong(page.generation());
-          output.write(page.generationId().bytes());
-          output.writeInt(page.pageIndex());
-          output.writeInt(page.pageCount());
-          output.writeInt(page.bindings().size());
-          for (var binding : page.bindings()) {
-            writeDirectoryString(output, binding.key().trustDomain());
-            output.writeLong(binding.key().memberId());
-            output.writeLong(binding.incarnation());
-            output.writeLong(binding.version());
-          }
-        }
-      }
-      return ByteKey.copyOf(sha256().digest(bytes.toByteArray()));
-    } catch (IOException impossible) {
-      throw new IllegalStateException("in-memory member-directory digest failed", impossible);
-    }
-  }
-
-  private static void writeDirectoryString(DataOutputStream output, String value) throws IOException {
-    byte[] encoded = value.getBytes(StandardCharsets.US_ASCII);
-    if (encoded.length < 1 || encoded.length > 64) {
-      throw new IllegalArgumentException("member-directory identifier exceeds its bound");
-    }
-    output.writeShort(encoded.length);
-    output.write(encoded);
+    return memberCount == root.memberCount() && MemberDirectoryDigests.compute(root, pages)
+        .equals(root.digest());
   }
 
   static void validateRetainedEventIndex(CommitState state, CommitDecision decision,

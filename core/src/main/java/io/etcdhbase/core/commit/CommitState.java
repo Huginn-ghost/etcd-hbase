@@ -365,9 +365,7 @@ public final class CommitState {
     if (!existing.tableGroupId().equals(replacement.tableGroupId())
         || !existing.profileFingerprint().equals(profileFingerprint)
         || existing.kind() != replacement.kind()
-        || existing.ownerEpoch() != selected.ownerEpoch()
-        || existing.ownerEpoch() == ownerEpoch
-            && !existing.ownerInstance().equals(ownerInstance.orElseThrow())) {
+        || !selectedPublicationTicketOwnerLineageMatches(existing, selected)) {
       throw new IllegalStateException("selected publication ticket belongs to another writer");
     }
     var rebound = new java.util.ArrayList<>(backupWriterTickets);
@@ -375,6 +373,17 @@ public final class CommitState {
     return copyWithBackup(nextStateVersion(), backupMaintenanceFence, rebound, backupFenceGeneration,
         ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, publication,
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision);
+  }
+
+  private boolean selectedPublicationTicketOwnerLineageMatches(
+      BackupWriterTicket existing, PublicationSlot selected) {
+    if (ownerEpoch == selected.ownerEpoch()) {
+      return existing.ownerEpoch() == selected.ownerEpoch()
+          && existing.ownerInstance().equals(ownerInstance.orElseThrow());
+    }
+    return ownerEpoch > selected.ownerEpoch()
+        && existing.ownerEpoch() >= selected.ownerEpoch()
+        && existing.ownerEpoch() < ownerEpoch;
   }
 
   private int indexOfBackupWriter(java.util.UUID ticketId) {

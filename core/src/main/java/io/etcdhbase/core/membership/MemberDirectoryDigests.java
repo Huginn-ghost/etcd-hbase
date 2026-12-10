@@ -2,6 +2,7 @@ package io.etcdhbase.core.membership;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.membership.MemberDirectoryStore.Page;
+import io.etcdhbase.core.membership.MemberDirectoryStore.Root;
 import java.time.Instant;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -12,10 +13,17 @@ import java.security.NoSuchAlgorithmException;
 import java.util.List;
 
 /** Canonical semantic digest for a directory root and every immutable page it publishes. */
-final class MemberDirectoryDigests {
+public final class MemberDirectoryDigests {
   private static final int DIGEST_FORMAT = 1;
 
   private MemberDirectoryDigests() {}
+
+  /** Computes the canonical root digest for validators outside the membership package. */
+  public static ByteKey compute(Root root, List<Page> pages) {
+    if (root == null) throw new NullPointerException("root");
+    return compute(root.tableGroupId(), root.generation(), root.generationId(), root.pageCount(),
+        root.memberCount(), root.expiresAt(), pages);
+  }
 
   static ByteKey compute(String tableGroupId, long generation, ByteKey generationId,
       int pageCount, int memberCount, Instant expiresAt, List<Page> pages) {
