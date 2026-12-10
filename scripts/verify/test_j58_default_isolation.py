@@ -59,7 +59,6 @@ class J58DefaultIsolationTest(unittest.TestCase):
             {"id": expected["id"], "name": expected["name"],
              "digest": expected["digest"], "expired": False,
              "workflow_run": {"id": expected["run_id"],
-                              "run_attempt": expected["run_attempt"],
                               "head_sha": expected["head_sha"]}},
             {"id": expected["run_id"], "run_attempt": expected["run_attempt"],
              "head_sha": expected["head_sha"],
@@ -182,6 +181,12 @@ class J58DefaultIsolationTest(unittest.TestCase):
         artifact, run, jobs = self.release_metadata()
         VERIFY.verify_release_metadata(artifact, run, jobs)
         run["head_sha"] = "0" * 40
+        with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
+            VERIFY.verify_release_metadata(artifact, run, jobs)
+
+    def test_release_metadata_requires_exact_run_attempt(self):
+        artifact, run, jobs = self.release_metadata()
+        run["run_attempt"] += 1
         with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
             VERIFY.verify_release_metadata(artifact, run, jobs)
 

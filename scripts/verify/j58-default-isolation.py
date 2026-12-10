@@ -220,7 +220,6 @@ def verify_release_metadata(artifact, run, jobs):
         "name": _artifact_field(artifact, "name"),
         "digest": _artifact_field(artifact, "digest"),
         "run_id": _artifact_field(workflow_run, "id"),
-        "run_attempt": _artifact_field(workflow_run, "run_attempt"),
         "head_sha": _artifact_field(workflow_run, "head_sha"),
     }
     if identity != {key: value for key, value in EXPECTED_ARTIFACT.items()
