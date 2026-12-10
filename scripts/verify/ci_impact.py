@@ -42,7 +42,7 @@ STAGE_REQUIRED_TASKS = {
 STAGE_TASKS = {
     "m3": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35"],
     "m4": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
-    "m5": ["J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3", "J57"],
+    "m5": ["J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3", "J57", "J58.4"],
 }
 M3_SCENARIO_TASKS = {
     "testkit/go/internal/scenario/m3_put.go": (

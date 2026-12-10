@@ -77,8 +77,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(17, result["maven_consumer_workflows"])
-        self.assertEqual(40, result["maven_validation_jobs"])
-        self.assertEqual(44, result["locked_jdk_archive_jobs"])
+        self.assertEqual(41, result["maven_validation_jobs"])
+        self.assertEqual(45, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
