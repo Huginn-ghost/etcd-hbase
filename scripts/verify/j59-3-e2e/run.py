@@ -50,6 +50,7 @@ class RunningService:
 class SecureRuntimeFixture:
     def __init__(self, workspace: Path, runtime_root: Path, candidate_sha: str,
                  provenance_path: Path):
+        self.failure_stage = "fixture-initialization"
         self.workspace = workspace
         self.runtime_root = runtime_root
         self.candidate_sha = candidate_sha
@@ -82,24 +83,33 @@ class SecureRuntimeFixture:
         self.host_secret_parent_created = False
 
     def execute(self) -> dict[str, object]:
+        steps = (
+            ("fixture-paths", self._prepare_paths),
+            ("fixture-dependencies", self._resolve_fixture_dependencies),
+            ("fixture-compile", self._compile_fixtures),
+            ("hbase-start", self._start_hbase),
+            ("secure-configuration", self._prepare_configs_and_secrets),
+            ("table-initialization", self._initialize_real_tables),
+            ("auth-registry", self._initialize_auth_registry),
+            ("package-runtime", self._exercise_package_instances),
+            ("image-build", self._build_runtime_image),
+            ("image-runtime", self._exercise_image_instances),
+            ("hbase-shutdown", self._stop_hbase),
+        )
         try:
-            self._prepare_paths()
-            self._resolve_fixture_dependencies()
-            self._compile_fixtures()
-            self._start_hbase()
-            self._prepare_configs_and_secrets()
-            self._initialize_real_tables()
-            self._initialize_auth_registry()
-            self._exercise_package_instances()
-            self._build_runtime_image()
-            self._exercise_image_instances()
-            self._stop_hbase()
+            for stage, operation in steps:
+                self.failure_stage = stage
+                operation()
+            self.failure_stage = "report-validation"
             return self._build_report()
         finally:
+            previous_stage = self.failure_stage
+            self.failure_stage = "cleanup"
             self._stop_all_services()
             self._stop_hbase()
             self._remove_image()
             self._remove_host_secret_link()
+            self.failure_stage = previous_stage
 
     def _prepare_paths(self) -> None:
         self.workspace.mkdir(parents=True, exist_ok=False)
@@ -747,17 +757,18 @@ def urlsplit_port(endpoint: str) -> int:
     return parsed.port
 
 
-def _failure_report(candidate_sha: str) -> dict[str, object]:
-    return {
-        "candidate_sha": candidate_sha,
-        "j591_pr": verify.J591_PR,
-        "j591_head": verify.J591_HEAD,
-        "workflow_run_id": verify.J591_RUN_ID,
-        "artifact_name": verify.J591_ARTIFACT,
-        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
-        "j592_head": verify.J592_HEAD,
-        "status": "failed",
-    }
+def _failure_class(failure: Exception) -> str:
+    classifications = (
+        (subprocess.TimeoutExpired, "timeout"),
+        (subprocess.CalledProcessError, "subprocess"),
+        (FixtureError, "fixture"),
+        (verify.E2EError, "verification"),
+        (OSError, "io"),
+    )
+    for exception_type, failure_class in classifications:
+        if isinstance(failure, exception_type):
+            return failure_class
+    return "unexpected"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -766,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--candidate-sha", default=os.environ.get("GITHUB_SHA", ""))
     args = parser.parse_args(argv)
+    failure_stage = "artifact-input"
+    fixture: SecureRuntimeFixture | None = None
     try:
         output = args.workspace.resolve(strict=True)
         candidate_sha = args.candidate_sha
@@ -779,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
             raise FixtureError("verified artifact runtime root is unsafe")
         runtime_root = output.joinpath(*relative.parts).resolve(strict=True)
         runtime_root.relative_to(output)
+        failure_stage = "fixture-initialization"
         with tempfile.TemporaryDirectory(prefix="j59-3-e2e-") as temporary:
             Path(temporary).chmod(0o755)
             work = Path(temporary) / "run"
@@ -790,10 +804,20 @@ def main(argv: list[str] | None = None) -> int:
         _write_json(args.report, report, 0o600)
         print("J59.3 published runtime scenarios passed")
         return 0
-    except Exception:
+    except Exception as failure:
+        if fixture is not None:
+            failure_stage = fixture.failure_stage
+        failure_class = _failure_class(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        _write_json(args.report, _failure_report(args.candidate_sha), 0o600)
-        print("J59.3 published runtime verification failed", file=sys.stderr)
+        _write_json(
+            args.report,
+            verify.failure_report(args.candidate_sha, failure_stage, failure_class),
+            0o600,
+        )
+        print(
+            f"J59.3 runtime verification failed at {failure_stage} ({failure_class})",
+            file=sys.stderr,
+        )
         return 2
 
 
