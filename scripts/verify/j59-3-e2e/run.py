@@ -474,7 +474,7 @@ class SecureRuntimeFixture:
         ]
         report = {
             "candidate_sha": self.candidate_sha,
-            "j591_pr": 93,
+            "j591_pr": verify.J591_PR,
             "j591_head": verify.J591_HEAD,
             "workflow_run_id": verify.J591_RUN_ID,
             "artifact_name": verify.J591_ARTIFACT,
@@ -750,6 +750,7 @@ def urlsplit_port(endpoint: str) -> int:
 def _failure_report(candidate_sha: str) -> dict[str, object]:
     return {
         "candidate_sha": candidate_sha,
+        "j591_pr": verify.J591_PR,
         "j591_head": verify.J591_HEAD,
         "workflow_run_id": verify.J591_RUN_ID,
         "artifact_name": verify.J591_ARTIFACT,
