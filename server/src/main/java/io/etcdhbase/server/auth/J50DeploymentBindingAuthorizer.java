@@ -2,10 +2,10 @@ package io.etcdhbase.server.auth;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.request.RequestScope;
-import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.server.membership.DeploymentBindingAuthorizer;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -13,9 +13,9 @@ import java.util.concurrent.CompletionStage;
 
 /** Binds member lifecycle writes to a currently authorized J50 background identity. */
 public final class J50DeploymentBindingAuthorizer implements DeploymentBindingAuthorizer {
-  private final HBaseBackendIdentityProvider identities;
+  private final BackendIdentityProvider identities;
 
-  public J50DeploymentBindingAuthorizer(HBaseBackendIdentityProvider identities) {
+  public J50DeploymentBindingAuthorizer(BackendIdentityProvider identities) {
     this.identities = Objects.requireNonNull(identities, "identities");
   }
 
