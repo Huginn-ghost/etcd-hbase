@@ -522,6 +522,31 @@ jobs:
           path: .artifacts/m5/j56.3-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 14
+  j59_4:
+    if: ${{ !cancelled() }}
+    name: J59.4 组合 runner 与稳定汇总契约
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 检查稳定入口语法
+        run: |
+          bash -n scripts/verify/m5.sh
+          scripts/verify/m5.sh --help >/dev/null
+      - name: 验证 J59.4 runner、报告与负例
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        working-directory: scripts/verify
+        run: >-
+          python3 -B -m unittest -v
+          test_m5_j59_evidence
+          test_m5_j59_image_observer
+          test_m5_j59_report
+          test_m5_j59_runner
+          test_m5_j59_runner_cleanup
   summary:
     name: M5 required
     needs:
@@ -534,10 +559,11 @@ jobs:
       - j56
       - j56_2
       - j56_3
+      - j59_4
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: 检查 M5 必需任务门禁（J50、J51、J52、J53.2/J53.4、J54、J55、J56、J56.2、J56.3）
+      - name: 检查 M5 必需任务门禁（J50、J51、J52、J53.2/J53.4、J54、J55、J56、J56.2、J56.3、J59.4）
         env:
           J50_RESULT: ${{ needs.j50.result }}
           J51_RESULT: ${{ needs.j51.result }}
@@ -548,10 +574,21 @@ jobs:
           J56_RESULT: ${{ needs.j56.result }}
           J56_2_RESULT: ${{ needs.j56_2.result }}
           J56_3_RESULT: ${{ needs.j56_3.result }}
+          J59_4_RESULT: ${{ needs.j59_4.result }}
         run: |
           set -u
           failed=0
-          for check in "j50=$J50_RESULT" "j51=$J51_RESULT" "j52=$J52_RESULT" "j53=$J53_RESULT" "j54=$J54_RESULT" "j55=$J55_RESULT" "j56=$J56_RESULT" "j56_2=$J56_2_RESULT" "j56_3=$J56_3_RESULT"
+          for check in \
+            "j50=$J50_RESULT" \
+            "j51=$J51_RESULT" \
+            "j52=$J52_RESULT" \
+            "j53=$J53_RESULT" \
+            "j54=$J54_RESULT" \
+            "j55=$J55_RESULT" \
+            "j56=$J56_RESULT" \
+            "j56_2=$J56_2_RESULT" \
+            "j56_3=$J56_3_RESULT" \
+            "j59_4=$J59_4_RESULT"
           do
             IFS='=' read -r check_id result <<< "$check"
             printf '%s: %s\n' "$check_id" "$result"
