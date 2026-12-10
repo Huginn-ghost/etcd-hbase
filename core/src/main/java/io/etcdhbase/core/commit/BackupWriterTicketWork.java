@@ -167,12 +167,18 @@ public final class BackupWriterTicketWork {
       if (found.isEmpty()) return CompletableFuture.failedFuture(
           new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       CommitState state = found.orElseThrow().state();
+      if (!supportsWriterTickets(state)) {
+        if (control.tableGroupId().filter(tableGroupId::equals).isEmpty()) {
+          return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+        }
+        return invoke(operation, parent);
+      }
       if (state.ownerInstance().isEmpty()) return CompletableFuture.failedFuture(
           new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       CommitOwnerService.OwnerToken owner = new CommitOwnerService.OwnerToken(
           state.ownerInstance().orElseThrow(), state.ownerEpoch());
       return runForObservedState(control, tableGroupId, owner, kind, ticketId, state,
-          parent, operation, releaseWhenComplete, true);
+          parent, operation, releaseWhenComplete, false);
     });
   }
 

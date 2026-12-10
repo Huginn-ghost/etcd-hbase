@@ -186,6 +186,43 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void ownerlessLegacyControlRetainsCurrentWriterBehavior() {
+    CommitState legacy = CommitState.initial(PROFILE, 1);
+    var control = new MemoryControl(legacy);
+    var invoked = new java.util.concurrent.atomic.AtomicBoolean();
+
+    assertTrue(legacy.ownerInstance().isEmpty());
+    try (var scope = RequestScope.withoutDeadline()) {
+      var result = BackupWriterTicketWork.runForCurrentOwner(control, "table-group",
+          BackupWriterTicket.Kind.PRODUCER, scope, child -> {
+            assertFalse(child.backupWriterTicket().isPresent());
+            invoked.set(true);
+            return CompletableFuture.completedFuture("legacy write");
+          });
+
+      assertEquals("legacy write", result.join());
+      assertTrue(invoked.get());
+      assertTrue(control.state.get().ownerInstance().isEmpty());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+      assertEquals(legacy.stateVersion(), control.state.get().stateVersion());
+    }
+
+    invoked.set(false);
+    var wrongGroup = new MemoryControl(legacy, "other-table-group");
+    try (var scope = RequestScope.withoutDeadline()) {
+      var result = BackupWriterTicketWork.runForCurrentOwner(wrongGroup, "table-group",
+          BackupWriterTicket.Kind.PRODUCER, scope, child -> {
+            invoked.set(true);
+            return CompletableFuture.completedFuture("must not run");
+          });
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(result)).category());
+      assertFalse(invoked.get());
+    }
+  }
+
+  @Test
   void legacyOwnerCompactRunsWithoutUnsupportedBackupTicket() {
     CommitState legacy = CommitState.initial(PROFILE, 1).claimOwner("owner", 10, 50)
         .upgradeAuxiliaryFormat("owner", 1, 11)
