@@ -194,12 +194,6 @@ final class EventHistoryWorker {
           ? null : CompletionFailures.unwrapCompletionPreservingSuppressed(primaryFailure);
       Throwable cleanupCause = cleanupFailure.join();
       Throwable producerCause = producerFailure.join();
-      if (settledFailure != null && isPublicationInFlight(settledFailure)
-          && cleanupCause == null && producerCause == null
-          && request.cleanupFailureCount() == 0 && outcomeFailure == null) {
-        finish(request, new CycleResult(false, false), null, null);
-        return;
-      }
       settledFailure = appendFailure(settledFailure, cleanupCause);
       settledFailure = appendFailure(settledFailure, producerCause);
 
@@ -218,14 +212,6 @@ final class EventHistoryWorker {
     });
   }
 
-  private static boolean isPublicationInFlight(Throwable failure) {
-    Throwable cause = CompletionFailures.unwrapCompletionPreservingSuppressed(failure);
-    if (!(cause instanceof BackendFailure backend)
-        || cause.getSuppressed().length != 0
-        || !(backend.getCause() instanceof EventBackfillCycle.ReadinessFailure readiness)) return false;
-    return readiness.code() == EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT;
-  }
-
   private void finish(RequestScope request, CycleResult result, Throwable failure, Throwable drainFailure) {
     boolean stopped = false;
     boolean finished = false;
@@ -242,8 +228,8 @@ final class EventHistoryWorker {
         BackendFailure.Category category = cause instanceof BackendFailure backend
             ? backend.category() : BackendFailure.Category.UNKNOWN;
         if (lastFailure.filter(category::equals).isEmpty()) {
-          LOG.warn("event history cycle paused for retry: {} cause={} at={} readiness={}", category,
-              cause.getClass().getSimpleName(), failureLocation(cause), readinessFailure(cause));
+          LOG.warn("event history cycle paused for retry: {} cause={} at={}", category,
+              cause.getClass().getSimpleName(), failureLocation(cause));
         }
         lastFailure = Optional.of(category);
         metrics.recordEventHistoryFailure(category);
@@ -285,14 +271,6 @@ final class EventHistoryWorker {
       }
     }
     return "unavailable";
-  }
-
-  private static String readinessFailure(Throwable failure) {
-    if (failure instanceof BackendFailure backend
-        && backend.getCause() instanceof EventBackfillCycle.ReadinessFailure readiness) {
-      return readiness.code().name();
-    }
-    return "not-applicable";
   }
 
   private void drainAfterExecutorStops() {

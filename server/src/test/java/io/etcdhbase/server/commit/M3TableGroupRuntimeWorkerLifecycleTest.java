@@ -257,18 +257,15 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
   }
 
   @Test
-  void selectedPublicationDuringBackfillKeepsWorkerReadyAndRetries() throws Exception {
+  void unfinishedCycleKeepsWorkerReadyAndRetries() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     var attempt = new AtomicInteger();
     var retryStarted = new CountDownLatch(1);
     var retry = new CompletableFuture<EventHistoryWorker.CycleResult>();
     var owner = new CommitOwnerService.OwnerToken("owner", 1);
-    var publicationInFlight = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
-        new EventBackfillCycle.ReadinessFailure(
-            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
     var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
       if (attempt.getAndIncrement() == 0) {
-        return CompletableFuture.failedFuture(publicationInFlight);
+        return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
       }
       retryStarted.countDown();
       return retry;
@@ -295,17 +292,15 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
   }
 
   @Test
-  void publicationInFlightWithCleanupFailureDoesNotMakeWorkerReady() throws Exception {
+  void cycleCleanupFailureDoesNotMakeWorkerReady() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     var attemptStarted = new CountDownLatch(1);
     var owner = new CommitOwnerService.OwnerToken("owner", 1);
-    var publicationInFlight = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
-        new EventBackfillCycle.ReadinessFailure(
-            EventBackfillCycle.ReadinessFailureCode.PUBLICATION_IN_FLIGHT));
-    publicationInFlight.addSuppressed(new IllegalStateException("backfill cleanup failed"));
     var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      request.registerCleanup(
+          () -> { throw new IllegalStateException("event history cleanup failed"); });
       attemptStarted.countDown();
-      return CompletableFuture.failedFuture(publicationInFlight);
+      return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
     }, new RequestMetrics());
     try {
       worker.start();
@@ -315,7 +310,7 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
         TimeUnit.MILLISECONDS.sleep(1);
       }
 
-      assertEquals(Optional.of(BackendFailure.Category.UNAVAILABLE), worker.lastFailure());
+      assertEquals(Optional.of(BackendFailure.Category.UNKNOWN), worker.lastFailure());
       assertFalse(worker.isReady());
       assertFalse(worker.initialReadiness().isDone());
     } finally {
