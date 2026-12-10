@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.etcdhbase.core.auth.AuthSessionException;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.BackupWriterTicketManager;
@@ -77,6 +78,34 @@ class BackupWriterTicketTest {
   }
 
   @Test
+  void definitiveAuthenticationRejectionReleasesTicketButUnavailableDependencyRetainsIt() {
+    var rejectedControl = new MemoryControl(readyState());
+    var owner = new CommitOwnerService.OwnerToken("owner", rejectedControl.state.get().ownerEpoch());
+    try (var scope = RequestScope.withoutDeadline()) {
+      var rejected = BackupWriterTicketWork.run(rejectedControl, "test-group", owner,
+          BackupWriterTicket.Kind.COMPACTION, scope,
+          ignored -> CompletableFuture.failedFuture(
+              new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN)));
+
+      assertInstanceOf(AuthSessionException.class, failure(rejected));
+      assertTrue(rejectedControl.state.get().backupWriterTickets().isEmpty());
+    }
+
+    var unavailableControl = new MemoryControl(readyState());
+    var unavailableOwner = new CommitOwnerService.OwnerToken(
+        "owner", unavailableControl.state.get().ownerEpoch());
+    try (var scope = RequestScope.withoutDeadline()) {
+      var unavailable = BackupWriterTicketWork.run(unavailableControl, "test-group", unavailableOwner,
+          BackupWriterTicket.Kind.COMPACTION, scope,
+          ignored -> CompletableFuture.failedFuture(
+              new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE)));
+
+      assertInstanceOf(AuthSessionException.class, failure(unavailable));
+      assertEquals(1, unavailableControl.state.get().backupWriterTickets().size());
+    }
+  }
+
+  @Test
   void freezeCasClosesAdmissionButKeepsExistingTicketUntilPhysicalDrain() {
     var control = new MemoryControl(readyState());
     var manager = new BackupWriterTicketManager(control);
@@ -129,6 +158,37 @@ class BackupWriterTicketTest {
 
     assertThrows(IllegalStateException.class,
         () -> frozen.claimOwner("next-owner", 100, 200));
+  }
+
+  @Test
+  void newOwnerCanRebindOnlyTheTicketForTheSelectedPublication() {
+    var initial = readyState();
+    var invocation = new io.etcdhbase.core.commit.InvocationId(
+        UUID.fromString("00000000-0000-0000-0000-000000000069"));
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(invocation);
+    var control = new MemoryControl(initial);
+    var manager = new BackupWriterTicketManager(control);
+    var slot = new io.etcdhbase.core.commit.PublicationSlot(
+        new io.etcdhbase.core.commit.TransactionId(UUID.fromString(
+            "00000000-0000-0000-0000-00000000006a")), invocation, initial.ownerEpoch(),
+        initial.publishedSequence(), initial.publishedRevision(), initial.publishedSequence() + 1,
+        initial.publishedRevision() + 1, true, ByteKey.copyOf(new byte[] {1}), ByteKey.copyOf(new byte[32]));
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var oldTicket = manager.acquire(ticketId, "test-group", BackupWriterTicket.Kind.OWNER_MUTATION,
+          "owner", initial.ownerEpoch(), scope).join();
+      mutate(control, state -> state.publish(slot));
+      mutate(control, state -> state.claimOwner("next-owner", 100, 200));
+
+      var recovered = manager.acquire(ticketId, "test-group", BackupWriterTicket.Kind.OWNER_MUTATION,
+          "next-owner", control.state.get().ownerEpoch(), scope).join();
+
+      assertEquals(ticketId, recovered.ticketId());
+      assertEquals("next-owner", recovered.ownerInstance());
+      assertTrue(manager.isAdmitted(recovered, scope).join());
+      assertEquals(1, control.state.get().backupWriterTickets().size());
+      assertFalse(manager.isAdmitted(oldTicket, scope).join());
+    }
   }
 
   private static CommitState readyState() {

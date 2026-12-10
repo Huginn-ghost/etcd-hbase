@@ -57,7 +57,7 @@ public final class BackupMaintenanceOperationStore {
     }
     return update(operationId, state -> state.beginBackupMaintenance(operationId),
         state -> state.backupMaintenanceFence().filter(fence ->
-            fence.operationId().equals(operationId)).isPresent(), scope, 0);
+            fence.operationId().equals(operationId)).isPresent(), scope, 0, true);
   }
 
   public CompletableFuture<Status> markDraining(UUID operationId, RequestScope scope) {
@@ -139,13 +139,19 @@ public final class BackupMaintenanceOperationStore {
 
   private CompletableFuture<Status> update(UUID operationId, Function<CommitState, CommitState> change,
       Predicate<CommitState> completed, RequestScope scope, int attempt) {
+    return update(operationId, change, completed, scope, attempt, false);
+  }
+
+  private CompletableFuture<Status> update(UUID operationId, Function<CommitState, CommitState> change,
+      Predicate<CommitState> completed, RequestScope scope, int attempt,
+      boolean allowAbortedReplacement) {
     if (attempt >= MAX_CAS_ATTEMPTS) return unknown();
     return control.read(scope).thenCompose(found -> {
       if (found.isEmpty()) return CompletableFuture.failedFuture(unavailable());
       ControlSnapshot observed = found.orElseThrow();
       CommitState state = observed.state();
       Optional<BackupMaintenanceFence> current = state.backupMaintenanceFence();
-      if (current.isPresent() && !current.orElseThrow().operationId().equals(operationId)) {
+      if (conflictsWithOperation(current, operationId, allowAbortedReplacement)) {
         return CompletableFuture.failedFuture(unavailable());
       }
       if (completed.test(state)) return CompletableFuture.completedFuture(
@@ -158,19 +164,21 @@ public final class BackupMaintenanceOperationStore {
       }
       return control.compareAndSet(observed, replacement, scope)
           .handle((updated, failure) -> new CasResult(updated, failure))
-          .thenCompose(result -> resolve(operationId, change, completed, scope, attempt, result));
+          .thenCompose(result -> resolve(operationId, change, completed, scope, attempt, result,
+              allowAbortedReplacement));
     });
   }
 
   private CompletableFuture<Status> resolve(UUID operationId, Function<CommitState, CommitState> change,
-      Predicate<CommitState> completed, RequestScope scope, int attempt, CasResult result) {
+      Predicate<CommitState> completed, RequestScope scope, int attempt, CasResult result,
+      boolean allowAbortedReplacement) {
     return control.read(scope).handle((found, failure) -> new ReadResult(found, failure))
         .thenCompose(read -> {
           if (read.failure() != null) return unknown();
           if (read.found().isEmpty()) return unknown();
           CommitState current = read.found().orElseThrow().state();
           Optional<BackupMaintenanceFence> fence = current.backupMaintenanceFence();
-          if (fence.isPresent() && !fence.orElseThrow().operationId().equals(operationId)) {
+          if (conflictsWithOperation(fence, operationId, allowAbortedReplacement)) {
             return CompletableFuture.failedFuture(unavailable());
           }
           if (completed.test(current)) {
@@ -179,8 +187,16 @@ public final class BackupMaintenanceOperationStore {
           if (result.failure() != null && !retryable(result.failure())) {
             return CompletableFuture.failedFuture(CompletionFailures.unwrapCompletion(result.failure()));
           }
-          return update(operationId, change, completed, scope, attempt + 1);
+          return update(operationId, change, completed, scope, attempt + 1,
+              allowAbortedReplacement);
         });
+  }
+
+  private static boolean conflictsWithOperation(Optional<BackupMaintenanceFence> current,
+      UUID operationId, boolean allowAbortedReplacement) {
+    if (current.isEmpty() || current.orElseThrow().operationId().equals(operationId)) return false;
+    return !allowAbortedReplacement
+        || current.orElseThrow().phase() != BackupMaintenanceFence.Phase.ABORTED;
   }
 
   private static boolean atLeast(CommitState state, BackupMaintenanceFence.Phase target) {

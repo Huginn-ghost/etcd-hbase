@@ -196,6 +196,41 @@ class MutationOwnerLaneTest {
   }
 
   @Test
+  void cancellingQueuedRetryDoesNotReleaseTheActiveInvocationTicket() throws Exception {
+    var firstResult = new CompletableFuture<OwnerForwarding.Reply>();
+    var firstStarted = new CountDownLatch(1);
+    try (Fixture fixture = new Fixture((request, binding, identity, scope) -> {
+      firstStarted.countDown();
+      return firstResult;
+    }, true)) {
+      var operation = request(LONG_TIMEOUT);
+      var firstScope = RequestScope.withoutDeadline();
+      var retryScope = RequestScope.withoutDeadline();
+      try {
+        var first = fixture.lane.receive("trusted-peer", operation, firstScope);
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+        var retry = fixture.lane.receive("trusted-peer", operation, retryScope);
+        assertEquals(1, fixture.queue.snapshot().waiting());
+        assertEquals(1, fixture.state.get().backupWriterTickets().size());
+
+        retryScope.cancel();
+        var cancelled = assertInstanceOf(OwnerForwarding.Unknown.class, retry.get(5, TimeUnit.SECONDS));
+        assertEquals(BackendFailure.Category.CANCELLED, cancelled.category());
+        assertEquals(1, fixture.state.get().backupWriterTickets().size(),
+            "a queued retry must not release the active request's shared durable ticket");
+
+        firstResult.complete(new OwnerForwarding.Completed(operation.invocationId().bytes()));
+        assertInstanceOf(OwnerForwarding.Completed.class, first.get(5, TimeUnit.SECONDS));
+        assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
+      } finally {
+        firstResult.complete(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
+        firstScope.close();
+        retryScope.close();
+      }
+    }
+  }
+
+  @Test
   void persistentFenceDrainsAdmittedMutationAndRejectsQueuedMutation() throws Exception {
     var firstResult = new CompletableFuture<OwnerForwarding.Reply>();
     var firstStarted = new CountDownLatch(1);
@@ -234,6 +269,48 @@ class MutationOwnerLaneTest {
         firstResult.complete(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
         firstScope.close();
         secondScope.close();
+      }
+    }
+  }
+
+  @Test
+  void queuedMutationRechecksPersistentFenceBeforeProcessing() throws Exception {
+    var firstResult = new CompletableFuture<OwnerForwarding.Reply>();
+    var firstStarted = new CountDownLatch(1);
+    var calls = new AtomicInteger();
+    try (Fixture fixture = new Fixture((request, binding, identity, scope) -> {
+      if (calls.incrementAndGet() == 1) {
+        firstStarted.countDown();
+        return firstResult;
+      }
+      return CompletableFuture.completedFuture(
+          new OwnerForwarding.Completed(request.invocationId().bytes()));
+    }, true)) {
+      var firstScope = RequestScope.withoutDeadline();
+      var queuedScope = RequestScope.withoutDeadline();
+      try {
+        var firstRequest = request(LONG_TIMEOUT);
+        var first = fixture.lane.receive("trusted-peer", firstRequest, firstScope);
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+
+        var queued = fixture.lane.receive("trusted-peer", request(LONG_TIMEOUT), queuedScope);
+        assertEquals(1, fixture.queue.snapshot().waiting());
+        assertFalse(queued.isDone());
+        fixture.state.updateAndGet(state -> state.beginBackupMaintenance(
+            java.util.UUID.fromString("00000000-0000-0000-0000-000000000068")));
+
+        firstResult.complete(new OwnerForwarding.Completed(firstRequest.invocationId().bytes()));
+        assertInstanceOf(OwnerForwarding.Completed.class, first.get(5, TimeUnit.SECONDS));
+        var rejected = assertInstanceOf(OwnerForwarding.Unknown.class, queued.get(5, TimeUnit.SECONDS));
+        assertEquals(BackendFailure.Category.UNAVAILABLE, rejected.category());
+        assertEquals(1, calls.get(), "the queued mutation must not reach its processor");
+        assertTrue(fixture.state.get().backupWriterTickets().isEmpty());
+        assertEquals(BackupMaintenanceFence.Phase.FENCING,
+            fixture.state.get().backupMaintenanceFence().orElseThrow().phase());
+      } finally {
+        firstResult.complete(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
+        firstScope.close();
+        queuedScope.close();
       }
     }
   }

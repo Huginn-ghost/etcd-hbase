@@ -34,11 +34,13 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.AsyncTable;
+import org.apache.hadoop.hbase.client.AdvancedScanResultConsumer;
 import org.apache.hadoop.hbase.client.CheckAndMutate;
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Durability;
@@ -229,61 +231,90 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       Scan request = new Scan().setLimit(BACKUP_SCAN_ROWS + 1).setCaching(1)
           .setMaxResultSize(BACKUP_SCAN_BYTES).readAllVersions().addFamily(binding.family());
       after.ifPresent(cursor -> request.withStartRow(cursor.bytes(), false));
-      return execute(scope, binding, table -> table.scanAll(request))
-          .thenComposeAsync(found -> processPage(binding, after, pageNumber, found), BACKUP_CONTINUE);
+      return execute(scope, binding, table -> scanPage(table, binding, request, after))
+          .thenComposeAsync(found -> continueTable(binding, pageNumber, found.more, found.cursor),
+              BACKUP_CONTINUE);
     }
 
-    private CompletableFuture<Void> processPage(StorageTableBinding binding, Optional<ByteKey> after,
-        int pageNumber, List<Result> found) {
-      active();
-      if (found.size() > BACKUP_SCAN_ROWS + 1) {
-        return CompletableFuture.failedFuture(new IllegalStateException("HBase scan exceeded its row limit"));
-      }
-      if (!pageFitsByteBudget(found)) {
-        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
-      }
-      boolean more = found.size() > BACKUP_SCAN_ROWS;
-      int rowCount = Math.min(found.size(), BACKUP_SCAN_ROWS);
-      return digestRows(binding, found, after, rowCount)
-          .thenCompose(cursor -> continueTable(binding, pageNumber, more, cursor));
+    private CompletableFuture<PhysicalScanPage> scanPage(AsyncTable<?> table,
+        StorageTableBinding binding, Scan request, Optional<ByteKey> after) {
+      var completion = new CompletableFuture<PhysicalScanPage>();
+      var page = new PhysicalScanPage(after.orElse(null));
+      var stoppedByCollector = new AtomicReference<Throwable>();
+      advancedScanTable(table).scan(request, new AdvancedScanResultConsumer() {
+        @Override
+        public void onNext(Result[] results, AdvancedScanResultConsumer.ScanController controller) {
+          if (scope.isDeadlineExceeded() || scope.isClosed()) {
+            stopPhysicalScan(scope, controller);
+            return;
+          }
+          try {
+            for (Result result : results) {
+              if (!acceptPhysicalResult(binding, result, page, controller)) return;
+            }
+          } catch (BackendFailure failure) {
+            stopPhysicalScan(controller, stoppedByCollector, failure);
+          } catch (RuntimeException failure) {
+            stopPhysicalScan(controller, stoppedByCollector, failure);
+          }
+        }
+
+        @Override
+        public void onHeartbeat(AdvancedScanResultConsumer.ScanController controller) {
+          if (scope.isDeadlineExceeded() || scope.isClosed()) stopPhysicalScan(scope, controller);
+        }
+
+        @Override
+        public void onError(Throwable error) {
+          Throwable failure = stoppedByCollector.get();
+          completion.completeExceptionally(failure == null ? HBaseFailures.classify(error) : failure);
+        }
+
+        @Override
+        public void onComplete() {
+          if (completion.isDone()) return;
+          Throwable failure = stoppedByCollector.get();
+          if (failure != null) {
+            completion.completeExceptionally(failure);
+          } else if (scope.isDeadlineExceeded() || scope.isClosed()) {
+            completion.completeExceptionally(new BackendFailure(scope.isDeadlineExceeded()
+                ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
+          } else {
+            completion.complete(page);
+          }
+        }
+      });
+      return completion;
     }
 
-    private boolean pageFitsByteBudget(List<Result> found) {
-      long pageBytes = 0;
-      for (Result result : found) {
-        pageBytes = Math.addExact(pageBytes, encodedResultBytes(result));
-        if (pageBytes > BACKUP_SCAN_BYTES) return false;
+    private boolean acceptPhysicalResult(StorageTableBinding binding, Result result,
+        PhysicalScanPage page, AdvancedScanResultConsumer.ScanController controller)
+        throws BackendFailure {
+      long rowBytes = encodedResultBytes(result);
+      if (!page.budget.tryAdd(rowBytes)) {
+        page.more = true;
+        controller.terminate();
+        return false;
       }
+      if (rows >= BACKUP_SCAN_MAX_ROWS || bytes > BACKUP_SCAN_MAX_BYTES - rowBytes) {
+        throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+      }
+      byte[] row = result.getRow();
+      if (row == null || row.length == 0) {
+        throw new IllegalStateException("KV closure scan returned a row without an identity");
+      }
+      ByteKey identity = ByteKey.copyOf(row);
+      if (page.cursor != null && page.cursor.compareTo(identity) >= 0) {
+        throw new IllegalStateException("KV closure scan cursor did not advance");
+      }
+      binding.codec().decode(row);
+      validateBackupRow(binding, row, result, rowKind(binding));
+      long digestedBytes = digestRow(binding, row, result);
+      if (digestedBytes != rowBytes) throw new IllegalStateException("KV scan byte accounting differs");
+      rows = Math.addExact(rows, 1);
+      bytes = Math.addExact(bytes, rowBytes);
+      page.cursor = identity;
       return true;
-    }
-
-    private CompletableFuture<ByteKey> digestRows(StorageTableBinding binding, List<Result> found,
-        Optional<ByteKey> after, int rowCount) {
-      ByteKey cursor = after.orElse(null);
-      for (int index = 0; index < rowCount; index++) {
-        Result result = found.get(index);
-        byte[] row = result.getRow();
-        if (row == null || row.length == 0) {
-          return CompletableFuture.failedFuture(
-              new IllegalStateException("KV closure scan returned a row without an identity"));
-        }
-        ByteKey identity = ByteKey.copyOf(row);
-        if (cursor != null && cursor.compareTo(identity) >= 0) {
-          return CompletableFuture.failedFuture(
-              new IllegalStateException("KV closure scan cursor did not advance"));
-        }
-        binding.codec().decode(row);
-        validateBackupRow(binding, row, result, rowKind(binding));
-        long rowBytes = digestRow(binding, row, result);
-        rows = Math.addExact(rows, 1);
-        bytes = Math.addExact(bytes, rowBytes);
-        if (rowBytes > BACKUP_SCAN_BYTES || rows > BACKUP_SCAN_MAX_ROWS
-            || bytes > BACKUP_SCAN_MAX_BYTES) {
-          return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
-        }
-        cursor = identity;
-      }
-      return CompletableFuture.completedFuture(cursor);
     }
 
     private CompletableFuture<Void> continueTable(StorageTableBinding binding, int pageNumber,
@@ -346,6 +377,51 @@ public final class HBaseMaterializationStore implements MaterializationStore {
       }
       return encodedBytes;
     }
+
+    private final class PhysicalScanPage {
+      private ByteKey cursor;
+      private final BackupPageBudget budget = new BackupPageBudget();
+      private boolean more;
+
+      private PhysicalScanPage(ByteKey cursor) { this.cursor = cursor; }
+    }
+
+    private void stopPhysicalScan(RequestScope requestScope,
+        AdvancedScanResultConsumer.ScanController controller) {
+      if (requestScope.isDeadlineExceeded()) requestScope.cancel();
+      controller.terminate();
+    }
+
+    private void stopPhysicalScan(AdvancedScanResultConsumer.ScanController controller,
+        AtomicReference<Throwable> stoppedByCollector, Throwable failure) {
+      stoppedByCollector.compareAndSet(null, failure);
+      try {
+        controller.terminate();
+      } catch (RuntimeException terminationFailure) {
+        failure.addSuppressed(terminationFailure);
+      }
+    }
+  }
+
+  static final class BackupPageBudget {
+    private long bytes;
+    private int rows;
+
+    boolean tryAdd(long rowBytes) throws BackendFailure {
+      if (rowBytes <= 0) throw new IllegalArgumentException("KV scan row must have positive encoded size");
+      if (rowBytes > BACKUP_SCAN_BYTES) {
+        throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+      }
+      if (rows >= BACKUP_SCAN_ROWS || bytes > BACKUP_SCAN_BYTES - rowBytes) return false;
+      bytes = Math.addExact(bytes, rowBytes);
+      rows++;
+      return true;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static AsyncTable<AdvancedScanResultConsumer> advancedScanTable(AsyncTable<?> table) {
+    return (AsyncTable<AdvancedScanResultConsumer>) table;
   }
 
   private void validateBackupRow(StorageTableBinding binding, byte[] row, Result result,

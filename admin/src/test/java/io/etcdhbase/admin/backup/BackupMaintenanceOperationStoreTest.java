@@ -126,6 +126,25 @@ class BackupMaintenanceOperationStoreTest {
     }
   }
 
+  @Test
+  void safeAbortAllowsANewOperationAndKeepsOldOperationIdentityIsolated() {
+    var control = new MemoryControl(readyState());
+    var operations = new BackupMaintenanceOperationStore(control);
+    UUID firstId = UUID.fromString("00000000-0000-0000-0000-00000000007a");
+    UUID nextId = UUID.fromString("00000000-0000-0000-0000-00000000007b");
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var first = operations.begin(firstId, scope).join();
+      operations.abort(firstId, scope).join();
+      var next = operations.begin(nextId, scope).join();
+
+      assertEquals(BackupMaintenanceFence.Phase.FENCING, next.phase());
+      assertEquals(first.generation() + 1, next.generation());
+      assertEquals(nextId, next.operationId());
+      assertThrows(CompletionException.class, () -> operations.begin(firstId, scope).join());
+    }
+  }
+
   private static CommitState readyState() {
     var namespace = ByteKey.copyOf(new byte[16]);
     return CommitState.initial(PROFILE, 7).claimOwner("owner", 10, 100)

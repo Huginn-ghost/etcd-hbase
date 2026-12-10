@@ -1,5 +1,6 @@
 package io.etcdhbase.core.commit;
 
+import io.etcdhbase.core.auth.AuthSessionException;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
@@ -187,7 +188,7 @@ public final class BackupWriterTicketWork {
         && state.ownerEpoch() == owner.epoch();
   }
 
-  private static boolean supportsWriterTickets(CommitState state) {
+  static boolean supportsWriterTickets(CommitState state) {
     return state.formatVersion() >= CommitState.EVENT_REGISTRY_FORMAT_VERSION
         && state.supportsAuthorizationBarrier()
         && state.supportsEventRevisionIndex()
@@ -270,6 +271,12 @@ public final class BackupWriterTicketWork {
   }
 
   private static boolean safeToRelease(Throwable failure) {
+    if (failure instanceof AuthSessionException auth) {
+      return switch (auth.reason()) {
+        case INVALID_CREDENTIALS, PERMISSION_DENIED, INVALID_TOKEN, RESOURCE_LIMIT -> true;
+        case DEPENDENCY_UNAVAILABLE -> false;
+      };
+    }
     if (!(failure instanceof BackendFailure backend)) return false;
     return switch (backend.category()) {
       case AUTHENTICATION, INVALID_AUTH_TOKEN, PERMISSION, RESOURCE_LIMIT -> true;

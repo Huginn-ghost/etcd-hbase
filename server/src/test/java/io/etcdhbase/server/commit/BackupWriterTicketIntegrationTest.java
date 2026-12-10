@@ -36,10 +36,13 @@ import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.OwnerForwarding;
 import io.etcdhbase.core.commit.PublicationSlot;
+import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
+import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
+import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
@@ -62,6 +65,31 @@ import org.junit.jupiter.api.Test;
 
 class BackupWriterTicketIntegrationTest {
   private static final ByteKey PROFILE = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void serialMutationQueueCarriesTheAdmittedTicketIntoItsServiceScope()
+      throws InterruptedException {
+    var control = new MemoryControl(readyState());
+    var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());
+    var ticketId = UUID.fromString("00000000-0000-0000-0000-000000000090");
+    var queue = new SerialMutationQueue(1, 1024, Duration.ofSeconds(5));
+    try (var scope = RequestScope.withoutDeadline()) {
+      var result = BackupWriterTicketWork.run(control, "table-group", owner,
+          BackupWriterTicket.Kind.OWNER_MUTATION, ticketId, scope, admitted ->
+              queue.submit(1, admitted, serviceScope ->
+                  BackupWriterTicketWork.runForCurrentOwner(control, "table-group",
+                      BackupWriterTicket.Kind.OWNER_MUTATION, ticketId, serviceScope,
+                      transferred -> CompletableFuture.completedFuture(
+                          transferred.backupWriterTicket().orElseThrow()))));
+
+      assertEquals(ticketId, result.join().ticketId());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    } finally {
+      queue.close();
+      queue.drained().join();
+      assertTrue(queue.awaitTermination(Duration.ofSeconds(5)));
+    }
+  }
 
   @Test
   void publicationHandoffTransfersNonMutationTicketToDetachedServiceScope() throws Exception {
@@ -561,6 +589,74 @@ class BackupWriterTicketIntegrationTest {
         Optional.of(shortIdentity), secondPage));
     assertThrows(IllegalStateException.class, () -> TableGroupBackupClosureVerifier.validatePageCursor(
         Optional.of(longIdentity), secondPage));
+  }
+
+  @Test
+  void closureLeaseEnumerationMustResolveTheExactStateAtTheCut() {
+    long leaseId = 17;
+    long sequence = 8;
+    var identity = io.etcdhbase.core.lease.LeaseRecordIdentity.stateVersion(leaseId, sequence);
+    var state = io.etcdhbase.core.lease.LeaseState.grant(
+        new io.etcdhbase.core.lease.LeaseIdentity(leaseId, 1), 60, 10_000, sequence);
+    var row = new SystemRecordEntry(identity,
+        io.etcdhbase.hbase.codec.LeaseStateMessages.encode(state));
+    var enumeration = io.etcdhbase.core.lease.LeaseRecordIdentity.enumeration(leaseId);
+    var pointer = new io.etcdhbase.core.lease.LeaseEnumerationPointer(sequence);
+
+    assertTrue(TableGroupBackupClosureVerifier.leaseEnumerationMatches(
+        enumeration, pointer, sequence, row));
+    assertFalse(TableGroupBackupClosureVerifier.leaseEnumerationMatches(
+        enumeration, pointer, sequence, null));
+    assertFalse(TableGroupBackupClosureVerifier.leaseEnumerationMatches(
+        enumeration, new io.etcdhbase.core.lease.LeaseEnumerationPointer(sequence + 1),
+        sequence, row));
+    assertTrue(TableGroupBackupClosureVerifier.leaseEnumerationMatches(
+        enumeration, new io.etcdhbase.core.lease.LeaseEnumerationPointer(sequence + 1),
+        sequence, null), "a pointer newer than the cut is not dereferenced at this cut");
+    var otherLease = io.etcdhbase.core.lease.LeaseState.grant(
+        new io.etcdhbase.core.lease.LeaseIdentity(leaseId + 1, 1), 60, 10_000, sequence);
+    assertFalse(TableGroupBackupClosureVerifier.leaseStateMatchesIdentity(identity, otherLease));
+  }
+
+  @Test
+  void closureAcceptsAnOldLeaseEnumerationOnlyThroughItsMatchingRetirementTombstone() {
+    long leaseId = 18;
+    var identity = io.etcdhbase.core.lease.LeaseRecordIdentity.enumeration(leaseId);
+    var tombstone = new RetirementTombstone(SystemRecordType.LEASE_ENUMERATION, identity,
+        PROFILE, 1, InvocationId.create(), SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE,
+        0, 8);
+
+    assertTrue(TableGroupBackupClosureVerifier.retirementTombstoneMatches(
+        SystemRecordType.LEASE_ENUMERATION, identity, tombstone));
+    assertFalse(TableGroupBackupClosureVerifier.retirementTombstoneMatches(
+        SystemRecordType.LEASE_STATE, identity, tombstone));
+    assertFalse(TableGroupBackupClosureVerifier.retirementTombstoneMatches(
+        SystemRecordType.LEASE_ENUMERATION,
+        io.etcdhbase.core.lease.LeaseRecordIdentity.enumeration(leaseId + 1), tombstone));
+  }
+
+  @Test
+  void closureMemberDirectoryRootBindsEveryPageAndItsDigest() {
+    var generationId = ByteKey.copyOf(new byte[] {1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0});
+    var binding = new io.etcdhbase.core.membership.DeploymentBindingFence(
+        new io.etcdhbase.core.membership.DeploymentBinding.Key("trust", "bound-group", 7), 1, 1);
+    var page = new io.etcdhbase.core.membership.MemberDirectoryStore.Page(
+        "bound-group", 1, generationId, 0, 1, List.of(binding));
+    var pages = List.of(page);
+    var provisional = new io.etcdhbase.core.membership.MemberDirectoryStore.Root(
+        "bound-group", 1, generationId, 1, 1, java.time.Instant.ofEpochSecond(100),
+        ByteKey.copyOf(new byte[32]));
+    var root = new io.etcdhbase.core.membership.MemberDirectoryStore.Root(
+        "bound-group", 1, generationId, 1, 1, provisional.expiresAt(),
+        TableGroupBackupClosureVerifier.memberDirectoryDigest(provisional, pages));
+    var pageIdentity = TableGroupBackupClosureVerifier.memberDirectoryPageIdentity(1, generationId, 0);
+
+    assertTrue(TableGroupBackupClosureVerifier.memberDirectoryPageMatches(
+        pageIdentity, page, "bound-group"));
+    assertTrue(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, pages, "bound-group"));
+    assertFalse(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, List.of(), "bound-group"));
+    assertFalse(TableGroupBackupClosureVerifier.memberDirectoryRootMatches(root, pages, "other-group"));
   }
 
   @Test

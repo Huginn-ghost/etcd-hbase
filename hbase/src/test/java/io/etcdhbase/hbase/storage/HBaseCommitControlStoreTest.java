@@ -162,6 +162,29 @@ class HBaseCommitControlStoreTest {
         "a structurally valid decoded cut cannot bypass the persisted phase transition");
   }
 
+  @Test
+  void selectedPublicationTicketRebindIsAnExactSameCountControlTransition() {
+    var initial = backupReadyState();
+    var invocation = new io.etcdhbase.core.commit.InvocationId(UUID.fromString(
+        "00000000-0000-0000-0000-0000000000a1"));
+    UUID ticketId = io.etcdhbase.core.commit.BackupWriterTicketWork.ticketIdForInvocation(invocation);
+    var oldTicket = new BackupWriterTicket(ticketId, "group-a", FINGERPRINT,
+        writerAdmissionGeneration(initial), "owner", initial.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var selected = initial.admitBackupWriter(oldTicket).publish(new io.etcdhbase.core.commit.PublicationSlot(
+        new io.etcdhbase.core.commit.TransactionId(UUID.fromString(
+            "00000000-0000-0000-0000-0000000000a2")), invocation, initial.ownerEpoch(),
+        0, 7, 1, 8, true, FINGERPRINT, FINGERPRINT)).claimOwner("next", 100, 200);
+    var newTicket = new BackupWriterTicket(ticketId, "group-a", FINGERPRINT,
+        selected.backupFenceGeneration(), "next", selected.ownerEpoch(), BackupWriterTicket.Kind.OWNER_MUTATION);
+    var recovered = selected.rebindSelectedPublicationWriter(newTicket);
+
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected, recovered));
+    assertEquals(1, recovered.backupWriterTickets().size());
+    assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected,
+        recovered.releaseBackupWriter(ticketId)));
+  }
+
   private static CommitState backupReadyState() {
     var namespace = ByteKey.copyOf(new byte[16]);
     return CommitState.initial(FINGERPRINT, 7).claimOwner("owner", 10, 100)
@@ -172,6 +195,11 @@ class HBaseCommitControlStoreTest {
         .reserveEventRegistry("owner", 5, 15, namespace)
         .upgradeEventRegistryFormat("owner", 6, 16, namespace)
         .enableAuthorizationBarrier("owner", 7, 17);
+  }
+
+  private static long writerAdmissionGeneration(CommitState state) {
+    return state.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        ? 1 : state.backupFenceGeneration();
   }
 
   private static CommitState restoreBarrier(CommitState state, long barrier, long stateVersion) {

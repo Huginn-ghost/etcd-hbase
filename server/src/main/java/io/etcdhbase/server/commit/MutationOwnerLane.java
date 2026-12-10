@@ -1,6 +1,7 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketManager;
 import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.MutationOperationEnvelope;
@@ -13,7 +14,6 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 
 /** Serializes forwarded mutations before the receiver captures and binds their logical base. */
@@ -71,11 +71,12 @@ public final class MutationOwnerLane {
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
     }
     long entered = nanoTime.getAsLong();
-    var receiverStarted = new AtomicBoolean();
     long bytes = ENVELOPE_ALLOWANCE + 8L * request.operationBytes().length()
         + 2L * request.authorizationContextReference().length() + 2L * tableGroup.length();
     boolean reserved = operationKind == MutationOperationEnvelope.Kind.LEASE_REVOKE
         || operationKind == MutationOperationEnvelope.Kind.LEASE_EXPIRY_STEP;
+    BackupWriterTicket.Kind ticketKind = writerKind(operationKind);
+    var ticketId = BackupWriterTicketWork.ticketIdForInvocation(request.invocationId());
     try {
       java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> work = serviceScope -> {
         long elapsed = nanoTime.getAsLong() - entered;
@@ -96,13 +97,17 @@ public final class MutationOwnerLane {
         if (remaining <= 0) {
           return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.TIMEOUT));
         }
-        receiverStarted.set(true);
         MutationForwardRequest delivered = new MutationForwardRequest(request.tableGroupId(),
             request.invocationId(), request.requestDigest(), request.authorizationScopeDigest(),
             request.authorizationContextReference(), request.expectedOwnerEpoch(), remaining,
             request.hopCount(), request.operationBytes());
-        return receiver.receive(peerIdentity, delivered, serviceScope)
-            .thenApply(reply -> validateReceipt(request, reply));
+        return BackupWriterTicketWork.runForCurrentOwner(receiver.controlStore(), tableGroup,
+            ticketKind, ticketId,
+            serviceScope,
+            admitted -> receiver.receive(peerIdentity, delivered, admitted)
+                .thenApply(reply -> validateReceipt(request, reply)),
+            reply -> !(reply instanceof OwnerForwarding.Unknown unknown
+                && uncertain(unknown.category())));
       };
       java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> enqueue =
           admitted -> {
@@ -119,16 +124,13 @@ public final class MutationOwnerLane {
               return new OwnerForwarding.Unknown(category(failure));
             });
           };
-      return BackupWriterTicketWork.runForCurrentOwner(receiver.controlStore(), tableGroup,
-          writerKind(operationKind), BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()),
-          scope, admitted ->
-              enqueue.apply(admitted).thenCompose(reply -> {
-                if (receiverStarted.get() && reply instanceof OwnerForwarding.Unknown unknown
-                    && uncertain(unknown.category())) {
-                  return CompletableFuture.failedFuture(new BackendFailure(unknown.category()));
-                }
-                return CompletableFuture.completedFuture(reply);
-              }))
+      return new BackupWriterTicketManager(receiver.controlStore())
+          .mayEnterLocalQueue(ticketId, tableGroup, ticketKind,
+              request.expectedOwnerEpoch(), scope)
+          .thenCompose(admitted -> admitted
+              ? enqueue.apply(scope)
+              : CompletableFuture.completedFuture(
+                  new OwnerForwarding.Unknown(BackendFailure.Category.UNAVAILABLE)))
           .exceptionally(failure -> new OwnerForwarding.Unknown(category(failure)));
     } catch (RuntimeException failure) {
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(category(failure)));

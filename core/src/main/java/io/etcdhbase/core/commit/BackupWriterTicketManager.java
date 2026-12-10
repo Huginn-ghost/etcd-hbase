@@ -17,6 +17,70 @@ public final class BackupWriterTicketManager {
     this.control = Objects.requireNonNull(control, "control");
   }
 
+  /**
+   * Rejects requests already fenced before they consume local queue capacity. This read is only
+   * an early filter; the ticket CAS in {@link #acquire} remains the authoritative admission.
+   */
+  public CompletableFuture<Boolean> mayEnterLocalQueue(UUID ticketId, String tableGroupId,
+      BackupWriterTicket.Kind kind, long expectedOwnerEpoch, RequestScope scope) {
+    Objects.requireNonNull(ticketId, "ticketId");
+    Objects.requireNonNull(tableGroupId, "tableGroupId");
+    Objects.requireNonNull(kind, "kind");
+    Objects.requireNonNull(scope, "scope");
+    if (control.tableGroupId().filter(tableGroupId::equals).isEmpty()) {
+      return CompletableFuture.completedFuture(false);
+    }
+    var inherited = scope.backupWriterTicket();
+    if (inherited.isPresent()) {
+      return isAdmitted(inherited.orElseThrow(), scope);
+    }
+    return control.read(scope).thenApply(found -> found.filter(snapshot ->
+        mayEnterLocalQueue(snapshot.state(), ticketId, tableGroupId, kind, expectedOwnerEpoch))
+        .isPresent());
+  }
+
+  private static boolean mayEnterLocalQueue(CommitState state, UUID ticketId,
+      String tableGroupId, BackupWriterTicket.Kind kind, long expectedOwnerEpoch) {
+    if (!BackupWriterTicketWork.supportsWriterTickets(state)) return true;
+    if (state.ownerInstance().isEmpty() || state.ownerEpoch() != expectedOwnerEpoch) return false;
+    String ownerInstance = state.ownerInstance().orElseThrow();
+    var existing = state.backupWriterTickets().stream()
+        .filter(ticket -> ticket.ticketId().equals(ticketId)).findFirst();
+    if (existing.isPresent()) {
+      BackupWriterTicket ticket = existing.orElseThrow();
+      boolean alreadyBoundToOwner = ticket.tableGroupId().equals(tableGroupId)
+          && ticket.kind() == kind
+          && ticket.ownerInstance().equals(ownerInstance)
+          && ticket.ownerEpoch() == expectedOwnerEpoch
+          && ticket.profileFingerprint().equals(state.profileFingerprint());
+      return alreadyBoundToOwner || canRebindSelectedPublication(
+          state, ticket, tableGroupId, ownerInstance, expectedOwnerEpoch, kind);
+    }
+    return state.backupMaintenanceFence().filter(BackupMaintenanceFence::admissionClosed).isEmpty()
+        && state.backupWriterTickets().size() < CommitState.MAX_BACKUP_WRITER_TICKETS;
+  }
+
+  private static boolean canRebindSelectedPublication(CommitState state, BackupWriterTicket existing,
+      String tableGroupId, String ownerInstance, long ownerEpoch, BackupWriterTicket.Kind kind) {
+    if (!existing.tableGroupId().equals(tableGroupId)) return false;
+    try {
+      state.rebindSelectedPublicationWriter(reboundTicket(
+          state, existing, tableGroupId, ownerInstance, ownerEpoch, kind));
+      return true;
+    } catch (IllegalArgumentException | IllegalStateException | ArithmeticException rejected) {
+      return false;
+    }
+  }
+
+  private static BackupWriterTicket reboundTicket(CommitState state, BackupWriterTicket existing,
+      String tableGroupId, String ownerInstance, long ownerEpoch, BackupWriterTicket.Kind kind) {
+    long generation = state.backupMaintenanceFence()
+        .filter(BackupMaintenanceFence::admissionClosed)
+        .map(ignored -> existing.generation()).orElse(state.backupFenceGeneration());
+    return new BackupWriterTicket(existing.ticketId(), tableGroupId,
+        state.profileFingerprint(), generation, ownerInstance, ownerEpoch, kind);
+  }
+
   /** The caller creates ticketId once and reuses it across retries and unknown acknowledgements. */
   public CompletableFuture<BackupWriterTicket> acquire(UUID ticketId, String tableGroupId,
       BackupWriterTicket.Kind kind, String ownerInstance, long ownerEpoch, RequestScope scope) {
@@ -48,7 +112,22 @@ public final class BackupWriterTicketManager {
             && ticket.ownerEpoch() == ownerEpoch && ticket.profileFingerprint().equals(state.profileFingerprint())) {
           return CompletableFuture.completedFuture(ticket);
         }
-        return CompletableFuture.failedFuture(new IllegalStateException("backup ticket ID is already bound"));
+        if (state.ownerInstance().filter(ownerInstance::equals).isEmpty()
+            || state.ownerEpoch() != ownerEpoch) {
+          return CompletableFuture.failedFuture(
+              new IllegalStateException("backup ticket ID is already bound"));
+        }
+        BackupWriterTicket rebound;
+        CommitState replacement;
+        try {
+          rebound = reboundTicket(state, ticket, tableGroupId, ownerInstance, ownerEpoch, kind);
+          replacement = state.rebindSelectedPublicationWriter(rebound);
+        } catch (IllegalArgumentException | IllegalStateException | ArithmeticException invalid) {
+          return CompletableFuture.failedFuture(invalid);
+        }
+        return control.compareAndSet(observed, replacement, scope)
+            .handle((updated, failure) -> new CasResult(updated, failure))
+            .thenCompose(result -> resolveAcquire(rebound, scope, attempt, result));
       }
       if (state.ownerInstance().filter(ownerInstance::equals).isEmpty() || state.ownerEpoch() != ownerEpoch) {
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));

@@ -338,6 +338,52 @@ public final class CommitState {
         physicalCompactionSummary, backupMaintenanceFence, admitted, admissionGeneration);
   }
 
+  /** Rebinds an outstanding ticket only when its exact invocation owns the selected publication. */
+  public CommitState rebindSelectedPublicationWriter(BackupWriterTicket replacement) {
+    Objects.requireNonNull(replacement, "replacement");
+    PublicationSlot selected = publication.orElseThrow(
+        () -> new IllegalStateException("publication recovery has no selected transaction"));
+    int ticketIndex = indexOfBackupWriter(replacement.ticketId());
+    if (ticketIndex < 0) throw new IllegalStateException("selected publication writer ticket is missing");
+    BackupWriterTicket existing = backupWriterTickets.get(ticketIndex);
+    boolean sameOwner = existing.ownerInstance().equals(ownerInstance.orElse(null))
+        && existing.ownerEpoch() == ownerEpoch;
+    Optional<BackupMaintenanceFence> fence = backupMaintenanceFence
+        .filter(BackupMaintenanceFence::admissionClosed);
+    long expectedGeneration = fence.map(ignored -> existing.generation())
+        .orElse(backupFenceGeneration);
+    if (!BackupWriterTicketWork.ticketIdForInvocation(selected.invocationId())
+            .equals(replacement.ticketId())
+        || ownerInstance.filter(replacement.ownerInstance()::equals).isEmpty()
+        || replacement.ownerEpoch() != ownerEpoch
+        || replacement.generation() != expectedGeneration
+        || !replacement.profileFingerprint().equals(profileFingerprint)
+        || fence.isPresent() && (!sameOwner
+            || existing.generation() != fence.orElseThrow().generation() - 1)) {
+      throw new IllegalStateException("publication recovery ticket is not owned by the current writer");
+    }
+    if (!existing.tableGroupId().equals(replacement.tableGroupId())
+        || !existing.profileFingerprint().equals(profileFingerprint)
+        || existing.kind() != replacement.kind()
+        || existing.ownerEpoch() != selected.ownerEpoch()
+        || existing.ownerEpoch() == ownerEpoch
+            && !existing.ownerInstance().equals(ownerInstance.orElseThrow())) {
+      throw new IllegalStateException("selected publication ticket belongs to another writer");
+    }
+    var rebound = new java.util.ArrayList<>(backupWriterTickets);
+    rebound.set(ticketIndex, replacement);
+    return copyWithBackup(nextStateVersion(), backupMaintenanceFence, rebound, backupFenceGeneration,
+        ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, publication,
+        publishedSequence, publishedRevision, finalizedSequence, finalizedRevision);
+  }
+
+  private int indexOfBackupWriter(java.util.UUID ticketId) {
+    for (int index = 0; index < backupWriterTickets.size(); index++) {
+      if (backupWriterTickets.get(index).ticketId().equals(ticketId)) return index;
+    }
+    return -1;
+  }
+
   /** Releases a ticket only after its caller has completed or definitively failed all producers. */
   public CommitState releaseBackupWriter(java.util.UUID ticketId) {
     Objects.requireNonNull(ticketId, "ticketId");

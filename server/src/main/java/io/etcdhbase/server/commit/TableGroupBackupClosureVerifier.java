@@ -1,6 +1,10 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.admin.backup.BackupClosureVerifier;
+import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryPhase;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecordCodec;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.BackupMaintenanceFence;
 import io.etcdhbase.core.commit.CommitControlStore;
@@ -17,12 +21,12 @@ import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.HistoryGcCheckpoint;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationRepository;
-import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.commit.ManifestCatalog;
 import io.etcdhbase.core.commit.ManifestRoot;
 import io.etcdhbase.core.commit.ResultCatalog;
 import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultReference;
+import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.SystemRecordEntry;
@@ -34,8 +38,10 @@ import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseBindingIdentity;
 import io.etcdhbase.core.lease.LeaseEnumerationPointer;
+import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
 import io.etcdhbase.core.lease.LeaseState;
+import io.etcdhbase.core.membership.MemberDirectoryStore;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
 import io.etcdhbase.hbase.codec.CommitControlMessages;
@@ -47,6 +53,7 @@ import io.etcdhbase.hbase.codec.LeaseGrantResultMessages;
 import io.etcdhbase.hbase.codec.LeaseStateMessages;
 import io.etcdhbase.hbase.codec.MaintenanceAlarmMessages;
 import io.etcdhbase.hbase.codec.ManifestMessages;
+import io.etcdhbase.hbase.codec.MemberDirectoryMessages;
 import io.etcdhbase.hbase.codec.ResultMessages;
 import io.etcdhbase.hbase.codec.RowFenceMessages;
 import io.etcdhbase.hbase.codec.SystemRecordRetirementMessages;
@@ -54,6 +61,9 @@ import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -490,7 +500,7 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
         put(digest, encoded.bytes());
         if (live == null) {
           var retired = SystemRecordRetirementMessages.decode(encoded.bytes());
-          if (retired.type() != type || !retired.identity().equals(identity)) {
+          if (!retirementTombstoneMatches(type, identity, retired)) {
             throw new IllegalStateException("J52 tombstone differs from its scanned row");
           }
           return inspect(type, bucket, page, index + 1);
@@ -523,6 +533,9 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
           case ROW_FENCE -> validateRowFence(entry);
           case MAINTENANCE_ALARM -> validateMaintenanceAlarm(entry);
           case DEPLOYMENT_BINDING -> validateDeploymentBinding(entry);
+          case BOOTSTRAP_ACTIVE -> validateBootstrapActive(entry);
+          case MEMBER_DIRECTORY_ROOT -> validateMemberDirectoryRoot(entry);
+          case MEMBER_DIRECTORY_PAGE -> validateMemberDirectoryPage(entry);
           case CONTROL -> throw new IllegalStateException("control rows require the authoritative control reader");
           case SNAPSHOT_PIN -> validateSnapshotPin(entry);
           case MATERIALIZATION -> failed("materialization record has no current read-only closure decoder");
@@ -576,14 +589,24 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
 
     private CompletableFuture<Void> validateLeaseState(SystemRecordEntry entry) {
       LeaseState state = LeaseStateMessages.decode(entry.value());
-      return LeaseRecordIdentity.sequence(entry.identity()) == state.sequence()
+      return leaseStateMatchesIdentity(entry.identity(), state)
           ? CompletableFuture.completedFuture(null)
-          : failed("Lease state row sequence differs from its payload");
+          : failed("Lease state row identity differs from its payload");
     }
 
     private CompletableFuture<Void> validateLeaseEnumeration(SystemRecordEntry entry) {
-      LeaseEnumerationPointer.decode(entry.value());
-      return CompletableFuture.completedFuture(null);
+      long leaseId = LeaseRecordIdentity.leaseId(entry.identity());
+      if (!LeaseRecordIdentity.enumeration(leaseId).equals(entry.identity())) {
+        return failed("Lease enumeration identity is not canonical");
+      }
+      LeaseEnumerationPointer pointer = LeaseEnumerationPointer.decode(entry.value());
+      if (pointer.sequence() > request.sequence()) return CompletableFuture.completedFuture(null);
+      return records.latestAtOrBefore(SystemRecordType.LEASE_STATE,
+          LeaseRecordIdentity.routePrefix(leaseId), request.sequence(), scope)
+          .thenCompose(found -> leaseEnumerationMatches(
+              entry.identity(), pointer, request.sequence(), found.orElse(null))
+              ? CompletableFuture.completedFuture(null)
+              : failed("Lease pointer has no matching durable state at the cut"));
     }
 
     private CompletableFuture<Void> validateExpiryCandidate(SystemRecordEntry entry) {
@@ -650,13 +673,67 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
       return CompletableFuture.completedFuture(null);
     }
 
+    private CompletableFuture<Void> validateBootstrapActive(SystemRecordEntry entry) {
+      BootstrapRegistryRecord active = new BootstrapRegistryRecordCodec().decode(entry.value().bytes());
+      return active.recordVersion() == BootstrapRegistryRecord.ACTIVE_RECORD_VERSION
+          && active.phase() == BootstrapRegistryPhase.ACTIVE
+          && active.targetBinding().tableGroupId().equals(system.tableGroupId())
+          && BootstrapActivationStore.identity(active.targetBinding()).equals(entry.identity())
+          ? CompletableFuture.completedFuture(null)
+          : failed("bootstrap ACTIVE record differs from its table-group identity");
+    }
+
+    private CompletableFuture<Void> validateMemberDirectoryRoot(SystemRecordEntry entry) {
+      MemberDirectoryStore.Root root = MemberDirectoryMessages.decodeRoot(entry.value().bytes());
+      if (!memberDirectoryRootIdentity().equals(entry.identity())
+          || !root.tableGroupId().equals(system.tableGroupId())) {
+        return failed("member-directory root differs from its row or table-group identity");
+      }
+      return readMemberDirectoryPages(root, 0, new ArrayList<>()).thenCompose(pages ->
+          memberDirectoryRootMatches(root, pages, system.tableGroupId())
+              ? CompletableFuture.completedFuture(null)
+              : failed("member-directory root does not cover its pages"));
+    }
+
+    private CompletableFuture<List<MemberDirectoryStore.Page>> readMemberDirectoryPages(
+        MemberDirectoryStore.Root root, int pageIndex, List<MemberDirectoryStore.Page> pages) {
+      if (pageIndex == root.pageCount()) return CompletableFuture.completedFuture(List.copyOf(pages));
+      ByteKey identity = memberDirectoryPageIdentity(root.generation(), root.generationId(), pageIndex);
+      return records.read(SystemRecordType.MEMBER_DIRECTORY_PAGE, identity, scope)
+          .thenCompose(encoded -> {
+            if (encoded.isEmpty()) return failed("member-directory root points to a missing page");
+            MemberDirectoryStore.Page page = MemberDirectoryMessages.decodePage(encoded.orElseThrow().bytes());
+            if (!memberDirectoryPageMatches(identity, page, root.tableGroupId())) {
+              return failed("member-directory root page identity or generation differs");
+            }
+            pages.add(page);
+            return readMemberDirectoryPages(root, pageIndex + 1, pages);
+          });
+    }
+
+    private CompletableFuture<Void> validateMemberDirectoryPage(SystemRecordEntry entry) {
+      MemberDirectoryStore.Page page = MemberDirectoryMessages.decodePage(entry.value().bytes());
+      return memberDirectoryPageMatches(entry.identity(), page, system.tableGroupId())
+          ? CompletableFuture.completedFuture(null)
+          : failed("member-directory page differs from its row or table-group identity");
+    }
+
     private CompletableFuture<Void> validateSnapshotPin(SystemRecordEntry entry) {
       boolean knownKv = pins.validatesBackupRecord(entry.identity(), entry.value());
       boolean knownWatch = eventPins.filter(manager ->
           manager.validatesBackupRecord(entry.identity(), entry.value())).isPresent();
-      return knownKv || knownWatch
-          ? CompletableFuture.completedFuture(null)
-          : failed("snapshot-pin row is outside the selected KV and Watch registries");
+      if (knownKv || knownWatch) return CompletableFuture.completedFuture(null);
+      return pins.validatesAbandonedBackupRecord(entry.identity(), entry.value(), scope)
+          .thenCompose(validKv -> validKv ? CompletableFuture.completedFuture(null)
+              : validateAbandonedWatchPin(entry));
+    }
+
+    private CompletableFuture<Void> validateAbandonedWatchPin(SystemRecordEntry entry) {
+      if (eventPins.isEmpty()) return failed("snapshot-pin row is outside witnessed KV and Watch registries");
+      return eventPins.orElseThrow().validatesAbandonedBackupRecord(
+              entry.identity(), entry.value(), scope)
+          .thenCompose(valid -> valid ? CompletableFuture.completedFuture(null)
+              : failed("snapshot-pin row is outside witnessed KV, Watch, and staging registries"));
     }
 
     private CompletableFuture<Void> validateManifest(SystemRecordEntry entry) {
@@ -897,6 +974,120 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
   static boolean requiresRetainedEventIndex(CommitState state, CommitDecision decision) {
     return state.supportsEventRevisionIndex() && decision.containsKeyChanges()
         && decision.revision() >= state.compactRevision();
+  }
+
+  static boolean leaseStateMatchesIdentity(ByteKey identity, LeaseState state) {
+    try {
+      return LeaseRecordIdentity.sequence(identity) == state.sequence()
+          && LeaseRecordIdentity.leaseId(identity) == state.identity().leaseId();
+    } catch (RuntimeException malformed) {
+      return false;
+    }
+  }
+
+  static boolean retirementTombstoneMatches(SystemRecordType type, ByteKey identity,
+      RetirementTombstone tombstone) {
+    return tombstone.type() == type && tombstone.identity().equals(identity);
+  }
+
+  static boolean leaseEnumerationMatches(ByteKey enumerationIdentity, LeaseEnumerationPointer pointer,
+      long sequence, SystemRecordEntry latestState) {
+    try {
+      long leaseId = LeaseRecordIdentity.leaseId(enumerationIdentity);
+      if (leaseId == 0 || !LeaseRecordIdentity.enumeration(leaseId).equals(enumerationIdentity)) return false;
+      if (pointer.sequence() > sequence) return latestState == null;
+      if (latestState == null) return false;
+      LeaseState state = LeaseStateMessages.decode(latestState.value());
+      return LeaseRecordIdentity.leaseId(latestState.identity()) == leaseId
+          && LeaseRecordIdentity.sequence(latestState.identity()) == pointer.sequence()
+          && pointer.sequence() <= sequence && state.sequence() == pointer.sequence()
+          && state.identity().leaseId() == leaseId
+          && leaseStateMatchesIdentity(latestState.identity(), state);
+    } catch (RuntimeException malformed) {
+      return false;
+    }
+  }
+
+  static ByteKey memberDirectoryRootIdentity() {
+    return ByteKey.copyOf(new byte[] {'R'});
+  }
+
+  static ByteKey memberDirectoryPageIdentity(long generation, ByteKey generationId, int pageIndex) {
+    return ByteKey.copyOf(ByteBuffer.allocate(Byte.BYTES + Long.BYTES + 16 + Integer.BYTES)
+        .put((byte) 1).putLong(generation).put(generationId.bytes()).putInt(pageIndex).array());
+  }
+
+  static boolean memberDirectoryPageMatches(ByteKey identity, MemberDirectoryStore.Page page,
+      String tableGroupId) {
+    return page.tableGroupId().equals(tableGroupId)
+        && memberDirectoryPageIdentity(page.generation(), page.generationId(), page.pageIndex())
+            .equals(identity);
+  }
+
+  static boolean memberDirectoryRootMatches(MemberDirectoryStore.Root root,
+      List<MemberDirectoryStore.Page> pages, String tableGroupId) {
+    if (!root.tableGroupId().equals(tableGroupId) || pages.size() != root.pageCount()) return false;
+    int memberCount = 0;
+    String trustDomain = null;
+    long previousMemberId = 0;
+    for (int pageIndex = 0; pageIndex < pages.size(); pageIndex++) {
+      MemberDirectoryStore.Page page = pages.get(pageIndex);
+      if (!memberDirectoryPageMatches(memberDirectoryPageIdentity(
+              root.generation(), root.generationId(), pageIndex), page, tableGroupId)
+          || page.pageIndex() != pageIndex || page.pageCount() != root.pageCount()) return false;
+      memberCount = Math.addExact(memberCount, page.bindings().size());
+      for (var binding : page.bindings()) {
+        if (trustDomain != null && (!trustDomain.equals(binding.key().trustDomain())
+            || Long.compareUnsigned(binding.key().memberId(), previousMemberId) <= 0)) return false;
+        trustDomain = binding.key().trustDomain();
+        previousMemberId = binding.key().memberId();
+      }
+    }
+    return memberCount == root.memberCount() && memberDirectoryDigest(root, pages).equals(root.digest());
+  }
+
+  static ByteKey memberDirectoryDigest(MemberDirectoryStore.Root root,
+      List<MemberDirectoryStore.Page> pages) {
+    try {
+      var bytes = new ByteArrayOutputStream();
+      try (var output = new DataOutputStream(bytes)) {
+        output.writeInt(1);
+        writeDirectoryString(output, root.tableGroupId());
+        output.writeLong(root.generation());
+        output.write(root.generationId().bytes());
+        output.writeInt(root.pageCount());
+        output.writeInt(root.memberCount());
+        output.writeLong(root.expiresAt().getEpochSecond());
+        output.writeInt(root.expiresAt().getNano());
+        output.writeInt(pages.size());
+        for (MemberDirectoryStore.Page page : pages) {
+          writeDirectoryString(output, page.tableGroupId());
+          output.writeLong(page.generation());
+          output.write(page.generationId().bytes());
+          output.writeInt(page.pageIndex());
+          output.writeInt(page.pageCount());
+          output.writeInt(page.bindings().size());
+          for (var binding : page.bindings()) {
+            writeDirectoryString(output, binding.key().trustDomain());
+            output.writeLong(binding.key().memberId());
+            output.writeLong(binding.incarnation());
+            output.writeLong(binding.version());
+          }
+        }
+      }
+      return ByteKey.copyOf(sha256().digest(bytes.toByteArray()));
+    } catch (IOException impossible) {
+      throw new IllegalStateException("in-memory member-directory digest failed", impossible);
+    }
+  }
+
+  private static void writeDirectoryString(DataOutputStream output, String value) throws IOException {
+    byte[] encoded = value.getBytes(StandardCharsets.US_ASCII);
+    if (encoded.length < 1 || encoded.length > 64) {
+      throw new IllegalArgumentException("member-directory identifier exceeds its bound");
+    }
+    output.writeShort(encoded.length);
+    output.write(encoded);
   }
 
   static void validateRetainedEventIndex(CommitState state, CommitDecision decision,

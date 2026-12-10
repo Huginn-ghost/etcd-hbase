@@ -324,6 +324,13 @@ public final class SerialMutationQueue implements AutoCloseable {
         if (failure instanceof Error fatal) throw fatal;
         return;
       }
+      try {
+        requestScope.backupWriterTicket().ifPresent(serviceScope::attachBackupWriterTicket);
+      } catch (RuntimeException | Error failure) {
+        settle(serviceScope, null, failure);
+        if (failure instanceof Error fatal) throw fatal;
+        return;
+      }
       java.util.concurrent.ScheduledFuture<?> timeout;
       try {
         timeout = deadlines.schedule(serviceScope::cancel, serviceDeadline.toNanos(), TimeUnit.NANOSECONDS);
