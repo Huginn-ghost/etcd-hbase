@@ -186,6 +186,67 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void legacyOwnerCompactRunsWithoutUnsupportedBackupTicket() {
+    CommitState legacy = CommitState.initial(PROFILE, 1).claimOwner("owner", 10, 50)
+        .upgradeAuxiliaryFormat("owner", 1, 11)
+        .upgradeLeaseBindingFormat("owner", 2, 12)
+        .upgradeLeaseExpiryFormat("owner", 3, 13)
+        .upgradeEventIndexFormat("owner", 4, 14)
+        .enableAuthorizationBarrier("owner", 5, 15);
+    var control = new MemoryControl(legacy);
+    var owner = new CommitOwnerService.OwnerToken("owner", legacy.ownerEpoch());
+    var staleOwner = new CommitOwnerService.OwnerToken("owner", legacy.ownerEpoch() - 1);
+    var invoked = new java.util.concurrent.atomic.AtomicBoolean();
+
+    assertEquals(CommitState.EVENT_INDEX_FORMAT_VERSION, legacy.formatVersion());
+    assertTrue(legacy.supportsAuthorizationBarrier());
+    assertTrue(legacy.supportsEventRevisionIndex());
+    assertTrue(legacy.eventRegistryNamespace().isEmpty());
+    assertEquals(0, legacy.compactRevision());
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      var selected = BackupWriterTicketGuard.run(control, "table-group", owner,
+          BackupWriterTicket.Kind.COMPACTION, scope, child -> {
+            assertFalse(child.backupWriterTicket().isPresent());
+            invoked.set(true);
+            return CompletableFuture.completedFuture("logical compact selected");
+          });
+
+      assertEquals("logical compact selected", selected.join());
+      assertTrue(invoked.get());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+      assertEquals(legacy.stateVersion(), control.state.get().stateVersion());
+    }
+
+    invoked.set(false);
+    try (var scope = RequestScope.withoutDeadline()) {
+      var untrackedMutation = BackupWriterTicketGuard.run(control, "table-group", owner,
+          BackupWriterTicket.Kind.OWNER_MUTATION, scope, child -> {
+            invoked.set(true);
+            return CompletableFuture.completedFuture("must not run");
+          });
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(untrackedMutation)).category());
+      assertFalse(invoked.get());
+    }
+
+    invoked.set(false);
+    try (var scope = RequestScope.withoutDeadline()) {
+      var stale = BackupWriterTicketGuard.run(control, "table-group", staleOwner,
+          BackupWriterTicket.Kind.COMPACTION, scope, child -> {
+            invoked.set(true);
+            return CompletableFuture.completedFuture("must not run");
+          });
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(stale)).category());
+      assertFalse(invoked.get());
+      assertTrue(control.state.get().backupWriterTickets().isEmpty());
+    }
+  }
+
+  @Test
   void publicationInFlightBackfillReleasesTicketOnlyAfterCleanDrain() {
     var control = new MemoryControl(readyState());
     var owner = new CommitOwnerService.OwnerToken("owner", control.state.get().ownerEpoch());

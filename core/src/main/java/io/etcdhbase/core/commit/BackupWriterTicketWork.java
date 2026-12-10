@@ -11,7 +11,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-/** Runs one async writer while its durable ticket covers child cleanup and physical producers. */
+/** Runs one async writer, using a durable ticket whenever the control format supports it. */
 public final class BackupWriterTicketWork {
   private static final Duration RELEASE_TIMEOUT = Duration.ofSeconds(5);
 
@@ -30,7 +30,7 @@ public final class BackupWriterTicketWork {
     return run(control, tableGroupId, owner, kind, UUID.randomUUID(), parent, operation);
   }
 
-  /** Uses a caller-owned stable ID so a retry can read back the same durable admission ticket. */
+  /** Uses a stable ID when supported; legacy controls retain their existing writer behavior. */
   public static <T> CompletableFuture<T> run(CommitControlStore control, String tableGroupId,
       CommitOwnerService.OwnerToken owner, BackupWriterTicket.Kind kind, UUID ticketId,
       RequestScope parent, Function<RequestScope, CompletableFuture<T>> operation) {
@@ -55,12 +55,8 @@ public final class BackupWriterTicketWork {
       if (found.isEmpty()) {
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
-      CommitState state = found.orElseThrow().state();
-      if (!owns(state, owner)) {
-        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-      }
-      if (!supportsWriterTickets(state)) return invoke(operation, parent);
-      return run(control, tableGroupId, owner, kind, ticketId, parent, operation);
+      return runForObservedState(control, tableGroupId, owner, kind, ticketId,
+          found.orElseThrow().state(), parent, operation, ignored -> true, true);
     });
   }
 
@@ -80,17 +76,47 @@ public final class BackupWriterTicketWork {
     Objects.requireNonNull(parent, "parent");
     Objects.requireNonNull(operation, "operation");
     Objects.requireNonNull(releaseWhenComplete, "releaseWhenComplete");
-    var tickets = new BackupWriterTicketManager(control);
     var existing = parent.backupWriterTicket();
     if (existing.isPresent()) {
       BackupWriterTicket ticket = existing.orElseThrow();
       if (!ticket.tableGroupId().equals(tableGroupId)) {
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
-      return tickets.isAdmitted(ticket, parent).thenCompose(admitted -> admitted
+      return new BackupWriterTicketManager(control).isAdmitted(ticket, parent).thenCompose(admitted -> admitted
           ? invoke(operation, parent)
           : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
     }
+    return control.read(parent).thenCompose(found -> {
+      if (found.isEmpty()) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      return runForObservedState(control, tableGroupId, owner, kind, ticketId,
+          found.orElseThrow().state(), parent, operation, releaseWhenComplete,
+          kind == BackupWriterTicket.Kind.COMPACTION);
+    });
+  }
+
+  private static <T> CompletableFuture<T> runForObservedState(CommitControlStore control,
+      String tableGroupId, CommitOwnerService.OwnerToken owner, BackupWriterTicket.Kind kind,
+      UUID ticketId, CommitState state, RequestScope parent,
+      Function<RequestScope, CompletableFuture<T>> operation,
+      Predicate<? super T> releaseWhenComplete, boolean allowLegacyWork) {
+    if (control.tableGroupId().filter(tableGroupId::equals).isEmpty() || !owns(state, owner)) {
+      return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    if (!supportsWriterTickets(state)) {
+      return allowLegacyWork ? invoke(operation, parent)
+          : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    return runWithTicket(control, tableGroupId, owner, kind, ticketId, parent,
+        operation, releaseWhenComplete);
+  }
+
+  private static <T> CompletableFuture<T> runWithTicket(CommitControlStore control,
+      String tableGroupId, CommitOwnerService.OwnerToken owner, BackupWriterTicket.Kind kind,
+      UUID ticketId, RequestScope parent, Function<RequestScope, CompletableFuture<T>> operation,
+      Predicate<? super T> releaseWhenComplete) {
+    var tickets = new BackupWriterTicketManager(control);
     return tickets.acquire(ticketId, tableGroupId, kind, owner.instance(), owner.epoch(), parent)
         .thenCompose(ticket -> {
           try {
@@ -101,7 +127,7 @@ public final class BackupWriterTicketWork {
         });
   }
 
-  /** Adds tickets to all current-format system/data writes; older formats cannot start J57.2. */
+  /** Carries a durable ticket for supported formats while preserving legacy writer behavior. */
   public static <T> CompletableFuture<T> runForCurrentOwner(CommitControlStore control,
       String tableGroupId, BackupWriterTicket.Kind kind, RequestScope parent,
       Function<RequestScope, CompletableFuture<T>> operation) {
@@ -141,15 +167,12 @@ public final class BackupWriterTicketWork {
       if (found.isEmpty()) return CompletableFuture.failedFuture(
           new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       CommitState state = found.orElseThrow().state();
-      if (state.formatVersion() < CommitState.EVENT_REGISTRY_FORMAT_VERSION
-          || !state.supportsAuthorizationBarrier()) {
-        return invoke(operation, parent);
-      }
       if (state.ownerInstance().isEmpty()) return CompletableFuture.failedFuture(
           new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-      return run(control, tableGroupId, new CommitOwnerService.OwnerToken(
-          state.ownerInstance().orElseThrow(), state.ownerEpoch()), kind, ticketId, parent, operation,
-          releaseWhenComplete);
+      CommitOwnerService.OwnerToken owner = new CommitOwnerService.OwnerToken(
+          state.ownerInstance().orElseThrow(), state.ownerEpoch());
+      return runForObservedState(control, tableGroupId, owner, kind, ticketId, state,
+          parent, operation, releaseWhenComplete, true);
     });
   }
 
@@ -160,7 +183,9 @@ public final class BackupWriterTicketWork {
 
   private static boolean supportsWriterTickets(CommitState state) {
     return state.formatVersion() >= CommitState.EVENT_REGISTRY_FORMAT_VERSION
-        && state.supportsAuthorizationBarrier();
+        && state.supportsAuthorizationBarrier()
+        && state.supportsEventRevisionIndex()
+        && state.eventRegistryNamespace().isPresent();
   }
 
   private static <T> CompletableFuture<T> invoke(Function<RequestScope, CompletableFuture<T>> operation,
