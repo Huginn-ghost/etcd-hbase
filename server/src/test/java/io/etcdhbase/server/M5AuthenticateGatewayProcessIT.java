@@ -102,7 +102,7 @@ import org.junit.jupiter.api.io.TempDir;
 class M5AuthenticateGatewayProcessIT {
   private static final String TABLE_GROUP = "m5-auth";
   private static final String HBASE_PROFILE = "m5-secure-hbase";
-  private static final String ENDPOINT_PROVIDER = "m5-endpoint";
+  private static final String PROVIDER_ID = "hbase";
   private static final String TRUST_DOMAIN = "m5-gateway-test";
   private static final String AUTH_CONTROL_TABLE = "auth_sessions";
   private static final String API_ID = "localhost";
@@ -962,7 +962,7 @@ class M5AuthenticateGatewayProcessIT {
     ObjectNode group = (ObjectNode) tree.withArray("table_groups").get(0);
     group.put("id", TABLE_GROUP)
         .put("hbase_profile_id", HBASE_PROFILE)
-        .put("identity_provider_id", ENDPOINT_PROVIDER);
+        .put("identity_provider_id", PROVIDER_ID);
     ArrayNode categories = (ArrayNode) group.with("system_table").withArray("record_categories");
     if (java.util.stream.StreamSupport.stream(categories.spliterator(), false)
         .noneMatch(value -> value.asText().equals("RESULT"))) {
@@ -1096,7 +1096,7 @@ class M5AuthenticateGatewayProcessIT {
         TRUST_DOMAIN, new HashSaltStrategy(new SaltProfile(salt.strategyId(), salt.encodingVersion(),
             salt.bucketCount(), salt.saltWidthBytes())));
     String fingerprint = BootstrapAuthControlContext.authControlBindingFingerprint(binding,
-        "m5-control-provider", new AuthenticationScope("auth-control", HBASE_PROFILE));
+        PROVIDER_ID, new AuthenticationScope("auth-control", HBASE_PROFILE));
     var registry = new BootstrapRegistryConfiguration("runtime-registry", "bootstrap_operations",
         "secret://test/runtime-registry", "env://TARGET_TABLE_DDL");
     var active = BootstrapRegistryRecord.newRegistration(registry, target, bootstrapPlan)
@@ -1152,8 +1152,10 @@ class M5AuthenticateGatewayProcessIT {
     Files.write(bad, mapper.writeValueAsBytes(configuration));
     AssertionError failure = assertThrows(AssertionError.class, () ->
         startRuntime(bad, activation, hbaseSite, krb5, "bad-" + field + ".log", port, false));
-    assertTrue(failure.getMessage().contains("bootstrap ACTIVE auth-control binding differs or is missing"),
-        failure.getMessage());
+    String expectedFailure = field.equals("provider_id")
+        ? "backend identity provider factory is not available: " + value
+        : "bootstrap ACTIVE auth-control binding differs or is missing";
+    assertTrue(failure.getMessage().contains(expectedFailure), failure.getMessage());
     assertArrayEquals(before, control.snapshotToken());
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
       assertTrue(control.records.read(SystemRecordType.SNAPSHOT_PIN, PIN_CONFIGURATION, scope)
@@ -1176,7 +1178,7 @@ class M5AuthenticateGatewayProcessIT {
         .put("hbase_profile_id", HBASE_PROFILE)
         .put("salt_profile_id", initialization.saltProfiles().getFirst().id())
         .put("table_name", AUTH_CONTROL_TABLE)
-        .put("provider_id", "m5-control-provider")
+        .put("provider_id", PROVIDER_ID)
         .put("client_profile_id", "m5-admin-client");
     addAdminIdentity(control.putObject("identity"), adminPrincipal);
 
@@ -1193,11 +1195,11 @@ class M5AuthenticateGatewayProcessIT {
         .put("credential_reference", "secret://alice-v1");
     auth.putArray("endpoint_bindings").addObject()
         .put("table_group_id", TABLE_GROUP)
-        .put("provider_id", ENDPOINT_PROVIDER)
+        .put("provider_id", PROVIDER_ID)
         .put("client_profile_id", "m5-endpoint-client");
     ObjectNode background = auth.putArray("background_identities").addObject()
         .put("table_group_id", TABLE_GROUP)
-        .put("provider_id", ENDPOINT_PROVIDER)
+        .put("provider_id", PROVIDER_ID)
         .put("client_profile_id", "m5-admin-client");
     addAdminIdentity(background.putObject("identity"), adminPrincipal);
     background.putArray("allowed_table_group_ids").add(TABLE_GROUP);
