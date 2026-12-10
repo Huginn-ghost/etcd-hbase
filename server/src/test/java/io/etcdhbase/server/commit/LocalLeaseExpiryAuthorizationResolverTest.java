@@ -78,6 +78,7 @@ class LocalLeaseExpiryAuthorizationResolverTest {
         .claimOwner("owner-a", 0, firstDeadline));
     var current = new AtomicReference<>(Optional.of(new CommitOwnerService.OwnerToken("owner-a", 1)));
     var control = mock(CommitControlStore.class);
+    when(control.tableGroupId()).thenReturn(Optional.of(GROUP));
     when(control.read(any())).thenAnswer(ignored -> CompletableFuture.completedFuture(
         Optional.of(new ControlSnapshot(state.get(), new byte[] {1}))));
     var owner = mock(M3OwnerLease.class);
