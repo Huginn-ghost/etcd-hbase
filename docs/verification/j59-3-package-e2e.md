@@ -1,0 +1,50 @@
+# J59.3a 已发布发行包端到端验证
+
+J59.3a 使用已经发布的 J59.1a artifact 执行安全端到端验收。验证不从当前 checkout 构建或启动被测 Java 服务；只把 artifact 中 `runtime/` 的 launcher、依赖清单和 JAR 作为服务输入。临时 Java fixture 负责准备真实 HBase 与 Kerberos 环境，服务端仍由发布包启动。
+
+## 固定输入与 CI
+
+`.github/workflows/j59-3-e2e.yml` 是单独的只读 workflow，触发于 PR、`main`、`merge_group` 和手动调度。它没有配置伪造的 `after_ci` 队列条件。workflow 通过 `actions: read` 查询并下载下列唯一 artifact，再独立核对 GitHub run 元数据、head、artifact 名称、API digest 和下载字节的 SHA-256：
+
+- J59.1 PR #93 head：`e2edb0a300ad55fcdf66656f46fa5b857e88f251`
+- Workflow run：`48540973738`
+- Artifact：`j59-1-public-build-48540973738-1`
+- Archive SHA-256：`522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0`
+- J59.2 安全配置 head：`1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0`
+
+验证器拒绝过期、重命名、来源 run/head 不符或摘要不符的 artifact；拒绝危险 ZIP 路径、符号链接、超限压缩包、JAR 清单与实际文件摘要不符、源码/测试 classpath 和非预期镜像证据。报告必须与本次 workflow checkout SHA 和已核验 provenance 一致。
+
+## 真实服务 fixture
+
+CI 使用项目锁定的 Temurin JDK 21、HBase Testing Utility、Hadoop MiniKdc 和官方 Go etcd client `v3.5.23`。MiniKdc 每次生成随机 Kerberos 凭据与 keytab；HBase Testing Cluster 启动一个启用 Kerberos、HBase ACL 和 AccessController 的真实本地集群。fixture 用发布包中的表组与 auth-control 初始化实现创建表，并按安全配置给不同服务主体授予最小表权限。
+
+J59.2 的 secure 配置模板作为配置结构来源，测试在 runner 私有临时目录中替换实际 namespace、HBase ZooKeeper 端口、cluster ID、loopback TLS、主体和 `secret://` 引用。服务口令、用户口令、keytab、TLS 私钥和 credential-encryption key 都由运行时随机生成，文件按 owner-only 权限保存。服务进程和容器的标准输出只进 runner 私有日志，不上传。
+
+Java fixture 源码只创建隔离的 HBase/KDC，并在 J59.1 实际 artifact classpath 上调用初始化器。被测服务由 artifact 内的 `runtime/etcd-hbase` launcher 或由该 artifact `runtime/` 重建的容器镜像启动；不会从 `target/classes`、源码 classpath、本地未发布 JAR、模拟服务或假后端启动服务。
+
+## 覆盖场景
+
+Go client 每次只连一个 TLS loopback endpoint，并对 package 与 image 的两个实例分别执行：
+
+- Authenticate 成功和错误口令拒绝
+- KV 往返与 Txn 条件提交
+- Lease grant、键注册、KeepAlive、expiry 与 revoke
+- Watch 创建通知、事件投递、请求超时与取消后的流清理
+- Compact 后拒绝读取已压缩 revision
+- 客户端优雅关闭
+
+生命周期验收同时启动双实例；停止并重建 package 服务及 image 容器后重新运行客户端场景；验证进程的 SIGTERM 关闭和 `docker stop` 在限定时间内完成；核实 Go client 已移除临时凭据文件。镜像使用 J59.1 runtime 包作为 build context，并继承仓库锁定的运行时 Dockerfile、非 root 用户、只读根文件系统、只读 secret mount、禁用 capabilities 与资源限制。镜像只在 runner 本地构建，不推送。
+
+## 报告和后续阶段
+
+CI 只上传 `report.json` 与 `provenance.json`。报告绑定候选 SHA、J59.1 artifact 身份、runtime 文件/JAR 摘要、runner 本次构建的 image ID、Go client 版本、两个 loopback endpoint、每个 target/endpoint 的场景结果和生命周期结果。凭据、配置中的私有路径、HBase/KDC 原始日志和完整 runtime 包不进入证据 artifact。缺字段、重复场景、失败/跳过场景或身份不一致都会使报告验证失败。
+
+workflow 的 J59.3 检查只证明本切片针对固定 J59.1 发布工件的安全服务路径。它不替代计划中的完整 M5 同候选验收，也不修改共享 M5 workflow 或 J59.4 runner。
+
+作者与调度器的验证入口：
+
+```bash
+python3 -B scripts/verify/test_j59_3_e2e.py
+```
+
+完整 HBase/KDC、package/image 双实例验证由独立 GitHub workflow 执行；本地不以源码构建的服务冒充发布工件验收。

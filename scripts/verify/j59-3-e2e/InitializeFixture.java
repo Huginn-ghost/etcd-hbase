@@ -1,0 +1,145 @@
+import io.etcdhbase.admin.M3TableGroupInitializer;
+import io.etcdhbase.admin.M3TableGroupPlan;
+import io.etcdhbase.admin.TableGroupPlanFactory;
+import io.etcdhbase.admin.config.InitializationConfigurationLoader;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.commit.SnapshotPinConfiguration;
+import io.etcdhbase.hbase.identity.HBaseAuthenticators;
+import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
+import io.etcdhbase.hbase.identity.KerberosUserContext;
+import io.etcdhbase.hbase.storage.AuthControlBinding;
+import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
+import io.etcdhbase.spi.identity.AuthenticationScope;
+import io.etcdhbase.spi.salt.HashSaltStrategy;
+import io.etcdhbase.spi.salt.SaltProfile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.HBaseConfiguration;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.access.UserPermission;
+import org.apache.hadoop.security.UserGroupInformation;
+
+/** Initializes real disposable HBase tables using the published runtime classes. */
+public final class InitializeFixture {
+  private InitializeFixture() {}
+
+  public static void main(String[] arguments) throws Exception {
+    if (arguments.length != 11) {
+      throw new IllegalArgumentException("expected secure initialization, identity, table and result inputs");
+    }
+    Path initializationPath = Path.of(arguments[0]);
+    Path hbaseSitePath = Path.of(arguments[1]);
+    String adminPrincipal = arguments[2];
+    Path adminKeytab = Path.of(arguments[3]);
+    String authControlTable = arguments[4];
+    Path resultPath = Path.of(arguments[5]);
+    String clientPrincipal = arguments[6];
+    String servicePrincipal = arguments[7];
+    String authControlPrincipal = arguments[8];
+    String backgroundPrincipal = arguments[9];
+    String trustDomain = arguments[10];
+    var initializationLoader = new InitializationConfigurationLoader();
+    io.etcdhbase.admin.config.InitializationConfiguration initialization;
+    try (var input = Files.newInputStream(initializationPath)) {
+      initialization = initializationLoader.load(input);
+    }
+    var plan = M3TableGroupPlan.from(TableGroupPlanFactory.create(initialization, "local", null));
+    Configuration hbase = HBaseConfiguration.create();
+    hbase.addResource(new org.apache.hadoop.fs.Path(hbaseSitePath.toUri()));
+    UserGroupInformation.setConfiguration(hbase);
+    var pinConfiguration = new SnapshotPinConfiguration(2, 16, Duration.ofMillis(60_000));
+    long tableGroupClusterId = initializeTables(plan, hbase, adminPrincipal, adminKeytab,
+        pinConfiguration);
+    initializeAuthControl(plan, hbase, adminPrincipal, adminKeytab, authControlTable, trustDomain);
+    grantRuntimePermissions(plan, hbase, adminPrincipal, adminKeytab, authControlTable,
+        clientPrincipal, servicePrincipal, authControlPrincipal, backgroundPrincipal);
+    Files.writeString(resultPath, Long.toUnsignedString(tableGroupClusterId) + "\n");
+    System.out.println("J59.3 real HBase table fixture initialized");
+  }
+
+  private static long initializeTables(M3TableGroupPlan plan, Configuration hbase,
+      String adminPrincipal, Path adminKeytab, SnapshotPinConfiguration pins) throws Exception {
+    var scope = new AuthenticationScope(plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(
+        plan.source().identityProviderId(), scope, hbase, HBaseAuthenticators.kerberosPassword(),
+        (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+        2, 1, Duration.ofSeconds(30))) {
+      var identity = provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+          adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS);
+      var initialized = M3TableGroupInitializer.initializeFresh(plan,
+          "sha256:" + plan.source().fingerprint(), identity, provider, pins);
+      return initialized.clusterId();
+    }
+  }
+
+  private static void initializeAuthControl(M3TableGroupPlan plan, Configuration hbase,
+      String adminPrincipal, Path adminKeytab, String authControlTable, String trustDomain)
+      throws Exception {
+    var scope = new AuthenticationScope("auth-control", plan.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(
+        "j59-e2e-control-bootstrap", scope, hbase, HBaseAuthenticators.kerberosPassword(),
+        (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+        2, 1, Duration.ofSeconds(30));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(60))) {
+      var identity = provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+          adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS);
+      var salt = plan.source().saltProfile();
+      var strategy = new HashSaltStrategy(new SaltProfile(salt.strategyId(), salt.encodingVersion(),
+          salt.bucketCount(), salt.saltWidthBytes()));
+      HBaseAuthControlInitializer.initializeFresh(provider, identity,
+          new AuthControlBinding(TableName.valueOf(plan.source().namespace(), authControlTable),
+              trustDomain, strategy), request).get(60, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void grantRuntimePermissions(M3TableGroupPlan plan, Configuration hbase,
+      String adminPrincipal, Path adminKeytab, String authControlTable, String clientPrincipal,
+      String servicePrincipal, String authControlPrincipal, String backgroundPrincipal)
+      throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(adminPrincipal, adminKeytab);
+        var connection = ConnectionFactory.createAsyncConnection(hbase, operator.user())
+            .get(60, TimeUnit.SECONDS)) {
+      var admin = connection.getAdmin();
+      for (var schema : plan.source().tables()) {
+        var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
+        grant(admin, table, shortPrincipal(clientPrincipal), Permission.Action.READ, Permission.Action.WRITE,
+            Permission.Action.EXEC);
+        grant(admin, table, shortPrincipal(servicePrincipal),
+            Permission.Action.READ, Permission.Action.WRITE);
+        grant(admin, table, shortPrincipal(backgroundPrincipal),
+            Permission.Action.READ, Permission.Action.WRITE);
+      }
+      var control = TableName.valueOf(plan.source().namespace(), authControlTable);
+      grant(admin, control, shortPrincipal(authControlPrincipal),
+          Permission.Action.READ, Permission.Action.WRITE,
+          Permission.Action.EXEC, Permission.Action.CREATE);
+    }
+  }
+
+  private static String shortPrincipal(String principal) {
+    int realmSeparator = principal.indexOf('@');
+    if (realmSeparator < 1 || principal.indexOf('/', 0) >= 0) {
+      throw new IllegalArgumentException("temporary fixture principal is invalid");
+    }
+    return principal.substring(0, realmSeparator);
+  }
+
+  private static void grant(org.apache.hadoop.hbase.client.AsyncAdmin admin, TableName table,
+      String principal, Permission.Action... actions) throws Exception {
+    var permission = Permission.newBuilder(table).withActions(actions).build();
+    admin.grant(new UserPermission(principal, permission), false).get(60, TimeUnit.SECONDS);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (System.nanoTime() < deadline) {
+      if (admin.hasUserPermissions(principal, List.of(permission)).get(30, TimeUnit.SECONDS)
+          .equals(List.of(true))) return;
+      Thread.sleep(50);
+    }
+    throw new IllegalStateException("temporary HBase ACL was not visible");
+  }
+}
