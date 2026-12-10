@@ -24,6 +24,10 @@ JDK_SPEC = importlib.util.spec_from_file_location(
     "download_locked_jdk", ROOT / "scripts/dev/download-locked-jdk.py")
 LOCKED_JDK = importlib.util.module_from_spec(JDK_SPEC)
 JDK_SPEC.loader.exec_module(LOCKED_JDK)
+PUBLIC_POLICY_SPEC = importlib.util.spec_from_file_location(
+    "public_build_policy", ROOT / "scripts/verify/public-build-policy.py")
+PUBLIC_BUILD_POLICY = importlib.util.module_from_spec(PUBLIC_POLICY_SPEC)
+PUBLIC_POLICY_SPEC.loader.exec_module(PUBLIC_BUILD_POLICY)
 
 
 def summary_selection(groups, docs=False):
@@ -43,6 +47,27 @@ def summary_selection(groups, docs=False):
         "docs": docs,
         "stage_valid": True,
     }
+
+
+class PublicBuildOrchestrationPolicyTest(unittest.TestCase):
+    def test_policy_accepts_extensible_stage_inputs_and_candidate_gate(self):
+        result = PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT)
+        self.assertTrue(result["stage_candidate_gate"])
+
+    def test_policy_rejects_missing_candidate_gate_summary_dependency(self):
+        workflow = (ROOT / PUBLIC_BUILD_POLICY.MAVEN_ORCHESTRATION).read_text(encoding="utf-8")
+        damaged = workflow.replace("      - stage-candidate-gate\n", "", 1)
+        self.assertNotEqual(workflow, damaged)
+        with self.assertRaises(ValueError):
+            PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT, damaged)
+
+    def test_policy_rejects_selection_without_candidate_gate_dependency(self):
+        workflow = (ROOT / PUBLIC_BUILD_POLICY.MAVEN_ORCHESTRATION).read_text(encoding="utf-8")
+        damaged = workflow.replace(
+            "    needs: [stage-candidate-gate]\n", "    needs: []\n", 1)
+        self.assertNotEqual(workflow, damaged)
+        with self.assertRaises(ValueError):
+            PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT, damaged)
 
 
 class ImpactSelectionTest(unittest.TestCase):
