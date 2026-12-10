@@ -466,8 +466,8 @@ class StableSummaryGateTest(unittest.TestCase):
             "workflow_dispatch", head_sha="b" * 40, stage="M4", final_task="J47",
             candidate_sha=candidate_sha,
         )["stage_valid"])
-        valid_stages = {"M0": "J09", "M3": "J36"}
-        unregistered_stages = {"M1": "J19", "M2": "J29"}
+        valid_stages = {"M0": "J09", "M4": "J47"}
+        unregistered_stages = {"M1": "J19", "M2": "J29", "M3": "J36"}
         for stage, final_task in valid_stages.items():
             with self.subTest(stage=stage):
                 self.assertTrue(CI_IMPACT.classify_event(
@@ -488,14 +488,67 @@ class StableSummaryGateTest(unittest.TestCase):
         )
         self.assertTrue(unavailable["full"])
         self.assertFalse(unavailable["stage_valid"])
-        self.assertIn("M5 required tasks have no registered CI check: J57, J59.4, J59.5",
+        self.assertIn("M5 runner is unregistered",
                       CI_IMPACT.stage_declaration_error(
                           "workflow_dispatch", "M5", "J59.5", candidate_sha, candidate_sha
                       ))
 
-    def test_unsupported_m6_to_m8_stage_candidates_fail_closed(self):
+    def test_stage_candidate_pull_request_runs_full_selector_for_registered_runner(self):
         candidate_sha = "a" * 40
-        for stage, final_task in (("M6", "J69"), ("M7", "J79"), ("M8", "J89")):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "docs/testing/stage-candidates/M4.json",
+        ]):
+            selection = CI_IMPACT.classify_event(
+                "pull_request", "b" * 40, candidate_sha, stage="M4",
+                final_task="J47", candidate_sha=candidate_sha,
+            )
+        self.assertTrue(selection["full"])
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+        self.assertEqual("M4", selection["stage"])
+        self.assertTrue(selection["stage_valid"])
+
+        blocked = CI_IMPACT.classify_event(
+            "pull_request", "b" * 40, candidate_sha, stage="M5",
+            final_task="J59.5", candidate_sha=candidate_sha,
+        )
+        self.assertTrue(blocked["full"])
+        self.assertFalse(blocked["stage_valid"])
+
+    def test_ordinary_pull_request_keeps_path_selection_with_candidate_gate_success(self):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+        ]):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertEqual(["m4"], selection["groups"])
+        self.assertFalse(selection["full"])
+        self.assertEqual("", selection["stage"])
+
+    def test_stage_candidate_summary_requires_the_pr_gate_and_combined_groups(self):
+        selection = CI_IMPACT.classify_event(
+            "pull_request", head_sha="a" * 40, stage="M4", final_task="J47",
+            candidate_sha="a" * 40,
+        )
+        selection["workflow_task_inputs"] = {
+            stage: list(tasks) for stage, tasks in selection["tasks"].items()
+        }
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "success",
+            "stage-candidate-gate": "success",
+            **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        issues = CI_IMPACT.validate_results(
+            "success", selection, statuses, "", "pull_request",
+        )
+        self.assertEqual([], issues)
+        statuses["stage-candidate-gate"] = "skipped"
+        issues = CI_IMPACT.validate_results("success", selection, statuses, "", "pull_request")
+        self.assertTrue(any("stage-candidate-gate: expected success" in issue for issue in issues))
+
+    def test_registered_future_stages_fail_closed_until_their_runner_is_registered(self):
+        candidate_sha = "a" * 40
+        for stage, final_task in (("M6", "J67"), ("M7", "J77"), ("M8", "J86")):
             with self.subTest(stage=stage):
                 selection = CI_IMPACT.classify_event(
                     "workflow_dispatch", head_sha=candidate_sha, stage=stage,
@@ -506,12 +559,12 @@ class StableSummaryGateTest(unittest.TestCase):
                 error = CI_IMPACT.stage_declaration_error(
                     "workflow_dispatch", stage, final_task, candidate_sha, candidate_sha
                 )
-                self.assertIn("unsupported", error)
+                self.assertIn("runner is unregistered", error)
 
     def test_workflow_dispatch_requires_every_full_group_to_succeed(self):
         candidate_sha = "a" * 40
         selection = CI_IMPACT.classify_event(
-            "workflow_dispatch", head_sha=candidate_sha, stage="M3", final_task="J36",
+            "workflow_dispatch", head_sha=candidate_sha, stage="M4", final_task="J47",
             candidate_sha=candidate_sha,
         )
         selection["workflow_task_inputs"] = {
@@ -594,21 +647,57 @@ class StableSummaryGateTest(unittest.TestCase):
         self.assertIn('git merge-base origin/main "$HEAD_SHA"', docs_validation)
         self.assertIn('git diff --check "$BASE_SHA...$HEAD_SHA"', docs_validation)
 
-    def test_full_stage_candidate_declares_m5_plan_final_task_and_current_gap(self):
+    def test_all_stage_final_tasks_are_manifest_driven_and_inputs_are_future_extensible(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        for stage, task in CI_IMPACT.STAGE_FINAL_TASKS.items():
-            self.assertIn(f"- {stage}", workflow)
-            self.assertIn(f"- {task}", workflow)
-        self.assertEqual("J36", CI_IMPACT.STAGE_FINAL_TASKS["M3"])
-        self.assertEqual("J47", CI_IMPACT.STAGE_FINAL_TASKS["M4"])
-        self.assertIn("- J59.5", workflow)
-        self.assertEqual("J59.5", CI_IMPACT.STAGE_FINAL_TASKS["M5"])
-        self.assertEqual("m5", CI_IMPACT.STAGE_FINAL_CHECKS["M5"])
-        self.assertEqual(("J57", "J59.4", "J59.5"), CI_IMPACT.STAGE_REQUIRED_TASKS["M5"])
-        self.assertTrue(set(CI_IMPACT.STAGE_REQUIRED_TASKS["M5"]).isdisjoint(
-            CI_IMPACT.STAGE_TASKS["m5"]
-        ))
-        self.assertNotIn("- J35", workflow)
+        manifest = json.loads(
+            (ROOT / "docs/testing/stage-candidates/manifest.json").read_text(encoding="utf-8")
+        )
+        for stage, declaration in manifest["stages"].items():
+            error = CI_IMPACT.stage_declaration_error(
+                "workflow_dispatch", stage, declaration["final_task"], "a" * 40, "a" * 40
+            )
+            if stage in {"M0", "M4"}:
+                self.assertEqual("", error)
+                continue
+            self.assertNotEqual("", error)
+        self.assertIn("stage:\n        description: 阶段候选\n        required: true\n        type: string", workflow)
+        self.assertIn("final_task:\n        description: 阶段最终任务声明\n        required: true\n        type: string", workflow)
+        self.assertNotIn("type: choice", workflow)
+        self.assertEqual(manifest["stages"]["M5"]["required_tasks"],
+                         CI_IMPACT._stage_required_tasks("M5"))
+        self.assertEqual([], CI_IMPACT._stage_production_exceptions("M5"))
+        self.assertEqual({"J71.1", "J75"}, {
+            exception["owner"] for exception in CI_IMPACT._stage_production_exceptions("M7")
+        })
+
+    def test_future_manifest_stage_uses_existing_registered_combo_runner(self):
+        future_manifest = {
+            "schema": CI_IMPACT.STAGE_ACCEPTANCE.MANIFEST_SCHEMA,
+            "stages": {
+                "M9": {
+                    "stage": "M9",
+                    "final_task": "J47",
+                    "acceptance_status": "not_signed",
+                    "required_tasks": ["J47"],
+                    "tasks": [{"id": "J47", "status": "registered", "pull_requests": [54]}],
+                    "runner": {
+                        "status": "registered",
+                        "checks": [{"group": "m4", "tasks": ["J47"]}],
+                        "required_tasks": ["J47"],
+                        "entries": [".github/workflows/m4.yml"],
+                    },
+                    "production_only": [],
+                },
+            },
+        }
+        with patch.object(CI_IMPACT, "_load_stage_manifest", return_value=future_manifest):
+            self.assertEqual("", CI_IMPACT.stage_declaration_error(
+                "pull_request", "M9", "J47", "a" * 40, "a" * 40
+            ))
+            invalid = CI_IMPACT.stage_declaration_error(
+                "workflow_dispatch", "M9", "J46", "a" * 40, "a" * 40
+            )
+        self.assertIn("must declare final task J47", invalid)
 
     def test_main_push_uses_path_selection_and_falls_back_when_diff_is_missing(self):
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=[

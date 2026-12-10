@@ -13,6 +13,8 @@ import sys
 import uuid
 from typing import Iterable
 
+import stage_acceptance as STAGE_ACCEPTANCE
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_GROUPS = (
@@ -20,22 +22,6 @@ WORKFLOW_GROUPS = (
     "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
     "j56-kubernetes", "j57-backup",
 )
-STAGE_FINAL_TASKS = {
-    "M0": "J09", "M1": "J19", "M2": "J29", "M3": "J36",
-    "M4": "J47", "M5": "J59.5",
-}
-STAGE_FINAL_CHECKS = {
-    "M0": "j09", "M1": "m1", "M2": "m2", "M3": "j36-proof",
-    "M4": "m4", "M5": "m5",
-}
-STAGE_REQUIRED_TASKS = {
-    "M0": ("J09",),
-    "M1": ("J19",),
-    "M2": ("J29",),
-    "M3": ("J36",),
-    "M4": ("J47",),
-    "M5": ("J57", "J59.4", "J59.5"),
-}
 STAGE_TASKS = {
     "m3": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35"],
     "m4": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
@@ -384,7 +370,7 @@ def classify_event(
     final_task: str = "",
     candidate_sha: str = "",
 ) -> dict[str, object]:
-    if event_name == "workflow_dispatch":
+    if event_name == "workflow_dispatch" or (event_name == "pull_request" and stage):
         selection = all_checks("stage-candidate", include_docs=True)
         selection.update({
             "stage": stage,
@@ -421,27 +407,58 @@ def stage_declaration_error(
     candidate_sha: str,
     head_sha: str,
 ) -> str:
-    if event_name != "workflow_dispatch":
-        return "stage declaration is only valid for workflow_dispatch"
-    expected_task = STAGE_FINAL_TASKS.get(stage)
-    if expected_task is None:
-        return "stage is missing or unsupported"
+    if event_name not in {"workflow_dispatch", "pull_request"}:
+        return "stage declaration is only valid for stage acceptance events"
+    try:
+        manifest = _load_stage_manifest()
+        declaration, blockers = STAGE_ACCEPTANCE.validate_manifest(manifest, stage)
+    except (OSError, STAGE_ACCEPTANCE.StageAcceptanceError, json.JSONDecodeError) as error:
+        return f"stage manifest is invalid: {error}"
+    expected_task = declaration["final_task"]
     if final_task != expected_task:
         return f"{stage} must declare final task {expected_task}"
     if not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha):
         return "candidate SHA must be a full lowercase Git object ID"
     if candidate_sha != head_sha:
-        return "candidate SHA does not match the dispatched checkout"
-    final_check = STAGE_FINAL_CHECKS[stage]
-    if final_check not in WORKFLOW_GROUPS:
-        return f"{stage} final check group {final_check} is not registered"
-    missing_tasks = [
-        task for task in STAGE_REQUIRED_TASKS[stage]
-        if task not in WORKFLOW_TASK_REGISTRY.get(final_check, ())
-    ]
-    if missing_tasks:
-        return f"{stage} required tasks have no registered CI check: {', '.join(missing_tasks)}"
+        return "candidate SHA does not match the event checkout"
+
+    runner = declaration["runner"]
+    if runner["status"] != "registered":
+        return f"{stage} runner is unregistered: {runner['reason']}"
+    task_blockers = [reason for reason in blockers if not reason.startswith("runner:")]
+    if task_blockers:
+        return f"{stage} required task evidence is incomplete: {'; '.join(task_blockers)}"
+    for check in runner["checks"]:
+        group = check["group"]
+        if group not in WORKFLOW_GROUPS:
+            return f"{stage} runner check group {group} is not registered"
+        missing_tasks = [
+            task for task in check["tasks"]
+            if task not in WORKFLOW_TASK_REGISTRY.get(group, ())
+        ]
+        if missing_tasks:
+            return f"{stage} runner tasks are not covered by {group}: {', '.join(missing_tasks)}"
     return ""
+
+
+def _load_stage_manifest() -> dict[str, object]:
+    manifest_path = ROOT / "docs/testing/stage-candidates/manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise STAGE_ACCEPTANCE.StageAcceptanceError("cannot read the registered stage manifest") from error
+    if not isinstance(manifest, dict):
+        raise STAGE_ACCEPTANCE.StageAcceptanceError("registered stage manifest is invalid")
+    return manifest
+
+
+def _stage_declaration(stage: str) -> dict[str, object] | None:
+    try:
+        manifest = _load_stage_manifest()
+        _, _ = STAGE_ACCEPTANCE.validate_manifest(manifest, stage)
+        return manifest["stages"][stage]
+    except (KeyError, STAGE_ACCEPTANCE.StageAcceptanceError):
+        return None
 
 
 def validate_results(
@@ -449,10 +466,19 @@ def validate_results(
     selection: dict[str, object],
     statuses: dict[str, str],
     stage_error: str = "",
+    event_name: str = "",
 ) -> list[str]:
     issues = []
+    if event_name:
+        gate_expected = "success" if event_name == "pull_request" else "skipped"
+        gate_actual = statuses.get("stage-candidate-gate", "missing")
+        if gate_actual != gate_expected:
+            issues.append(
+                f"stage-candidate-gate: expected {gate_expected}, received {gate_actual or 'missing'}"
+            )
     if plan_result != "success":
-        return [f"selection job: expected success, received {plan_result or 'missing'}"]
+        issues.insert(0, f"selection job: expected success, received {plan_result or 'missing'}")
+        return issues
 
     groups = selection.get("groups")
     if not isinstance(groups, list) or any(group not in WORKFLOW_GROUPS for group in groups):
@@ -561,6 +587,7 @@ def check_results_from_environment() -> int:
         "maven-dependencies": os.environ.get("MAVEN_RESULT", ""),
         "shared-unit-tests": os.environ.get("SHARED_UNIT_TESTS_RESULT", ""),
         "docs-validation": os.environ.get("DOCS_RESULT", ""),
+        "stage-candidate-gate": os.environ.get("STAGE_CANDIDATE_GATE_RESULT", ""),
     }
     for group in WORKFLOW_GROUPS:
         env_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
@@ -576,25 +603,33 @@ def check_results_from_environment() -> int:
             str(selection["candidate_sha"]),
             os.environ.get("HEAD_SHA", ""),
         )
+    elif event_name == "pull_request" and selection["stage"]:
+        stage_error = stage_declaration_error(
+            event_name,
+            str(selection["stage"]),
+            str(selection["final_task"]),
+            str(selection["candidate_sha"]),
+            os.environ.get("HEAD_SHA", ""),
+        )
     elif any(selection[name] for name in ("stage", "final_task", "candidate_sha")):
         stage_error = "non-dispatch event contains a stage candidate declaration"
 
     issues = validate_results(
-        os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error
+        os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error, event_name
     )
     for check_id, status in statuses.items():
         print(f"{check_id}: {status or 'missing'}")
     if issues:
         for issue in issues:
             print(f"ERROR: {issue}", file=sys.stderr)
-        if event_name == "workflow_dispatch":
+        if event_name == "workflow_dispatch" or (event_name == "pull_request" and selection["stage"]):
             write_stage_evidence(
                 selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
                 status="blocked", errors=issues,
             )
         return 1
     print("all selected validation groups succeeded; unselected groups were skipped")
-    if event_name == "workflow_dispatch":
+    if event_name == "workflow_dispatch" or (event_name == "pull_request" and selection["stage"]):
         write_stage_evidence(
             selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
             status="passed", errors=[],
@@ -618,13 +653,14 @@ def write_stage_evidence(
         "summary_errors": errors,
         "stage": stage,
         "final_task": final_task,
-        "stage_required_tasks": list(STAGE_REQUIRED_TASKS.get(stage, ())),
+        "stage_required_tasks": _stage_required_tasks(stage),
         "candidate_sha": candidate_sha,
         "full": selection["full"],
         "groups": selection["groups"],
         "tasks": selection["tasks"],
         "modules": selection["modules"],
         "statuses": statuses,
+        "production_only": _stage_production_exceptions(stage),
         "run_id": run_id,
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
         "repository": repository,
@@ -632,6 +668,22 @@ def write_stage_evidence(
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _stage_production_exceptions(stage: str) -> list[dict[str, object]]:
+    declaration = _stage_declaration(stage)
+    if declaration is None:
+        return []
+    exceptions = declaration.get("production_only", [])
+    return exceptions if isinstance(exceptions, list) else []
+
+
+def _stage_required_tasks(stage: str) -> list[str]:
+    declaration = _stage_declaration(stage)
+    if declaration is None:
+        return []
+    required_tasks = declaration.get("required_tasks", [])
+    return required_tasks if isinstance(required_tasks, list) else []
 
 
 def run_shared_unit_tests(modules: list[str]) -> int:

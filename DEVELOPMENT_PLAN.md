@@ -489,6 +489,23 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
 
 负责人和日期在里程碑排期时填写。开源默认实现、SPI 契约与扩展发行版验证均计入工作量；M0/M2 根据实际原型和团队投入重估，不沿用未验证的日期承诺。
 
+### 7.4 独立阶段验收候选 PR
+
+M0–M8 各自使用独立阶段验收候选 PR。候选清单 `docs/testing/stage-candidates/manifest.json` 是阶段任务、最终任务、来源 PR、组合 runner 和目标线上专属例外的登记入口；新增阶段只扩展清单，不在 CLI 或 workflow 中增加阶段常量。reconcile 在一次上游 `main` 快照上读取清单，逐阶段核对登记的来源 PR 是否合并到该快照、runner 是否存在，并为可验收阶段更新或创建对应的 `codex/stage-acceptance-mx` 分支及单一生成记录 `docs/testing/stage-candidates/Mx.json`。`--stage all` 隔离各阶段失败，单阶段仍可用 `--stage Mx`。
+
+```sh
+python3 -B scripts/verify/stage_acceptance.py reconcile \
+  --repo Reidddddd/etcd-hbase \
+  --fork Huginn-ghost/etcd-hbase \
+  --stage all \
+  --gh /absolute/path/to/gh \
+  --apply
+```
+
+不带 `--apply` 时只输出逐阶段 JSON 状态；带 `--apply` 时只推送由清单生成的阶段记录，并复用同一阶段唯一候选 PR。已有候选分支须与生成文件、父提交、提交摘要及上游历史一致；相同基线和内容复用原提交，基线或内容变化才用精确远端 SHA lease 更新，无法识别的分支改动停止该阶段。阶段 PR 事件仅接受上游 `main`、登记 fork 与派生分支，且差异必须仅含该阶段生成记录；CI 强制全部 19 个验证组和阶段 runner 组合门禁。普通 PR 继续按现有影响选择器运行。
+
+当前清单仅对已有依据登记来源 PR 和 runner：M0、M4 runner 可执行；M3 runner 已登记但任务 PR 映射未登记；M1、M2、M5、M6、M7、M8 仍因任务或组合 runner 缺失而阻塞，不能据此生成通过证据。M5 J59.2 的 PR #107 作为来源记录；其最终组合 runner 未就绪。M7 仅将 J71.1 的生产请求分布和 J75 的生产指标列为目标环境专属证据；J71.2、J75.1、J75.2 等可复现任务仍须执行。自动生成候选不修改任务勾选、阶段验收状态、维护者 review 或目标环境验收结论。
+
 ## 8. 分阶段开发任务
 
 每项包含实现与完成标准；跟踪字段记录实际交付、验证及评审，未完成项仍保留其后续验证要求。
@@ -1396,6 +1413,19 @@ HBase 压力 / 故障 / 并发证据：J29.4 覆盖 HISTORY/NATIVE 与并发 1/2
 评审人及结论：Reidddddd / 阶段验收记录 PR 待评审。
 实际验收日期：待维护者阶段评审后填写。
 下一阶段准入条件：M2/M3 前置阶段状态按主计划核对；M5/M6 的身份、GC、消费者及目标环境要求按各自阶段执行。
+```
+
+**阶段候选自动化记录（2026-12-10）**
+
+```text
+范围：M0–M8 独立阶段验收候选 PR 自动化；不签署任何阶段验收。
+基线与登记：来自当前上游 main 快照及 docs/testing/stage-candidates/manifest.json。
+候选路径：每阶段独立 codex/stage-acceptance-mx 分支和 docs/testing/stage-candidates/Mx.json。
+事件门禁：候选 PR 必须来自登记 fork、目标上游 main、派生分支，且只改该阶段生成记录；完整 SHA、清单摘要、来源 PR 合并祖先和 runner 组合均须匹配。
+可执行状态：M0/M4 的 runner 已登记；M3 runner 存在但任务映射不完整；M1/M2/M5/M6/M7/M8 的任务或组合 runner 未登记，自动化保留阻塞。
+生产专属项：M7 J71.1 请求分布与 J75 生产指标需目标线上输入；J71.2、J75.1、J75.2 等 CI、MiniCluster 和隔离环境场景不跳过。
+阶段状态：M0–M8 均保持未签署；不改变任务勾选、维护者评审、目标环境验收或发布状态。
+验证：定向测试和阶段门禁由调度器执行后登记具体结果。
 ```
 
 ## 12. 发布完成标准

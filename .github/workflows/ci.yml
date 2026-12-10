@@ -15,25 +15,11 @@ on:
       stage:
         description: 阶段候选
         required: true
-        type: choice
-        options:
-          - M0
-          - M1
-          - M2
-          - M3
-          - M4
-          - M5
+        type: string
       final_task:
         description: 阶段最终任务声明
         required: true
-        type: choice
-        options:
-          - J09
-          - J19
-          - J29
-          - J36
-          - J47
-          - J59.5
+        type: string
       candidate_sha:
         description: 要运行全量验证的完整候选 commit SHA
         required: true
@@ -47,8 +33,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  stage-candidate-gate:
+    name: CI · 校验阶段候选 PR 身份与证据
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      stage: ${{ steps.candidate.outputs.stage }}
+      final_task: ${{ steps.candidate.outputs.final_task }}
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      production_only: ${{ steps.candidate.outputs.production_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 校验阶段候选事件及基线证据
+        id: candidate
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python3 -B scripts/verify/stage_acceptance.py validate-pr
+          --event "$EVENT_PATH"
+          --repository "$REPOSITORY"
+          --base "$BASE_SHA"
+          --head "$HEAD_SHA"
+          --output "$GITHUB_OUTPUT"
+
   plan:
     name: CI · 计算影响范围
+    needs: [stage-candidate-gate]
+    if: ${{ always() && needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}
     runs-on: ubuntu-24.04
     outputs:
       groups: ${{ steps.selection.outputs.groups }}
@@ -74,15 +91,19 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 scripts/verify/test_ci_impact.py
+      - name: 验证阶段验收调度与候选拒绝路径
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B scripts/verify/test_stage_acceptance.py
       - name: 根据依赖映射选择验证组
         id: selection
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          STAGE: ${{ inputs.stage || '' }}
-          FINAL_TASK: ${{ inputs.final_task || '' }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha || '' }}
+          STAGE: ${{ inputs.stage || needs.stage-candidate-gate.outputs.stage || '' }}
+          FINAL_TASK: ${{ inputs.final_task || needs.stage-candidate-gate.outputs.final_task || '' }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || needs.stage-candidate-gate.outputs.candidate_sha || '' }}
         run: >-
           python3 scripts/verify/ci_impact.py
           --event "$EVENT_NAME"
@@ -347,6 +368,7 @@ jobs:
     name: CI · 所有验证组汇总
     needs:
       - plan
+      - stage-candidate-gate
       - maven-dependencies
       - shared-unit-tests
       - docs-validation
@@ -391,8 +413,9 @@ jobs:
           FINAL_TASK: ${{ needs.plan.outputs.final_task }}
           CANDIDATE_SHA: ${{ needs.plan.outputs.candidate_sha }}
           STAGE_VALID: ${{ needs.plan.outputs.stage_valid }}
+          STAGE_CANDIDATE_GATE_RESULT: ${{ needs.stage-candidate-gate.result }}
           EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           MAVEN_RESULT: ${{ needs.maven-dependencies.result }}
           SHARED_UNIT_TESTS_RESULT: ${{ needs.shared-unit-tests.result }}
           DOCS_RESULT: ${{ needs.docs-validation.result }}
@@ -417,7 +440,7 @@ jobs:
           RESULT_J57_BACKUP: ${{ needs.j57-backup.result }}
         run: python3 scripts/verify/ci_impact.py --check-results
       - name: 保存阶段候选证据
-        if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' }}
+        if: ${{ always() && needs.plan.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.plan.outputs.stage != '')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ci-stage-candidate-${{ needs.plan.outputs.stage }}-${{ github.run_id }}-${{ github.run_attempt }}

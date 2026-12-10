@@ -2,7 +2,7 @@
 
 CI 对 PR 的完整 base/head 差异运行影响选择器；main push 使用 `before…head` 差异。未知路径、空或不完整差异、工具链/构建/通用 workflow/选择器自身改动，以及高风险提交、协议、持久格式和 SPI 路径均全量回退。已登记的任务专用 runner、脚本和资源目录映射到其直接检查；差异内路径的检查集合取并集；Markdown 与代码同时变化时，另运行文档差异校验。
 
-merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运行所有已登记验证组。普通 main push 不再无条件全量；缺少有效 push 基线时回退全量。CI 不使用 workflow 级 `paths` 过滤，也不在 `codex/**` 分支 push 上重复触发。
+merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和通过身份校验的阶段候选 PR 运行所有已登记验证组。普通 PR 继续按完整 base/head 差异选择任务；没有阶段候选记录的 PR 不会被升级成全量候选。普通 main push 不再无条件全量；缺少有效 push 基线时回退全量。CI 不使用 workflow 级 `paths` 过滤，也不在 `codex/**` 分支 push 上重复触发。
 
 ## 路径与任务映射
 
@@ -45,7 +45,11 @@ python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --he
 
 ## 阶段候选与当前限制
 
-手动 `workflow_dispatch` 覆盖 M0–M5，必须声明对应最终任务和完整候选 SHA；SHA 必须等于本次 workflow checkout。所有候选运行全部 19 个组，并保存候选 SHA、阶段必需任务、任务映射、job 结果和 run URL 的 JSON artifact。当前 J09、J36、J47 已有对应检查；M1/J19、M2/J29、M5/J57 完整集成、J59.4/J59.5 尚无对应登记，仍运行全量检查，但汇总必须 fail-closed 并保存 `blocked` 证据。M6–M8 不在候选入口中，直接声明也会失败关闭。普通 J35/J47 代码变更只选择受影响任务，不等同阶段签收。
+`docs/testing/stage-candidates/manifest.json` 声明 M0–M8 的最终任务、必需任务、历史来源 PR、组合 runner 和目标生产环境专属例外。`stage_acceptance.py reconcile --stage all` 使用一次上游 `main` 与清单快照，独立处理每个阶段；`--stage Mx` 保留单阶段入口。任务来源 PR 必须已合并到该快照且 merge commit 是其祖先。候选分支与路径由阶段 ID 派生，每个 PR 只允许更新对应的生成 JSON。远端候选分支还须是单父提交、只包含该生成路径，并与父基线、提交摘要和生成记录匹配；完全相同的基线和内容复用原 SHA，不再提交或推送。基线或证据内容变化时使用当前完整远端 SHA 的 `--force-with-lease`；非生成分支改动会阻止该阶段覆盖。
+
+阶段候选 PR 事件必须目标为上游 `main`、来自登记 fork 和派生分支，head SHA 必须与事件一致，base 必须仍是当前 main；除一个匹配阶段 ID 的生成记录外不得改动其他路径。事件门禁按 base manifest 校验生成文件、manifest 摘要、来源合并提交和阶段 runner。通过门禁的候选运行全部 19 个验证组，最终汇总同时要求阶段 runner 中每个任务对应的组通过，并保存候选 SHA、阶段任务、组状态、生产专属项和 run URL 的 JSON artifact。workflow_dispatch 的 stage/final_task 由同一清单校验，可输入任一已登记阶段。
+
+当前 M0 与 M4 的 runner 和任务映射已登记；M3 有组合 runner，但必需任务 PR 映射仍未登记。M1、M2、M5、M6、M7、M8 的阶段任务或组合 runner 未登记，reconcile 明确保留阻塞且不生成通过 PR。M5 J59.2 的来源 PR #107 已登记；M5 缺少 J57/J59.4/J59.5 的共同 runner。M2 的 J28.2、J29.4 分别保留 M3、M4 归属标注，不被算作 M2 已登记证据。只有 M7 J71.1 请求分布与 J75 生产指标可以标记为目标生产环境专属；该两项仍未验收，CI、MiniCluster 与隔离环境可复现场景必须执行。普通 J35/J47 代码变更仍只选择受影响任务，不等同阶段签收。
 
 `CI · 所有验证组汇总` 可由仓库管理员设置为必需检查；workflow 代码不能替管理员修改分支保护/ruleset，也不能证明该设置已启用。特别是，当前仓库权限未提供可核实的分支保护配置，因此本变更不声称强制了阶段签收。阶段候选 artifact 只证明其 JSON 中列出的具体候选 SHA 和检查结果；它不代表维护者阶段评审、目标环境验收或发布授权。
 
