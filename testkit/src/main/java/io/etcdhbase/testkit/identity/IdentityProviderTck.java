@@ -1,0 +1,434 @@
+package io.etcdhbase.testkit.identity;
+
+import io.etcdhbase.spi.identity.AuthenticationScope;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendCredentials;
+import io.etcdhbase.spi.identity.BackendIdentityBorrow;
+import io.etcdhbase.spi.identity.BackendIdentityException;
+import io.etcdhbase.spi.identity.BackendIdentityException.Reason;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+/** Executable, JDK-only behavioral contract for backend identity provider implementations. */
+public final class IdentityProviderTck {
+  private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10);
+
+  private IdentityProviderTck() {}
+
+  /** Creates providers through the implementation's supported registration or discovery path. */
+  public interface Fixture {
+    String providerId();
+
+    AuthenticationScope scope();
+
+    AuthenticationScope otherScope();
+
+    Account primaryAccount();
+
+    Account secondAccount();
+
+    Account thirdAccount();
+
+    Account rejectedAccount();
+
+    Account deniedAccount();
+
+    Account pendingAccount();
+
+    BackendIdentityProvider createProvider(AuthenticationScope scope);
+
+    /** Blocks until pending-account authentication has opened its late provider-owned resource. */
+    void awaitPendingResource() throws Exception;
+
+    /** Allows pending authentication to finish after its caller has cancelled. */
+    void releasePendingResource();
+
+    /** True after the resource opened by the pending attempt has been closed. */
+    boolean pendingResourceClosed();
+
+    /** True after the provider has cleared copies of caller-owned credential material. */
+    boolean providerOwnedCredentialsCleared();
+  }
+
+  /** A test account with a secret that remains mutable and is erased when the fixture closes it. */
+  public static final class Account implements AutoCloseable {
+    private final String principal;
+    private final String expectedSubject;
+    private final char[] secret;
+
+    public Account(String principal, String expectedSubject, char[] secret) {
+      this.principal = requireText(principal, "principal");
+      this.expectedSubject = requireText(expectedSubject, "expectedSubject");
+      this.secret = Objects.requireNonNull(secret, "secret").clone();
+    }
+
+    public String principal() {
+      return principal;
+    }
+
+    public String expectedSubject() {
+      return expectedSubject;
+    }
+
+    public BackendCredentials credentials() {
+      return new BackendCredentials(principal, secret);
+    }
+
+    @Override
+    public void close() {
+      Arrays.fill(secret, '\0');
+    }
+  }
+
+  /** Runs all provider-neutral identity, ownership, isolation, and lifecycle checks. */
+  public static void verify(Fixture fixture) throws Exception {
+    verify(fixture, DEFAULT_TIMEOUT);
+  }
+
+  /** Runs the contract with a caller-selected bound for asynchronous provider operations. */
+  public static void verify(Fixture fixture, Duration timeout) throws Exception {
+    Objects.requireNonNull(fixture, "fixture");
+    Objects.requireNonNull(timeout, "timeout");
+    if (timeout.isZero() || timeout.isNegative()) {
+      throw new IllegalArgumentException("timeout must be positive");
+    }
+    if (fixture.providerId() == null || fixture.providerId().isBlank()) {
+      throw new AssertionError("provider ID must be present");
+    }
+    verifyCredentialValueSemantics();
+    verifyIdentityAndIsolation(fixture, timeout);
+    verifyCapacityAndRetirement(fixture, timeout);
+    verifyCancellationAndLateResourceCleanup(fixture, timeout);
+    verifyProviderClose(fixture, timeout);
+    check(fixture.providerOwnedCredentialsCleared(),
+        "provider-owned credential copies must be cleared after lifecycle cleanup");
+  }
+
+  private static void verifyCredentialValueSemantics() {
+    char[] supplied = {'t', 'c', 'k'};
+    BackendCredentials credentials = new BackendCredentials("tck-user", supplied);
+    try (credentials) {
+      Arrays.fill(supplied, '\0');
+      char[] copy = credentials.copySecret();
+      try {
+        check(Arrays.equals(copy, new char[] {'t', 'c', 'k'}),
+            "credentials must copy the caller's secret array");
+      } finally {
+        Arrays.fill(copy, '\0');
+      }
+      check(!credentials.toString().contains("tck-user"),
+          "credential diagnostics must redact the principal");
+    }
+    check(supplied[0] == '\0', "the caller retains ownership of its original array");
+    check(credentials.isClosed(), "the credential owner must be able to clear its secret");
+    try {
+      credentials.copySecret();
+      throw new AssertionError("closed credentials must not expose another secret copy");
+    } catch (IllegalStateException expected) {
+      // Expected: close revokes future reads of the owned secret.
+    }
+  }
+
+  private static void verifyIdentityAndIsolation(Fixture fixture, Duration timeout)
+      throws Exception {
+    AuthenticationScope scope = Objects.requireNonNull(fixture.scope(), "scope");
+    BackendIdentityProvider primary = fixture.createProvider(scope);
+    BackendIdentityProvider replica = fixture.createProvider(scope);
+    BackendIdentityProvider isolated = fixture.createProvider(fixture.otherScope());
+    try (Account firstAccount = fixture.primaryAccount();
+         Account secondAccount = fixture.secondAccount();
+         Account rejectedAccount = fixture.rejectedAccount();
+         Account deniedAccount = fixture.deniedAccount();
+         BackendCredentials firstCredentials = firstAccount.credentials()) {
+      char[] observedSecret = firstCredentials.copySecret();
+      check(Arrays.equals(firstAccount.secret, observedSecret), "credentials must own a copy");
+      Arrays.fill(observedSecret, '\0');
+      AuthorizedBackendIdentity first = await(
+          primary.authenticate(firstCredentials, scope), timeout);
+      check(!firstCredentials.isClosed(),
+          "the provider must leave caller-owned credentials open until the caller closes them");
+      verifyIdentity(first, firstAccount, fixture.providerId(), scope);
+      AuthorizedBackendIdentity replicaIdentity =
+          authenticate(replica, firstAccount, scope, timeout);
+      verifyIdentity(replicaIdentity, firstAccount, fixture.providerId(), scope);
+      expectBorrowFailure(replica, first, Reason.INSUFFICIENT_PERMISSION);
+      expectBorrowFailure(replica, copyIdentity(replicaIdentity, first.contextRef()),
+          Reason.INSUFFICIENT_PERMISSION);
+      expectForgedIdentityRejected(primary, first, Reason.INSUFFICIENT_PERMISSION, timeout);
+      expectReason(primary.authenticate(firstCredentials, fixture.otherScope()),
+          Reason.INSUFFICIENT_PERMISSION, timeout);
+      expectReason(isolated.authenticate(firstCredentials, scope),
+          Reason.INSUFFICIENT_PERMISSION, timeout);
+
+      AuthorizedBackendIdentity second = authenticate(primary, secondAccount, scope, timeout);
+      check(fixture.providerOwnedCredentialsCleared(),
+          "provider-owned credential copies must be cleared after authentication");
+      check(!first.subject().equals(second.subject()),
+          "different backend accounts must produce different identities");
+      check(!first.contextRef().equals(second.contextRef()),
+          "different accounts must not share a provider context reference");
+      await(primary.retire(second), timeout);
+      expectCredentialFailure(primary, rejectedAccount, scope, Reason.INVALID_CREDENTIALS, timeout);
+      expectCredentialFailure(primary, deniedAccount, scope,
+          Reason.INSUFFICIENT_PERMISSION, timeout);
+      await(replica.retire(replicaIdentity), timeout);
+      await(primary.verifyCurrentAccess(first), timeout);
+      BackendIdentityBorrow stillActive = primary.borrow(first);
+      try {
+        await(stillActive.release(), timeout);
+      } finally {
+        await(stillActive.release(), timeout);
+      }
+      isolated.close();
+      await(isolated.drained(), timeout);
+      await(primary.retire(first), timeout);
+    } finally {
+      closeAndDrain(replica, timeout);
+      closeAndDrain(isolated, timeout);
+      closeAndDrain(primary, timeout);
+    }
+  }
+
+  private static void verifyCapacityAndRetirement(Fixture fixture, Duration timeout)
+      throws Exception {
+    AuthenticationScope scope = fixture.scope();
+    BackendIdentityProvider provider = fixture.createProvider(scope);
+    try (Account firstAccount = fixture.primaryAccount();
+         Account secondAccount = fixture.secondAccount();
+         Account thirdAccount = fixture.thirdAccount()) {
+      AuthorizedBackendIdentity first = authenticate(provider, firstAccount, scope, timeout);
+      AuthorizedBackendIdentity second = authenticate(provider, secondAccount, scope, timeout);
+      expectCredentialFailure(provider, thirdAccount, scope, Reason.RESOURCE_LIMIT, timeout);
+
+      BackendIdentityBorrow borrow = provider.borrow(first);
+      try {
+        CompletionStage<Void> retirement = provider.retire(first);
+        check(!retirement.toCompletableFuture().isDone(),
+            "retirement must wait for an outstanding identity borrow");
+        expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
+        await(borrow.release(), timeout);
+        await(borrow.release(), timeout);
+        await(retirement, timeout);
+        expectReason(provider.verifyCurrentAccess(first),
+            Reason.INSUFFICIENT_PERMISSION, timeout);
+        await(provider.verifyCurrentAccess(second), timeout);
+      } finally {
+        await(borrow.release(), timeout);
+      }
+
+      AuthorizedBackendIdentity third = authenticate(provider, thirdAccount, scope, timeout);
+      expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
+      expectReason(provider.verifyCurrentAccess(first), Reason.INSUFFICIENT_PERMISSION, timeout);
+      check(!third.contextRef().equals(second.contextRef()),
+          "separate active accounts must not share a provider context reference");
+      await(provider.retire(second), timeout);
+      await(provider.retire(third), timeout);
+      await(provider.drained(), timeout);
+    } finally {
+      closeAndDrain(provider, timeout);
+    }
+  }
+
+  private static void verifyCancellationAndLateResourceCleanup(Fixture fixture, Duration timeout)
+      throws Exception {
+    BackendIdentityProvider provider = fixture.createProvider(fixture.scope());
+    try (Account pendingAccount = fixture.pendingAccount();
+         BackendCredentials credentials = pendingAccount.credentials()) {
+      var pending = provider.authenticate(credentials, fixture.scope()).toCompletableFuture();
+      fixture.awaitPendingResource();
+      check(pending.cancel(true), "pending authentication must accept cancellation");
+      provider.close();
+      fixture.releasePendingResource();
+      await(provider.drained(), timeout);
+      check(pending.isCancelled(), "cancelled authentication must not publish an identity");
+      check(fixture.pendingResourceClosed(),
+          "a resource arriving after cancellation must be closed before drain completes");
+      expectReason(provider.authenticate(credentials, fixture.scope()),
+          Reason.BACKEND_UNAVAILABLE, timeout);
+    } finally {
+      fixture.releasePendingResource();
+      closeAndDrain(provider, timeout);
+    }
+  }
+
+  private static void verifyProviderClose(Fixture fixture, Duration timeout) throws Exception {
+    BackendIdentityProvider provider = fixture.createProvider(fixture.scope());
+    try {
+      verifyClosedProviderWithBorrow(provider, fixture, timeout);
+    } finally {
+      closeAndDrain(provider, timeout);
+    }
+  }
+
+  private static void verifyClosedProviderWithBorrow(BackendIdentityProvider provider,
+      Fixture fixture, Duration timeout) throws Exception {
+    try (Account account = fixture.primaryAccount()) {
+      AuthorizedBackendIdentity identity =
+          authenticate(provider, account, fixture.scope(), timeout);
+      BackendIdentityBorrow borrow = provider.borrow(identity);
+      CompletionStage<Void> retirement;
+      try {
+        retirement = provider.retire(identity);
+        provider.close();
+        provider.close();
+        check(!retirement.toCompletableFuture().isDone(),
+            "provider close must retain identities until outstanding borrows are released");
+        expectClosedProviderRejectsAuthentication(provider, account, fixture.scope(), timeout);
+      } finally {
+        await(borrow.release(), timeout);
+        await(borrow.release(), timeout);
+      }
+      await(retirement, timeout);
+      await(provider.drained(), timeout);
+    }
+  }
+
+  private static void expectClosedProviderRejectsAuthentication(BackendIdentityProvider provider,
+      Account account, AuthenticationScope scope, Duration timeout) {
+    try (BackendCredentials credentials = account.credentials()) {
+      expectReason(provider.authenticate(credentials, scope), Reason.BACKEND_UNAVAILABLE, timeout);
+    }
+  }
+
+  private static AuthorizedBackendIdentity authenticate(BackendIdentityProvider provider,
+      Account account, AuthenticationScope scope, Duration timeout) throws Exception {
+    try (BackendCredentials credentials = account.credentials()) {
+      return await(provider.authenticate(credentials, scope), timeout);
+    }
+  }
+
+  private static void expectCredentialFailure(BackendIdentityProvider provider, Account account,
+      AuthenticationScope scope, Reason reason, Duration timeout) {
+    try (BackendCredentials credentials = account.credentials()) {
+      CompletionStage<?> stage = provider.authenticate(credentials, scope);
+      Throwable failure = failure(stage, timeout);
+      check(failure instanceof BackendIdentityException identityFailure
+              && identityFailure.reason() == reason,
+          "provider returned the wrong credential error category");
+      String diagnostic = failure.getMessage();
+      check(diagnostic == null || !diagnostic.contains(account.principal()),
+          "provider error diagnostics must not expose credential principals");
+      check(diagnostic == null || !containsCharacters(diagnostic, account.secret),
+          "provider error diagnostics must not expose credential secrets");
+    }
+  }
+
+  private static void verifyIdentity(AuthorizedBackendIdentity identity, Account account,
+      String providerId, AuthenticationScope scope) {
+    check(identity != null, "authentication must return an identity");
+    check(providerId.equals(identity.providerId()), "identity provider ID must match selection");
+    check(account.expectedSubject().equals(identity.subject()),
+        "identity subject must be the backend-attested account");
+    check(!identity.contextRef().contains(account.principal()),
+        "opaque identity references must not contain credential principals");
+    check(!containsCharacters(identity.contextRef(), account.secret),
+        "opaque identity references must not contain credential secrets");
+    check(scope.equals(identity.scope()), "identity must retain the requested scope");
+    check(identity.allowedTableGroupIds().contains(scope.tableGroupId()),
+        "identity must authorize its requested table group");
+    if (identity.hasKnownCredentialGeneration()) {
+      check(identity.credentialGeneration() >= 0,
+          "known credential generations must not be negative");
+    }
+  }
+
+  private static void expectForgedIdentityRejected(BackendIdentityProvider provider,
+      AuthorizedBackendIdentity identity, Reason expected, Duration timeout) {
+    AuthorizedBackendIdentity forged = copyIdentity(identity, identity.contextRef());
+    expectBorrowFailure(provider, forged, expected);
+    expectReason(provider.retire(forged), expected, timeout);
+  }
+
+  private static AuthorizedBackendIdentity copyIdentity(AuthorizedBackendIdentity identity,
+      String contextRef) {
+    return identity.hasKnownCredentialGeneration()
+        ? new AuthorizedBackendIdentity(identity.providerId(), identity.subject(),
+            contextRef, identity.scope(), identity.allowedTableGroupIds(),
+            identity.credentialGeneration())
+        : AuthorizedBackendIdentity.withUnknownCredentialGeneration(identity.providerId(),
+            identity.subject(), contextRef, identity.scope(),
+            identity.allowedTableGroupIds());
+  }
+
+  private static void expectBorrowFailure(BackendIdentityProvider provider,
+      AuthorizedBackendIdentity identity, Reason expected) {
+    try {
+      BackendIdentityBorrow borrow = provider.borrow(identity);
+      borrow.release().toCompletableFuture().join();
+      throw new AssertionError("provider accepted an identity reference it does not own");
+    } catch (BackendIdentityException failure) {
+      check(failure.reason() == expected, "provider returned the wrong identity error category");
+    }
+  }
+
+  private static void expectReason(CompletionStage<?> stage, Reason expected, Duration timeout) {
+    Throwable failure = failure(stage, timeout);
+    if (!(failure instanceof BackendIdentityException identityFailure)
+        || identityFailure.reason() != expected) {
+      throw new AssertionError("expected provider error category " + expected, failure);
+    }
+  }
+
+  private static Throwable failure(CompletionStage<?> stage, Duration timeout) {
+    try {
+      await(stage, timeout);
+    } catch (Exception failure) {
+      Throwable cause = failure;
+      while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+          && cause.getCause() != null) {
+        cause = cause.getCause();
+      }
+      return cause;
+    }
+    throw new AssertionError("provider operation unexpectedly succeeded");
+  }
+
+  private static <T> T await(CompletionStage<T> stage, Duration timeout) throws Exception {
+    Objects.requireNonNull(stage, "provider returned a null completion stage");
+    try {
+      return stage.toCompletableFuture().get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (ExecutionException failure) {
+      Throwable cause = failure.getCause();
+      if (cause instanceof Exception exception) throw exception;
+      if (cause instanceof Error error) throw error;
+      throw failure;
+    } catch (CancellationException cancelled) {
+      throw cancelled;
+    }
+  }
+
+  private static void closeAndDrain(BackendIdentityProvider provider, Duration timeout)
+      throws Exception {
+    provider.close();
+    await(provider.drained(), timeout);
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) throw new AssertionError(message);
+  }
+
+  private static String requireText(String value, String name) {
+    if (value == null || value.isBlank()) throw new IllegalArgumentException(name + " is required");
+    return value;
+  }
+
+  private static boolean containsCharacters(String text, char[] sought) {
+    if (sought.length == 0 || sought.length > text.length()) return false;
+    for (int start = 0; start <= text.length() - sought.length; start++) {
+      int matched = 0;
+      while (matched < sought.length && text.charAt(start + matched) == sought[matched]) {
+        matched++;
+      }
+      if (matched == sought.length) return true;
+    }
+    return false;
+  }
+}

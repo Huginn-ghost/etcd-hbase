@@ -522,6 +522,78 @@ jobs:
           path: .artifacts/m5/j56.3-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 14
+  j58_3:
+    if: ${{ !cancelled() }}
+    name: J58.3 provider TCK 与真实 HBase provider
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: 确认 Maven 依赖准备成功
+        env:
+          PREPARATION_RESULT: ${{ inputs.maven_preparation_result }}
+        run: test "$PREPARATION_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore the locked Temurin JDK archive
+        id: jdk-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+          key: locked-jdk21-${{ runner.os }}-${{ hashFiles('build/dependency-lock.json') }}
+      - name: 下载锁定的 Java 21
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/dev/download-locked-jdk.py --output "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - name: Verify the locked Temurin JDK archive checksum
+        run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: jdkfile
+          java-version: '21'
+          jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+          cache: maven
+          cache-read-only: true
+          cache-dependency-path: |
+            **/pom.xml
+            .mvn/maven.config
+            .mvn/wrapper/maven-wrapper.properties
+            build/dependency-lock.json
+            build/maven-settings-public.xml
+            scripts/dev/mvn21.sh
+            scripts/dev/maven-repository.sh
+            scripts/dev/prepare-maven-dependencies.py
+            .github/workflows/maven-dependencies.yml
+      - name: 验证 J58.3 provider TCK、HBase identity lifecycle 与 M3 runtime groups
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+        run: >-
+          scripts/dev/mvn21.sh -B -ntp -pl testkit,server -am
+          -Dtest=IdentityProviderTckTest,HBaseBackendIdentityProviderTest,BackendIdentityProviderTckTest,M3RuntimeGroupsTest
+          -Dsurefire.failIfNoSpecifiedTests=false test
+      - name: 确认 TCK、HBase identity lifecycle 与 M3 测试均实际命中且通过
+        run: |
+          set -euo pipefail
+          grep -Eq '^Tests run: [1-9][0-9]*, Failures: 0, Errors: 0,' testkit/target/surefire-reports/io.etcdhbase.testkit.identity.IdentityProviderTckTest.txt
+          grep -Eq '^Tests run: [1-9][0-9]*, Failures: 0, Errors: 0,' hbase/target/surefire-reports/io.etcdhbase.hbase.identity.HBaseBackendIdentityProviderTest.txt
+          grep -Eq '^Tests run: [1-9][0-9]*, Failures: 0, Errors: 0,' server/target/surefire-reports/io.etcdhbase.server.identity.BackendIdentityProviderTckTest.txt
+          grep -Eq '^Tests run: [1-9][0-9]*, Failures: 0, Errors: 0,' server/target/surefire-reports/io.etcdhbase.server.M3RuntimeGroupsTest.txt
+      - name: 验证 J58 API 边界
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: python3 -B -m unittest discover -s scripts/verify -p test_j58_api_boundary.py -v
+      - name: 保存 provider TCK 测试与 MiniKdc 诊断报告
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m5-j58.3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            testkit/target/surefire-reports/
+            hbase/target/surefire-reports/
+            server/target/surefire-reports/
+            server/target/m0-hbase-cluster-*/server.log
+          if-no-files-found: warn
+          retention-days: 14
   summary:
     name: M5 required
     needs:
@@ -534,10 +606,11 @@ jobs:
       - j56
       - j56_2
       - j56_3
+      - j58_3
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: 检查 M5 必需任务门禁（J50、J51、J52、J53.2/J53.4、J54、J55、J56、J56.2、J56.3）
+      - name: 检查 M5 必需任务门禁（J50、J51、J52、J53.2/J53.4、J54、J55、J56、J56.2、J56.3、J58.3）
         env:
           J50_RESULT: ${{ needs.j50.result }}
           J51_RESULT: ${{ needs.j51.result }}
@@ -548,10 +621,11 @@ jobs:
           J56_RESULT: ${{ needs.j56.result }}
           J56_2_RESULT: ${{ needs.j56_2.result }}
           J56_3_RESULT: ${{ needs.j56_3.result }}
+          J58_3_RESULT: ${{ needs.j58_3.result }}
         run: |
           set -u
           failed=0
-          for check in "j50=$J50_RESULT" "j51=$J51_RESULT" "j52=$J52_RESULT" "j53=$J53_RESULT" "j54=$J54_RESULT" "j55=$J55_RESULT" "j56=$J56_RESULT" "j56_2=$J56_2_RESULT" "j56_3=$J56_3_RESULT"
+          for check in "j50=$J50_RESULT" "j51=$J51_RESULT" "j52=$J52_RESULT" "j53=$J53_RESULT" "j54=$J54_RESULT" "j55=$J55_RESULT" "j56=$J56_RESULT" "j56_2=$J56_2_RESULT" "j56_3=$J56_3_RESULT" "j58_3=$J58_3_RESULT"
           do
             IFS='=' read -r check_id result <<< "$check"
             printf '%s: %s\n' "$check_id" "$result"

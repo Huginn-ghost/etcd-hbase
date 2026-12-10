@@ -1,0 +1,326 @@
+package io.etcdhbase.testkit.identity;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.etcdhbase.spi.identity.AuthenticationScope;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendCredentials;
+import io.etcdhbase.spi.identity.BackendIdentityBorrow;
+import io.etcdhbase.spi.identity.BackendIdentityException;
+import io.etcdhbase.spi.identity.BackendIdentityException.Reason;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+
+class IdentityProviderTckTest {
+  @Test
+  void verifiesTheReusableIdentityProviderContract() throws Exception {
+    var fixture = new TestFixture();
+
+    IdentityProviderTck.verify(fixture, Duration.ofSeconds(5));
+
+    assertTrue(fixture.pendingResourceClosed());
+  }
+
+  private static final class TestFixture implements IdentityProviderTck.Fixture {
+    private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
+    private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");
+    private final CountDownLatch pendingStarted = new CountDownLatch(1);
+    private final AtomicBoolean pendingClosed = new AtomicBoolean();
+    private final CopyOnWriteArrayList<char[]> providerSecrets = new CopyOnWriteArrayList<>();
+    private volatile TestProvider pendingProvider;
+
+    @Override public String providerId() { return "tck"; }
+    @Override public AuthenticationScope scope() { return scope; }
+    @Override public AuthenticationScope otherScope() { return otherScope; }
+
+    @Override
+    public IdentityProviderTck.Account primaryAccount() {
+      return account("alice", "alice-password");
+    }
+
+    @Override
+    public IdentityProviderTck.Account secondAccount() {
+      return account("bob", "bob-password");
+    }
+
+    @Override
+    public IdentityProviderTck.Account thirdAccount() {
+      return account("carol", "carol-password");
+    }
+
+    @Override
+    public IdentityProviderTck.Account rejectedAccount() {
+      return account("alice", "rejected-password");
+    }
+
+    @Override
+    public IdentityProviderTck.Account deniedAccount() {
+      return account("denied", "denied-password");
+    }
+
+    @Override
+    public IdentityProviderTck.Account pendingAccount() {
+      return account("pending", "pending-password");
+    }
+
+    private static IdentityProviderTck.Account account(String principal, String secret) {
+      char[] secretCopy = secret.toCharArray();
+      try {
+        return new IdentityProviderTck.Account(principal, principal, secretCopy);
+      } finally {
+        Arrays.fill(secretCopy, '\0');
+      }
+    }
+
+    @Override
+    public BackendIdentityProvider createProvider(AuthenticationScope requestedScope) {
+      return new TestProvider(this, requestedScope);
+    }
+
+    @Override
+    public void awaitPendingResource() throws Exception {
+      if (!pendingStarted.await(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("pending authentication did not reach its resource gate");
+      }
+    }
+
+    @Override
+    public void releasePendingResource() {
+      TestProvider provider = pendingProvider;
+      if (provider != null) provider.completePending();
+    }
+
+    @Override
+    public boolean pendingResourceClosed() {
+      return pendingClosed.get();
+    }
+
+    @Override
+    public boolean providerOwnedCredentialsCleared() {
+      return providerSecrets.stream().allMatch(secret -> {
+        for (char character : secret) {
+          if (character != '\0') return false;
+        }
+        return true;
+      });
+    }
+
+    private void markPending(TestProvider provider) {
+      pendingProvider = provider;
+      pendingStarted.countDown();
+    }
+  }
+
+  private static final class TestProvider implements BackendIdentityProvider {
+    private static final int MAXIMUM_IDENTITIES = 2;
+    private final TestFixture fixture;
+    private final AuthenticationScope scope;
+    private final Map<String, IdentityEntry> identities = new HashMap<>();
+    private final CompletableFuture<Void> drained = new CompletableFuture<>();
+    private CompletableFuture<AuthorizedBackendIdentity> pending;
+    private char[] pendingSecret;
+    private boolean pendingWork;
+    private boolean closed;
+
+    TestProvider(TestFixture fixture, AuthenticationScope scope) {
+      this.fixture = fixture;
+      this.scope = scope;
+    }
+
+    @Override public String providerId() { return "tck"; }
+
+    @Override
+    public synchronized CompletionStage<AuthorizedBackendIdentity> authenticate(
+        BackendCredentials credentials, AuthenticationScope requestedScope) {
+      if (closed) return rejected(Reason.BACKEND_UNAVAILABLE);
+      if (!scope.equals(requestedScope)) return rejected(Reason.INSUFFICIENT_PERMISSION);
+      char[] secret;
+      try {
+        secret = credentials.copySecret();
+      } catch (IllegalStateException failure) {
+        return rejected(Reason.INVALID_CREDENTIALS);
+      }
+      fixture.providerSecrets.add(secret);
+      if ("pending".equals(credentials.principal())) {
+        pendingSecret = secret;
+        pendingWork = true;
+        pending = new CompletableFuture<>();
+        pending.whenComplete((identity, failure) -> {
+          if (pending.isCancelled()) closePendingSecret();
+        });
+        fixture.markPending(this);
+        return pending;
+      }
+      if (!matches(credentials.principal(), secret)) {
+        Arrays.fill(secret, '\0');
+        return rejected(Reason.INVALID_CREDENTIALS);
+      }
+      Arrays.fill(secret, '\0');
+      if ("denied".equals(credentials.principal())) {
+        return rejected(Reason.INSUFFICIENT_PERMISSION);
+      }
+      if (identities.size() >= MAXIMUM_IDENTITIES) return rejected(Reason.RESOURCE_LIMIT);
+      AuthorizedBackendIdentity identity = issue(credentials.principal());
+      return CompletableFuture.completedFuture(identity);
+    }
+
+    private boolean matches(String principal, char[] secret) {
+      char[] expected = switch (principal) {
+        case "alice" -> "alice-password".toCharArray();
+        case "bob" -> "bob-password".toCharArray();
+        case "carol" -> "carol-password".toCharArray();
+        case "denied" -> "denied-password".toCharArray();
+        default -> new char[0];
+      };
+      try {
+        return Arrays.equals(expected, secret);
+      } finally {
+        Arrays.fill(expected, '\0');
+      }
+    }
+
+    private AuthorizedBackendIdentity issue(String principal) {
+      AuthorizedBackendIdentity identity = new AuthorizedBackendIdentity(
+          providerId(), principal, UUID.randomUUID().toString(), scope,
+          Set.of(scope.tableGroupId()), 1);
+      identities.put(identity.contextRef(), new IdentityEntry(identity));
+      return identity;
+    }
+
+    private synchronized void completePending() {
+      if (pending == null) return;
+      if (pendingSecret != null) {
+        Arrays.fill(pendingSecret, '\0');
+        pendingSecret = null;
+      }
+      pendingWork = false;
+      fixture.pendingClosed.set(true);
+      if (!pending.isCancelled()) pending.completeExceptionally(
+          new BackendIdentityException(Reason.CANCELLED));
+      completeDrainIfReady();
+    }
+
+    private synchronized void closePendingSecret() {
+      if (pendingSecret != null) {
+        Arrays.fill(pendingSecret, '\0');
+        pendingSecret = null;
+      }
+    }
+
+    @Override
+    public synchronized BackendIdentityBorrow borrow(AuthorizedBackendIdentity identity)
+        throws BackendIdentityException {
+      IdentityEntry entry = identities.get(identity.contextRef());
+      if (closed || entry == null || entry.identity != identity || entry.retiring) {
+        throw new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION);
+      }
+      entry.borrowers++;
+      return new TestBorrow(entry, identity);
+    }
+
+    @Override
+    public synchronized CompletionStage<Void> retire(AuthorizedBackendIdentity identity) {
+      IdentityEntry entry = identities.get(identity.contextRef());
+      if (entry == null || entry.identity != identity) {
+        return rejectedVoid(Reason.INSUFFICIENT_PERMISSION);
+      }
+      entry.retiring = true;
+      if (entry.borrowers == 0) remove(entry);
+      return entry.retired;
+    }
+
+    @Override
+    public synchronized CompletionStage<Void> verifyCurrentAccess(
+        AuthorizedBackendIdentity identity) {
+      IdentityEntry entry = identities.get(identity.contextRef());
+      if (entry == null || entry.identity != identity || entry.retiring) {
+        return rejectedVoid(Reason.INSUFFICIENT_PERMISSION);
+      }
+      return CompletableFuture.completedFuture(null);
+    }
+
+    @Override
+    public synchronized CompletionStage<Void> drained() {
+      completeDrainIfReady();
+      return drained;
+    }
+
+    @Override
+    public synchronized void close() {
+      closed = true;
+      for (IdentityEntry entry : identities.values().toArray(IdentityEntry[]::new)) {
+        entry.retiring = true;
+        if (entry.borrowers == 0) remove(entry);
+      }
+      if (pending != null && !pending.isDone()) {
+        pending.completeExceptionally(new BackendIdentityException(Reason.CANCELLED));
+      }
+      completeDrainIfReady();
+    }
+
+    private synchronized void release(IdentityEntry entry) {
+      entry.borrowers--;
+      if (entry.retiring && entry.borrowers == 0) remove(entry);
+    }
+
+    private void remove(IdentityEntry entry) {
+      identities.remove(entry.identity.contextRef(), entry);
+      entry.retired.complete(null);
+      completeDrainIfReady();
+    }
+
+    private void completeDrainIfReady() {
+      if (identities.isEmpty() && !pendingWork) drained.complete(null);
+    }
+
+    private static <T> CompletionStage<T> rejected(Reason reason) {
+      return CompletableFuture.failedFuture(new BackendIdentityException(reason));
+    }
+
+    private static CompletionStage<Void> rejectedVoid(Reason reason) {
+      return CompletableFuture.failedFuture(new BackendIdentityException(reason));
+    }
+
+    private static final class IdentityEntry {
+      private final AuthorizedBackendIdentity identity;
+      private final CompletableFuture<Void> retired = new CompletableFuture<>();
+      private int borrowers;
+      private boolean retiring;
+
+      private IdentityEntry(AuthorizedBackendIdentity identity) {
+        this.identity = identity;
+      }
+    }
+
+    private final class TestBorrow implements BackendIdentityBorrow {
+      private final IdentityEntry entry;
+      private final AuthorizedBackendIdentity identity;
+      private final AtomicBoolean released = new AtomicBoolean();
+
+      private TestBorrow(IdentityEntry entry, AuthorizedBackendIdentity identity) {
+        this.entry = entry;
+        this.identity = identity;
+      }
+
+      @Override public AuthorizedBackendIdentity identity() { return identity; }
+
+      @Override
+      public CompletionStage<Void> release() {
+        if (released.compareAndSet(false, true)) TestProvider.this.release(entry);
+        return CompletableFuture.completedFuture(null);
+      }
+    }
+  }
+}
