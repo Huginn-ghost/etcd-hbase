@@ -32,6 +32,7 @@ MAX_ARCHIVE_BYTES = 1 << 30
 MAX_EXTRACTED_BYTES = 2 << 30
 MAX_ARCHIVE_FILES = 20_000
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 REQUIRED_RUNTIME_FILES = (
     "etcd-hbase", "classpath.txt", "runtime-dependencies.json", "container.json",
 )
@@ -201,8 +202,7 @@ def validate_runtime_package(root: Path) -> dict[str, object]:
         if not path.is_file() or path.is_symlink():
             raise E2EError(f"runtime package is missing required file: {filename}")
     manifest = parse_json(runtime / "runtime-dependencies.json")
-    if manifest.get("source_checkout") != J591_HEAD:
-        raise E2EError("runtime package source checkout does not match the pinned J59.1 head")
+    _validate_runtime_source(root, manifest)
     expected_modules = ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"]
     if manifest.get("project_modules") != expected_modules:
         raise E2EError("runtime package project module inventory is incomplete")
@@ -252,6 +252,40 @@ def validate_runtime_package(root: Path) -> dict[str, object]:
         "jars": inventory,
         "j591_image_id": summary["image_id"],
     }
+
+
+def _validate_runtime_source(root: Path, manifest: dict[str, object]) -> None:
+    build = parse_json(root / "reproducible" / "summary.json")
+    checkout = build.get("checkout")
+    source_tree = build.get("source_tree")
+    base = build.get("base")
+    parents = build.get("parents")
+    checkout_kind = build.get("checkout_kind")
+    if (build.get("phase") != "J09-reproducible"
+            or build.get("tracked_dirty") is not False
+            or build.get("identical_jars") is not True
+            or build.get("head") != checkout
+            or build.get("pr_head") != J591_HEAD
+            or not _is_git_sha(checkout)
+            or not _is_git_sha(source_tree)
+            or not _is_git_sha(base)
+            or not isinstance(parents, list)
+            or any(not _is_git_sha(parent) for parent in parents)):
+        raise E2EError("J59.1 reproducible build evidence is incomplete or not bound to its pinned head")
+    if checkout_kind == "pr-head":
+        if checkout != J591_HEAD:
+            raise E2EError("J59.1 direct checkout does not match its pinned PR head")
+    elif checkout_kind == "pr-merge":
+        if parents != [base, J591_HEAD]:
+            raise E2EError("J59.1 merge checkout does not contain its pinned base and PR head")
+    else:
+        raise E2EError("J59.1 artifact was not built from a pinned PR checkout")
+    if manifest.get("source_checkout") != checkout or manifest.get("source_tree") != source_tree:
+        raise E2EError("runtime package source differs from its reproducible build evidence")
+
+
+def _is_git_sha(value: object) -> bool:
+    return isinstance(value, str) and GIT_SHA.fullmatch(value) is not None
 
 
 def _runtime_files(runtime: Path):

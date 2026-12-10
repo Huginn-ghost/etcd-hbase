@@ -66,8 +66,10 @@ class RuntimePackageTest(unittest.TestCase):
                 contents = f"{module}-jar".encode()
                 (runtime / "lib" / name).write_bytes(contents)
                 jar_records.append({"file": name, "sha256": hashlib.sha256(contents).hexdigest()})
+            source = _write_build_summary(root)
             (runtime / "runtime-dependencies.json").write_text(json.dumps({
-                "source_checkout": verify.J591_HEAD,
+                "source_checkout": source["checkout"],
+                "source_tree": source["source_tree"],
                 "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
                 "classpath_order": jar_records,
             }))
@@ -83,6 +85,27 @@ class RuntimePackageTest(unittest.TestCase):
             result = verify.validate_runtime_package(root)
             self.assertEqual(7, len(result["jars"]))
             (runtime / "lib" / "protocol-0.1.0-SNAPSHOT.jar").write_bytes(b"changed")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+
+    def test_package_accepts_pinned_pull_request_merge_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = _runtime_package(Path(temporary))
+            source = _write_build_summary(root, checkout="f" * 40, checkout_kind="pr-merge")
+            manifest_path = root / "runtime" / "runtime-dependencies.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = verify.validate_runtime_package(root)
+            self.assertEqual(7, len(result["jars"]))
+            manifest.update({"source_checkout": "0" * 40, "source_tree": "0" * 40})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+            manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            source["pr_head"] = "0" * 40
+            (root / "reproducible" / "summary.json").write_text(json.dumps(source), encoding="utf-8")
             with self.assertRaises(verify.E2EError):
                 verify.validate_runtime_package(root)
 
@@ -204,8 +227,10 @@ def _runtime_package(root: Path) -> Path:
         filename = module + "-0.1.0-SNAPSHOT.jar"
         (runtime / "lib" / filename).write_bytes(contents)
         records.append({"file": filename, "sha256": hashlib.sha256(contents).hexdigest()})
+    source = _write_build_summary(root)
     (runtime / "runtime-dependencies.json").write_text(json.dumps({
-        "source_checkout": verify.J591_HEAD,
+        "source_checkout": source["checkout"],
+        "source_tree": source["source_tree"],
         "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
         "classpath_order": records,
     }))
@@ -222,6 +247,29 @@ def _runtime_package(root: Path) -> Path:
         "image_id": "sha256:" + "a" * 64,
     }))
     return root
+
+
+def _write_build_summary(root: Path, *, checkout: str = verify.J591_HEAD,
+                          checkout_kind: str = "pr-head") -> dict[str, object]:
+    source_tree = "c" * 40
+    base = "b" * 40
+    parents = [base, verify.J591_HEAD] if checkout_kind == "pr-merge" else [base]
+    summary = {
+        "phase": "J09-reproducible",
+        "checkout": checkout,
+        "head": checkout,
+        "source_tree": source_tree,
+        "pr_head": verify.J591_HEAD,
+        "base": base,
+        "checkout_kind": checkout_kind,
+        "parents": parents,
+        "tracked_dirty": False,
+        "identical_jars": True,
+    }
+    directory = root / "reproducible"
+    directory.mkdir(exist_ok=True)
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    return summary
 
 
 def _complete_evidence() -> dict[str, object]:
