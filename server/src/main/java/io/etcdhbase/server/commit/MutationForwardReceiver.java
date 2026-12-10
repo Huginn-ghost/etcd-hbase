@@ -138,22 +138,29 @@ public final class MutationForwardReceiver {
     CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(
         effectiveScope.cleanupOutcomeCompletion().toCompletableFuture(),
         effectiveScope.physicalProducersCompletion().toCompletableFuture());
+    CompletableFuture<Void> receiverDrain = new CompletableFuture<>();
     RequestScope.ScopedCleanup parentRegistration = scope.registerScopedCleanup(
         () -> {
           if (scope.isCancelled()) effectiveScope.cancel();
           else effectiveScope.close();
         },
-        effectiveDrain);
+        receiverDrain);
     var ticketReference = new AtomicReference<BackupWriterTicket>();
     CompletableFuture<OwnerForwarding.Reply> execution;
     try {
       execution = receiveWithinScope(authenticatedPeerIdentity, request, effectiveScope, ticketReference);
     } catch (RuntimeException | Error failure) {
-      closeScopeRegistration(parentRegistration);
+      try {
+        closeScopeRegistration(parentRegistration);
+      } catch (RuntimeException | Error cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+      finishReceiverDrain(effectiveDrain, receiverDrain, ticketReference.get(), scope, true);
       throw failure;
     }
-    return execution.handle((reply, failure) -> new ForwardResult(reply, failure))
-        .thenCompose(result -> {
+    CompletableFuture<OwnerForwarding.Reply> receiverResponse = execution
+        .handle((reply, failure) -> new ForwardResult(reply, failure))
+        .thenApply(result -> {
           if (result.failure() != null) recordFailure("receiver-execution", result.failure());
           Throwable cleanupFailure = null;
           try {
@@ -161,44 +168,65 @@ public final class MutationForwardReceiver {
           } catch (RuntimeException | Error failure) {
             cleanupFailure = failure;
           }
-          Throwable closeFailure = cleanupFailure;
-          return effectiveDrain.handle((ignored, drainFailure) ->
-              drainFailure == null ? null : CompletionFailures.unwrapCompletion(drainFailure))
-              .thenCompose(drainFailure -> {
-                Throwable operationFailure = result.failure() == null ? null
-                    : CompletionFailures.unwrapCompletion(result.failure());
-                boolean unresolved = drainFailure != null || closeFailure != null
-                    || operationFailure != null && !safeToRelease(operationFailure)
-                    || result.reply() instanceof OwnerForwarding.Unknown unknown
-                        && uncertain(unknown.category());
-                CompletableFuture<Void> release = unresolved
-                    ? CompletableFuture.completedFuture(null)
-                    : releaseTicket(ticketReference.get(), scope);
-                return release
-                  .handle((ignored, releaseFailure) -> {
-                    if (releaseFailure != null) recordFailure("receiver-ticket-release", releaseFailure);
-                    Throwable failure = operationFailure;
-                    failure = combine(failure, closeFailure);
-                    failure = combine(failure, drainFailure);
-                    failure = combine(failure, releaseFailure == null ? null
-                        : CompletionFailures.unwrapCompletion(releaseFailure));
-                    if (failure != null) {
-                      BackendFailure.Category failureCategory = category(failure);
-                      recordDiagnostic("receiver-final-unknown:" + failureCategory);
-                      return (OwnerForwarding.Reply) new OwnerForwarding.Unknown(failureCategory);
-                    }
-                    OwnerForwarding.Reply reply = Objects.requireNonNull(result.reply(), "owner returned no reply");
-                    if (diagnosticEnabled && reply instanceof OwnerForwarding.Unknown unknown) {
-                      recordDiagnostic("receiver-final-unknown:" + unknown.category());
-                    } else {
-                      if (diagnosticEnabled) {
-                        recordDiagnostic("receiver-final-reply:" + reply.getClass().getSimpleName());
-                      }
-                    }
-                    return reply;
-                  });
-              });
+          Throwable operationFailure = result.failure() == null ? null
+              : CompletionFailures.unwrapCompletion(result.failure());
+          boolean retainTicket = cleanupFailure != null
+              || operationFailure != null && !safeToRelease(operationFailure)
+              || result.reply() instanceof OwnerForwarding.Unknown unknown
+                  && uncertain(unknown.category());
+          finishReceiverDrain(effectiveDrain, receiverDrain, ticketReference.get(), scope,
+              retainTicket);
+
+          Throwable failure = combine(operationFailure, cleanupFailure);
+          if (failure != null) {
+            BackendFailure.Category failureCategory = category(failure);
+            recordDiagnostic("receiver-final-unknown:" + failureCategory);
+            return new OwnerForwarding.Unknown(failureCategory);
+          }
+          OwnerForwarding.Reply reply = Objects.requireNonNull(result.reply(), "owner returned no reply");
+          if (diagnosticEnabled && reply instanceof OwnerForwarding.Unknown unknown) {
+            recordDiagnostic("receiver-final-unknown:" + unknown.category());
+          } else if (diagnosticEnabled) {
+            recordDiagnostic("receiver-final-reply:" + reply.getClass().getSimpleName());
+          }
+          return reply;
         });
+    // Keep receiver cleanup attached if the RPC cancels the response future it receives.
+    return receiverResponse.thenApply(reply -> reply);
+  }
+
+  private void finishReceiverDrain(CompletableFuture<Void> effectiveDrain,
+      CompletableFuture<Void> receiverDrain, BackupWriterTicket ticket, RequestScope scope,
+      boolean retainTicket) {
+    effectiveDrain.whenComplete((ignored, drainFailure) -> {
+      if (drainFailure != null) {
+        Throwable cause = CompletionFailures.unwrapCompletion(drainFailure);
+        recordFailure("receiver-drain", cause);
+        receiverDrain.completeExceptionally(cause);
+        return;
+      }
+      if (retainTicket) {
+        receiverDrain.complete(null);
+        return;
+      }
+      CompletableFuture<Void> release;
+      try {
+        release = releaseTicket(ticket, scope);
+      } catch (RuntimeException | Error failure) {
+        recordFailure("receiver-ticket-release", failure);
+        receiverDrain.completeExceptionally(failure);
+        return;
+      }
+      release.whenComplete((released, releaseFailure) -> {
+        if (releaseFailure == null) {
+          receiverDrain.complete(null);
+          return;
+        }
+        Throwable cause = CompletionFailures.unwrapCompletion(releaseFailure);
+        recordFailure("receiver-ticket-release", cause);
+        receiverDrain.completeExceptionally(cause);
+      });
+    });
   }
 
   private CompletableFuture<OwnerForwarding.Reply> receiveWithinScope(
