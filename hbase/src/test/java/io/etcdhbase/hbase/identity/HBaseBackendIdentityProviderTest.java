@@ -446,6 +446,54 @@ class HBaseBackendIdentityProviderTest {
     }
   }
 
+  @Test
+  void drainedWaitsForLateConnectionAndAsynchronousResourceClose() throws Exception {
+    var context = context("alice");
+    var rawConnection = new CompletableFuture<AsyncConnection>();
+    var opened = new CountDownLatch(1);
+    var closeEntered = new CountDownLatch(1);
+    var releaseClose = new CountDownLatch(1);
+    var connection = mock(AsyncConnection.class);
+    doAnswer(invocation -> {
+      closeEntered.countDown();
+      if (!releaseClose.await(5, TimeUnit.SECONDS)) {
+        throw new IOException("fixture connection close was not released");
+      }
+      return null;
+    }).when(connection).close();
+    var provider = provider(
+        (credentials, scope) -> context,
+        (backend, scope) -> CompletableFuture.completedFuture(null),
+        (configuration, user) -> {
+          opened.countDown();
+          return rawConnection;
+        },
+        TIMEOUT);
+    try {
+      var authentication = authenticate(provider);
+      assertTrue(opened.await(5, TimeUnit.SECONDS));
+
+      provider.close();
+      var drain = provider.drained().toCompletableFuture();
+      assertFalse(drain.isDone(), "drain must wait for an accepted authentication attempt");
+
+      rawConnection.complete(connection);
+      assertReason(Reason.CANCELLED, authentication);
+      assertTrue(closeEntered.await(5, TimeUnit.SECONDS));
+      assertFalse(drain.isDone(), "drain must wait for late-resource cleanup to finish");
+      verify(context, never()).close();
+
+      releaseClose.countDown();
+      drain.get(5, TimeUnit.SECONDS);
+      var order = inOrder(connection, context);
+      order.verify(connection).close();
+      order.verify(context).close();
+    } finally {
+      releaseClose.countDown();
+      provider.close();
+    }
+  }
+
   /** Resource cleanup and notification completion must both drain before capacity is reusable. */
   private static void awaitFullyDrained(HBaseBackendIdentityProvider provider) throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
