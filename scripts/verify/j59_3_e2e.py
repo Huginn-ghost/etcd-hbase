@@ -46,6 +46,15 @@ REQUIRED_LIFECYCLE_SCENARIOS = (
     "dual-instance", "service-recreation", "graceful-shutdown",
     "container-stop", "credential-cleanup", "cancel-cleanup",
 )
+FAILURE_STAGES = frozenset({
+    "artifact-input", "fixture-initialization", "fixture-paths", "fixture-dependencies",
+    "fixture-compile", "hbase-start", "secure-configuration", "table-initialization",
+    "auth-registry", "package-runtime", "image-build", "image-runtime",
+    "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
+})
+FAILURE_CLASSES = frozenset({
+    "fixture", "verification", "timeout", "subprocess", "io", "unexpected", "not-run",
+})
 
 
 class E2EError(RuntimeError):
@@ -345,16 +354,7 @@ def validate_report(
         "j592_head", "runtime_root", "runtime_package", "status",
     }:
         raise E2EError("J59.1 provenance contains missing or unapproved fields")
-    expected_identity = {
-        "candidate_sha": candidate_sha,
-        "j591_pr": J591_PR,
-        "j591_head": J591_HEAD,
-        "workflow_run_id": J591_RUN_ID,
-        "artifact_name": J591_ARTIFACT,
-        "artifact_digest": f"sha256:{J591_ARCHIVE_SHA256}",
-        "j592_head": J592_HEAD,
-        "status": "passed",
-    }
+    expected_identity = _expected_report_identity(candidate_sha)
     if provenance.get("status") != "provenance-verified":
         raise E2EError("J59.1 provenance was not produced by the artifact verifier")
     runtime_root = provenance.get("runtime_root")
@@ -372,10 +372,16 @@ def validate_report(
     if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise E2EError("J59.1 provenance has no valid immutable image ID")
     for field, expected in expected_identity.items():
+        if field == "status":
+            continue
         if report.get(field) != expected:
             raise E2EError(f"J59.3 report has invalid or stale {field}")
-        if field not in {"candidate_sha", "status"} and provenance.get(field) != expected:
+        if field != "candidate_sha" and provenance.get(field) != expected:
             raise E2EError(f"J59.1 provenance does not match the pinned {field}")
+    if report.get("status") == "failed":
+        _reject_failed_report(report, expected_identity)
+    if report.get("status") != "passed":
+        raise E2EError("J59.3 report has invalid or stale status")
     allowed_fields = set(expected_identity) | {
         "client_version", "image_digest", "endpoints", "runs", "runtime_package", "lifecycle",
     }
@@ -408,6 +414,37 @@ def validate_report(
     validate_scenario_evidence(
         report, endpoints=tuple(endpoints), image_digest=image_digest,
     )
+
+
+def failure_report(candidate_sha: str, failure_stage: str, failure_class: str) -> dict[str, object]:
+    report = _expected_report_identity(candidate_sha)
+    report.update(status="failed", failure_stage=failure_stage, failure_class=failure_class)
+    return report
+
+
+def _expected_report_identity(candidate_sha: str) -> dict[str, object]:
+    return {
+        "candidate_sha": candidate_sha,
+        "j591_pr": J591_PR,
+        "j591_head": J591_HEAD,
+        "workflow_run_id": J591_RUN_ID,
+        "artifact_name": J591_ARTIFACT,
+        "artifact_digest": f"sha256:{J591_ARCHIVE_SHA256}",
+        "j592_head": J592_HEAD,
+        "status": "passed",
+    }
+
+
+def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
+    allowed_fields = set(expected_identity) | {"failure_stage", "failure_class"}
+    if set(report) != allowed_fields:
+        raise E2EError("J59.3 failure report has missing or unapproved fields")
+    failure_stage = report.get("failure_stage")
+    failure_class = report.get("failure_class")
+    if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
+            or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES):
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    raise E2EError(f"J59.3 runtime verification failed at {failure_stage} ({failure_class})")
 
 
 def _validate_digest_inventory(value: object) -> None:
