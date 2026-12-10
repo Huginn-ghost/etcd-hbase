@@ -187,7 +187,7 @@ class ImpactSelectionTest(unittest.TestCase):
                 self.assertTrue(CI_IMPACT.classify_paths((shared_script,))["full"])
         chart_workflow = (ROOT / ".github/workflows/j56-kubernetes.yml").read_text(encoding="utf-8")
         self.assertIn("  workflow_call:", chart_workflow)
-        self.assertIn("  workflow_dispatch:", chart_workflow)
+        self.assertNotIn("  workflow_dispatch:", chart_workflow)
         self.assertNotIn("  pull_request:", chart_workflow)
 
     def test_j57_1_group_executes_the_packaged_plan_status_commands(self):

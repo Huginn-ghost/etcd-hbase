@@ -46,9 +46,9 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(5, result["immutable_action_pins"])
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
-        self.assertEqual(16, result["maven_consumer_workflows"])
-        self.assertEqual(37, result["maven_validation_jobs"])
-        self.assertEqual(39, result["locked_jdk_archive_jobs"])
+        self.assertEqual(17, result["maven_consumer_workflows"])
+        self.assertEqual(39, result["maven_validation_jobs"])
+        self.assertEqual(41, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -123,7 +123,11 @@ class MavenCachePolicyTest(unittest.TestCase):
         content = workflow.read_text()
         damages = (
             content.replace("            build/dependency-lock.json\n", "", 1),
-            content.replace("    if: ${{ !cancelled() }}\n", "", 1),
+            content.replace(
+                "    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}\n",
+                "    if: ${{ always() }}\n",
+                1,
+            ),
             content.replace(
                 "      maven_preparation_result:\n"
                 "        description: Result of the shared Maven preparation job.\n"
@@ -210,8 +214,8 @@ class MavenCachePolicyTest(unittest.TestCase):
                     1,
                 ),
                 content.replace(
-                    'if [[ "$result" != success ]]; then',
-                    'if [[ "$result" == failure ]]; then',
+                    'if [[ "$result" != "$expected" ]]; then',
+                    'if [[ "$result" == "$expected" ]]; then',
                     1,
                 ),
             )
@@ -250,6 +254,16 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
+                "    needs: [plan, maven-dependencies, shared-unit-tests]\n",
+                "    needs: [plan, maven-dependencies]\n",
+                1,
+            ),
+            content.replace(
+                "needs.shared-unit-tests.result == 'success'",
+                "needs.shared-unit-tests.result == 'skipped'",
+                1,
+            ),
+            content.replace(
                 "          RESULT_J09: ${{ needs.j09.result }}\n",
                 "",
                 1,
@@ -257,6 +271,16 @@ class MavenCachePolicyTest(unittest.TestCase):
             content.replace(
                 "run: python3 scripts/verify/ci_impact.py --check-results\n",
                 "run: python3 scripts/verify/ci_impact.py\n",
+                1,
+            ),
+            content.replace(
+                "needs.maven-dependencies.result == 'success'",
+                "needs.maven-dependencies.result == 'skipped'",
+                1,
+            ),
+            content.replace(
+                "    if: ${{ always() }}\n",
+                "    if: ${{ success() }}\n",
                 1,
             ),
         )
