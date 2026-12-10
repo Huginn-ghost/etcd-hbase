@@ -72,6 +72,26 @@ def parse_pom_bytes(contents: bytes, description: str) -> ET.Element:
         raise BoundaryError("cannot parse embedded {} POM".format(description)) from None
 
 
+def jdk_metadata(java_home: Path) -> dict[str, str]:
+    release_file = java_home / "release"
+    try:
+        lines = release_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise BoundaryError("locked JDK release metadata is missing") from None
+    values = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key] = value.strip().strip('"')
+    version = values.get("JAVA_VERSION", "")
+    if not re.match(r"^21(?:\.|$)", version):
+        raise BoundaryError("locked JDK must have major version 21")
+    implementor = values.get("IMPLEMENTOR", "")
+    if not implementor:
+        raise BoundaryError("locked JDK implementor is missing")
+    return {"version": version, "implementor": implementor}
+
+
 def element_text(owner: ET.Element, name: str) -> str:
     value = owner.findtext("m:" + name, "", MAVEN_NS)
     return value.strip() if value else ""
@@ -652,6 +672,17 @@ def inspect_artifact(
         jdeps = java_home / "bin" / "jdeps"
         if not jdeps.is_file():
             raise BoundaryError("locked JDK jdeps is missing")
+        missing_dependencies = run_jdk_tool(
+            jdeps,
+            ["--multi-release", release, "--missing-deps", jar_argument],
+            "jdeps",
+        )
+        if missing_dependencies.strip():
+            raise BoundaryError(
+                "compiled SPI JAR has missing dependencies: {}".format(
+                    "; ".join(line.strip() for line in missing_dependencies.splitlines())
+                )
+            )
         module_output = run_jdk_tool(
             jdeps,
             ["--multi-release", release, "--print-module-deps", jar_argument],
@@ -669,6 +700,7 @@ def inspect_artifact(
 def verify(root: Path, spi_jar: Path, hbase_jar: Path, java_home: Path) -> dict[str, object]:
     root_model = parse_pom(root / "pom.xml", "root")
     root_coordinates = coordinates(root_model)
+    toolchain = jdk_metadata(java_home)
     if root_coordinates["groupId"] != PROJECT_GROUP:
         raise BoundaryError("project group requires an explicit boundary review")
     modules = {
@@ -706,6 +738,11 @@ def verify(root: Path, spi_jar: Path, hbase_jar: Path, java_home: Path) -> dict[
         "previous_formal_release_comparison": {
             "status": "not-applicable",
             "reason": "No previous formal public artifact was supplied; this run records the current JAR baseline.",
+        },
+        "toolchain": {
+            "jdk_version": toolchain["version"],
+            "jdk_implementor": toolchain["implementor"],
+            "compiler_release": "21",
         },
         "artifacts": results,
     }

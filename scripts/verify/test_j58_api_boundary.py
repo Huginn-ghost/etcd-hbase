@@ -96,6 +96,10 @@ class ApiBoundaryTest(unittest.TestCase):
 
         self.java_home = self.root / "jdk"
         (self.java_home / "bin").mkdir(parents=True)
+        (self.java_home / "release").write_text(
+            'IMPLEMENTOR="Eclipse Adoptium"\nJAVA_VERSION="21.0.2"\n',
+            encoding="utf-8",
+        )
         for tool in ("javap", "jdeps"):
             (self.java_home / "bin" / tool).write_text("", encoding="utf-8")
 
@@ -109,6 +113,7 @@ class ApiBoundaryTest(unittest.TestCase):
         )
         self.binary_references = {}
         self.jdeps_output = "java.base"
+        self.missing_dependencies = ""
 
     def write_jar(self, module: str, pom: str, classes: list[str]):
         jar_path = self.spi_jar if module == "spi" else self.hbase_jar
@@ -152,7 +157,12 @@ class ApiBoundaryTest(unittest.TestCase):
                 "}}\n"
             ).format(class_name)
             return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr="")
-        return subprocess.CompletedProcess(arguments, 0, stdout=self.jdeps_output, stderr="")
+        output = (
+            self.missing_dependencies
+            if "--missing-deps" in arguments
+            else self.jdeps_output
+        )
+        return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr="")
 
     def verify_fixture(self):
         with patch.object(boundary.subprocess, "run", side_effect=self.fake_tool):
@@ -163,6 +173,14 @@ class ApiBoundaryTest(unittest.TestCase):
     def test_current_source_and_jars_form_a_reproducible_baseline(self):
         result = self.verify_fixture()
         self.assertEqual("verified", result["current_source_binary_baseline"])
+        self.assertEqual(
+            {
+                "jdk_version": "21.0.2",
+                "jdk_implementor": "Eclipse Adoptium",
+                "compiler_release": "21",
+            },
+            result["toolchain"],
+        )
         self.assertEqual(
             "not-applicable",
             result["previous_formal_release_comparison"]["status"],
@@ -311,6 +329,21 @@ class ApiBoundaryTest(unittest.TestCase):
     def test_unknown_spi_dependency_module_is_rejected(self):
         self.jdeps_output = "java.base,unnamed"
         with self.assertRaisesRegex(boundary.BoundaryError, "non-JDK module"):
+            self.verify_fixture()
+
+    def test_unresolved_spi_dependency_is_rejected(self):
+        self.missing_dependencies = (
+            "Api -> javax.example.Unavailable not found"
+        )
+        with self.assertRaisesRegex(boundary.BoundaryError, "missing dependencies"):
+            self.verify_fixture()
+
+    def test_non_java_21_toolchain_is_rejected(self):
+        (self.java_home / "release").write_text(
+            'IMPLEMENTOR="Example JDK"\nJAVA_VERSION="17.0.10"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(boundary.BoundaryError, "major version 21"):
             self.verify_fixture()
 
     def test_javap_quoted_array_references_are_normalized(self):
