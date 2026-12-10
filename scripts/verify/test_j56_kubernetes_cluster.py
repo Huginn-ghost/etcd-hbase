@@ -4,13 +4,12 @@
 import io
 import json
 import queue
-import re
-from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import ci_impact
 import j56_kubernetes_cluster as runner
 
 from j56_kubernetes_cluster import (
@@ -25,11 +24,16 @@ from j56_kubernetes_cluster import (
 
 class SelectorTests(unittest.TestCase):
     def test_runner_test_only_change_triggers_j56_workflow(self):
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/j56-kubernetes.yml").read_text()
-        paths_section = workflow.split("    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
-        paths = re.findall(r'^\s+- "([^"]+)"$', paths_section, re.MULTILINE)
-        self.assertTrue(any(fnmatchcase("scripts/verify/test_j56_kubernetes_cluster.py", item) for item in paths))
-        self.assertFalse(any(fnmatchcase("unrelated/file.txt", item) for item in paths))
+        selection = ci_impact.classify_paths(("scripts/verify/test_j56_kubernetes_cluster.py",))
+        self.assertEqual(["j56-kubernetes"], selection["groups"])
+        self.assertFalse(selection["full"])
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/j56-kubernetes.yml").read_text()
+        self.assertIn("  workflow_call:\n", workflow)
+        self.assertNotIn("  workflow_dispatch:\n", workflow)
+        self.assertNotIn("  pull_request:\n", workflow)
+        orchestrator = (root / ".github/workflows/ci.yml").read_text()
+        self.assertIn("contains(fromJSON(needs.plan.outputs.groups), 'j56-kubernetes')", orchestrator)
 
     def test_resource_selector_uses_the_helm_chart_name(self):
         chart_metadata = (CHART / "Chart.yaml").read_text(encoding="utf-8")
