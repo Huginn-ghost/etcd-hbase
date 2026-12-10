@@ -32,7 +32,9 @@ on:
 
 permissions:
   actions: read
+  checks: read
   contents: read
+  pull-requests: read
 
 jobs:
   default-isolation:
@@ -76,7 +78,9 @@ jobs:
           gh api repos/Reidddddd/etcd-hbase/actions/artifacts/16405211714 > "$artifact_dir/artifact.json"
           gh api repos/Reidddddd/etcd-hbase/actions/runs/48540973738 > "$artifact_dir/run.json"
           gh api repos/Reidddddd/etcd-hbase/actions/runs/48540973738/jobs \
-            --jq '[.jobs[] | {name, conclusion}]' > "$artifact_dir/jobs.json"
+            --jq '[.jobs[] | {name, conclusion, run_id, head_sha, check_run_url}]' > "$artifact_dir/jobs.json"
+          gh api repos/Reidddddd/etcd-hbase/pulls/93 > "$artifact_dir/pull-request.json"
+          gh api repos/Reidddddd/etcd-hbase/check-runs/149132730694 > "$artifact_dir/check-run.json"
           curl --fail --silent --show-error --location \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header 'Accept: application/vnd.github+json' \

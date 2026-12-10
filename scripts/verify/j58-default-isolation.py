@@ -31,7 +31,20 @@ EXPECTED_ARTIFACT = {
     "head_sha": "e2edb0a300ad55fcdf66656f46fa5b857e88f251",
     "pull_request_number": 93,
     "check_name": "J59.1a Public Runtime Package and Image",
+    "check_run_id": 149132730694,
 }
+EXPECTED_REPOSITORY = "Reidddddd/etcd-hbase"
+EXPECTED_PULL_REQUEST = {
+    "number": EXPECTED_ARTIFACT["pull_request_number"],
+    "head_sha": EXPECTED_ARTIFACT["head_sha"],
+    "head_ref": "codex/j59.1-public-build",
+    "head_repository": "Huginn-ghost/etcd-hbase",
+    "base_ref": "main",
+    "base_repository": EXPECTED_REPOSITORY,
+}
+EXPECTED_CHECK_RUN_URL = (
+    "https://api.github.com/repos/" + EXPECTED_REPOSITORY
+    + "/check-runs/" + str(EXPECTED_ARTIFACT["check_run_id"]))
 BUILD_INDEPENDENT_PATHS = {
     ".github/workflows/j58-5-default-isolation.yml",
     "docs/spi/j58-extension-compatibility.md",
@@ -184,7 +197,7 @@ def discard_clean_build_source(build_source):
 
 def _artifact_field(value, field):
     if not isinstance(value, dict) or field not in value:
-        raise VerificationError(f"release artifact metadata is missing {field}")
+        raise VerificationError(f"pinned release evidence is missing {field}")
     return value[field]
 
 
@@ -192,7 +205,9 @@ def verify_release_artifact(directory):
     artifact = json.loads((directory / "artifact.json").read_text(encoding="utf-8"))
     run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
     jobs = json.loads((directory / "jobs.json").read_text(encoding="utf-8"))
-    verify_release_metadata(artifact, run, jobs)
+    pull_request = json.loads((directory / "pull-request.json").read_text(encoding="utf-8"))
+    check_run = json.loads((directory / "check-run.json").read_text(encoding="utf-8"))
+    verify_release_metadata(artifact, run, jobs, pull_request, check_run)
     archive = directory / "artifact.zip"
     if not archive.is_file() or archive.stat().st_size == 0:
         raise VerificationError("pinned J59.1 artifact archive is missing or empty")
@@ -211,7 +226,7 @@ def verify_release_archive_digest(archive):
     return actual_digest
 
 
-def verify_release_metadata(artifact, run, jobs):
+def verify_release_metadata(artifact, run, jobs, pull_request, check_run):
     if not isinstance(jobs, list):
         raise VerificationError("pinned J59.1 jobs metadata is invalid")
     workflow_run = _artifact_field(artifact, "workflow_run")
@@ -227,25 +242,93 @@ def verify_release_metadata(artifact, run, jobs):
         raise VerificationError("release artifact identity differs from the pinned J59.1 evidence")
     if _artifact_field(artifact, "expired") is not False:
         raise VerificationError("pinned J59.1 artifact is expired or has invalid expiry metadata")
+    verify_release_run(run)
+    verify_release_pull_request(run, pull_request)
+    verify_release_check(run, jobs, check_run)
+
+
+def verify_release_run(run):
     if (_artifact_field(run, "id") != EXPECTED_ARTIFACT["run_id"]
             or _artifact_field(run, "run_attempt") != EXPECTED_ARTIFACT["run_attempt"]
             or _artifact_field(run, "head_sha") != EXPECTED_ARTIFACT["head_sha"]
+            or _artifact_field(run, "head_branch") != EXPECTED_PULL_REQUEST["head_ref"]
+            or _artifact_field(run, "event") != "pull_request"
             or _artifact_field(run, "status") != "completed"
             or _artifact_field(run, "conclusion") != "success"):
         raise VerificationError("pinned J59.1 workflow run is not successful on the expected head")
     repository = _artifact_field(run, "repository")
-    if _artifact_field(repository, "full_name") != "Reidddddd/etcd-hbase":
+    if _artifact_field(repository, "full_name") != EXPECTED_REPOSITORY:
         raise VerificationError("pinned J59.1 workflow run belongs to a different repository")
-    pull_requests = _artifact_field(run, "pull_requests")
-    if (not isinstance(pull_requests, list)
-            or not any(isinstance(item, dict)
-                       and item.get("number") == EXPECTED_ARTIFACT["pull_request_number"]
-                       for item in pull_requests)):
-        raise VerificationError("pinned J59.1 workflow run is not bound to PR #93")
+
+
+def verify_release_pull_request(run, pull_request):
+    head = _artifact_field(pull_request, "head")
+    base = _artifact_field(pull_request, "base")
+    head_repository = _artifact_field(head, "repo")
+    base_repository = _artifact_field(base, "repo")
+    identity = {
+        "number": _artifact_field(pull_request, "number"),
+        "head_sha": _artifact_field(head, "sha"),
+        "head_ref": _artifact_field(head, "ref"),
+        "head_repository": _artifact_field(head_repository, "full_name"),
+        "base_ref": _artifact_field(base, "ref"),
+        "base_repository": _artifact_field(base_repository, "full_name"),
+    }
+    if identity != EXPECTED_PULL_REQUEST:
+        raise VerificationError("pinned J59.1 pull request identity differs from #93")
+    if (_artifact_field(run, "head_sha") != identity["head_sha"]
+            or _artifact_field(run, "head_branch") != identity["head_ref"]):
+        raise VerificationError("pinned J59.1 workflow run does not match PR #93 head")
+    verify_release_pr_associations(run, "workflow run")
+
+
+def verify_release_pr_associations(metadata, source):
+    pull_requests = _artifact_field(metadata, "pull_requests")
+    if not isinstance(pull_requests, list):
+        raise VerificationError(f"pinned J59.1 {source} pull request metadata is invalid")
+    if not pull_requests:
+        return
+    matching_pull_requests = [item for item in pull_requests
+                              if isinstance(item, dict)
+                              and item.get("number") == EXPECTED_PULL_REQUEST["number"]]
+    if not matching_pull_requests:
+        raise VerificationError(f"pinned J59.1 {source} is not bound to PR #93")
+    for item in matching_pull_requests:
+        head = item.get("head")
+        if isinstance(head, dict) and head.get("sha") not in (None, EXPECTED_PULL_REQUEST["head_sha"]):
+            raise VerificationError(f"pinned J59.1 {source} has a conflicting PR #93 head")
+        base = item.get("base")
+        if isinstance(base, dict) and base.get("ref") not in (None, EXPECTED_PULL_REQUEST["base_ref"]):
+            raise VerificationError(f"pinned J59.1 {source} has a conflicting PR #93 base")
+
+
+def verify_release_check(run, jobs, check_run):
+    check_identity = {
+        "id": _artifact_field(check_run, "id"),
+        "name": _artifact_field(check_run, "name"),
+        "head_sha": _artifact_field(check_run, "head_sha"),
+    }
+    expected_check = {
+        "id": EXPECTED_ARTIFACT["check_run_id"],
+        "name": EXPECTED_ARTIFACT["check_name"],
+        "head_sha": EXPECTED_ARTIFACT["head_sha"],
+    }
+    if (check_identity != expected_check
+            or _artifact_field(check_run, "status") != "completed"
+            or _artifact_field(check_run, "conclusion") != "success"):
+        raise VerificationError("pinned J59.1 check run identity or result differs")
+    verify_release_pr_associations(check_run, "check run")
+    if (_artifact_field(check_run, "head_sha") != _artifact_field(run, "head_sha")):
+        raise VerificationError("pinned J59.1 check run does not match workflow run head")
     check_jobs = [job for job in jobs if isinstance(job, dict)
                   and job.get("name") == EXPECTED_ARTIFACT["check_name"]]
     if len(check_jobs) != 1 or check_jobs[0].get("conclusion") != "success":
         raise VerificationError("pinned J59.1 package and image check is missing or unsuccessful")
+    job = check_jobs[0]
+    if (_artifact_field(job, "run_id") != EXPECTED_ARTIFACT["run_id"]
+            or _artifact_field(job, "head_sha") != EXPECTED_ARTIFACT["head_sha"]
+            or _artifact_field(job, "check_run_url") != EXPECTED_CHECK_RUN_URL):
+        raise VerificationError("pinned J59.1 package and image job does not match its check run")
 
 
 def verify_safe_archive(archive_path):
@@ -655,7 +738,7 @@ def main():
     parser.add_argument("--artifact-root", type=Path,
                         default=ROOT / ".artifacts/m5/j58-default-isolation")
     parser.add_argument("--release-artifact-dir", type=Path,
-                        help="directory containing pinned artifact.json, run.json, jobs.json and artifact.zip")
+                        help="directory containing artifact/run/jobs/PR/check-run metadata and artifact.zip")
     parser.add_argument("--mode", choices=("local", "full"), default="local",
                         help="local runs offline package checks; full also runs extension and runtime probes")
     parser.add_argument("--timeout", type=int, default=5400)

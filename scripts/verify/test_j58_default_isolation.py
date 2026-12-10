@@ -55,6 +55,7 @@ class J58DefaultIsolationTest(unittest.TestCase):
 
     def release_metadata(self):
         expected = VERIFY.EXPECTED_ARTIFACT
+        pull_request = VERIFY.EXPECTED_PULL_REQUEST
         return (
             {"id": expected["id"], "name": expected["name"],
              "digest": expected["digest"], "expired": False,
@@ -62,10 +63,21 @@ class J58DefaultIsolationTest(unittest.TestCase):
                               "head_sha": expected["head_sha"]}},
             {"id": expected["run_id"], "run_attempt": expected["run_attempt"],
              "head_sha": expected["head_sha"],
+             "head_branch": pull_request["head_ref"], "event": "pull_request",
              "status": "completed", "conclusion": "success",
-             "repository": {"full_name": "Reidddddd/etcd-hbase"},
-             "pull_requests": [{"number": expected["pull_request_number"]}]},
-            [{"name": expected["check_name"], "conclusion": "success"}],
+             "repository": {"full_name": VERIFY.EXPECTED_REPOSITORY},
+             "pull_requests": []},
+            [{"name": expected["check_name"], "conclusion": "success",
+              "run_id": expected["run_id"], "head_sha": expected["head_sha"],
+              "check_run_url": VERIFY.EXPECTED_CHECK_RUN_URL}],
+            {"number": pull_request["number"],
+             "head": {"sha": pull_request["head_sha"], "ref": pull_request["head_ref"],
+                      "repo": {"full_name": pull_request["head_repository"]}},
+             "base": {"ref": pull_request["base_ref"],
+                      "repo": {"full_name": pull_request["base_repository"]}}},
+            {"id": expected["check_run_id"], "name": expected["check_name"],
+             "head_sha": expected["head_sha"], "status": "completed",
+             "conclusion": "success", "pull_requests": []},
         )
 
     def test_default_runtime_accepts_builtin_provider_set_without_example_or_fixture(self):
@@ -121,6 +133,14 @@ class J58DefaultIsolationTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
         self.assertIn("--mode full", workflow)
         self.assertIn("--release-artifact-dir", workflow)
+
+    def test_dedicated_workflow_fetches_pr_and_exact_check_run_metadata(self):
+        workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
+        self.assertIn("  checks: read", workflow)
+        self.assertIn("  pull-requests: read", workflow)
+        self.assertIn("pulls/93 > \"$artifact_dir/pull-request.json\"", workflow)
+        self.assertIn("check-runs/149132730694 > \"$artifact_dir/check-run.json\"", workflow)
+        self.assertIn("run_id, head_sha, check_run_url", workflow)
 
     def test_dedicated_workflow_uses_locked_jdk_without_unregistered_maven_cache(self):
         workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
@@ -178,31 +198,69 @@ class J58DefaultIsolationTest(unittest.TestCase):
             VERIFY.verify_default_runtime(runtime)
 
     def test_release_metadata_requires_exact_run_head_and_passed_check(self):
-        artifact, run, jobs = self.release_metadata()
-        VERIFY.verify_release_metadata(artifact, run, jobs)
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
         run["head_sha"] = "0" * 40
         with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
-            VERIFY.verify_release_metadata(artifact, run, jobs)
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_accepts_empty_run_pull_requests_when_external_evidence_matches(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        self.assertEqual([], run["pull_requests"])
+        self.assertEqual([], check_run["pull_requests"])
+        VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
 
     def test_release_metadata_requires_exact_run_attempt(self):
-        artifact, run, jobs = self.release_metadata()
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
         run["run_attempt"] += 1
         with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
-            VERIFY.verify_release_metadata(artifact, run, jobs)
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_rejects_pull_request_head_mismatch(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        pull_request["head"]["sha"] = "0" * 40
+        with self.assertRaisesRegex(VERIFY.VerificationError, "pull request identity"):
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_rejects_conflicting_run_pull_request_association(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        run["pull_requests"] = [{"number": 94}]
+        with self.assertRaisesRegex(VERIFY.VerificationError, "not bound to PR #93"):
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_rejects_mismatched_check_run_identity(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        check_run["id"] += 1
+        with self.assertRaisesRegex(VERIFY.VerificationError, "check run identity"):
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_rejects_conflicting_check_run_pull_request_association(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        check_run["pull_requests"] = [
+            {"number": pull_request["number"], "head": {"sha": "0" * 40}}
+        ]
+        with self.assertRaisesRegex(VERIFY.VerificationError, "conflicting PR #93 head"):
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_release_metadata_rejects_job_not_linked_to_pinned_check_run(self):
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
+        jobs[0]["check_run_url"] = "https://api.github.com/repos/other/repo/check-runs/1"
+        with self.assertRaisesRegex(VERIFY.VerificationError, "does not match its check run"):
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
 
     def test_release_metadata_rejects_missing_or_failed_package_check(self):
-        artifact, run, jobs = self.release_metadata()
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
         with self.assertRaisesRegex(VERIFY.VerificationError, "check is missing"):
-            VERIFY.verify_release_metadata(artifact, run, [])
+            VERIFY.verify_release_metadata(artifact, run, [], pull_request, check_run)
         jobs[0]["conclusion"] = "failure"
         with self.assertRaisesRegex(VERIFY.VerificationError, "check is missing"):
-            VERIFY.verify_release_metadata(artifact, run, jobs)
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
 
     def test_release_metadata_rejects_changed_artifact_digest(self):
-        artifact, run, jobs = self.release_metadata()
+        artifact, run, jobs, pull_request, check_run = self.release_metadata()
         artifact["digest"] = "sha256:" + "0" * 64
         with self.assertRaisesRegex(VERIFY.VerificationError, "identity differs"):
-            VERIFY.verify_release_metadata(artifact, run, jobs)
+            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
 
     def test_archive_validation_rejects_path_traversal_and_corrupt_zip(self):
         archive_path = self.directory / "release.zip"
