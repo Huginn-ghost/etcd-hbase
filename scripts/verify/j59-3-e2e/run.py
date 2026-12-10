@@ -56,7 +56,6 @@ class SecureRuntimeFixture:
         self.candidate_sha = candidate_sha
         self.provenance_path = provenance_path
         self.logs = workspace / "private-logs"
-        self.logs.mkdir(mode=0o700)
         self.services: dict[str, RunningService] = {}
         self.containers: set[str] = set()
         self.image_tag = f"j59-3-e2e:{secrets.token_hex(8)}"
@@ -114,6 +113,7 @@ class SecureRuntimeFixture:
     def _prepare_paths(self) -> None:
         self.workspace.mkdir(parents=True, exist_ok=False)
         self.workspace.chmod(0o755)
+        self.logs.mkdir(mode=0o700)
         self.fixture_root.mkdir(mode=0o755)
         self.package_secrets.mkdir(mode=0o700)
         self.image_secrets.mkdir(mode=0o755)
