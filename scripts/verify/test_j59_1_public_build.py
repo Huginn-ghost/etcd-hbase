@@ -494,65 +494,68 @@ class J591PublicBuildTest(unittest.TestCase):
                 )
             )
 
+    def _assert_public_delivery_fails_at_stage(self, failing_stage: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="j59-1-public-delivery-failure-") as temporary:
+            root = Path(temporary)
+            (root / ".artifacts" / "m5").mkdir(parents=True)
+            repository = root / "maven-repository"
+            artifact_root = root / ".artifacts" / "m5" / "j59-fail"
+            jdk_home = root / "temurin21"
+            (jdk_home / "bin").mkdir(parents=True)
+            (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
+            reproducible_build = root / "scripts" / "verify" / "maven-reproducible-build.py"
+            package_runtime = root / "scripts" / "verify" / "package-runtime.py"
+            packaged_runtime = root / "scripts" / "verify" / "packaged-runtime.py"
+            runtime_image = root / "scripts" / "verify" / "runtime-image.py"
+            failing_script = reproducible_build if failing_stage == "reproducible" else runtime_image
+            calls: list[list[str]] = []
+
+            def failed_stage_runner(
+                command: list[str], **_: object
+            ) -> subprocess.CompletedProcess:
+                calls.append(command)
+                exit_code = 19 if command[2] == str(failing_script) else 0
+                return subprocess.CompletedProcess(command, exit_code)
+
+            with (
+                mock.patch.object(j59_1_public_build, "ROOT", root),
+                mock.patch.object(
+                    j59_1_public_build, "MAVEN_REPRODUCIBLE_BUILD", reproducible_build
+                ),
+                mock.patch.object(
+                    j59_1_public_build, "PACKAGE_RUNTIME_SCRIPT", package_runtime
+                ),
+                mock.patch.object(
+                    j59_1_public_build, "PACKAGED_RUNTIME_SCRIPT", packaged_runtime
+                ),
+                mock.patch.object(
+                    j59_1_public_build, "RUNTIME_IMAGE_SCRIPT", runtime_image
+                ),
+                mock.patch.dict(
+                    os.environ,
+                    {"ETCD_HBASE_JDK21_HOME": str(jdk_home)},
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    j59_1_public_build.PublicBuildError,
+                    "no existing JAR fallback is permitted",
+                ):
+                    j59_1_public_build.build_public_delivery(
+                        repository,
+                        artifact_root,
+                        command_runner=failed_stage_runner,
+                        sleep=lambda _: None,
+                    )
+
+            expected_calls = 3 if failing_stage == "reproducible" else 6
+            self.assertEqual(expected_calls, len(calls))
+            self.assertEqual(str(failing_script), calls[-1][2])
+            self.assertFalse(artifact_root.exists())
+
     def test_public_delivery_fails_closed_for_build_and_image_failures(self) -> None:
         for failing_stage in ("reproducible", "image"):
             with self.subTest(failing_stage=failing_stage):
-                with tempfile.TemporaryDirectory(prefix="j59-1-public-delivery-failure-") as temporary:
-                    root = Path(temporary)
-                    (root / ".artifacts" / "m5").mkdir(parents=True)
-                    repository = root / "maven-repository"
-                    artifact_root = root / ".artifacts" / "m5" / "j59-fail"
-                    jdk_home = root / "temurin21"
-                    (jdk_home / "bin").mkdir(parents=True)
-                    (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
-                    reproducible_build = root / "scripts" / "verify" / "maven-reproducible-build.py"
-                    package_runtime = root / "scripts" / "verify" / "package-runtime.py"
-                    packaged_runtime = root / "scripts" / "verify" / "packaged-runtime.py"
-                    runtime_image = root / "scripts" / "verify" / "runtime-image.py"
-                    failing_script = reproducible_build if failing_stage == "reproducible" else runtime_image
-                    calls: list[list[str]] = []
-
-                    def failed_stage_runner(
-                        command: list[str], **_: object
-                    ) -> subprocess.CompletedProcess:
-                        calls.append(command)
-                        exit_code = 19 if command[2] == str(failing_script) else 0
-                        return subprocess.CompletedProcess(command, exit_code)
-
-                    with (
-                        mock.patch.object(j59_1_public_build, "ROOT", root),
-                        mock.patch.object(
-                            j59_1_public_build, "MAVEN_REPRODUCIBLE_BUILD", reproducible_build
-                        ),
-                        mock.patch.object(
-                            j59_1_public_build, "PACKAGE_RUNTIME_SCRIPT", package_runtime
-                        ),
-                        mock.patch.object(
-                            j59_1_public_build, "PACKAGED_RUNTIME_SCRIPT", packaged_runtime
-                        ),
-                        mock.patch.object(
-                            j59_1_public_build, "RUNTIME_IMAGE_SCRIPT", runtime_image
-                        ),
-                        mock.patch.dict(
-                            os.environ,
-                            {"ETCD_HBASE_JDK21_HOME": str(jdk_home)},
-                        ),
-                    ):
-                        with self.assertRaisesRegex(
-                            j59_1_public_build.PublicBuildError,
-                            "no existing JAR fallback is permitted",
-                        ):
-                            j59_1_public_build.build_public_delivery(
-                                repository,
-                                artifact_root,
-                                command_runner=failed_stage_runner,
-                                sleep=lambda _: None,
-                            )
-
-                    expected_calls = 3 if failing_stage == "reproducible" else 6
-                    self.assertEqual(expected_calls, len(calls))
-                    self.assertEqual(str(failing_script), calls[-1][2])
-                    self.assertFalse(artifact_root.exists())
+                self._assert_public_delivery_fails_at_stage(failing_stage)
 
     def test_existing_artifact_root_is_rejected_before_maven_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="j59-1-existing-output-") as temporary:
