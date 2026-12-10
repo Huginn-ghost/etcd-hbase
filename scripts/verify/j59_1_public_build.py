@@ -15,7 +15,7 @@ import time
 import xml.etree.ElementTree as ET
 from http.client import HTTPException
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -146,6 +146,64 @@ class _DigestMismatch(Exception):
     pass
 
 
+def _stream_jdk_archive(
+    url: str,
+    expected_digest: str,
+    output: BinaryIO,
+    *,
+    opener: Callable[..., object],
+) -> None:
+    digest = hashlib.sha256()
+    with opener(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:  # type: ignore[attr-defined]
+        verify_public_jdk_response(response)
+        while chunk := response.read(CHUNK_SIZE):  # type: ignore[attr-defined]
+            output.write(chunk)
+            digest.update(chunk)
+
+    actual_digest = digest.hexdigest()
+    if actual_digest != expected_digest:
+        raise _DigestMismatch(
+            f"SHA-256 mismatch: expected {expected_digest}, got {actual_digest}"
+        )
+
+
+def _publish_verified_jdk_archive(
+    temporary_path: Path,
+    target: Path,
+    expected_digest: str,
+) -> None:
+    try:
+        os.link(temporary_path, target)
+    except FileExistsError:
+        if (
+            target.is_symlink()
+            or not target.is_file()
+            or sha256_file(target) != expected_digest
+        ):
+            raise PublicBuildError(
+                f"JDK archive destination appeared with an unexpected digest: {target}"
+            )
+
+
+def _download_jdk_archive_attempt(
+    url: str,
+    target: Path,
+    expected_digest: str,
+    *,
+    opener: Callable[..., object],
+) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}.download-", dir=target.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            _stream_jdk_archive(url, expected_digest, output, opener=opener)
+        _publish_verified_jdk_archive(temporary_path, target, expected_digest)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def download_locked_jdk_archive(
     platform: str,
     destination: Path,
@@ -176,36 +234,13 @@ def download_locked_jdk_archive(
 
     last_error: BaseException | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.download-", dir=target.parent
-        )
-        temporary_path = Path(temporary_name)
-        digest = hashlib.sha256()
         try:
-            with os.fdopen(descriptor, "wb") as output:
-                with opener(
-                    url, timeout=DOWNLOAD_TIMEOUT_SECONDS
-                ) as response:  # type: ignore[attr-defined]
-                    verify_public_jdk_response(response)
-                    while chunk := response.read(CHUNK_SIZE):  # type: ignore[attr-defined]
-                        output.write(chunk)
-                        digest.update(chunk)
-            actual_digest = digest.hexdigest()
-            if actual_digest != expected_digest:
-                raise _DigestMismatch(
-                    f"SHA-256 mismatch: expected {expected_digest}, got {actual_digest}"
-                )
-            try:
-                os.link(temporary_path, target)
-            except FileExistsError:
-                if (
-                    target.is_symlink()
-                    or not target.is_file()
-                    or sha256_file(target) != expected_digest
-                ):
-                    raise PublicBuildError(
-                        f"JDK archive destination appeared with an unexpected digest: {target}"
-                    )
+            _download_jdk_archive_attempt(
+                url,
+                target,
+                expected_digest,
+                opener=opener,
+            )
             print(f"Downloaded and verified locked Temurin JDK archive: {target}")
             return target
         except (HTTPException, HTTPError, URLError, OSError, TimeoutError, _DigestMismatch) as exc:
@@ -221,8 +256,6 @@ def download_locked_jdk_archive(
                 file=sys.stderr,
             )
             sleep(delay)
-        finally:
-            temporary_path.unlink(missing_ok=True)
 
     raise PublicBuildError(f"could not download locked JDK archive: {last_error}")
 
