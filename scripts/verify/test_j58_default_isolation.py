@@ -117,6 +117,23 @@ class J58DefaultIsolationTest(unittest.TestCase):
         self.assertIn("--mode full", workflow)
         self.assertIn("--release-artifact-dir", workflow)
 
+    def test_dedicated_workflow_uses_locked_jdk_without_unregistered_maven_cache(self):
+        workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
+        self.assertNotIn("cache: maven\n", workflow)
+        self.assertNotIn("distribution: jdkfile\n", workflow)
+        verify_archive = workflow.index(
+            'python3 scripts/dev/download-locked-jdk.py --verify '
+            '"$RUNNER_TEMP/locked-temurin-jdk.tar.gz"')
+        extract_jdk = workflow.index(
+            'tar -xzf "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"')
+        configure_java = workflow.index(
+            'echo "JAVA_HOME=$jdk_home" >> "$GITHUB_ENV"')
+        self.assertLess(verify_archive, extract_jdk)
+        self.assertLess(extract_jdk, configure_java)
+        self.assertIn(
+            'echo "ETCD_HBASE_JDK21_HOME=$jdk_home" >> "$GITHUB_ENV"', workflow)
+        self.assertIn('echo "$jdk_home/bin" >> "$GITHUB_PATH"', workflow)
+
     def test_default_runtime_rejects_example_classes_and_test_identity_files(self):
         for path in ("io/etcdhbase/example/minimal/MinimalProvider.class",
                      "credentials/test-account.keytab"):

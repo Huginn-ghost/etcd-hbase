@@ -55,22 +55,16 @@ jobs:
         run: python3 scripts/dev/download-locked-jdk.py --output "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
       - name: Verify the locked Temurin JDK archive checksum
         run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
-        with:
-          distribution: jdkfile
-          java-version: '21'
-          jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
+      - name: Install the locked Temurin JDK without restoring Maven cache
+        run: |
+          jdk_home="$RUNNER_TEMP/locked-temurin-jdk"
+          mkdir -p "$jdk_home"
+          tar -xzf "$RUNNER_TEMP/locked-temurin-jdk.tar.gz" --directory "$jdk_home" --strip-components=1
+          test -x "$jdk_home/bin/java"
+          "$jdk_home/bin/java" -version
+          echo "JAVA_HOME=$jdk_home" >> "$GITHUB_ENV"
+          echo "ETCD_HBASE_JDK21_HOME=$jdk_home" >> "$GITHUB_ENV"
+          echo "$jdk_home/bin" >> "$GITHUB_PATH"
       - name: 检查 J58.5 验证器策略
         run: python3 -B scripts/verify/test_j58_default_isolation.py
       - name: 下载并验证固定的 J59.1 发行包与镜像工件
@@ -90,7 +84,7 @@ jobs:
             --output "$artifact_dir/artifact.zip"
       - name: 验证默认发行包运行链和外置扩展选择错误
         run: |
-          : "${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}"
+          : "${JAVA_HOME:?the workflow did not install the locked Java 21 archive}"
           ETCD_HBASE_JDK21_HOME="$JAVA_HOME" python3 -B scripts/verify/j58-default-isolation.py \
             --mode full \
             --release-artifact-dir "$RUNNER_TEMP/j59-1-public-build-48540973738-1" \
