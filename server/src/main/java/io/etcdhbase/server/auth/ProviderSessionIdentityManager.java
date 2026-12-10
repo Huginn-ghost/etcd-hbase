@@ -2,8 +2,10 @@ package io.etcdhbase.server.auth;
 
 import io.etcdhbase.core.auth.AuthSession;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.connection.HBaseConnectionRouter;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendIdentityBorrow;
@@ -33,14 +35,14 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   private static final long CLEANUP_RETRY_DELAY_MILLIS = 25;
 
   private final Object gate = new Object();
-  private final Supplier<HBaseBackendIdentityProvider> providerFactory;
+  private final Supplier<? extends BackendIdentityProvider> providerFactory;
   private final HBaseConnectionRouter connections;
   private final AuthenticationScope scope;
   private final String providerId;
   private final int maximumContainers;
-  private final Set<HBaseBackendIdentityProvider> containers =
+  private final Set<BackendIdentityProvider> containers =
       Collections.newSetFromMap(new IdentityHashMap<>());
-  private final Map<HBaseBackendIdentityProvider, CompletableFuture<Void>> closingProviders =
+  private final Map<BackendIdentityProvider, CompletableFuture<Void>> closingProviders =
       new IdentityHashMap<>();
   private final Map<String, OwnedIdentity> unpublished = new java.util.HashMap<>();
   private final Map<String, OwnedIdentity> active = new java.util.HashMap<>();
@@ -50,7 +52,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   private final int maximumNegativeEntries;
   private boolean closed;
 
-  public ProviderSessionIdentityManager(Supplier<HBaseBackendIdentityProvider> providerFactory,
+  public ProviderSessionIdentityManager(Supplier<? extends BackendIdentityProvider> providerFactory,
       HBaseConnectionRouter connections, AuthenticationScope scope, String providerId,
       int maximumContainers) {
     this.providerFactory = Objects.requireNonNull(providerFactory, "providerFactory");
@@ -71,7 +73,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   public CompletionStage<AuthorizedBackendIdentity> authenticate(
       BackendCredentials credentials, AuthenticationScope requestedScope) {
     if (!scope.equals(requestedScope)) return rejected(Reason.INSUFFICIENT_PERMISSION);
-    HBaseBackendIdentityProvider provider = acquireContainer();
+    BackendIdentityProvider provider = acquireContainer();
     if (provider == null) return rejected(Reason.RESOURCE_LIMIT);
     CompletionStage<AuthorizedBackendIdentity> authentication;
     try {
@@ -109,7 +111,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   public CompletionStage<Void> verifyRestorable(
       BackendCredentials credentials, AuthorizedBackendIdentity authenticatedIdentity) {
     Objects.requireNonNull(authenticatedIdentity, "authenticatedIdentity");
-    HBaseBackendIdentityProvider provider = acquireContainer();
+    BackendIdentityProvider provider = acquireContainer();
     if (provider == null) return rejected(Reason.RESOURCE_LIMIT);
     CompletionStage<AuthorizedBackendIdentity> authentication;
     try {
@@ -153,7 +155,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
 
       entry = activations.get(key);
       if (entry == null) {
-        HBaseBackendIdentityProvider provider = acquireContainerLocked();
+        BackendIdentityProvider provider = acquireContainerLocked();
         if (provider == null) return rejected(Reason.RESOURCE_LIMIT);
         entry = new ActivationEntry(key, provider);
         activations.put(key, entry);
@@ -199,7 +201,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   /** Closes only containers owned by this session manager; the runtime owns its base provider. */
   @Override
   public void close() {
-    ArrayList<HBaseBackendIdentityProvider> snapshot;
+    ArrayList<BackendIdentityProvider> snapshot;
     ArrayList<OwnedIdentity> ownedIdentities;
     synchronized (gate) {
       closed = true;
@@ -217,7 +219,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
         first = appendFailure(first, unwrap(failure));
       }
     }
-    for (HBaseBackendIdentityProvider provider : snapshot) {
+    for (BackendIdentityProvider provider : snapshot) {
       boolean providerClosed = false;
       try {
         closeProviderWithRetry(provider).toCompletableFuture().join();
@@ -252,16 +254,20 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     if (first instanceof RuntimeException failure) throw failure;
   }
 
-  private HBaseBackendIdentityProvider acquireContainer() {
+  private BackendIdentityProvider acquireContainer() {
     synchronized (gate) {
       return acquireContainerLocked();
     }
   }
 
-  private HBaseBackendIdentityProvider acquireContainerLocked() {
+  private BackendIdentityProvider acquireContainerLocked() {
     if (closed || containers.size() >= maximumContainers) return null;
-    HBaseBackendIdentityProvider provider = Objects.requireNonNull(
+    BackendIdentityProvider provider = Objects.requireNonNull(
         providerFactory.get(), "identity provider factory result");
+    if (!(provider instanceof HBaseConnectionFactory)) {
+      provider.close();
+      throw new IllegalStateException("backend identity provider lacks HBase connection support");
+    }
     containers.add(provider);
     return provider;
   }
@@ -327,7 +333,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
         try {
           OwnedIdentity candidate = new OwnedIdentity(identity, entry.provider);
           entry.owned = candidate;
-          connections.register(identity, entry.provider);
+          connections.register(identity, entry.provider, (HBaseConnectionFactory) entry.provider);
           owned = candidate;
           active.put(identity.contextRef(), owned);
           entry.state = ActivationState.ACTIVE;
@@ -574,7 +580,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     }
   }
 
-  private CompletionStage<Void> closeProvider(HBaseBackendIdentityProvider provider) {
+  private CompletionStage<Void> closeProvider(BackendIdentityProvider provider) {
     CompletableFuture<Void> closing;
     try {
       synchronized (gate) {
@@ -587,33 +593,65 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     } catch (RuntimeException | Error failure) {
       return CompletableFuture.failedFuture(failure);
     }
-    Throwable closeFailure = null;
     try {
       provider.close();
-      if (!provider.isFullyDrained()) {
+    } catch (RuntimeException | Error failure) {
+      finishProviderClose(provider, closing, failure);
+      return closing.minimalCompletionStage();
+    }
+    if (provider instanceof HBaseBackendIdentityProvider hbaseProvider) {
+      return closeHBaseProvider(provider, hbaseProvider, closing);
+    }
+    return closeGenericProvider(provider, closing);
+  }
+
+  private CompletionStage<Void> closeHBaseProvider(BackendIdentityProvider provider,
+      HBaseBackendIdentityProvider hbaseProvider, CompletableFuture<Void> closing) {
+    try {
+      if (!hbaseProvider.isFullyDrained()) {
         throw new IllegalStateException("identity provider cleanup remains outstanding");
       }
-    } catch (RuntimeException | Error failure) {
-      closeFailure = failure;
-    }
-    if (closeFailure == null) {
-      // Closing the backend must not wait on a caller's callback. Keep the container reservation
-      // until that callback and the physical access check have both drained, however.
-      provider.accessChecksDrained().whenComplete((ignored, failure) -> {
-        if (failure == null) {
-          synchronized (gate) {
-            containers.remove(provider);
-            unpublished.values().removeIf(value -> value.provider() == provider);
-          }
-        }
+      hbaseProvider.accessChecksDrained().whenComplete((ignored, failure) -> {
+        if (failure == null) releaseProviderReservation(provider);
       });
+    } catch (RuntimeException | Error failure) {
+      finishProviderClose(provider, closing, failure);
+      return closing.minimalCompletionStage();
     }
-    if (closeFailure == null) closing.complete(null);
-    else closing.completeExceptionally(closeFailure);
+    finishProviderClose(provider, closing, null);
+    return closing.minimalCompletionStage();
+  }
+
+  private CompletionStage<Void> closeGenericProvider(BackendIdentityProvider provider,
+      CompletableFuture<Void> closing) {
+    CompletionStage<Void> providerDrain;
+    try {
+      providerDrain = Objects.requireNonNull(provider.drained(), "provider drain stage");
+      providerDrain.whenComplete((ignored, failure) -> {
+        Throwable cause = failure == null ? null : unwrap(failure);
+        if (cause == null) releaseProviderReservation(provider);
+        finishProviderClose(provider, closing, cause);
+      });
+    } catch (RuntimeException | Error failure) {
+      finishProviderClose(provider, closing, failure);
+    }
+    return closing.minimalCompletionStage();
+  }
+
+  private void finishProviderClose(BackendIdentityProvider provider,
+      CompletableFuture<Void> closing, Throwable failure) {
+    if (failure == null) closing.complete(null);
+    else closing.completeExceptionally(failure);
     synchronized (gate) {
       closingProviders.remove(provider, closing);
     }
-    return closing.minimalCompletionStage();
+  }
+
+  private void releaseProviderReservation(BackendIdentityProvider provider) {
+    synchronized (gate) {
+      containers.remove(provider);
+      unpublished.values().removeIf(value -> value.provider() == provider);
+    }
   }
 
   private CompletionStage<Void> retireAndCloseWithRetry(OwnedIdentity owned) {
@@ -622,7 +660,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
         .thenCompose(ignored -> closeProvider(owned.provider())), 1);
   }
 
-  private CompletionStage<Void> closeProviderWithRetry(HBaseBackendIdentityProvider provider) {
+  private CompletionStage<Void> closeProviderWithRetry(BackendIdentityProvider provider) {
     return retryCleanup(() -> closeProvider(provider), 1);
   }
 
@@ -656,7 +694,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private CompletionStage<Void> closeAfterFailure(
-      HBaseBackendIdentityProvider provider, Throwable failure) {
+      BackendIdentityProvider provider, Throwable failure) {
     return closeProviderWithRetry(provider).handle((ignored, closeFailure) -> {
       if (closeFailure != null && closeFailure != failure) failure.addSuppressed(unwrap(closeFailure));
       return null;
@@ -664,7 +702,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private <T> CompletionStage<T> closeThenFail(
-      HBaseBackendIdentityProvider provider, BackendIdentityException failure) {
+      BackendIdentityProvider provider, BackendIdentityException failure) {
     CompletionStage<Void> cleanup = closeProviderWithRetry(provider).handle((ignored, closeFailure) -> {
       if (closeFailure != null) failure.addSuppressed(unwrap(closeFailure));
       return null;
@@ -717,7 +755,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
 
   private static final class ActivationEntry {
     private final ActivationKey key;
-    private final HBaseBackendIdentityProvider provider;
+    private final BackendIdentityProvider provider;
     private final CompletableFuture<OwnedIdentity> activation = new CompletableFuture<>();
     private ActivationState state = ActivationState.LOADING;
     private int pendingBorrowers;
@@ -725,7 +763,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     private OwnedIdentity owned;
     private CompletableFuture<Void> retirement;
 
-    private ActivationEntry(ActivationKey key, HBaseBackendIdentityProvider provider) {
+    private ActivationEntry(ActivationKey key, BackendIdentityProvider provider) {
       this.key = key;
       this.provider = provider;
     }
@@ -752,6 +790,6 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private record OwnedIdentity(
-      AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider provider) {}
+      AuthorizedBackendIdentity identity, BackendIdentityProvider provider) {}
 
 }

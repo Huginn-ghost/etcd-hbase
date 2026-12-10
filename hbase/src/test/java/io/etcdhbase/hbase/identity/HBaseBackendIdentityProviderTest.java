@@ -633,7 +633,8 @@ class HBaseBackendIdentityProviderTest {
             (c, u) -> CompletableFuture.completedFuture(connection),
             TIMEOUT)) {
       var identity =
-          provider.activateTrusted(() -> context).toCompletableFuture().get(5, TimeUnit.SECONDS);
+          provider.authenticateTrusted(() -> context, SCOPE).toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
       assertTrue(verified.get());
       assertEquals("operator", identity.subject());
       assertSame(connection, provider.connectionFor(identity).toCompletableFuture().get());

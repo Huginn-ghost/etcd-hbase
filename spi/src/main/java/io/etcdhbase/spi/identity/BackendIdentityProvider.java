@@ -1,5 +1,6 @@
 package io.etcdhbase.spi.identity;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -44,6 +45,13 @@ public interface BackendIdentityProvider extends AutoCloseable {
   CompletionStage<AuthorizedBackendIdentity> authenticate(
       BackendCredentials credentials, AuthenticationScope scope);
 
+  /** Activates an operator-supplied trusted context without exposing backend types in the SPI. */
+  default CompletionStage<AuthorizedBackendIdentity> authenticateTrusted(
+      Callable<? extends AutoCloseable> context, AuthenticationScope scope) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("trusted identity activation is not supported"));
+  }
+
   /**
    * Acquires a provider-local borrow before starting work with an authenticated identity.
    *
@@ -71,6 +79,18 @@ public interface BackendIdentityProvider extends AutoCloseable {
   default CompletionStage<Void> retire(AuthorizedBackendIdentity identity) {
     return CompletableFuture.failedFuture(
         new UnsupportedOperationException("per-identity retirement is not supported"));
+  }
+
+  /** Revalidates an identity's current backend access before publishing service-owned bindings. */
+  default CompletionStage<Void> verifyCurrentAccess(AuthorizedBackendIdentity identity) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("current backend access verification is not supported"));
+  }
+
+  /** Completes when all accepted provider work and identity-owned resources have drained. */
+  default CompletionStage<Void> drained() {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("provider drain confirmation is not supported"));
   }
 
   /** Stops provider work and releases all provider-owned resources. */

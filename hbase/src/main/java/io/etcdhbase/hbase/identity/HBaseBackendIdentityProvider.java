@@ -174,6 +174,15 @@ public final class HBaseBackendIdentityProvider
   }
 
   @Override
+  public CompletionStage<Void> drained() {
+    return accessChecksDrained().thenRun(() -> {
+      if (!isFullyDrained()) {
+        throw new IllegalStateException("backend identity provider cleanup remains outstanding");
+      }
+    });
+  }
+
+  @Override
   public CompletionStage<AuthorizedBackendIdentity> authenticate(
       BackendCredentials credentials, AuthenticationScope requestedScope) {
     Objects.requireNonNull(credentials, "credentials");
@@ -223,6 +232,31 @@ public final class HBaseBackendIdentityProvider
       }
       return start(new Attempt(null, source));
     }
+  }
+
+  @Override
+  public CompletionStage<AuthorizedBackendIdentity> authenticateTrusted(
+      Callable<? extends AutoCloseable> source, AuthenticationScope requestedScope) {
+    Objects.requireNonNull(source, "source");
+    Objects.requireNonNull(requestedScope, "requestedScope");
+    if (!scope.equals(requestedScope)) {
+      return rejected(Reason.INSUFFICIENT_PERMISSION);
+    }
+    return activateTrusted(() -> requireHBaseUserContext(source.call()));
+  }
+
+  private static HBaseUserContext requireHBaseUserContext(AutoCloseable context) throws Exception {
+    if (context instanceof HBaseUserContext hbaseContext) return hbaseContext;
+    IllegalArgumentException failure = new IllegalArgumentException(
+        "trusted identity context is not HBase compatible");
+    if (context != null) {
+      try {
+        context.close();
+      } catch (Exception cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+    }
+    throw failure;
   }
 
   /** Called while holding gate, so accepted work is submitted before shutdown can start. */
@@ -276,6 +310,7 @@ public final class HBaseBackendIdentityProvider
   }
 
   /** Rechecks the configured permissions on this identity's actual backend connection. */
+  @Override
   public CompletionStage<Void> verifyCurrentAccess(AuthorizedBackendIdentity identity) {
     Objects.requireNonNull(identity, "identity");
     synchronized (gate) {

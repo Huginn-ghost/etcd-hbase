@@ -89,6 +89,8 @@ public final class RuntimeServer implements AutoCloseable {
       StartupObserver startupObserver) throws IOException {
     RuntimeConfigurationValidator.validate(configuration, 1);
     requireRuntimeActivation(configuration, true);
+    BackendIdentityProviderFactories providerFactories =
+        M3RuntimeGroups.discoverProviderFactories(configuration, activation);
     Set<String> tableGroups = configuration.listeners().stream()
         .map(RuntimeConfiguration.Listener::tableGroupId)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -104,7 +106,7 @@ public final class RuntimeServer implements AutoCloseable {
               deadline -> startupRollbackDeadline.compareAndSet(null, deadline));
 
       groups = M3RuntimeGroups.openForRuntimeServer(configuration, activation, leaseTimeSourceFactory,
-          metricsByGroup, startupListener);
+          metricsByGroup, startupListener, providerFactories);
       if (!groups.isReady() || !lifecycle.snapshot().allDataReady()) {
         throw new IllegalStateException("M3 table group lost readiness during startup");
       }

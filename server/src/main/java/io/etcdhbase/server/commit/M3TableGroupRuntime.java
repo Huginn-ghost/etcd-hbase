@@ -72,7 +72,7 @@ import io.etcdhbase.server.auth.J50DeploymentBindingAuthorizer;
 import io.etcdhbase.server.membership.DeploymentBindingLifecycle;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
-import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Duration;
 import java.time.Clock;
@@ -170,7 +170,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public static M3TableGroupRuntime openDuringRuntimeStartup(M3TableGroupPlan plan,
       M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
       HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
-      HBaseBackendIdentityProvider memberAuthorizer,
+      BackendIdentityProvider memberAuthorizer,
       Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration,
       BudgetManager budgets, ScanScheduler scans, RequestScope startup,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
@@ -328,7 +328,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       AuthSessionFactory authSessionFactory, RequestMetrics metrics,
       Consumer<M3TableGroupRuntime> servicesReady,
       Optional<String> authControlBindingFingerprint,
-      HBaseBackendIdentityProvider memberAuthorizer,
+      BackendIdentityProvider memberAuthorizer,
       Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration) throws Exception {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(activation, "activation");

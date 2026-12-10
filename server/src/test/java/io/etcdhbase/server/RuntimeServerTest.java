@@ -108,6 +108,61 @@ class RuntimeServerTest {
         "--m3-config", "../config/examples/m4/activation.json"}));
   }
 
+  @Test
+  void rejectsMissingProviderBeforeBindingAnyListener() throws Exception {
+    var tree = missingProviderExample();
+    int port;
+    try (var reservation = new ServerSocket(0)) {
+      port = reservation.getLocalPort();
+    }
+    ((ObjectNode) tree.path("listeners").get(0)).put("port", port);
+
+    var failure = assertThrows(IllegalStateException.class, () -> RuntimeServer.startM3(
+        load(tree), new M3RuntimeConfiguration("1", 6000, 1000, 30000, 30000,
+            512L << 20, 1_048_576, 2, 16, 60000)));
+
+    assertTrue(failure.getMessage().contains(
+        "backend identity provider factory is not available: not-installed"));
+    try (var rebound = new ServerSocket()) {
+      rebound.bind(new InetSocketAddress("127.0.0.1", port));
+    }
+  }
+
+  private ObjectNode missingProviderExample() throws Exception {
+    var tree = example();
+    ((ObjectNode) tree.path("hbase_profiles").get(0))
+        .put("authentication_mode", "CREDENTIAL_REFERENCE")
+        .put("credential_reference", "env://BACKGROUND_CREDENTIAL");
+    ((ObjectNode) tree.path("table_groups").get(0)).put("identity_provider_id", "not-installed");
+    ((ObjectNode) tree.path("listeners").get(0)).putObject("tls")
+        .put("certificate_file", "/secrets/server.crt")
+        .put("private_key_file", "/secrets/server.key");
+
+    var authentication = tree.putObject("authentication").put("trust_domain", "test")
+        .put("session_ttl_millis", 60_000).put("session_slots", 4)
+        .put("maximum_identity_containers", 4).put("secret_directory", "/secrets");
+    authentication.putObject("auth_control").put("hbase_profile_id", "local-hbase")
+        .put("salt_profile_id", "crc32-sixteen-buckets").put("table_name", "auth_control")
+        .put("provider_id", "hbase").put("client_profile_id", "client")
+        .putObject("identity").put("source", "CREDENTIAL_REFERENCE")
+        .put("credential_reference", "env://CONTROL_CREDENTIAL");
+    authentication.putArray("client_profiles").addObject().put("id", "client")
+        .put("hbase_profile_id", "local-hbase").put("authenticator_id", "digest-password")
+        .put("hbase_site_file", "/secrets/hbase-site.xml");
+    authentication.putArray("endpoint_bindings").addObject().put("table_group_id", "local")
+        .put("provider_id", "not-installed").put("client_profile_id", "client");
+    var background = authentication.putArray("background_identities").addObject()
+        .put("table_group_id", "local").put("provider_id", "not-installed")
+        .put("client_profile_id", "client");
+    background.putObject("identity").put("source", "CREDENTIAL_REFERENCE")
+        .put("credential_reference", "env://BACKGROUND_CREDENTIAL");
+    background.putArray("allowed_table_group_ids").add("local");
+    authentication.putObject("credential_key_ring").put("active_key_id", "key")
+        .putArray("keys").addObject().put("key_id", "key")
+        .put("secret_reference", "secret://credential-key");
+    return tree;
+  }
+
   private ObjectNode example() throws Exception {
     return (ObjectNode)
         mapper.readTree(Files.readAllBytes(Path.of("../config/examples/j06/server.json")));
