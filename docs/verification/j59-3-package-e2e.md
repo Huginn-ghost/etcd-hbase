@@ -37,7 +37,7 @@ Go client 每次只连一个 TLS loopback endpoint，并对 package 与 image �
 
 ## 报告和后续阶段
 
-CI 只上传 `report.json` 与 `provenance.json`。成功报告绑定候选 SHA、J59.1 artifact 身份、runtime 文件/JAR 摘要、runner 本次构建的 image ID、Go client 版本、两个 loopback endpoint、每个 target/endpoint 的场景结果和生命周期结果。失败报告只记录固定步骤名与白名单失败分类，并保持 `status: failed`；报告验证会验证这些字段后继续拒绝失败状态。凭据、原始异常、stderr、命令参数、配置中的私有路径、HBase/KDC 原始日志和完整 runtime 包不进入证据 artifact。缺字段、未批准诊断值、重复场景、失败/跳过场景或身份不一致都会使报告验证失败。
+CI 只上传 `report.json` 与 `provenance.json`。成功报告绑定候选 SHA、J59.1 artifact 身份、runtime 文件/JAR 摘要、runner 本次构建的 image ID、Go client 版本、两个 loopback endpoint、每个 target/endpoint 的场景结果和生命周期结果。失败报告只记录固定步骤名与白名单失败分类，并保持 `status: failed`；表初始化另标记 readiness、artifact classpath、初始化命令、完成标记或 inventory 子阶段，以区分 Python 文件 I/O 与服务命令失败。报告验证会验证这些字段后继续拒绝失败状态。凭据、原始异常、stderr、命令参数、配置中的私有路径、HBase/KDC 原始日志和完整 runtime 包不进入证据 artifact。缺字段、未批准诊断值、重复场景、失败/跳过场景或身份不一致都会使报告验证失败。
 
 workflow 的 J59.3 检查只证明本切片针对固定 J59.1 发布工件的安全服务路径。它不替代计划中的完整 M5 同候选验收，也不修改共享 M5 workflow 或 J59.4 runner。
 
