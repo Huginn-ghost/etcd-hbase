@@ -91,6 +91,17 @@ SAFE_TIMEOUT_FAILURE_DETAILS = frozenset({
     "j59-3-fixture:InitializeFixture#await.timeout.aclGrant",
     "j59-3-fixture:InitializeFixture#await.timeout.aclVisibility",
 })
+SAFE_TIMEOUT_CAUSE_CATEGORIES = frozenset({
+    "hbase-master-unavailable",
+    "hbase-regionserver-unavailable",
+    "hbase-rpc-timeout",
+    "hbase-permission-denied",
+    "hbase-table-state",
+    "zookeeper-unavailable",
+    "jvm-resource-exhausted",
+    "hbase-io",
+    "unknown",
+})
 
 
 class E2EError(RuntimeError):
@@ -453,12 +464,20 @@ def validate_report(
 
 
 def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
-                   failure_detail: str | None = None) -> dict[str, object]:
+                   failure_detail: str | None = None,
+                   failure_cause_category: str | None = None) -> dict[str, object]:
     report = _expected_report_identity(candidate_sha)
     report.update(
         status="failed", failure_stage=failure_stage, failure_class=failure_class,
         failure_detail=failure_detail,
     )
+    if failure_class == "java-timeout":
+        report["failure_cause_category"] = (
+            failure_cause_category
+            if isinstance(failure_cause_category, str)
+            and failure_cause_category in SAFE_TIMEOUT_CAUSE_CATEGORIES
+            else "unknown"
+        )
     return report
 
 
@@ -489,23 +508,30 @@ def _expected_report_identity(candidate_sha: str) -> dict[str, object]:
 
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
     allowed_fields = set(expected_identity) | {"failure_stage", "failure_class", "failure_detail"}
+    failure_class = report.get("failure_class")
+    if failure_class == "java-timeout":
+        allowed_fields.add("failure_cause_category")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_stage = report.get("failure_stage")
-    failure_class = report.get("failure_class")
     failure_detail = report.get("failure_detail")
+    cause_category = report.get("failure_cause_category")
     valid_detail = failure_detail is None or (
         isinstance(failure_class, str)
         and _valid_failure_detail(failure_class, failure_detail)
     )
+    valid_cause_category = failure_class != "java-timeout" or (
+        isinstance(cause_category, str) and cause_category in SAFE_TIMEOUT_CAUSE_CATEGORIES
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
-            or not valid_detail):
+            or not valid_detail or not valid_cause_category):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
+    cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-        f"{detail_suffix}"
+        f"{detail_suffix}{cause_suffix}"
     )
 
 

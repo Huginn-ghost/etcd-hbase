@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,7 @@ SERVICE_UID = 65532
 SERVICE_GID = 65532
 STARTUP_TIMEOUT_SECONDS = 360
 SHUTDOWN_TIMEOUT_SECONDS = 45
+MAX_HBASE_DIAGNOSTIC_BYTES = 512 * 1024
 IO_FAILURE_CLASSES = {
     errno.EACCES: "io-permission",
     errno.EPERM: "io-permission",
@@ -59,6 +61,22 @@ JAVA_FAILURE_CLASSES = frozenset({
     "java-class-initialization", "java-class-format", "java-bootstrap", "java-native-link",
     "java-linkage", "java-other",
 })
+HBASE_FAILURE_CATEGORIES = (
+    (re.compile(r"\b(?:MasterNotRunningException|PleaseHoldException|ServerNotRunningYetException)\b"),
+     "hbase-master-unavailable"),
+    (re.compile(r"\b(?:NoServerForRegionException|NotServingRegionException|"
+                r"RegionServerNotOnlineException|RegionOfflineException)\b"),
+     "hbase-regionserver-unavailable"),
+    (re.compile(r"\b(?:RetriesExhaustedException|CallTimeoutException|"
+                r"SocketTimeoutException|TimeoutException)\b"), "hbase-rpc-timeout"),
+    (re.compile(r"\b(?:AccessDeniedException|AccessControlException)\b"),
+     "hbase-permission-denied"),
+    (re.compile(r"\b(?:TableExistsException|TableNotFoundException)\b"), "hbase-table-state"),
+    (re.compile(r"\b(?:KeeperException|ConnectionLossException|SessionExpiredException)\b"),
+     "zookeeper-unavailable"),
+    (re.compile(r"\bOutOfMemoryError\b"), "jvm-resource-exhausted"),
+    (re.compile(r"\bIOException\b"), "hbase-io"),
+)
 
 
 class FixtureError(RuntimeError):
@@ -81,10 +99,12 @@ class FixtureCommandExitError(FixtureError):
     """Raised when a fixture command returns a failure status."""
 
     def __init__(self, message: str, failure_class: str = "command-exit",
-                 failure_detail: str | None = None):
+                 failure_detail: str | None = None,
+                 failure_cause_category: str | None = None):
         super().__init__(message)
         self.failure_class = failure_class
         self.failure_detail = failure_detail
+        self.failure_cause_category = failure_cause_category
 
 
 @dataclass
@@ -403,10 +423,19 @@ class SecureRuntimeFixture:
         failure_marker.unlink(missing_ok=True)
         command.append(str(failure_marker))
         self.failure_stage = "table-initialization-command-execution"
-        self._run_private(
-            command, "secure HBase table initialization", timeout=300, krb5=krb5,
-            failure_marker=failure_marker,
-        )
+        hbase_log = self.logs / "secure-hbase-fixture.log"
+        hbase_log_offset = _private_log_offset(hbase_log)
+        try:
+            self._run_private(
+                command, "secure HBase table initialization", timeout=300, krb5=krb5,
+                failure_marker=failure_marker,
+            )
+        except FixtureCommandExitError as failure:
+            if failure.failure_class == "java-timeout":
+                failure.failure_cause_category = _hbase_log_failure_category(
+                    hbase_log, hbase_log_offset,
+                )
+            raise
         self.failure_stage = "table-initialization-completion"
         try:
             self.table_group_cluster_id = completion.read_text(encoding="ascii").strip()
@@ -904,6 +933,45 @@ def _failure_class(failure: Exception) -> str:
     return "unexpected"
 
 
+def _private_log_offset(path: Path) -> int | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as log:
+            metadata = os.fstat(log.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            return None
+        return metadata.st_size
+    except OSError:
+        return None
+
+
+def _hbase_log_failure_category(path: Path, start_offset: int | None) -> str:
+    if start_offset is None or start_offset < 0:
+        return "unknown"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return "unknown"
+        with path.open("rb") as log:
+            metadata = os.fstat(log.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or start_offset > metadata.st_size:
+                return "unknown"
+            start = max(start_offset, metadata.st_size - MAX_HBASE_DIAGNOSTIC_BYTES)
+            log.seek(start)
+            failure_log = log.read(metadata.st_size - start).decode("utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+
+    latest_position = -1
+    category = "unknown"
+    for pattern, candidate in HBASE_FAILURE_CATEGORIES:
+        for match in pattern.finditer(failure_log):
+            if match.start() > latest_position:
+                latest_position = match.start()
+                category = candidate
+    return category
+
+
 def _safe_failure_detail(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -913,6 +981,17 @@ def _safe_failure_detail(failure: Exception) -> str | None:
     if not verify._valid_failure_detail(failure.failure_class, detail):
         return None
     return detail
+
+
+def _safe_failure_cause_category(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureCommandExitError):
+        return None
+    if failure.failure_class != "java-timeout":
+        return None
+    category = failure.failure_cause_category
+    if not isinstance(category, str) or category not in verify.SAFE_TIMEOUT_CAUSE_CATEGORIES:
+        return "unknown"
+    return category
 
 
 def _fixture_failure_marker_class(marker: Path) -> str:
@@ -996,18 +1075,22 @@ def main(argv: list[str] | None = None) -> int:
             failure_stage = fixture.failure_stage
         failure_class = _failure_class(failure)
         failure_detail = _safe_failure_detail(failure)
+        failure_cause_category = _safe_failure_cause_category(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(
             args.report,
             verify.failure_report(
                 args.candidate_sha, failure_stage, failure_class, failure_detail,
+                failure_cause_category,
             ),
             0o600,
         )
         detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
+        cause_suffix = (f" [cause={failure_cause_category}]"
+                        if failure_cause_category is not None else "")
         print(
             f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-            f"{detail_suffix}",
+            f"{detail_suffix}{cause_suffix}",
             file=sys.stderr,
         )
         return 2
