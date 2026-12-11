@@ -48,6 +48,10 @@ public final class InitializeFixture {
     TABLE_GROUP_INITIALIZATION("tableGroupInitialization"),
     TABLE_GROUP_TABLE_CREATION("tableGroupTableCreation"),
     TABLE_GROUP_METADATA_INITIALIZATION("tableGroupMetadataInitialization"),
+    TABLE_GROUP_CREATE_TABLE("tableGroupCreateTable"),
+    TABLE_GROUP_GET_DESCRIPTOR("tableGroupGetDescriptor"),
+    TABLE_GROUP_GET_REGIONS("tableGroupGetRegions"),
+    TABLE_GROUP_CHECK_EMPTY("tableGroupCheckEmpty"),
     AUTH_CONTROL_IDENTITY_ACTIVATION("authControlIdentityActivation"),
     AUTH_CONTROL_INITIALIZATION("authControlInitialization"),
     RUNTIME_CONNECTION("runtimeConnection"),
@@ -212,7 +216,8 @@ public final class InitializeFixture {
     Throwable current = failure;
     for (int depth = 0; current != null && depth < 8; depth++) {
       if (current instanceof M3TableGroupInitializer.TableCreationException) {
-        return TimeoutStage.TABLE_GROUP_TABLE_CREATION;
+        TimeoutStage operationStage = tableGroupAdminTimeoutStage(failure);
+        return operationStage == null ? TimeoutStage.TABLE_GROUP_TABLE_CREATION : operationStage;
       }
       if (current instanceof M3TableGroupInitializer.MetadataInitializationException) {
         return TimeoutStage.TABLE_GROUP_METADATA_INITIALIZATION;
@@ -220,6 +225,20 @@ public final class InitializeFixture {
       current = current.getCause();
     }
     return fallback;
+  }
+
+  private static TimeoutStage tableGroupAdminTimeoutStage(Throwable failure) {
+    for (StackTraceElement callSite : rootCause(failure).getStackTrace()) {
+      if (!callSite.getClassName().equals("io.etcdhbase.admin.AsyncTableGroupAdmin")) continue;
+      return switch (callSite.getMethodName()) {
+        case "createTable" -> TimeoutStage.TABLE_GROUP_CREATE_TABLE;
+        case "getDescriptor" -> TimeoutStage.TABLE_GROUP_GET_DESCRIPTOR;
+        case "getRegions" -> TimeoutStage.TABLE_GROUP_GET_REGIONS;
+        case "isEmpty" -> TimeoutStage.TABLE_GROUP_CHECK_EMPTY;
+        default -> null;
+      };
+    }
+    return null;
   }
 
   private static <T> T withTimeoutStage(TimeoutStage stage, FixtureOperation<T> operation)
