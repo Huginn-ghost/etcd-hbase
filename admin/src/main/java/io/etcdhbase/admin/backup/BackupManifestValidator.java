@@ -167,6 +167,13 @@ final class BackupManifestValidator {
       violations.add("snapshotProof:missing");
       return;
     }
+    validateSnapshotProofCutAndPolicy(manifest, proof, violations);
+    validateSnapshotDomainArtifactBindings(manifest, proof, limits, violations);
+    validateSnapshotTableInventory(manifest, proof, limits, violations);
+  }
+
+  private static void validateSnapshotProofCutAndPolicy(
+      BackupManifest manifest, SnapshotProof proof, List<String> violations) {
     if (proof.proofVersion() != 1
         || proof.logicalFormatVersion() != SnapshotRecordArtifactWriter.FORMAT_VERSION
         || proof.operationId() == null
@@ -189,6 +196,11 @@ final class BackupManifestValidator {
     requireSha256(proof.closureDigestSha256(), "snapshotProof.closureDigestSha256", violations);
     requireSha256(proof.sanitizedControlStateSha256(),
         "snapshotProof.sanitizedControlStateSha256", violations);
+  }
+
+  private static void validateSnapshotDomainArtifactBindings(
+      BackupManifest manifest, SnapshotProof proof, BackupManifestLimits limits,
+      List<String> violations) {
     requireIdentifier(proof.auxiliaryArtifactId(), "snapshotProof.auxiliaryArtifactId", limits,
         violations);
     requireIdentifier(proof.eventArtifactId(), "snapshotProof.eventArtifactId", limits,
@@ -201,6 +213,11 @@ final class BackupManifestValidator {
         "snapshotProof:event-artifact-mismatch", violations);
     requireDomainArtifact(manifest, proof.closureArtifactId(), ArtifactKind.REFERENCE_CLOSURE,
         "snapshotProof:closure-artifact-mismatch", violations);
+  }
+
+  private static void validateSnapshotTableInventory(
+      BackupManifest manifest, SnapshotProof proof, BackupManifestLimits limits,
+      List<String> violations) {
     if (proof.tables().size() > limits.maxTables()) {
       violations.add("snapshotProof:table-resource-limit");
       return;
@@ -212,49 +229,88 @@ final class BackupManifestValidator {
     manifest.tables().forEach(table -> summaries.put(table.tableId(), table));
     Set<String> seen = new HashSet<>();
     for (TableSnapshotProof tableProof : proof.tables()) {
-      if (tableProof == null) {
-        violations.add("snapshotProof:table-missing");
-        continue;
-      }
-      requireIdentifier(tableProof.tableId(), "snapshotProof.tables.tableId", limits, violations);
-      requireIdentifier(tableProof.physicalName(), "snapshotProof.tables.physicalName", limits, violations);
-      requireIdentifier(tableProof.snapshotName(), "snapshotProof.tables.snapshotName", limits, violations);
-      requireIdentifier(tableProof.tableArtifactId(), "snapshotProof.tables.tableArtifactId", limits, violations);
-      requireSha256(tableProof.descriptorSha256(), "snapshotProof.tables.descriptorSha256", violations);
-      requireSha256(tableProof.exportTreeSha256(), "snapshotProof.tables.exportTreeSha256", violations);
-      requireSha256(tableProof.tableArtifactSha256(), "snapshotProof.tables.tableArtifactSha256", violations);
-      if (tableProof.recordCount() < 0 || tableProof.cellCount() < 0) {
-        violations.add("snapshotProof:table-record-count-invalid");
-      }
-      if (tableProof.exportByteCount() <= 0 || tableProof.exportFileCount() <= 0) {
-        violations.add("snapshotProof:export-summary-invalid");
-      }
-      if (!seen.add(tableProof.tableId())) violations.add("snapshotProof:duplicate-table");
-      TableSummary summary = summaries.get(tableProof.tableId());
-      if (summary == null || !Objects.equals(summary.physicalName(), tableProof.physicalName())
-          || !Objects.equals(summary.descriptorSha256(), tableProof.descriptorSha256())) {
-        violations.add("snapshotProof:table-summary-mismatch");
-      }
-      Artifact artifact = manifest.artifacts().stream()
-          .filter(candidate -> Objects.equals(candidate.artifactId(), tableProof.tableArtifactId()))
-          .findFirst().orElse(null);
-      if (artifact == null || artifact.kind() != ArtifactKind.TABLE_DATA
-          || !Objects.equals(artifact.tableId(), tableProof.tableId())
-          || artifact.state() != ArtifactState.SEALED
-          || !Objects.equals(artifact.sha256(), tableProof.tableArtifactSha256())) {
-        violations.add("snapshotProof:table-artifact-mismatch");
-      }
-      try {
-        String expected = HBaseSnapshotExporter.snapshotName(manifest.operationId(),
-            manifest.generation(), tableProof.tableId());
-        if (!expected.equals(tableProof.snapshotName())) {
-          violations.add("snapshotProof:snapshot-name-mismatch");
-        }
-      } catch (RuntimeException invalid) {
-        violations.add("snapshotProof:snapshot-name-invalid");
-      }
+      validateSnapshotTableProof(manifest, tableProof, summaries, seen, limits, violations);
     }
     if (!seen.equals(summaries.keySet())) violations.add("snapshotProof:table-inventory-mismatch");
+  }
+
+  private static void validateSnapshotTableProof(
+      BackupManifest manifest, TableSnapshotProof tableProof,
+      Map<String, TableSummary> summaries, Set<String> seen,
+      BackupManifestLimits limits, List<String> violations) {
+    if (tableProof == null) {
+      violations.add("snapshotProof:table-missing");
+      return;
+    }
+    validateSnapshotTableFields(tableProof, limits, violations);
+    validateSnapshotTableCounts(tableProof, violations);
+    if (!seen.add(tableProof.tableId())) violations.add("snapshotProof:duplicate-table");
+    validateTableSummary(tableProof, summaries, violations);
+    validateTableArtifactBinding(manifest, tableProof, violations);
+    validateSnapshotName(manifest, tableProof, violations);
+  }
+
+  private static void validateSnapshotTableFields(
+      TableSnapshotProof tableProof, BackupManifestLimits limits, List<String> violations) {
+    requireIdentifier(tableProof.tableId(), "snapshotProof.tables.tableId", limits, violations);
+    requireIdentifier(tableProof.physicalName(), "snapshotProof.tables.physicalName", limits,
+        violations);
+    requireIdentifier(tableProof.snapshotName(), "snapshotProof.tables.snapshotName", limits,
+        violations);
+    requireIdentifier(tableProof.tableArtifactId(), "snapshotProof.tables.tableArtifactId", limits,
+        violations);
+    requireSha256(tableProof.descriptorSha256(), "snapshotProof.tables.descriptorSha256",
+        violations);
+    requireSha256(tableProof.exportTreeSha256(), "snapshotProof.tables.exportTreeSha256",
+        violations);
+    requireSha256(tableProof.tableArtifactSha256(), "snapshotProof.tables.tableArtifactSha256",
+        violations);
+  }
+
+  private static void validateSnapshotTableCounts(
+      TableSnapshotProof tableProof, List<String> violations) {
+    if (tableProof.recordCount() < 0 || tableProof.cellCount() < 0) {
+      violations.add("snapshotProof:table-record-count-invalid");
+    }
+    if (tableProof.exportByteCount() <= 0 || tableProof.exportFileCount() <= 0) {
+      violations.add("snapshotProof:export-summary-invalid");
+    }
+  }
+
+  private static void validateTableSummary(
+      TableSnapshotProof tableProof, Map<String, TableSummary> summaries,
+      List<String> violations) {
+    TableSummary summary = summaries.get(tableProof.tableId());
+    if (summary == null || !Objects.equals(summary.physicalName(), tableProof.physicalName())
+        || !Objects.equals(summary.descriptorSha256(), tableProof.descriptorSha256())) {
+      violations.add("snapshotProof:table-summary-mismatch");
+    }
+  }
+
+  private static void validateTableArtifactBinding(
+      BackupManifest manifest, TableSnapshotProof tableProof, List<String> violations) {
+    Artifact artifact = manifest.artifacts().stream()
+        .filter(candidate -> Objects.equals(candidate.artifactId(), tableProof.tableArtifactId()))
+        .findFirst().orElse(null);
+    if (artifact == null || artifact.kind() != ArtifactKind.TABLE_DATA
+        || !Objects.equals(artifact.tableId(), tableProof.tableId())
+        || artifact.state() != ArtifactState.SEALED
+        || !Objects.equals(artifact.sha256(), tableProof.tableArtifactSha256())) {
+      violations.add("snapshotProof:table-artifact-mismatch");
+    }
+  }
+
+  private static void validateSnapshotName(
+      BackupManifest manifest, TableSnapshotProof tableProof, List<String> violations) {
+    try {
+      String expected = HBaseSnapshotExporter.snapshotName(manifest.operationId(),
+          manifest.generation(), tableProof.tableId());
+      if (!expected.equals(tableProof.snapshotName())) {
+        violations.add("snapshotProof:snapshot-name-mismatch");
+      }
+    } catch (RuntimeException invalid) {
+      violations.add("snapshotProof:snapshot-name-invalid");
+    }
   }
 
   private static void requireDomainArtifact(BackupManifest manifest, String artifactId,

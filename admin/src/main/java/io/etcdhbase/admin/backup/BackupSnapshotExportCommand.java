@@ -8,21 +8,15 @@ import io.etcdhbase.admin.backup.BackupManifest.ArtifactKind;
 import io.etcdhbase.admin.backup.BackupManifest.ArtifactState;
 import io.etcdhbase.admin.backup.BackupManifest.Completion;
 import io.etcdhbase.admin.backup.BackupManifest.SnapshotProof;
-import io.etcdhbase.admin.backup.BackupManifest.TableSnapshotProof;
 import io.etcdhbase.admin.config.BootstrapOperatorConfiguration;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.admin.config.StrictConfigurationJson;
-import io.etcdhbase.core.bytes.ByteKey;
-import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
 import io.etcdhbase.hbase.backup.HBaseBackupCutReader;
-import io.etcdhbase.hbase.storage.StorageTableBinding;
-import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -494,7 +488,4 @@ public final class BackupSnapshotExportCommand {
 
   record PlannedTable(BackupManifest.TableSummary summary,
       TableSchemaCandidate schema, TableName table, Artifact artifact) {}
-
-  private record ArtifactFileReferences(String auxiliaryId, String eventId, String closureId) {}
-
 }

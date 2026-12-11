@@ -198,7 +198,7 @@ final class SnapshotRecordArtifactWriter {
     if (!RETAINED_SYSTEM_RECORD_TYPES.contains(decoded.type())) return;
     closure.write(decoded, row);
     if (isAuxiliary(decoded.type())) auxiliary.write(decoded, row);
-    if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) events.write(decoded, row);
+    if (isEventOrDecision(decoded.type())) events.write(decoded, row);
     verifyEventIndexIfNeeded(row, decoded, cut, eventRevisions, binding);
   }
 
@@ -294,7 +294,7 @@ final class SnapshotRecordArtifactWriter {
       requireMatchingDomainRecord(physical, decoded, auxReader.next());
       counts.auxiliary = Math.addExact(counts.auxiliary, 1);
     }
-    if (isEventOrDecision(decoded.type(), decoded.identity().bytes())) {
+    if (isEventOrDecision(decoded.type())) {
       requireMatchingDomainRecord(physical, decoded, eventReader.next());
       counts.events = Math.addExact(counts.events, 1);
     }
@@ -441,7 +441,7 @@ final class SnapshotRecordArtifactWriter {
     for (int typeId : RETAINED_SYSTEM_RECORD_TYPE_IDS) output.writeInt(typeId);
     output.writeInt(tables.size());
     for (TableSnapshotProof table : tables) {
-      writeTableProof(output, table, false);
+      writeTableProof(output, table);
       if (includeTableDigests) {
         writeString(output, table.tableArtifactSha256());
         output.writeLong(table.recordCount());
@@ -450,8 +450,8 @@ final class SnapshotRecordArtifactWriter {
     }
   }
 
-  private static void writeTableProof(DataOutputStream output, TableSnapshotProof table,
-      boolean includeArtifactDigest) throws IOException {
+  private static void writeTableProof(DataOutputStream output, TableSnapshotProof table)
+      throws IOException {
     writeString(output, table.tableId());
     writeString(output, table.physicalName());
     writeString(output, table.descriptorSha256());
@@ -460,7 +460,6 @@ final class SnapshotRecordArtifactWriter {
     writeString(output, table.tableArtifactId());
     output.writeLong(table.exportByteCount());
     output.writeInt(table.exportFileCount());
-    if (includeArtifactDigest) writeString(output, table.tableArtifactSha256());
   }
 
   private static TableSnapshotProof readTableProof(DataInputStream input) throws IOException {
@@ -648,11 +647,10 @@ final class SnapshotRecordArtifactWriter {
     };
   }
 
-  private static boolean isEventOrDecision(SystemRecordType type, byte[] identity) {
-    if (type == SystemRecordType.EVENT || type == SystemRecordType.EVENT_REVISION_INDEX
+  private static boolean isEventOrDecision(SystemRecordType type) {
+    return type == SystemRecordType.EVENT || type == SystemRecordType.EVENT_REVISION_INDEX
         || type == SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT
-        || type == SystemRecordType.DECISION || type == SystemRecordType.MANIFEST) return true;
-    return false;
+        || type == SystemRecordType.DECISION || type == SystemRecordType.MANIFEST;
   }
 
   private static void verifyEventIndex(Row row, byte[] identity,
