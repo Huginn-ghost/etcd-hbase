@@ -233,7 +233,7 @@ class ScenarioReportTest(unittest.TestCase):
             verify.validate_report(unsafe_detail, "f" * 40, _provenance())
 
     def test_timeout_report_allows_only_an_allowlisted_stage(self):
-        detail = "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation"
+        detail = "j59-3-fixture:InitializeFixture#await.timeout.tableGroupMetadataInitialization"
         report = verify.failure_report(
             "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
         )
@@ -241,7 +241,7 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(
                 verify.E2EError,
                 r"failed at table-initialization-command-execution \(java-timeout\)"
-                r" \[j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\]"):
+                r" \[j59-3-fixture:InitializeFixture#await.timeout.tableGroupMetadataInitialization\]"):
             verify.validate_report(report, "f" * 40, _provenance())
 
         unsafe = {**report, "failure_detail": "j59-3-fixture:InitializeFixture#secret=/private/keytab"}
