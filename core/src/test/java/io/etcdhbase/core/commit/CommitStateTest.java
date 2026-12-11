@@ -6,6 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -16,6 +20,46 @@ class CommitStateTest {
       new TransactionId(UUID.fromString("00000000-0000-0000-0000-000000000001"));
   private static final InvocationId INVOCATION =
       new InvocationId(UUID.fromString("00000000-0000-0000-0000-000000000002"));
+
+  @Test
+  void abandonedPinGenerationRequiresItsOwnInitializationWitness() {
+    var configuration = new SnapshotPinConfiguration(2, 3, Duration.ofSeconds(30));
+    var selectedRegistry = ByteKey.copyOf(new byte[] {2, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0});
+    var abandonedRegistry = ByteKey.copyOf(new byte[] {1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0});
+    var initialization = SnapshotPinRecordCodec.encodeInitialization(
+        new SnapshotPinRecordCodec.Initialization(2, Optional.empty()));
+    var storedConfiguration = SnapshotPinRecordCodec.encodeConfiguration(configuration, abandonedRegistry);
+    var shardIdentity = ByteKey.copyOf(ByteBuffer.allocate(Integer.BYTES * 2 + 16)
+        .putInt(2).put(abandonedRegistry.bytes()).putInt(0).array());
+    var shard = SnapshotPinRecordCodec.encodeShard(new SnapshotPinShard(0, 0, 0, 0,
+        Collections.nCopies(configuration.slotsPerShard(), SnapshotPinShard.Slot.empty())));
+    var activeSlot = SnapshotPinShard.Slot.active(1,
+        ByteKey.copyOf(InvocationId.create().bytes()), 1, 0, FINGERPRINT, 100,
+        Optional.empty(), Optional.empty(), Optional.empty());
+    var activeShard = SnapshotPinRecordCodec.encodeShard(new SnapshotPinShard(0, 1, 0, 0,
+        List.of(activeSlot, SnapshotPinShard.Slot.empty(), SnapshotPinShard.Slot.empty())));
+
+    assertTrue(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        shardIdentity, shard, Optional.of(initialization), Optional.of(storedConfiguration)));
+    assertTrue(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        shardIdentity, shard, Optional.of(initialization), Optional.empty()));
+    assertFalse(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        shardIdentity, activeShard, Optional.of(initialization), Optional.of(storedConfiguration)));
+    assertFalse(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        shardIdentity, activeShard, Optional.of(initialization), Optional.empty()));
+    assertFalse(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        shardIdentity, shard, Optional.empty(), Optional.of(storedConfiguration)));
+    assertFalse(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, abandonedRegistry,
+        shardIdentity, shard, Optional.of(initialization), Optional.of(storedConfiguration)));
+    assertTrue(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        SnapshotPinManager.initializationIdentity(), initialization,
+        Optional.of(initialization), Optional.empty()));
+    assertFalse(SnapshotPinManager.validatesAbandonedBackupRecord(configuration, selectedRegistry,
+        ByteKey.copyOf(new byte[] {99}), ByteKey.copyOf(new byte[] {1}),
+        Optional.of(initialization), Optional.of(storedConfiguration)));
+  }
 
   @Test
   void auxiliaryUpgradeFencesOldEpochAndPreservesWatermarks() {
@@ -217,6 +261,55 @@ class CommitStateTest {
   }
 
   @Test
+  void durableBackupFenceRejectsNewSelectionsAndDrainsAnAlreadySelectedPublication() {
+    var formatSix = backupReadyState();
+    var selected = formatSix.publish(slot(0, 7, true, formatSix.ownerEpoch()));
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000057");
+    var fenced = selected.beginBackupMaintenance(operationId);
+
+    assertEquals(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, fenced.formatVersion());
+    assertEquals(operationId, fenced.backupMaintenanceFence().orElseThrow().operationId());
+    assertEquals(BackupMaintenanceFence.Phase.FENCING,
+        fenced.backupMaintenanceFence().orElseThrow().phase());
+    assertThrows(IllegalStateException.class,
+        () -> fenced.publish(slot(1, 8, true, fenced.ownerEpoch())));
+    assertThrows(IllegalStateException.class,
+        () -> fenced.beginBackupClosure(operationId));
+
+    var finalized = fenced.finalizePublication(TXN);
+    assertEquals(1, finalized.publishedSequence());
+    assertEquals(1, finalized.finalizedSequence());
+    var draining = finalized.markBackupDraining(operationId);
+    var closure = draining.beginBackupClosure(operationId);
+    assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE,
+        closure.backupMaintenanceFence().orElseThrow().phase());
+    assertEquals(closure, closure.beginBackupMaintenance(operationId));
+  }
+
+  @Test
+  void durableWriterTicketLinearizesBeforeFenceAndCannotEnterAfterIt() {
+    var open = backupReadyState();
+    var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000058"),
+        "test-group", FINGERPRINT, 1, open.ownerInstance().orElseThrow(), open.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var admitted = open.admitBackupWriter(ticket);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000059");
+    var frozen = admitted.beginBackupMaintenance(operationId);
+
+    assertEquals(1, frozen.backupWriterTickets().size());
+    assertThrows(IllegalStateException.class, () -> frozen.admitBackupWriter(new BackupWriterTicket(
+        UUID.fromString("00000000-0000-0000-0000-000000000060"), "test-group", FINGERPRINT,
+        frozen.backupFenceGeneration(), frozen.ownerInstance().orElseThrow(), frozen.ownerEpoch(),
+        BackupWriterTicket.Kind.GC)));
+    assertThrows(IllegalStateException.class, () -> frozen.abortBackupMaintenance(operationId));
+
+    var drained = frozen.releaseBackupWriter(ticket.ticketId());
+    var aborted = drained.abortBackupMaintenance(operationId);
+    assertEquals(BackupMaintenanceFence.Phase.ABORTED,
+        aborted.backupMaintenanceFence().orElseThrow().phase());
+  }
+
+  @Test
   void eventRegistryAttemptsAreDurablyBounded() {
     var state = CommitState.initial(FINGERPRINT, 7).claimOwner("owner-a", 10, 100)
         .upgradeAuxiliaryFormat("owner-a", 1, 11)
@@ -269,6 +362,134 @@ class CommitStateTest {
   }
 
   @Test
+  void ownerTakeoverRetainsOutstandingTicketAndRejectsOldOwnerAdmission() {
+    CommitState ready = backupReadyState();
+    long generation = writerAdmissionGeneration(ready);
+    var ticket = new BackupWriterTicket(UUID.fromString(
+        "00000000-0000-0000-0000-000000000108"), "table-group", FINGERPRINT,
+        generation, ready.ownerInstance().orElseThrow(), ready.ownerEpoch(),
+        BackupWriterTicket.Kind.GC);
+    CommitState admitted = ready.admitBackupWriter(ticket);
+
+    CommitState takeover = admitted.claimOwner("owner-b", 100, 200);
+
+    assertEquals(ready.ownerEpoch() + 1, takeover.ownerEpoch());
+    assertEquals(ticket, takeover.backupWriterTickets().getFirst());
+    assertThrows(IllegalStateException.class, () -> takeover.admitBackupWriter(
+        new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000109"),
+            "table-group", FINGERPRINT, generation, ticket.ownerInstance(), ticket.ownerEpoch(),
+            BackupWriterTicket.Kind.GC)));
+  }
+
+  @Test
+  void selectedPublicationTicketCanBeReboundByTheNewOwnerWithoutDroppingDrainEvidence() {
+    CommitState ready = backupReadyState();
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);
+    var oldTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        writerAdmissionGeneration(ready), "owner-a", ready.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState selected = ready.admitBackupWriter(oldTicket).publish(slot(0, 7, true, ready.ownerEpoch()));
+    CommitState takeover = selected.claimOwner("owner-b", 100, 200);
+    var recoveryTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+
+    CommitState recovered = takeover.rebindSelectedPublicationWriter(recoveryTicket);
+
+    assertEquals(List.of(recoveryTicket), recovered.backupWriterTickets());
+    assertEquals(selected.publication(), recovered.publication());
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(UUID.randomUUID(), "table-group", FINGERPRINT,
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(), BackupWriterTicket.Kind.GC)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group",
+            ByteKey.copyOf(ByteBuffer.allocate(32).put((byte) 1).array()),
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "other-table-group", FINGERPRINT,
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+            takeover.backupFenceGeneration() + 1, "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+
+    CommitState frozen = selected.beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-000000000110"));
+    assertThrows(IllegalStateException.class, () -> frozen.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+            frozen.backupFenceGeneration(), "owner-a", frozen.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+  }
+
+  @Test
+  void selectedPublicationTicketCanBeReboundAfterRepeatedOwnerTakeover() {
+    CommitState ready = backupReadyState();
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);
+    var originalTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        writerAdmissionGeneration(ready), "owner-a", ready.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState selected = ready.admitBackupWriter(originalTicket)
+        .publish(slot(0, 7, true, ready.ownerEpoch()));
+
+    CommitState ownerB = selected.claimOwner("owner-b", 100, 200);
+    var ownerBTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        ownerB.backupFenceGeneration(), "owner-b", ownerB.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState reboundByB = ownerB.rebindSelectedPublicationWriter(ownerBTicket);
+    assertEquals(List.of(ownerBTicket), reboundByB.backupWriterTickets());
+    assertEquals(selected.publication(), reboundByB.publication());
+
+    CommitState ownerC = reboundByB.claimOwner("owner-c", 200, 300);
+    var ownerCTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        ownerC.backupFenceGeneration(), "owner-c", ownerC.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState reboundByC = ownerC.rebindSelectedPublicationWriter(ownerCTicket);
+
+    assertEquals(ready.ownerEpoch(), selected.publication().orElseThrow().ownerEpoch());
+    assertEquals(List.of(ownerCTicket), reboundByC.backupWriterTickets());
+    assertEquals(selected.publication(), reboundByC.publication());
+
+    CommitState finalized = reboundByC.finalizePublication(
+        selected.publication().orElseThrow().transactionId());
+    CommitState drained = finalized.releaseBackupWriter(ticketId);
+    assertTrue(drained.publication().isEmpty());
+    assertTrue(drained.backupWriterTickets().isEmpty());
+  }
+
+  @Test
+  void selectedPublicationCannotAdoptTicketAlreadyBoundToTheNewOwner() {
+    CommitState ready = backupReadyState().claimOwner("owner-b", 100, 200);
+    UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);
+    var oldTicket = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        writerAdmissionGeneration(ready), "owner-b", ready.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState selected = ready.admitBackupWriter(oldTicket)
+        .publish(slot(0, 7, true, ready.ownerEpoch()));
+    CommitState takeover = selected.claimOwner("owner-c", 300, 400);
+    var incorrectlyRebound = new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+        takeover.backupFenceGeneration(), "owner-c", takeover.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState corrupted = withWriterTicket(takeover, incorrectlyRebound);
+
+    assertThrows(IllegalStateException.class,
+        () -> corrupted.rebindSelectedPublicationWriter(incorrectlyRebound));
+  }
+
+  @Test
+  void activeBackupMaintenanceStillPreventsOwnerTakeover() {
+    CommitState frozen = backupReadyState().beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-00000000010a"));
+
+    assertThrows(IllegalStateException.class, () -> frozen.claimOwner("owner-b", 100, 200));
+  }
+
+  @Test
   void restoreRejectsBrokenOwnerWatermarkAndPublicationInvariants() {
     assertThrows(IllegalArgumentException.class,
         () -> CommitState.restore(ByteKey.copyOf(new byte[31]), Optional.empty(), 0, 0,
@@ -318,5 +539,33 @@ class CommitStateTest {
     return new PublicationSlot(TXN, INVOCATION, ownerEpoch, baseSequence, baseRevision,
         Math.addExact(baseSequence, 1), Math.addExact(baseRevision, containsKeyChanges ? 1 : 0),
         containsKeyChanges, ByteKey.copyOf(new byte[] {1}), ByteKey.copyOf(new byte[32]));
+  }
+
+  private static CommitState backupReadyState() {
+    var namespace = ByteKey.copyOf(new byte[16]);
+    return CommitState.initial(FINGERPRINT, 7).claimOwner("owner-a", 10, 100)
+        .upgradeAuxiliaryFormat("owner-a", 1, 11)
+        .upgradeLeaseBindingFormat("owner-a", 2, 12)
+        .upgradeLeaseExpiryFormat("owner-a", 3, 13)
+        .upgradeEventIndexFormat("owner-a", 4, 14)
+        .reserveEventRegistry("owner-a", 5, 15, namespace)
+        .upgradeEventRegistryFormat("owner-a", 6, 16, namespace)
+        .enableAuthorizationBarrier("owner-a", 7, 17);
+  }
+
+  private static long writerAdmissionGeneration(CommitState state) {
+    return state.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        ? 1 : state.backupFenceGeneration();
+  }
+
+  private static CommitState withWriterTicket(CommitState state, BackupWriterTicket ticket) {
+    return CommitState.restore(state.formatVersion(), state.profileFingerprint(), state.ownerInstance(),
+        state.ownerEpoch(), state.ownerLeaseDeadlineEpochMillis(), state.stateVersion(),
+        state.publishedSequence(), state.publishedRevision(), state.finalizedSequence(),
+        state.finalizedRevision(), state.publication(), state.compactRevision(),
+        state.eventRegistryNamespace(), state.pendingEventRegistryNamespace(), state.eventRegistryAttempts(),
+        state.supportsAuthorizationBarrier(), state.authorizationBarrierGeneration(),
+        state.compactOperationId(), state.physicalCompactionSummary(), state.backupMaintenanceFence(),
+        List.of(ticket), state.backupFenceGeneration());
   }
 }

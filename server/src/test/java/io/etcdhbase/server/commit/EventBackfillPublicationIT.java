@@ -12,6 +12,7 @@ import io.etcdhbase.core.commit.AuxiliaryLeasePlanVerifier;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.CommitOwnerService;
+import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.AuthorizationBarrierUpgrade;
 import io.etcdhbase.core.commit.CommitAuthorizationProof;
 import io.etcdhbase.core.commit.CommitPlanVerifier;
@@ -242,15 +243,10 @@ class EventBackfillPublicationIT {
     var afterControl = stores.control().read(scope).join().orElseThrow();
     var beforeState = before.control().state();
     var afterState = afterControl.state();
-    assertArrayEquals(before.control().comparisonToken(), afterControl.comparisonToken());
-    assertEquals(beforeState.formatVersion(), afterState.formatVersion());
-    assertEquals(beforeState.supportsEventRevisionIndex(), afterState.supportsEventRevisionIndex());
-    assertEquals(beforeState.eventRegistryNamespace(), afterState.eventRegistryNamespace());
-    assertEquals(beforeState.ownerEpoch(), afterState.ownerEpoch());
-    assertEquals(beforeState.finalizedSequence(), afterState.finalizedSequence());
-    assertEquals(beforeState.finalizedRevision(), afterState.finalizedRevision());
-    assertEquals(beforeState.publishedSequence(), afterState.publishedSequence());
-    assertEquals(beforeState.publishedRevision(), afterState.publishedRevision());
+    assertBackfillBusinessStateUnchanged(beforeState, afterState);
+    assertTrue(afterState.stateVersion() > beforeState.stateVersion(),
+        "writer ticket admission and release advance the control CAS version");
+    assertTrue(afterState.backupWriterTickets().isEmpty(), "the failed backfill must settle its tickets");
     var afterCheckpoint = stores.records().latestAtOrBefore(
         SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
         EventIndexBackfillCheckpoint.routePrefix(), afterState.finalizedSequence(), scope)
@@ -262,6 +258,31 @@ class EventBackfillPublicationIT {
     var descriptorAfter = before.request().execute(
         () -> before.connection().getAdmin().getDescriptor(fixture.system().table())).join();
     assertEquals(before.descriptor(), descriptorAfter);
+  }
+
+  private static void assertBackfillBusinessStateUnchanged(
+      CommitState before, CommitState after) {
+    assertEquals(before.formatVersion(), after.formatVersion());
+    assertEquals(before.profileFingerprint(), after.profileFingerprint());
+    assertEquals(before.ownerInstance(), after.ownerInstance());
+    assertEquals(before.ownerEpoch(), after.ownerEpoch());
+    assertEquals(before.ownerLeaseDeadlineEpochMillis(), after.ownerLeaseDeadlineEpochMillis());
+    assertEquals(before.publishedSequence(), after.publishedSequence());
+    assertEquals(before.publishedRevision(), after.publishedRevision());
+    assertEquals(before.finalizedSequence(), after.finalizedSequence());
+    assertEquals(before.finalizedRevision(), after.finalizedRevision());
+    assertEquals(before.publication(), after.publication());
+    assertEquals(before.compactRevision(), after.compactRevision());
+    assertEquals(before.eventRegistryNamespace(), after.eventRegistryNamespace());
+    assertEquals(before.pendingEventRegistryNamespace(), after.pendingEventRegistryNamespace());
+    assertEquals(before.eventRegistryAttempts(), after.eventRegistryAttempts());
+    assertEquals(before.supportsAuthorizationBarrier(), after.supportsAuthorizationBarrier());
+    assertEquals(before.authorizationBarrierGeneration(), after.authorizationBarrierGeneration());
+    assertEquals(before.compactOperationId(), after.compactOperationId());
+    assertEquals(before.physicalCompactionSummary(), after.physicalCompactionSummary());
+    assertEquals(before.backupMaintenanceFence(), after.backupMaintenanceFence());
+    assertEquals(before.backupFenceGeneration(), after.backupFenceGeneration());
+    assertEquals(before.backupWriterTickets(), after.backupWriterTickets());
   }
 
   private static Throwable rootCause(Throwable failure) {

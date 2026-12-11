@@ -4,6 +4,7 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.request.RequestScope;
 import java.nio.ByteBuffer;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -43,14 +44,62 @@ public final class EventHistoryPinManager {
 
   private final SnapshotPinManager registry;
   private final Optional<ByteKey> namespace;
+  private final SystemRecordStore records;
 
-  private EventHistoryPinManager(SnapshotPinManager registry, Optional<ByteKey> namespace) {
+  private EventHistoryPinManager(SystemRecordStore records, SnapshotPinManager registry,
+      Optional<ByteKey> namespace) {
+    this.records = Objects.requireNonNull(records, "records");
     this.registry = registry;
     this.namespace = namespace;
   }
 
   /** Identifies the immutable registry generation whose protections must be recovered. */
   public ByteKey registryIdentity() { return registry.registryIdentity(); }
+
+  /** Validates a raw table row only when it belongs to this selected durable Watch registry. */
+  public boolean validatesBackupRecord(ByteKey persistedIdentity, ByteKey value) {
+    Objects.requireNonNull(persistedIdentity, "persistedIdentity");
+    Objects.requireNonNull(value, "value");
+    byte[] prefix = namespace.map(selected -> ByteBuffer.allocate(
+        EventPinRecords.STAGING_PREFIX.length + selected.length())
+        .put(EventPinRecords.STAGING_PREFIX).put(selected.bytes()).array())
+        .orElse(EventPinRecords.PREFIX);
+    byte[] raw = persistedIdentity.bytes();
+    if (raw.length <= prefix.length || !Arrays.equals(raw, 0, prefix.length, prefix, 0, prefix.length)) {
+      return false;
+    }
+    return registry.validatesBackupRecord(
+        ByteKey.copyOf(Arrays.copyOfRange(raw, prefix.length, raw.length)), value);
+  }
+
+  /** Validates one isolated staging row only when its namespace has a durable initialization witness. */
+  public CompletableFuture<Boolean> validatesAbandonedBackupRecord(ByteKey persistedIdentity,
+      ByteKey value, RequestScope scope) {
+    Objects.requireNonNull(persistedIdentity, "persistedIdentity");
+    Objects.requireNonNull(value, "value");
+    Objects.requireNonNull(scope, "scope");
+    byte[] raw = persistedIdentity.bytes();
+    int namespaceOffset = EventPinRecords.STAGING_PREFIX.length;
+    int identityOffset = namespaceOffset + 16;
+    if (raw.length <= identityOffset
+        || !Arrays.equals(raw, 0, namespaceOffset,
+            EventPinRecords.STAGING_PREFIX, 0, namespaceOffset)) {
+      return CompletableFuture.completedFuture(false);
+    }
+    ByteKey abandonedNamespace = ByteKey.copyOf(Arrays.copyOfRange(raw, namespaceOffset, identityOffset));
+    if (namespace.filter(abandonedNamespace::equals).isPresent()) {
+      return CompletableFuture.completedFuture(false);
+    }
+    ByteKey identity = ByteKey.copyOf(Arrays.copyOfRange(raw, identityOffset, raw.length));
+    EventPinRecords abandoned = new EventPinRecords(records, abandonedNamespace);
+    CompletableFuture<Optional<ByteKey>> initialization = abandoned.read(SystemRecordType.SNAPSHOT_PIN,
+        SnapshotPinManager.initializationIdentity(), scope);
+    CompletableFuture<Optional<ByteKey>> configuration = abandoned.read(SystemRecordType.SNAPSHOT_PIN,
+        SnapshotPinManager.configurationIdentity(), scope);
+    return initialization.thenCombine(configuration, (witness, storedConfiguration) ->
+        SnapshotPinManager.validatesAbandonedBackupRecord(registry.configuration(),
+            registry.registryIdentity(), identity, value, witness, storedConfiguration));
+  }
 
   SnapshotPinConfiguration configuration() { return registry.configuration(); }
 
@@ -61,14 +110,14 @@ public final class EventHistoryPinManager {
   public static CompletableFuture<EventHistoryPinManager> initializeFresh(SystemRecordStore records,
       SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
     return SnapshotPinManager.initializeFresh(new EventPinRecords(records), configuration, clock, scope)
-        .thenApply(registry -> new EventHistoryPinManager(registry, Optional.empty()));
+        .thenApply(registry -> new EventHistoryPinManager(records, registry, Optional.empty()));
   }
 
   /** Opens an existing registry; missing initialization and damaged shards fail closed. */
   public static CompletableFuture<EventHistoryPinManager> open(SystemRecordStore records,
       SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
     return SnapshotPinManager.open(new EventPinRecords(records), configuration, clock, scope)
-        .thenApply(registry -> new EventHistoryPinManager(registry, Optional.empty()));
+        .thenApply(registry -> new EventHistoryPinManager(records, registry, Optional.empty()));
   }
 
   /** Opens the default event-pin namespace only when its initialization witness is sealed. */
@@ -76,14 +125,14 @@ public final class EventHistoryPinManager {
       SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
     return SnapshotPinManager.openSealed(
             new EventPinRecords(records), configuration, clock, scope)
-        .thenApply(registry -> new EventHistoryPinManager(registry, Optional.empty()));
+        .thenApply(registry -> new EventHistoryPinManager(records, registry, Optional.empty()));
   }
 
   /** A staging namespace belongs to one attempt and cannot be shared with another initializer. */
   static CompletableFuture<EventHistoryPinManager> stage(SystemRecordStore records, ByteKey namespace,
       SnapshotPinConfiguration configuration, Clock clock, RequestScope scope) {
     return SnapshotPinManager.initializeFresh(new EventPinRecords(records, namespace), configuration, clock, scope)
-        .thenApply(registry -> new EventHistoryPinManager(registry, Optional.of(namespace)));
+        .thenApply(registry -> new EventHistoryPinManager(records, registry, Optional.of(namespace)));
   }
 
   /** Opens only the namespace selected by the authoritative control row; never recreates it. */
@@ -101,7 +150,7 @@ public final class EventHistoryPinManager {
             if (!current.eventRegistryNamespace().equals(Optional.of(namespace))) {
               throw new IllegalStateException("event registry namespace changed during open");
             }
-            return new EventHistoryPinManager(registry, Optional.of(namespace));
+            return new EventHistoryPinManager(records, registry, Optional.of(namespace));
           }));
     });
   }

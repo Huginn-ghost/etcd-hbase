@@ -3,22 +3,30 @@ package io.etcdhbase.hbase.storage;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.RetirementTombstone;
+import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.Arrays;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Result;
 import io.etcdhbase.spi.salt.SaltProfile;
@@ -114,6 +122,102 @@ class HBaseSystemRecordStoreScanTest {
       scan.deliver(scan.row(ByteKey.copyOf(new byte[] {1, 1})), scan.row(ByteKey.copyOf(new byte[] {9})));
       assertThrows(CompletionException.class, result::join);
     }
+  }
+
+  @Test
+  void backupInventoryHashesAndValidatesThePersistentGcFamily() {
+    AsyncConnection connection = mock(AsyncConnection.class);
+    AsyncTableBuilder<AdvancedScanResultConsumer> builder = mock(AsyncTableBuilder.class);
+    AsyncTable<AdvancedScanResultConsumer> table = mock(AsyncTable.class);
+    var tableName = TableName.valueOf("j57_gc_inventory");
+    var binding = new SystemTableBinding(tableName, new byte[] {'s'}, "j57-group", "j57-salt",
+        new HashSaltStrategy());
+    when(connection.getTableBuilder(tableName)).thenReturn(builder);
+    when(builder.setOperationTimeout(anyLong(), eq(TimeUnit.NANOSECONDS))).thenReturn(builder);
+    when(builder.setRpcTimeout(anyLong(), eq(TimeUnit.NANOSECONDS))).thenReturn(builder);
+    when(builder.setReadRpcTimeout(anyLong(), eq(TimeUnit.NANOSECONDS))).thenReturn(builder);
+    when(builder.setScanTimeout(anyLong(), eq(TimeUnit.NANOSECONDS))).thenReturn(builder);
+    when(builder.build()).thenReturn(table);
+
+    var rows = new AtomicReference<>(backupInventoryRows(binding,
+        new SystemRecordGcFence(1, 1).encode()));
+    var consumer = new AtomicReference<AdvancedScanResultConsumer>();
+    var scans = new ArrayList<Scan>();
+    doAnswer(invocation -> {
+      scans.add(invocation.getArgument(0));
+      consumer.set(invocation.getArgument(1));
+      return null;
+    }).when(table).scan(any(Scan.class), any(AdvancedScanResultConsumer.class));
+    var store = new HBaseSystemRecordStore(connection, binding, true, false, false, false,
+        false, true, true);
+
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var firstProof = completeInventoryScan(store, scope, consumer, rows.get());
+      assertEquals(1L, firstProof.rowCounts().get(SystemRecordType.CONTROL));
+      assertEquals(1L, firstProof.rowCounts().get(SystemRecordType.INVOCATION));
+      rows.set(backupInventoryRows(binding, new SystemRecordGcFence(1, 2).encode()));
+      var changedProof = completeInventoryScan(store, scope, consumer, rows.get());
+      assertNotEquals(firstProof.digest(), changedProof.digest());
+
+      rows.set(backupInventoryRows(binding, new byte[] {1, 2}));
+      assertThrows(CompletionException.class,
+          () -> completeInventoryScan(store, scope, consumer, rows.get()));
+
+      var identity = ByteKey.copyOf(new byte[] {9});
+      var retired = new RetirementTombstone(SystemRecordType.MANIFEST, identity,
+          ByteKey.copyOf(new byte[32]), 1, InvocationId.create(),
+          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, 0, 0);
+      rows.set(backupInventoryRows(binding, new SystemRecordGcFence(1, 2).encode(), retired));
+      assertThrows(CompletionException.class,
+          () -> completeInventoryScan(store, scope, consumer, rows.get()));
+    }
+
+    verify(table, times(4)).scan(any(Scan.class), any(AdvancedScanResultConsumer.class));
+    assertTrue(scans.stream().allMatch(scan ->
+        scan.getFamilyMap().keySet().stream().anyMatch(family ->
+            Arrays.equals(family, SystemTableBinding.GC_FENCE_FAMILY))));
+  }
+
+  private static HBaseSystemRecordStore.BackupRowInventoryProof completeInventoryScan(
+      HBaseSystemRecordStore store, RequestScope scope,
+      AtomicReference<AdvancedScanResultConsumer> consumer, List<Result> rows) {
+    var result = store.verifyBackupRowInventory(scope);
+    AdvancedScanResultConsumer current = consumer.getAndSet(null);
+    current.onNext(rows.toArray(Result[]::new),
+        mock(AdvancedScanResultConsumer.ScanController.class));
+    current.onComplete();
+    return result.join();
+  }
+
+  private static List<Result> backupInventoryRows(SystemTableBinding binding, byte[] gcFence) {
+    return backupInventoryRows(binding, gcFence, null);
+  }
+
+  private static List<Result> backupInventoryRows(SystemTableBinding binding, byte[] gcFence,
+      RetirementTombstone retired) {
+    List<Result> rows = new ArrayList<>();
+    byte[] control = binding.controlRow();
+    rows.add(Result.create(List.of(new KeyValue(control, binding.family(), HBaseSystemRecordStore.VALUE,
+        new byte[] {1}))));
+    if (retired == null) {
+      byte[] invocation = binding.row(SystemRecordType.INVOCATION, ByteKey.copyOf(new byte[] {7}));
+      rows.add(Result.create(List.of(
+          new KeyValue(invocation, binding.family(), HBaseSystemRecordStore.VALUE, new byte[] {2}),
+          new KeyValue(invocation, SystemTableBinding.GC_FENCE_FAMILY,
+              SystemRecordGcFence.COLUMN, SystemRecordGcFence.TIMESTAMP, gcFence))));
+    } else {
+      byte[] row = binding.row(retired.type(), retired.identity());
+      rows.add(Result.create(List.of(
+          new KeyValue(row, binding.family(), HBaseSystemRecordStore.VALUE,
+              HBaseSystemRecordStore.RETIREMENT_TIMESTAMP, HBaseSystemRecordStore.RETIRED_VALUE_GUARD),
+          new KeyValue(row, binding.family(), HBaseSystemRecordStore.TOMBSTONE,
+              HBaseSystemRecordStore.RETIREMENT_TIMESTAMP,
+              io.etcdhbase.hbase.codec.SystemRecordRetirementMessages.encode(retired)),
+          new KeyValue(row, SystemTableBinding.GC_FENCE_FAMILY,
+              SystemRecordGcFence.COLUMN, SystemRecordGcFence.TIMESTAMP, gcFence))));
+    }
+    rows.sort((left, right) -> Arrays.compareUnsigned(left.getRow(), right.getRow()));
+    return List.copyOf(rows);
   }
 
   private static final class ScanHarness {

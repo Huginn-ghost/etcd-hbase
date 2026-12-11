@@ -237,6 +237,7 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       var ready = pending.initialReadiness();
       assertTrue(retryStarted.await(5, TimeUnit.SECONDS));
       assertFalse(worker.isReady());
+      assertEquals(Optional.of(BackendFailure.Category.UNAVAILABLE), worker.lastFailure());
       pending.installEventTailer(mock(SharedEventTailer.class));
       assertFalse(ready.isDone(), "tailer installation precedes worker recovery");
       retry.complete(new EventHistoryWorker.CycleResult(false, false));
@@ -248,6 +249,71 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
     } finally {
       retry.complete(new EventHistoryWorker.CycleResult(false, false));
       physical.complete(null);
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void unfinishedCycleKeepsWorkerReadyAndRetries() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attempt = new AtomicInteger();
+    var retryStarted = new CountDownLatch(1);
+    var retry = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var owner = new CommitOwnerService.OwnerToken("owner", 1);
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      if (attempt.getAndIncrement() == 0) {
+        return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+      }
+      retryStarted.countDown();
+      return retry;
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady(), "a selected publication is a retryable backfill boundary");
+      assertEquals(Optional.empty(), worker.lastFailure());
+      assertTrue(retryStarted.await(5, TimeUnit.SECONDS));
+
+      var nextCycle = worker.readinessAfterCurrentCycle();
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      nextCycle.get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+      assertEquals(2, attempt.get());
+    } finally {
+      retry.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void cycleCleanupFailureDoesNotMakeWorkerReady() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    var attemptStarted = new CountDownLatch(1);
+    var owner = new CommitOwnerService.OwnerToken("owner", 1);
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(owner), (token, request) -> {
+      request.registerCleanup(
+          () -> { throw new IllegalStateException("event history cleanup failed"); });
+      attemptStarted.countDown();
+      return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      assertTrue(attemptStarted.await(5, TimeUnit.SECONDS));
+      long failureDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (worker.lastFailure().isEmpty() && System.nanoTime() < failureDeadline) {
+        TimeUnit.MILLISECONDS.sleep(1);
+      }
+
+      assertEquals(Optional.of(BackendFailure.Category.UNKNOWN), worker.lastFailure());
+      assertFalse(worker.isReady());
+      assertFalse(worker.initialReadiness().isDone());
+    } finally {
       worker.stop();
       worker.drained().get(5, TimeUnit.SECONDS);
       timer.shutdownNow();

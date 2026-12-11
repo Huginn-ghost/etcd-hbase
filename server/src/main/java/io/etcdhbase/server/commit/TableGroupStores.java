@@ -5,11 +5,15 @@ import io.etcdhbase.admin.BootstrapRuntimeAdmission;
 import io.etcdhbase.admin.bootstrap.BootstrapActivationStore;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
+import io.etcdhbase.admin.backup.BackupClosureVerifier;
+import io.etcdhbase.admin.backup.BackupConsistentCutCoordinator;
+import io.etcdhbase.admin.backup.BackupMaintenanceOperationStore;
 import io.etcdhbase.core.commit.CommitFinalizationService;
 import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.AuxiliaryMaterializationStore;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.EventIndexBackfillMaterializer;
+import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.InvocationResultResolver;
 import io.etcdhbase.core.commit.ManifestCatalog;
 import io.etcdhbase.core.commit.ReadViewService;
@@ -70,6 +74,9 @@ public final class TableGroupStores {
   private final ReadViewService views;
   private final InvocationResultResolver invocationResults;
   private final long clusterId;
+  private final SystemTableBinding systemBinding;
+  private final StorageTableBinding primaryBinding;
+  private final Optional<StorageTableBinding> currentBinding;
 
   private TableGroupStores(HBaseSystemRecordStore records, HBaseCommitControlStore control,
       HBaseInvocationRepository invocations, HBaseManifestRepository manifestRepository,
@@ -80,7 +87,8 @@ public final class TableGroupStores {
       AuxiliaryMaterializationStore auxiliaryMaterialization,
       CommitFinalizationService finalizer,
       SnapshotPinManager pins, ReadViewService views, InvocationResultResolver invocationResults,
-      long clusterId) {
+      long clusterId, SystemTableBinding systemBinding, StorageTableBinding primaryBinding,
+      Optional<StorageTableBinding> currentBinding) {
     if (clusterId == 0) throw new IllegalArgumentException("table-group cluster ID must not be zero");
     this.records = records;
     this.control = control;
@@ -99,6 +107,9 @@ public final class TableGroupStores {
     this.views = views;
     this.invocationResults = invocationResults;
     this.clusterId = clusterId;
+    this.systemBinding = Objects.requireNonNull(systemBinding, "systemBinding");
+    this.primaryBinding = Objects.requireNonNull(primaryBinding, "primaryBinding");
+    this.currentBinding = Objects.requireNonNull(currentBinding, "currentBinding");
   }
 
   public HBaseSystemRecordStore records() { return records; }
@@ -118,6 +129,23 @@ public final class TableGroupStores {
   public ReadViewService views() { return views; }
   public InvocationResultResolver invocationResults() { return invocationResults; }
   public long clusterId() { return clusterId; }
+
+  /**
+   * Binds the maintenance coordinator to this opened physical inventory and its durable pin
+   * registries. A J44 capable group cannot establish a cut until its selected Watch registry is
+   * supplied and independently read by the verifier.
+   */
+  public BackupConsistentCutCoordinator backupConsistentCutCoordinator(
+      Optional<EventHistoryPinManager> eventPins) {
+    Objects.requireNonNull(eventPins, "eventPins");
+    if (records.supportsEventRevisionIndex() && eventPins.isEmpty()) {
+      throw new IllegalStateException("event-index table group requires its selected Watch pin registry");
+    }
+    BackupClosureVerifier verifier = new TableGroupBackupClosureVerifier(records, control,
+        invocations, decisions, eventIndexes, manifests, results, materialization, pins, eventPins,
+        systemBinding, primaryBinding, currentBinding, clusterId);
+    return new BackupConsistentCutCoordinator(new BackupMaintenanceOperationStore(control), verifier);
+  }
 
   /** Opens a configured group only when its provisioning plan and actual HBase cluster agree. */
   public static CompletableFuture<TableGroupStores> openConfigured(HBaseConnectionFactory factory,
@@ -254,6 +282,7 @@ public final class TableGroupStores {
       BootstrapRuntimeAdmission.requireRuntimeAdmission(
           plan, pinConfiguration, evidence.backendClusterId(), evidence.descriptors(),
           reads.activeMarker(), controlState, authControlBindingFingerprint, persistedClusterId);
+      records.installBackupWriterControl(control);
       return openReadyStores(factory, identity, plan.system(), plan.primary(), plan.current(),
           pinConfiguration, scope, records, control, persistedClusterId);
     });
@@ -302,6 +331,7 @@ public final class TableGroupStores {
       SnapshotPinConfiguration pinConfiguration, RequestScope scope, HBaseSystemRecordStore records) {
     return HBaseCommitControlStore.open(factory, identity, system, scope).thenCompose(control ->
         control.read(scope).thenCompose(found -> {
+          records.installBackupWriterControl(control);
           var state = found.orElseThrow(() ->
               new IllegalStateException("table-group control state is not initialized")).state();
           if (!state.profileFingerprint().equals(system.profileFingerprint())) {
@@ -339,8 +369,11 @@ public final class TableGroupStores {
     return SnapshotPinManager.open(records, pinConfiguration, scope).thenCompose(pins ->
         HBaseMaterializationStore.openForTableGroup(
             factory, identity, system, primary, current, maintenanceAlarmWriter(records), scope)
-            .thenApply(materialization -> assemble(
-                records, control, materialization, pins, system, clusterId)));
+            .thenApply(materialization -> {
+              materialization.installBackupWriterControl(control, system.tableGroupId());
+              return assemble(records, control, materialization, pins, system, primary, current,
+                  clusterId);
+            }));
   }
 
   static Optional<MaintenanceAlarmWriter> maintenanceAlarmWriter(HBaseSystemRecordStore records) {
@@ -356,7 +389,8 @@ public final class TableGroupStores {
 
   private static TableGroupStores assemble(HBaseSystemRecordStore records,
       HBaseCommitControlStore control, HBaseMaterializationStore materialization,
-      SnapshotPinManager pins, SystemTableBinding system, long clusterId) {
+      SnapshotPinManager pins, SystemTableBinding system, StorageTableBinding primary,
+      Optional<StorageTableBinding> current, long clusterId) {
     var invocations = new HBaseInvocationRepository(records);
     var manifestRepository = new HBaseManifestRepository(records);
     var manifests = new ManifestCatalog(manifestRepository);
@@ -374,6 +408,6 @@ public final class TableGroupStores {
     var invocationResults = new InvocationResultResolver(invocations, outcomes, manifests, results, pins);
     return new TableGroupStores(records, control, invocations, manifestRepository, manifests,
         resultRepository, results, decisions, eventIndexes, outcomes, materialization, auxiliaryMaterialization,
-        finalizer, pins, views, invocationResults, clusterId);
+        finalizer, pins, views, invocationResults, clusterId, system, primary, current);
   }
 }

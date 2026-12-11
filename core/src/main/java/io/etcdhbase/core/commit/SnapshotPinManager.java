@@ -53,6 +53,122 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
 
   public ByteKey registryIdentity() { return registryId; }
 
+  /** Validates one persisted pin-domain row against this opened registry's fixed layout. */
+  public boolean validatesBackupRecord(ByteKey identity, ByteKey value) {
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(value, "value");
+    if (identity.equals(CONFIGURATION_ID)) {
+      var stored = SnapshotPinRecordCodec.decodeConfiguration(value);
+      return stored.configuration().equals(configuration) && stored.registryId().equals(registryId);
+    }
+    if (identity.equals(INITIALIZATION_ID)) {
+      var stored = SnapshotPinRecordCodec.decodeInitialization(value);
+      return stored.sealedRegistryId().filter(registryId::equals).isPresent();
+    }
+    for (int shard = 0; shard < configuration.shardCount(); shard++) {
+      if (identity.equals(shardIdentity(shard))) {
+        SnapshotPinShard stored = SnapshotPinRecordCodec.decodeShard(value);
+        return stored.shard() == shard && stored.slots().size() == configuration.slotsPerShard();
+      }
+    }
+    return false;
+  }
+
+  static ByteKey configurationIdentity() { return CONFIGURATION_ID; }
+
+  static ByteKey initializationIdentity() { return INITIALIZATION_ID; }
+
+  static boolean validatesAbandonedBackupRecord(SnapshotPinConfiguration selectedConfiguration,
+      ByteKey selectedRegistryId, ByteKey identity, ByteKey value,
+      Optional<ByteKey> initializationValue, Optional<ByteKey> configurationValue) {
+    Objects.requireNonNull(selectedConfiguration, "selectedConfiguration");
+    Objects.requireNonNull(selectedRegistryId, "selectedRegistryId");
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(value, "value");
+    Objects.requireNonNull(initializationValue, "initializationValue");
+    Objects.requireNonNull(configurationValue, "configurationValue");
+    if (initializationValue.isEmpty()) return false;
+    SnapshotPinRecordCodec.Initialization initialization =
+        SnapshotPinRecordCodec.decodeInitialization(initializationValue.orElseThrow());
+    if (initialization.attempts() > MAX_INITIALIZATION_ATTEMPTS) return false;
+    Optional<SnapshotPinRecordCodec.RegistryConfiguration> storedConfiguration = configurationValue
+        .map(SnapshotPinRecordCodec::decodeConfiguration);
+    if (storedConfiguration.filter(stored -> !stored.configuration().equals(selectedConfiguration)).isPresent()) {
+      return false;
+    }
+    if (initialization.sealedRegistryId().isPresent()
+        && (storedConfiguration.isEmpty() || !storedConfiguration.orElseThrow().registryId()
+            .equals(initialization.sealedRegistryId().orElseThrow()))) {
+      return false;
+    }
+    if (identity.equals(INITIALIZATION_ID)) {
+      return value.equals(initializationValue.orElseThrow());
+    }
+    if (initialization.attempts() == 0) return false;
+    if (identity.equals(CONFIGURATION_ID)) {
+      return configurationValue.filter(value::equals).isPresent() && storedConfiguration.isPresent();
+    }
+    return validatesAbandonedShard(selectedConfiguration, selectedRegistryId, identity, value,
+        initialization, storedConfiguration);
+  }
+
+  private static boolean validatesAbandonedShard(SnapshotPinConfiguration selectedConfiguration,
+      ByteKey selectedRegistryId, ByteKey identity, ByteKey value,
+      SnapshotPinRecordCodec.Initialization initialization,
+      Optional<SnapshotPinRecordCodec.RegistryConfiguration> storedConfiguration) {
+    if (identity.length() != Integer.BYTES * 2 + 16
+        || ByteBuffer.wrap(identity.bytes()).getInt() != 2) return false;
+    ByteBuffer key = ByteBuffer.wrap(identity.bytes());
+    key.getInt();
+    byte[] registryBytes = new byte[16];
+    key.get(registryBytes);
+    if (allZero(registryBytes)) return false;
+    ByteKey registryId = ByteKey.copyOf(registryBytes);
+    int shard = key.getInt();
+    if (registryId.equals(selectedRegistryId) || shard < 0 || shard >= selectedConfiguration.shardCount()) {
+      return false;
+    }
+    SnapshotPinShard stored = SnapshotPinRecordCodec.decodeShard(value);
+    if (stored.shard() != shard || stored.slots().size() != selectedConfiguration.slotsPerShard()) {
+      return false;
+    }
+    boolean ownedByAbandonedRegistry = storedConfiguration
+        .filter(config -> config.registryId().equals(registryId)).isPresent();
+    if (ownedByAbandonedRegistry) {
+      return initialization.sealedRegistryId().filter(registryId::equals).isPresent() || isEmpty(stored);
+    }
+    boolean configurationIsSelected = storedConfiguration
+        .filter(config -> config.registryId().equals(selectedRegistryId)).isPresent();
+    boolean incompleteInitialization = storedConfiguration.isEmpty()
+        && initialization.sealedRegistryId().isEmpty();
+    if (!configurationIsSelected && !incompleteInitialization) return false;
+    if (configurationIsSelected
+        && initialization.sealedRegistryId().filter(selectedRegistryId::equals).isEmpty()) return false;
+    return initialization.attempts() >= (configurationIsSelected ? 2 : 1) && isEmpty(stored);
+  }
+
+  private static boolean isEmpty(SnapshotPinShard shard) {
+    return shard.generation() == 0 && shard.revisionFloor() == 0 && shard.sequenceFloor() == 0
+        && shard.slots().stream().allMatch(slot -> slot.status() == SnapshotPinShard.Status.EMPTY);
+  }
+
+  private static boolean allZero(byte[] bytes) {
+    for (byte value : bytes) if (value != 0) return false;
+    return true;
+  }
+
+  /** Validates an isolated KV initialization generation against its durable initialization witness. */
+  public CompletableFuture<Boolean> validatesAbandonedBackupRecord(
+      ByteKey identity, ByteKey value, RequestScope scope) {
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(value, "value");
+    Objects.requireNonNull(scope, "scope");
+    return readInitialization(scope).thenCombine(readConfiguration(scope),
+        (initialization, storedConfiguration) -> validatesAbandonedBackupRecord(configuration,
+            registryId, identity, value, initialization.map(StoredInitialization::encoded),
+            storedConfiguration.map(StoredConfiguration::encoded)));
+  }
+
   SnapshotPinConfiguration configuration() { return configuration; }
 
   /** Opens an established registry or resumes an initialization with a durable witness. */

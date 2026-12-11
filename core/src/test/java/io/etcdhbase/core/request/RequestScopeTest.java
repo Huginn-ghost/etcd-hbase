@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -19,6 +23,33 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class RequestScopeTest {
+  @Test
+  void backupWriterTicketIsInheritedAndCannotBeReboundAfterClose() {
+    RequestScope parent = RequestScope.withoutDeadline();
+    var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000201"),
+        "test-group", ByteKey.copyOf(new byte[32]), 3, "owner", 7,
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var otherTicket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000202"),
+        "test-group", ByteKey.copyOf(new byte[32]), 3, "owner", 7,
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+
+    parent.attachBackupWriterTicket(ticket);
+    parent.attachBackupWriterTicket(ticket);
+    RequestScope child = parent.childWithTimeoutNanos(1_000);
+    try {
+      assertEquals(Optional.of(ticket), child.backupWriterTicket());
+      child.attachBackupWriterTicket(ticket);
+      assertThrows(IllegalStateException.class, () -> child.attachBackupWriterTicket(otherTicket));
+      assertThrows(IllegalStateException.class, () -> parent.attachBackupWriterTicket(otherTicket));
+
+      parent.close();
+      assertThrows(IllegalStateException.class, () -> parent.attachBackupWriterTicket(ticket));
+    } finally {
+      child.close();
+      parent.close();
+    }
+  }
+
   @Test
   void snapshotsLogicalStorageCostsAndRejectsBackwardsDeltas() {
     RequestScope scope = RequestScope.withoutDeadline();

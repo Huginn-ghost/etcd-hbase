@@ -195,6 +195,293 @@ public final class PagedWorksetIndex {
     });
   }
 
+  /** Read-only validator for persisted WORKSET rows included in a table-group cut. */
+  public static final class BackupRecordVerifier {
+    private static final int MAX_VERIFIED_PAGES = 100_000;
+    private static final long MAX_VERIFIED_BYTES = 256L << 20;
+    private static final ContinuationExecutor VERIFY_CONTINUE = new ContinuationExecutor();
+
+    private final SystemRecordStore records;
+    private final RequestScope scope;
+    private final java.util.Map<ByteKey, ByteKey> startDigests = new java.util.HashMap<>();
+    private final java.util.Map<ByteKey, PageSummary> verifiedPages = new java.util.HashMap<>();
+    private int pageReads;
+    private long pageBytes;
+
+    private BackupRecordVerifier(SystemRecordStore records, RequestScope scope) {
+      this.records = Objects.requireNonNull(records, "records");
+      this.scope = Objects.requireNonNull(scope, "scope");
+    }
+
+    public static BackupRecordVerifier open(SystemRecordStore records, RequestScope scope) {
+      return new BackupRecordVerifier(records, scope);
+    }
+
+    public CompletableFuture<Void> verify(ByteKey identity, ByteKey value) {
+      Objects.requireNonNull(identity, "identity");
+      Objects.requireNonNull(value, "value");
+      WorksetRow row;
+      try {
+        row = decodeWorksetRow(identity);
+      } catch (RuntimeException malformed) {
+        return CompletableFuture.failedFuture(malformed);
+      }
+      if (row.kind() == START_KIND) {
+        try {
+          ByteKey digest = decodeStart(identity, value);
+          ByteKey previous = startDigests.putIfAbsent(row.transaction(), digest);
+          if (previous != null && !previous.equals(digest)) {
+            throw new IllegalArgumentException("workset start marker changed identity digest");
+          }
+          return CompletableFuture.completedFuture(null);
+        } catch (RuntimeException malformed) {
+          return CompletableFuture.failedFuture(malformed);
+        }
+      }
+      return readStart(row.transaction()).thenComposeAsync(identityDigest -> {
+        if (row.kind() == PAGE_KIND) {
+          try {
+            Page page = decode(value.bytes(), identityDigest);
+            validatePageRow(row, page);
+            return CompletableFuture.completedFuture(null);
+          } catch (RuntimeException malformed) {
+            return CompletableFuture.failedFuture(malformed);
+          }
+        }
+        Checkpoint checkpoint;
+        try {
+          checkpoint = decodeCheckpoint(identity, value, identityDigest);
+        } catch (RuntimeException malformed) {
+          return CompletableFuture.failedFuture(malformed);
+        }
+        if (checkpoint.root().isEmpty()) return CompletableFuture.completedFuture(null);
+        PageRef root = checkpoint.root().orElseThrow();
+        long operation = decodeWorksetRow(root.row()).operation();
+        return visit(root, row.transaction(), identityDigest, operation,
+            checkpoint.eventCount(), 0).thenApplyAsync(summary -> {
+              if (summary.entries() != checkpoint.entryCount()) {
+                throw new IllegalStateException("workset checkpoint entry count differs from its root");
+              }
+              return null;
+            }, VERIFY_CONTINUE);
+      }, VERIFY_CONTINUE);
+    }
+
+    private CompletableFuture<PageSummary> visit(PageRef reference, ByteKey transaction,
+        ByteKey identityDigest, long maximumOperation, long eventCount, int depth) {
+      if (scope.isClosed() || scope.isCancelled() || scope.isDeadlineExceeded()) {
+        return CompletableFuture.failedFuture(new BackendFailure(scope.isDeadlineExceeded()
+            ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED));
+      }
+      if (depth > MAX_DEPTH) return CompletableFuture.failedFuture(resourceLimit());
+      WorksetRow row;
+      try {
+        row = decodeWorksetRow(reference.row());
+        if (row.kind() != PAGE_KIND || !row.transaction().equals(transaction)
+            || row.operation() > maximumOperation) {
+          throw new IllegalArgumentException("workset reference crosses its transaction or operation");
+        }
+      } catch (RuntimeException malformed) {
+        return CompletableFuture.failedFuture(malformed);
+      }
+      PageSummary cached = verifiedPages.get(reference.row());
+      if (cached != null) {
+        if (!cached.reference().equals(reference) || cached.maxEventOrdinal() >= eventCount) {
+          return CompletableFuture.failedFuture(
+              new IllegalStateException("workset page reference or event range differs"));
+        }
+        return CompletableFuture.completedFuture(cached);
+      }
+      if (++pageReads > MAX_VERIFIED_PAGES) return CompletableFuture.failedFuture(resourceLimit());
+      return records.read(SystemRecordType.WORKSET, reference.row(), scope).thenComposeAsync(found -> {
+        ByteKey encoded = found.orElseThrow(() ->
+            new IllegalStateException("workset checkpoint references a missing page"));
+        pageBytes = Math.addExact(pageBytes, encoded.length());
+        if (encoded.length() > 1024 * 1024 || pageBytes > MAX_VERIFIED_BYTES
+            || !ManifestDigest.sha256(encoded.bytes()).equals(reference.digest())) {
+          return CompletableFuture.failedFuture(resourceLimit());
+        }
+        Page page = decode(encoded.bytes(), identityDigest);
+        if (page.level() != reference.level() || !page.first().equals(reference.first())
+            || !page.last().equals(reference.last())) {
+          return CompletableFuture.failedFuture(
+              new IllegalStateException("workset page bounds differ from its checkpoint reference"));
+        }
+        if (page.level() == 0) {
+          long maxOrdinal = -1;
+          for (EventRef event : page.entries()) {
+            if (event.ordinal() >= eventCount) {
+              return CompletableFuture.failedFuture(
+                  new IllegalStateException("workset page points beyond its checkpoint event count"));
+            }
+            maxOrdinal = Math.max(maxOrdinal, event.ordinal());
+          }
+          var summary = new PageSummary(reference, page.entries().size(), maxOrdinal);
+          verifiedPages.put(reference.row(), summary);
+          return CompletableFuture.completedFuture(summary);
+        }
+        return visitChildren(page.children(), 0, 0, -1, transaction, identityDigest,
+            row.operation(), eventCount, depth + 1).thenApplyAsync(children -> {
+              var summary = new PageSummary(reference, children.entries(), children.maxEventOrdinal());
+              verifiedPages.put(reference.row(), summary);
+              return summary;
+            }, VERIFY_CONTINUE);
+      }, VERIFY_CONTINUE);
+    }
+
+    private CompletableFuture<ChildrenSummary> visitChildren(List<PageRef> children, int index,
+        long entries, long maxEventOrdinal, ByteKey transaction, ByteKey identityDigest,
+        long parentOperation, long eventCount, int depth) {
+      if (index == children.size()) {
+        return CompletableFuture.completedFuture(new ChildrenSummary(entries, maxEventOrdinal));
+      }
+      PageRef child = children.get(index);
+      WorksetRow childRow;
+      try {
+        childRow = decodeWorksetRow(child.row());
+        if (childRow.operation() > parentOperation) {
+          throw new IllegalArgumentException("workset branch points to a future page");
+        }
+      } catch (RuntimeException malformed) {
+        return CompletableFuture.failedFuture(malformed);
+      }
+      return visit(child, transaction, identityDigest, parentOperation, eventCount, depth)
+          .thenComposeAsync(summary -> visitChildren(children, index + 1,
+              Math.addExact(entries, summary.entries()),
+              Math.max(maxEventOrdinal, summary.maxEventOrdinal()), transaction,
+              identityDigest, parentOperation, eventCount, depth), VERIFY_CONTINUE);
+    }
+
+    private CompletableFuture<ByteKey> readStart(ByteKey transaction) {
+      ByteKey cached = startDigests.get(transaction);
+      if (cached != null) return CompletableFuture.completedFuture(cached);
+      ByteKey identity = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
+          .put(START_KIND).array());
+      return records.read(SystemRecordType.WORKSET, identity, scope).thenApply(found -> {
+        ByteKey encoded = found.orElseThrow(() ->
+            new IllegalStateException("workset page or checkpoint has no start marker"));
+        ByteKey digest = decodeStart(identity, encoded);
+        if (startDigests.size() >= MAX_VERIFIED_PAGES) {
+          throw new java.util.concurrent.CompletionException(resourceLimit());
+        }
+        ByteKey previous = startDigests.putIfAbsent(transaction, digest);
+        if (previous != null && !previous.equals(digest)) {
+          throw new IllegalStateException("workset start marker changed identity digest");
+        }
+        return previous == null ? digest : previous;
+      });
+    }
+
+    private static ByteKey decodeStart(ByteKey identity, ByteKey encoded) {
+      WorksetRow row = decodeWorksetRow(identity);
+      if (row.kind() != START_KIND) throw new IllegalArgumentException("workset start identity is malformed");
+      try (var input = new DataInputStream(new ByteArrayInputStream(encoded.bytes()))) {
+        if (input.readInt() != START_MAGIC) throw new IllegalArgumentException("unknown workset start format");
+        ByteKey digest = ByteKey.copyOf(readFixed(input, 32));
+        if (input.available() != 0) throw new IllegalArgumentException("trailing workset start bytes");
+        return digest;
+      } catch (IOException truncated) {
+        throw new IllegalArgumentException("truncated workset start marker", truncated);
+      }
+    }
+
+    private static Checkpoint decodeCheckpoint(ByteKey identity, ByteKey encoded,
+        ByteKey identityDigest) {
+      WorksetRow row = decodeWorksetRow(identity);
+      if (row.kind() != CHECKPOINT_KIND) throw new IllegalArgumentException("workset checkpoint identity is malformed");
+      try (var input = new DataInputStream(new ByteArrayInputStream(encoded.bytes()))) {
+        if (input.readInt() != CHECKPOINT_MAGIC
+            || !Arrays.equals(readFixed(input, 32), identityDigest.bytes())) {
+          throw new IllegalArgumentException("workset checkpoint identity digest differs from its start marker");
+        }
+        long operation = input.readLong();
+        long events = input.readLong();
+        long entries = input.readLong();
+        readFixed(input, 32); // Event chain is retained and bound by the checkpoint bytes.
+        boolean hasRoot = input.readBoolean();
+        Optional<PageRef> root = hasRoot ? Optional.of(readReference(input)) : Optional.empty();
+        if (input.available() != 0 || operation != row.operation() || operation < 0
+            || events < 0 || entries < 0 || entries > events || (entries > 0) != hasRoot) {
+          throw new IllegalArgumentException("invalid workset checkpoint counters or root");
+        }
+        if (root.isPresent() && decodeWorksetRow(root.orElseThrow().row()).operation() > operation) {
+          throw new IllegalArgumentException("workset checkpoint points to a future operation");
+        }
+        return new Checkpoint(events, entries, root);
+      } catch (IOException truncated) {
+        throw new IllegalArgumentException("truncated workset checkpoint", truncated);
+      }
+    }
+
+    private static void validatePageRow(WorksetRow row, Page page) {
+      if (row.kind() != PAGE_KIND) throw new IllegalArgumentException("workset page identity is malformed");
+      if (page.level() > 0) {
+        for (PageRef child : page.children()) {
+          WorksetRow childRow = decodeWorksetRow(child.row());
+          if (!childRow.transaction().equals(row.transaction())
+              || childRow.operation() > row.operation()) {
+            throw new IllegalArgumentException("workset page contains a cross-transaction or future child");
+          }
+        }
+      }
+    }
+  }
+
+  private static Page decode(byte[] encoded, ByteKey identityDigest) {
+    try (var input = new DataInputStream(new ByteArrayInputStream(encoded))) {
+      if (input.readInt() != PAGE_MAGIC || !Arrays.equals(readFixed(input, 32), identityDigest.bytes())) {
+        throw new IllegalArgumentException("workset page identity or version differs");
+      }
+      int level = input.readInt();
+      int count = input.readInt();
+      if (level < 0 || level > MAX_DEPTH || count < 1 || count > MAX_ENTRIES) {
+        throw new IllegalArgumentException("invalid workset page header");
+      }
+      var entries = new ArrayList<EventRef>();
+      var children = new ArrayList<PageRef>();
+      for (int index = 0; index < count; index++) {
+        if (level == 0) {
+          SortKey key = readKey(input);
+          entries.add(new EventRef(key.bucket(), key.key(), input.readLong(), ByteKey.copyOf(readFixed(input, 32))));
+        } else {
+          children.add(readReference(input));
+        }
+      }
+      if (input.available() != 0) throw new IllegalArgumentException("trailing workset page bytes");
+      return new Page(level, entries, children);
+    } catch (IOException failure) {
+      throw new IllegalArgumentException("truncated workset page", failure);
+    }
+  }
+
+  private static WorksetRow decodeWorksetRow(ByteKey identity) {
+    byte[] bytes = identity.bytes();
+    if (bytes.length == 17 && bytes[16] == START_KIND) {
+      return new WorksetRow(ByteKey.copyOf(Arrays.copyOf(bytes, 16)), START_KIND, -1, -1);
+    }
+    if (bytes.length == 25 && bytes[16] == CHECKPOINT_KIND) {
+      long operation = ByteBuffer.wrap(bytes, 17, Long.BYTES).getLong();
+      if (operation < 0) throw new IllegalArgumentException("negative workset checkpoint operation");
+      return new WorksetRow(ByteKey.copyOf(Arrays.copyOf(bytes, 16)), CHECKPOINT_KIND, operation, -1);
+    }
+    if (bytes.length == PAGE_ID_BYTES && bytes[16] == PAGE_KIND) {
+      long operation = ByteBuffer.wrap(bytes, 17, Long.BYTES).getLong();
+      int page = ByteBuffer.wrap(bytes, 25, Integer.BYTES).getInt();
+      if (operation < 0 || page < 0) throw new IllegalArgumentException("negative workset page identity");
+      return new WorksetRow(ByteKey.copyOf(Arrays.copyOf(bytes, 16)), PAGE_KIND, operation, page);
+    }
+    throw new IllegalArgumentException("unknown workset row identity");
+  }
+
+  private static BackendFailure resourceLimit() {
+    return new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+  }
+
+  private record WorksetRow(ByteKey transaction, byte kind, long operation, int page) {}
+  private record Checkpoint(long eventCount, long entryCount, Optional<PageRef> root) {}
+  private record PageSummary(PageRef reference, long entries, long maxEventOrdinal) {}
+  private record ChildrenSummary(long entries, long maxEventOrdinal) {}
+
   /**
    * Writes every entry of one operation, then atomically creates its immutable checkpoint.
    * Until that checkpoint succeeds, concurrent readers continue using the prior root.
@@ -761,7 +1048,6 @@ public final class PagedWorksetIndex {
     return new BackendFailure(scope.isDeadlineExceeded() ? BackendFailure.Category.TIMEOUT
         : scope.isClosed() ? BackendFailure.Category.CANCELLED : BackendFailure.Category.UNKNOWN);
   }
-  private static BackendFailure resourceLimit() { return new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT); }
   private static void requireCreated(SystemRecordStore.CreateResult result) {
     if (result != SystemRecordStore.CreateResult.CREATED && result != SystemRecordStore.CreateResult.ALREADY_PRESENT) {
       throw new IllegalStateException("immutable workset record conflicts with this attempt");

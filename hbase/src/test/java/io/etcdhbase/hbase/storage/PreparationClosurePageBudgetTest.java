@@ -1,6 +1,7 @@
 package io.etcdhbase.hbase.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,7 @@ import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.InvocationMessages;
@@ -28,6 +30,25 @@ import org.junit.jupiter.api.Test;
 
 class PreparationClosurePageBudgetTest {
   private static final ByteKey DIGEST = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void physicalClosureScanContinuesAtTheActualByteBoundary() throws BackendFailure {
+    var page = new HBaseMaterializationStore.BackupPageBudget();
+    long rowBytes = 1L << 20;
+    for (int row = 0; row < 16; row++) assertTrue(page.tryAdd(rowBytes));
+
+    assertFalse(page.tryAdd(rowBytes), "the next complete row belongs to the next bounded page");
+    assertTrue(new HBaseMaterializationStore.BackupPageBudget().tryAdd(rowBytes));
+  }
+
+  @Test
+  void physicalClosureScanRejectsOneRowThatCannotFitAnyPage() {
+    var page = new HBaseMaterializationStore.BackupPageBudget();
+
+    var failure = assertThrows(BackendFailure.class, () -> page.tryAdd((16L << 20) + 1));
+
+    assertEquals(BackendFailure.Category.RESOURCE_LIMIT, failure.category());
+  }
 
   @Test
   void readCountBudgetIsSharedAcrossInvocationRootsAndResetsForANewPage() {

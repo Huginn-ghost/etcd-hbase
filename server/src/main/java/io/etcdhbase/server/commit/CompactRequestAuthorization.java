@@ -69,7 +69,7 @@ final class CompactRequestAuthorization {
                 .thenCompose(ignored -> verifyManagement(identity.identity(), scope)));
   }
 
-  private CompletableFuture<Void> verifyManagement(
+  CompletableFuture<Void> verifyManagement(
       AuthorizedBackendIdentity identity, RequestScope scope) {
     return startBackendOperation(scope, () -> connections.connectionFor(identity))
         .thenCompose(connection -> startBackendOperation(scope, () -> management.verify(connection, identity.scope())))

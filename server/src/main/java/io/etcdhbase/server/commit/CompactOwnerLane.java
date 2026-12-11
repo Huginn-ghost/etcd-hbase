@@ -1,5 +1,8 @@
 package io.etcdhbase.server.commit;
 
+import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicketWork;
+import io.etcdhbase.core.commit.CommitAuthorizationProof;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitState;
@@ -70,21 +73,52 @@ final class CompactOwnerLane {
         return unknown(BackendFailure.Category.UNAVAILABLE);
       }
       var state = found.orElseThrow().state();
-      return identities.verifyAndResolve(peer, request, state.authorizationBarrierGeneration(), scope)
-          .thenCompose(verified -> {
-            if (!verified.identity().scope().tableGroupId().equals(group)
-                || !verified.identity().allowedTableGroupIds().contains(group)
-                || !verified.authorizationScopeDigest().equals(request.authorizationScopeDigest())
-                || verified.publicationProof().authorizationBarrierGeneration()
-                    != state.authorizationBarrierGeneration()) return unknown(BackendFailure.Category.PERMISSION);
-            var binding = InvocationBinding.begin(request.invocationId(), request.requestDigest(),
-                verified.authorizationScopeDigest(), TransactionId.create(), state.ownerEpoch(),
-                state.publishedSequence(), state.publishedRevision());
-            return compactions.compact(revision, binding, token.orElseThrow(),
-                management.captureProof(verified), scope)
-                .thenApply(operation -> new OwnerForwarding.Completed(operation.encode().bytes()));
-          });
+      return resolveForwardedIdentity(peer, request, revision, state, token.orElseThrow(), scope);
     });
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> resolveForwardedIdentity(String peer,
+      MutationForwardRequest request, long revision, CommitState state,
+      CommitOwnerService.OwnerToken currentOwner, RequestScope scope) {
+    return identities.verifyAndResolve(peer, request, state.authorizationBarrierGeneration(), scope)
+        .thenCompose(verified -> verifyManagementAndAdmit(
+            request, revision, state, currentOwner, verified, scope));
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> verifyManagementAndAdmit(
+      MutationForwardRequest request, long revision, CommitState state,
+      CommitOwnerService.OwnerToken currentOwner,
+      MutationForwardReceiver.VerifiedAuthorization verified, RequestScope scope) {
+    if (!verified.identity().scope().tableGroupId().equals(group)
+        || !verified.identity().allowedTableGroupIds().contains(group)
+        || !verified.authorizationScopeDigest().equals(request.authorizationScopeDigest())
+        || verified.publicationProof().authorizationBarrierGeneration()
+            != state.authorizationBarrierGeneration()) {
+      return unknown(BackendFailure.Category.PERMISSION);
+    }
+    return management.verifyManagement(verified.identity(), scope)
+        .thenCompose(ignored -> admitAndCompact(
+            request, revision, state, currentOwner, verified, scope));
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> admitAndCompact(MutationForwardRequest request,
+      long revision, CommitState state, CommitOwnerService.OwnerToken currentOwner,
+      MutationForwardReceiver.VerifiedAuthorization verified, RequestScope scope) {
+    var binding = InvocationBinding.begin(request.invocationId(), request.requestDigest(),
+        verified.authorizationScopeDigest(), TransactionId.create(), state.ownerEpoch(),
+        state.publishedSequence(), state.publishedRevision());
+    var proof = management.captureProof(verified);
+    return BackupWriterTicketGuard.run(control, group, currentOwner,
+        BackupWriterTicket.Kind.COMPACTION,
+        BackupWriterTicketWork.ticketIdForInvocation(request.invocationId()), scope,
+        admitted -> compact(revision, binding, currentOwner, proof, admitted));
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> compact(long revision, InvocationBinding binding,
+      CommitOwnerService.OwnerToken currentOwner,
+      CommitAuthorizationProof proof, RequestScope scope) {
+    return compactions.compact(revision, binding, currentOwner, proof, scope)
+        .thenApply(operation -> new OwnerForwarding.Completed(operation.encode().bytes()));
   }
 
   private static boolean currentOwner(CommitState state, CommitOwnerService.OwnerToken token,

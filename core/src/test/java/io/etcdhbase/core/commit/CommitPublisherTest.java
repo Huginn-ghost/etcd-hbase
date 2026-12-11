@@ -106,6 +106,116 @@ class CommitPublisherTest {
   }
 
   @Test
+  void persistentBackupFenceRejectsPublicationBeforeItsControlCas() {
+    Fixture fixture = new Fixture(true, ScriptedControlStore::write);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000057");
+    fixture.control.current.set(controlState(CommitState.EVENT_REGISTRY_FORMAT_VERSION, true, 0)
+        .beginBackupMaintenance(operationId));
+
+    assertThrows(CompletionException.class, () -> fixture.publish().join());
+
+    assertEquals(0, fixture.control.casCalls.get());
+    assertTrue(fixture.control.current.get().publication().isEmpty());
+    assertEquals(operationId,
+        fixture.control.current.get().backupMaintenanceFence().orElseThrow().operationId());
+  }
+
+  @Test
+  void durableWriterTicketIsPresentAtPublicationSelectionCas() {
+    Fixture fixture = new Fixture(true, ScriptedControlStore::write);
+    fixture.control.current.set(controlState(CommitState.EVENT_REGISTRY_FORMAT_VERSION, true, 0));
+    fixture.control.groupId = Optional.of("publisher-test-group");
+
+    fixture.publish().join();
+
+    CommitState selectedAtCas = fixture.control.casReplacements.stream()
+        .filter(state -> state.publication().isPresent()).findFirst().orElseThrow();
+    int selectionIndex = fixture.control.casReplacements.indexOf(selectedAtCas);
+    var casSummary = fixture.control.casReplacements.stream().map(state ->
+        "v" + state.stateVersion() + ":publication=" + state.publication().isPresent()
+            + ":tickets=" + state.backupWriterTickets().stream()
+                .map(ticket -> ticket.ticketId().toString()).toList()).toList();
+    assertTrue(fixture.control.casReplacements.stream()
+            .filter(state -> state.publication().isPresent())
+            .allMatch(state -> !state.backupWriterTickets().isEmpty()),
+        "every publication selection CAS must retain the durable ticket; CAS states=" + casSummary);
+    assertTrue(java.util.stream.IntStream.range(0, selectionIndex)
+            .mapToObj(fixture.control.casReplacements::get)
+            .anyMatch(state -> state.publication().isEmpty() && !state.backupWriterTickets().isEmpty()),
+        "a durable ticket admission CAS must precede selection");
+    assertTrue(!selectedAtCas.backupWriterTickets().isEmpty(),
+        "selection CAS must retain the durable ticket; observed tickets="
+            + selectedAtCas.backupWriterTickets());
+    assertTrue(fixture.control.current.get().publication().isPresent());
+    assertEquals(1, fixture.control.current.get().backupWriterTickets().size(),
+        "a selected but unfinalized publication must keep its pre-fence ticket");
+    assertEquals(BackupWriterTicketWork.ticketIdForInvocation(fixture.invocation.invocationId()),
+        fixture.control.current.get().backupWriterTickets().getFirst().ticketId());
+  }
+
+  @Test
+  void selectedPublicationRetainsTicketAndCanFinalizeAfterMaintenanceFence() {
+    Fixture fixture = new Fixture(true, ScriptedControlStore::write);
+    fixture.control.current.set(controlState(CommitState.EVENT_REGISTRY_FORMAT_VERSION, true, 0));
+    fixture.control.groupId = Optional.of("publisher-test-group");
+
+    var selected = fixture.publish().join();
+    assertEquals(CommitOutcomeResolver.State.SELECTED_PENDING, selected.state());
+    var preFenceTicket = fixture.control.current.get().backupWriterTickets().getFirst();
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000059");
+    fixture.control.current.updateAndGet(state -> state.beginBackupMaintenance(operationId));
+    fixture.finalizer.set((invocation, publication, scope) -> {
+      assertEquals(Optional.of(preFenceTicket), scope.backupWriterTicket());
+      return new BackupWriterTicketManager(fixture.control).isAdmitted(preFenceTicket, scope)
+          .thenCompose(admitted -> {
+            assertTrue(admitted, "the persisted pre-fence ticket must remain valid for finalization");
+            return fixture.control.read(scope).thenCompose(snapshot -> {
+              CommitState state = snapshot.orElseThrow().state();
+              return fixture.control.compareAndSet(snapshot.orElseThrow(),
+                  state.finalizePublication(invocation.transactionId()), scope).thenApply(updated -> {
+                    assertTrue(updated);
+                    return new CommitOutcomeResolver.Resolution(
+                        CommitOutcomeResolver.State.SELECTED_FINALIZED,
+                        publication.decision(), Optional.empty());
+                  });
+            });
+          });
+    });
+
+    var finalized = fixture.publish().join();
+
+    assertEquals(CommitOutcomeResolver.State.SELECTED_FINALIZED, finalized.state());
+    assertEquals(operationId,
+        fixture.control.current.get().backupMaintenanceFence().orElseThrow().operationId());
+    assertTrue(fixture.control.current.get().publication().isEmpty());
+    assertEquals(fixture.control.current.get().publishedSequence(),
+        fixture.control.current.get().finalizedSequence());
+    assertTrue(fixture.control.current.get().backupWriterTickets().isEmpty(),
+        "the pre-fence ticket is released only after finalization and producer drain");
+  }
+
+  @Test
+  void maintenanceWinningBetweenTicketAdmissionAndSelectionRejectsAndReleasesTicket() {
+    Fixture fixture = new Fixture(true, ScriptedControlStore::write);
+    fixture.control.current.set(controlState(CommitState.EVENT_REGISTRY_FORMAT_VERSION, true, 0));
+    fixture.control.groupId = Optional.of("publisher-test-group");
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000058");
+    AtomicBoolean installed = new AtomicBoolean();
+
+    assertThrows(CompletionException.class, () -> fixture.publish(() -> {
+      if (installed.compareAndSet(false, true)) {
+        fixture.control.current.updateAndGet(state -> state.beginBackupMaintenance(operationId));
+      }
+    }).join());
+
+    CommitState current = fixture.control.current.get();
+    assertTrue(installed.get());
+    assertTrue(current.publication().isEmpty(), "the pre-fence ticket must not select a new publication");
+    assertTrue(current.backupWriterTickets().isEmpty(), "a known pre-write rejection must release its ticket");
+    assertEquals(operationId, current.backupMaintenanceFence().orElseThrow().operationId());
+  }
+
+  @Test
   void staleSealedObjectCannotPublishAfterNoChangeWinsDurably() {
     Fixture fixture = new Fixture(true, ScriptedControlStore::write);
     var sealed = fixture.invocation;
@@ -477,6 +587,7 @@ class CommitPublisherTest {
     private final ScriptedControlStore control;
     private final AtomicInteger authorizationChecks = new AtomicInteger();
     private final AtomicReference<InvocationBinding> durable = new AtomicReference<>();
+    private final AtomicReference<CommitFinalizer> finalizer = new AtomicReference<>();
     private final DirectHandoff handoff = new DirectHandoff();
     private final CommitPublisher publisher;
 
@@ -523,8 +634,7 @@ class CommitPublisherTest {
       };
       var verifier = new CommitPlanVerifier(new ManifestCatalog(new StubManifestRepository(
           storedRootPresent ? Optional.of(manifest) : Optional.empty(), candidate, page)), materialization);
-      CommitFinalizer finalizer = (invocation, publication, scope) ->
-          CompletableFuture.completedFuture(publication);
+      finalizer.set((invocation, publication, scope) -> CompletableFuture.completedFuture(publication));
       InvocationRepository repository = new InvocationRepository() {
         @Override public CompletableFuture<Optional<InvocationBinding>> read(InvocationId id, RequestScope scope) {
           return CompletableFuture.completedFuture(Optional.ofNullable(durable.get()));
@@ -536,7 +646,8 @@ class CommitPublisherTest {
           throw new UnsupportedOperationException();
         }
       };
-      publisher = new CommitPublisher(control, outcomes, verifier, repository, handoff, finalizer);
+      publisher = new CommitPublisher(control, outcomes, verifier, repository, handoff,
+          (invocation, publication, scope) -> finalizer.get().finish(invocation, publication, scope));
     }
 
     private CompletableFuture<CommitOutcomeResolver.Resolution> publish() {
@@ -572,7 +683,9 @@ class CommitPublisherTest {
   private static final class ScriptedControlStore implements CommitControlStore {
     private final AtomicReference<CommitState> current;
     private final AtomicInteger casCalls = new AtomicInteger();
+    private final List<CommitState> casReplacements = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final BiFunction<ScriptedControlStore, CommitState, CompletableFuture<Boolean>> compareAndSet;
+    private Optional<String> groupId = Optional.empty();
     private CompletableFuture<Void> nextReadGate;
 
     private ScriptedControlStore(CommitState initial,
@@ -586,6 +699,8 @@ class CommitPublisherTest {
       store.current.set(replacement);
       return CompletableFuture.completedFuture(true);
     }
+
+    @Override public Optional<String> tableGroupId() { return groupId; }
 
     @Override
     public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope scope) {
@@ -606,6 +721,7 @@ class CommitPublisherTest {
     public CompletableFuture<Boolean> compareAndSet(
         ControlSnapshot observed, CommitState replacement, RequestScope scope) {
       casCalls.incrementAndGet();
+      casReplacements.add(replacement);
       if (current.get() != observed.state()) return CompletableFuture.completedFuture(false);
       return compareAndSet.apply(this, replacement);
     }

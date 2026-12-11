@@ -9,6 +9,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -62,7 +64,8 @@ class EventBackfillCycleBudgetTest {
     var budgets = new BudgetManager(limits, Map.of("group", limits), limits,
         reserve, Map.of("group", reserve));
     var stores = mock(TableGroupStores.class);
-    when(stores.control()).thenReturn(mock(HBaseCommitControlStore.class));
+    var control = mock(HBaseCommitControlStore.class);
+    when(stores.control()).thenReturn(control);
     var pins = mock(EventHistoryPinManager.class);
     when(pins.namespace()).thenReturn(Optional.of(ByteKey.copyOf(new byte[16])));
     var cycle = new EventBackfillCycle("group", mock(SerialMutationQueue.class), stores, pins,
@@ -74,6 +77,7 @@ class EventBackfillCycleBudgetTest {
           () -> cycle.run(new CommitOwnerService.OwnerToken("owner", 1), scope).join());
       assertEquals(BackendFailure.Category.RESOURCE_LIMIT,
           assertInstanceOf(BackendFailure.class, failure.getCause()).category());
+      verify(control, never()).read(any(RequestScope.class));
     }
   }
 

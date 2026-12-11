@@ -983,7 +983,9 @@ class HBaseSystemRecordClosureTest {
       var records = mock(SystemRecordStore.class);
       var retirement = mock(HBaseSystemRecordStore.class);
       var first = candidateEntry();
-      var malformed = new SystemRecordEntry(key(8), key(9));
+      byte[] malformedIdentity = java.util.Arrays.copyOf(
+          first.identity().bytes(), first.identity().length() + 1);
+      var malformed = new SystemRecordEntry(ByteKey.copyOf(malformedIdentity), key(9));
       stubEmptyScans(records, scope);
       when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
           .thenReturn(CompletableFuture.completedFuture(new SystemRecordPage(List.of(first, malformed),

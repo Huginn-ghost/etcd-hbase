@@ -2,6 +2,7 @@ package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -381,6 +382,50 @@ class LeaseKeepAliveStreamTest {
           ((io.grpc.StatusRuntimeException) observer.failure).getStatus().getCode());
       assertEquals(1, releases.get());
       assertTrue(scope.isCancelled());
+    }
+  }
+
+  @Test
+  void sendsDurableRenewalWhenSameLeaseIsRevokedBeforeBackpressuredDelivery() throws Exception {
+    var observer = new RecordingObserver();
+    observer.ready = false;
+    long nowEpochMillis = 50_000;
+    long ttlSeconds = 15;
+    var renewed = LeaseState.grant(
+        new LeaseIdentity(29, 1), ttlSeconds, nowEpochMillis + 15_000, 1)
+        .renew(nowEpochMillis + 15_000, 2);
+    var revoked = renewed.revoke(3);
+    var currentLease = new AtomicReference<>(renewed);
+    var responseVersion = LeaseRenewalVersion.from(renewed);
+    var validationCalls = new AtomicInteger();
+    var releases = new AtomicInteger();
+    try (var scope = RequestScope.withoutDeadline(); var timers = timers()) {
+      var stream = new LeaseKeepAliveStream(observer, scope, Runnable::run, timers,
+          request -> CompletableFuture.completedFuture(new LeaseKeepAliveStream.Delivery(
+              Rpc.LeaseKeepAliveResponse.newBuilder().setID(request.getID())
+                  .setTTL(ttlSeconds).build(), releases::incrementAndGet, () -> {
+                    validationCalls.incrementAndGet();
+                    LeaseGateway.validateKeepAliveLease(currentLease.get(), responseVersion,
+                        ttlSeconds,
+                        new LeaseTimeObservation(nowEpochMillis, nowEpochMillis, true));
+                  })), new RequestMetrics());
+      stream.onNext(Rpc.LeaseKeepAliveRequest.newBuilder().setID(29).build());
+
+      assertTrue(observer.responses.isEmpty());
+      currentLease.set(revoked);
+      observer.ready = true;
+      observer.readyHandler.run();
+
+      assertEquals(1, validationCalls.get());
+      assertEquals(1, observer.responses.size());
+      assertEquals(ttlSeconds, observer.responses.getFirst().getTTL());
+      assertEquals(1, releases.get());
+      assertFalse(scope.isCancelled());
+      var expired = assertThrows(CompletionException.class,
+          () -> LeaseGateway.validateKeepAliveLease(revoked, responseVersion, ttlSeconds,
+              new LeaseTimeObservation(nowEpochMillis + 15_000, nowEpochMillis + 15_000, true)));
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          ((BackendFailure) expired.getCause()).category());
     }
   }
 

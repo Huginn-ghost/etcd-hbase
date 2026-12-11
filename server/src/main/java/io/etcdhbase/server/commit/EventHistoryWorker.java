@@ -17,11 +17,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Runs one bounded event-history cycle away from the owner lane at a time. */
 final class EventHistoryWorker {
   enum State { WAITING, RUNNING, COMPLETE, RETRYING, STOPPED }
 
+  private static final Logger LOG = LoggerFactory.getLogger(EventHistoryWorker.class);
   record CycleResult(boolean progressed, boolean finished) {}
 
   private static final long PROGRESS_DELAY_MILLIS = 20;
@@ -222,9 +225,14 @@ final class EventHistoryWorker {
         this.drainFailure = appendFailure(this.drainFailure, drainFailure);
       } else if (failure != null) {
         Throwable cause = CompletionFailures.unwrapCompletionPreservingSuppressed(failure);
-        lastFailure = Optional.of(cause instanceof BackendFailure backend
-            ? backend.category() : BackendFailure.Category.UNKNOWN);
-        metrics.recordEventHistoryFailure(lastFailure.orElseThrow());
+        BackendFailure.Category category = cause instanceof BackendFailure backend
+            ? backend.category() : BackendFailure.Category.UNKNOWN;
+        if (lastFailure.filter(category::equals).isEmpty()) {
+          LOG.warn("event history cycle paused for retry: {} cause={} at={}", category,
+              cause.getClass().getSimpleName(), failureLocation(cause));
+        }
+        lastFailure = Optional.of(category);
+        metrics.recordEventHistoryFailure(category);
         state = State.RETRYING;
         schedule(RETRY_DELAY_MILLIS);
       } else if (result.finished()) {
@@ -253,6 +261,16 @@ final class EventHistoryWorker {
     if (primary == null) return additional;
     if (primary != additional) primary.addSuppressed(additional);
     return primary;
+  }
+
+  /** Reports only the first internal source location, never backend messages or record data. */
+  private static String failureLocation(Throwable failure) {
+    for (var frame : failure.getStackTrace()) {
+      if (frame.getClassName().startsWith("io.etcdhbase.")) {
+        return frame.getClassName() + "#" + frame.getMethodName() + ":" + frame.getLineNumber();
+      }
+    }
+    return "unavailable";
   }
 
   private void drainAfterExecutorStops() {
