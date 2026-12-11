@@ -953,6 +953,22 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         )
         self.assertIsNone(plan_failure.failure_command_category)
 
+    def test_auth_control_fixture_grants_only_its_required_table_actions(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "scripts" / "verify" / "j59-3-e2e" / "InitializeFixture.java")
+        content = source.read_text(encoding="utf-8")
+        control_grant = re.search(
+            r"grant\(admin,\s*control,\s*shortPrincipal\(authControlPrincipal\),"
+            r"(?P<actions>.*?)\);",
+            content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(control_grant)
+        actions = set(re.findall(
+            r"Permission\.Action\.([A-Z]+)", control_grant.group("actions"),
+        ))
+        self.assertEqual({"READ", "WRITE", "EXEC", "CREATE", "ADMIN"}, actions)
+
     def test_auth_registry_command_failure_never_exposes_private_output(self):
         runner = self._load_runner()
         fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])

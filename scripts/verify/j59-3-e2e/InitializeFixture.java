@@ -436,7 +436,7 @@ public final class InitializeFixture {
       var control = TableName.valueOf(plan.source().namespace(), authControlTable);
       grant(admin, control, shortPrincipal(authControlPrincipal),
           Permission.Action.READ, Permission.Action.WRITE,
-          Permission.Action.EXEC, Permission.Action.CREATE);
+          Permission.Action.EXEC, Permission.Action.CREATE, Permission.Action.ADMIN);
     }
   }
 
