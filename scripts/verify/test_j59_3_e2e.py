@@ -551,16 +551,16 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         runner = self._load_runner()
         with tempfile.TemporaryDirectory() as temporary:
             marker = Path(temporary) / "failure-class"
-            marker.write_text("java-permission\n", encoding="ascii")
+            marker.write_text("java-no-such-method\n", encoding="ascii")
             failure_class = runner["_fixture_failure_marker_class"](marker)
-            self.assertEqual("java-permission", failure_class)
+            self.assertEqual("java-no-such-method", failure_class)
             report = verify.failure_report("f" * 40, "table-initialization-command-execution",
                                            failure_class)
             self.assertEqual("failed", report["status"])
             report_text = json.dumps(report)
             self.assertNotIn("credential", report_text)
             self.assertNotIn("/private/keytab", report_text)
-            with self.assertRaisesRegex(verify.E2EError, "java-permission"):
+            with self.assertRaisesRegex(verify.E2EError, "java-no-such-method"):
                 verify.validate_report(report, "f" * 40, _provenance())
 
             marker.write_text("credential=/private/keytab", encoding="ascii")

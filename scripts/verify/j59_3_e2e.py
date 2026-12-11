@@ -65,7 +65,10 @@ FAILURE_CLASSES = frozenset({
     "io-is-directory", "io-no-space", "io-read-only", "io-descriptor-limit", "io-device",
     "io-pipe", "io-already-exists", "io-busy", "io-invalid-operation", "io-name-too-long",
     "io-cross-device", "io-other", "java-authentication", "java-permission", "java-timeout",
-    "java-io", "java-state", "java-linkage", "java-other", "unexpected", "not-run",
+    "java-io", "java-state", "java-class-not-found", "java-no-such-method", "java-no-such-field",
+    "java-incompatible-class-change", "java-verify", "java-unsupported-version",
+    "java-class-initialization", "java-class-format", "java-bootstrap", "java-native-link",
+    "java-linkage", "java-other", "unexpected", "not-run",
 })
 
 

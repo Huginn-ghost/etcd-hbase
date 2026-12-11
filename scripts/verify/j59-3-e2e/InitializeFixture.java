@@ -112,6 +112,18 @@ public final class InitializeFixture {
     if (root instanceof IllegalArgumentException || root instanceof IllegalStateException) {
       return "java-state";
     }
+    if (root instanceof ClassNotFoundException || root instanceof NoClassDefFoundError) {
+      return "java-class-not-found";
+    }
+    if (root instanceof NoSuchMethodError) return "java-no-such-method";
+    if (root instanceof NoSuchFieldError) return "java-no-such-field";
+    if (root instanceof IncompatibleClassChangeError) return "java-incompatible-class-change";
+    if (root instanceof VerifyError) return "java-verify";
+    if (root instanceof UnsupportedClassVersionError) return "java-unsupported-version";
+    if (root instanceof ExceptionInInitializerError) return "java-class-initialization";
+    if (root instanceof ClassFormatError) return "java-class-format";
+    if (root instanceof BootstrapMethodError) return "java-bootstrap";
+    if (root instanceof UnsatisfiedLinkError) return "java-native-link";
     if (root instanceof LinkageError) return "java-linkage";
     return "java-other";
   }
