@@ -43,6 +43,36 @@ public final class InitializeFixture {
   private static final Set<String> TIMEOUT_FAILURE_TYPES = Set.of(
       "java.net.SocketTimeoutException",
       "org.apache.hadoop.hbase.client.RetriesExhaustedException");
+  private enum TimeoutStage {
+    TABLE_IDENTITY_ACTIVATION("tableIdentityActivation"),
+    TABLE_GROUP_INITIALIZATION("tableGroupInitialization"),
+    AUTH_CONTROL_IDENTITY_ACTIVATION("authControlIdentityActivation"),
+    AUTH_CONTROL_INITIALIZATION("authControlInitialization"),
+    RUNTIME_CONNECTION("runtimeConnection"),
+    ACL_GRANT("aclGrant"),
+    ACL_VISIBILITY("aclVisibility");
+
+    private final String marker;
+
+    TimeoutStage(String marker) {
+      this.marker = marker;
+    }
+  }
+
+  @FunctionalInterface
+  private interface FixtureOperation<T> {
+    T run() throws Exception;
+  }
+
+  private static final class FixtureWaitTimeout extends TimeoutException {
+    private final TimeoutStage stage;
+
+    FixtureWaitTimeout(TimeoutStage stage, Exception cause) {
+      this.stage = stage;
+      initCause(cause);
+    }
+  }
+
   private static final Pattern LINKAGE_FIELD_MESSAGE = Pattern.compile(
       "^Class ([A-Za-z_$][A-Za-z0-9_$.]+) does not have member field '(.+)'$");
 
@@ -108,7 +138,7 @@ public final class InitializeFixture {
     if (PERMISSION_FAILURE_TYPES.contains(type) || root instanceof SecurityException) {
       return "java-permission";
     }
-    if (TIMEOUT_FAILURE_TYPES.contains(type) || root instanceof TimeoutException) {
+    if (isTimeoutFailure(root)) {
       return "java-timeout";
     }
     if (root instanceof IOException) return "java-io";
@@ -133,22 +163,55 @@ public final class InitializeFixture {
 
   private static String safeFailureDetail(Throwable failure) {
     Throwable root = rootCause(failure);
+    if (isTimeoutFailure(root)) {
+      FixtureWaitTimeout waitTimeout = findWaitTimeout(failure);
+      if (waitTimeout == null) return null;
+      return "j59-3-fixture:InitializeFixture#await.timeout." + waitTimeout.stage.marker;
+    }
+
     if (!(root instanceof NoSuchFieldError)) return null;
     String message = root.getMessage();
     if (message == null) return null;
     String field = safeFieldSymbol(message);
     if (field == null) return null;
+
     StackTraceElement[] stack = root.getStackTrace();
-    if (stack.length == 0) return null;
-    StackTraceElement callSite = stack[0];
-    String owner = callSite.getClassName();
-    String namespace = safeNamespace(owner);
-    if (namespace == null) return null;
-    String ownerName = owner.substring(owner.lastIndexOf('.') + 1);
-    if (!isIdentifier(ownerName)) return null;
-    String method = safeMethodName(callSite.getMethodName());
-    if (method == null) return null;
-    return namespace + ":" + ownerName + "#" + method + "." + field;
+    for (StackTraceElement callSite : stack) {
+      String owner = callSite.getClassName();
+      String namespace = safeNamespace(owner);
+      if (namespace == null || namespace.equals("jvm")) continue;
+      String ownerName = owner.substring(owner.lastIndexOf('.') + 1);
+      if (!isIdentifier(ownerName)) continue;
+      String method = safeMethodName(callSite.getMethodName());
+      if (method == null) continue;
+      String detail = namespace + ":" + ownerName + "#" + method;
+      return detail + "." + field;
+    }
+    return null;
+  }
+
+  private static boolean isTimeoutFailure(Throwable failure) {
+    return failure instanceof TimeoutException
+        || TIMEOUT_FAILURE_TYPES.contains(failure.getClass().getName());
+  }
+
+  private static FixtureWaitTimeout findWaitTimeout(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 8; depth++) {
+      if (current instanceof FixtureWaitTimeout waitTimeout) return waitTimeout;
+      current = current.getCause();
+    }
+    return null;
+  }
+
+  private static <T> T withTimeoutStage(TimeoutStage stage, FixtureOperation<T> operation)
+      throws Exception {
+    try {
+      return operation.run();
+    } catch (Exception failure) {
+      if (!isTimeoutFailure(rootCause(failure))) throw failure;
+      throw new FixtureWaitTimeout(stage, failure);
+    }
   }
 
   private static String safeFieldSymbol(String message) {
@@ -211,10 +274,12 @@ public final class InitializeFixture {
         plan.source().identityProviderId(), scope, hbase, HBaseAuthenticators.kerberosPassword(),
         (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
         2, 1, Duration.ofSeconds(30))) {
-      var identity = provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
-          adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS);
-      var initialized = M3TableGroupInitializer.initializeFresh(plan,
-          "sha256:" + plan.source().fingerprint(), identity, provider, pins);
+      var identity = withTimeoutStage(TimeoutStage.TABLE_IDENTITY_ACTIVATION,
+          () -> provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+              adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS));
+      var initialized = withTimeoutStage(TimeoutStage.TABLE_GROUP_INITIALIZATION,
+          () -> M3TableGroupInitializer.initializeFresh(plan,
+              "sha256:" + plan.source().fingerprint(), identity, provider, pins));
       return initialized.clusterId();
     }
   }
@@ -228,14 +293,16 @@ public final class InitializeFixture {
         (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
         2, 1, Duration.ofSeconds(30));
         var request = RequestScope.withTimeout(Duration.ofSeconds(60))) {
-      var identity = provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
-          adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS);
+      var identity = withTimeoutStage(TimeoutStage.AUTH_CONTROL_IDENTITY_ACTIVATION,
+          () -> provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
+              adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS));
       var salt = plan.source().saltProfile();
       var strategy = new HashSaltStrategy(new SaltProfile(salt.strategyId(), salt.encodingVersion(),
           salt.bucketCount(), salt.saltWidthBytes()));
-      HBaseAuthControlInitializer.initializeFresh(provider, identity,
-          new AuthControlBinding(TableName.valueOf(plan.source().namespace(), authControlTable),
-              trustDomain, strategy), request).get(60, TimeUnit.SECONDS);
+      withTimeoutStage(TimeoutStage.AUTH_CONTROL_INITIALIZATION,
+          () -> HBaseAuthControlInitializer.initializeFresh(provider, identity,
+              new AuthControlBinding(TableName.valueOf(plan.source().namespace(), authControlTable),
+                  trustDomain, strategy), request).get(60, TimeUnit.SECONDS));
     }
   }
 
@@ -244,8 +311,9 @@ public final class InitializeFixture {
       String servicePrincipal, String authControlPrincipal, String backgroundPrincipal)
       throws Exception {
     try (var operator = KerberosUserContext.fromKeytab(adminPrincipal, adminKeytab);
-        var connection = ConnectionFactory.createAsyncConnection(hbase, operator.user())
-            .get(60, TimeUnit.SECONDS)) {
+        var connection = withTimeoutStage(TimeoutStage.RUNTIME_CONNECTION,
+            () -> ConnectionFactory.createAsyncConnection(hbase, operator.user())
+                .get(60, TimeUnit.SECONDS))) {
       var admin = connection.getAdmin();
       for (var schema : plan.source().tables()) {
         var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
@@ -274,11 +342,15 @@ public final class InitializeFixture {
   private static void grant(org.apache.hadoop.hbase.client.AsyncAdmin admin, TableName table,
       String principal, Permission.Action... actions) throws Exception {
     var permission = Permission.newBuilder(table).withActions(actions).build();
-    admin.grant(new UserPermission(principal, permission), false).get(60, TimeUnit.SECONDS);
+    withTimeoutStage(TimeoutStage.ACL_GRANT,
+        () -> admin.grant(new UserPermission(principal, permission), false)
+            .get(60, TimeUnit.SECONDS));
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     while (System.nanoTime() < deadline) {
-      if (admin.hasUserPermissions(principal, List.of(permission)).get(30, TimeUnit.SECONDS)
-          .equals(List.of(true))) return;
+      var visible = withTimeoutStage(TimeoutStage.ACL_VISIBILITY,
+          () -> admin.hasUserPermissions(principal, List.of(permission))
+              .get(30, TimeUnit.SECONDS));
+      if (visible.equals(List.of(true))) return;
       Thread.sleep(50);
     }
     throw new IllegalStateException("temporary HBase ACL was not visible");

@@ -907,10 +907,10 @@ def _failure_class(failure: Exception) -> str:
 def _safe_failure_detail(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
-    if failure.failure_class != "java-no-such-field":
+    if failure.failure_class not in {"java-no-such-field", "java-timeout"}:
         return None
     detail = failure.failure_detail
-    if not isinstance(detail, str) or verify.SAFE_FAILURE_DETAIL.fullmatch(detail) is None:
+    if not verify._valid_failure_detail(failure.failure_class, detail):
         return None
     return detail
 
@@ -934,8 +934,7 @@ def _fixture_failure_marker_info(marker: Path) -> tuple[str, str | None]:
     if len(marker_lines) == 1:
         return failure_class, None
     failure_detail = marker_lines[1]
-    if (failure_class != "java-no-such-field"
-            or verify.SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is None):
+    if not verify._valid_failure_detail(failure_class, failure_detail):
         return "command-exit", None
     return failure_class, failure_detail
 

@@ -76,6 +76,15 @@ SAFE_FAILURE_DETAIL = re.compile(
     r"[A-Za-z_$][A-Za-z0-9_$]{0,63}#[A-Za-z_$][A-Za-z0-9_$]{0,63}\."
     r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 )
+SAFE_TIMEOUT_FAILURE_DETAILS = frozenset({
+    "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation",
+    "j59-3-fixture:InitializeFixture#await.timeout.tableGroupInitialization",
+    "j59-3-fixture:InitializeFixture#await.timeout.authControlIdentityActivation",
+    "j59-3-fixture:InitializeFixture#await.timeout.authControlInitialization",
+    "j59-3-fixture:InitializeFixture#await.timeout.runtimeConnection",
+    "j59-3-fixture:InitializeFixture#await.timeout.aclGrant",
+    "j59-3-fixture:InitializeFixture#await.timeout.aclVisibility",
+})
 
 
 class E2EError(RuntimeError):
@@ -447,6 +456,18 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
     return report
 
 
+def _valid_failure_detail(failure_class: str, failure_detail: object) -> bool:
+    if not isinstance(failure_detail, str):
+        return False
+    if failure_class == "java-timeout":
+        return failure_detail in SAFE_TIMEOUT_FAILURE_DETAILS
+    if failure_class != "java-no-such-field":
+        return False
+    if SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is None:
+        return False
+    return True
+
+
 def _expected_report_identity(candidate_sha: str) -> dict[str, object]:
     return {
         "candidate_sha": candidate_sha,
@@ -468,9 +489,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     failure_class = report.get("failure_class")
     failure_detail = report.get("failure_detail")
     valid_detail = failure_detail is None or (
-        failure_class == "java-no-such-field"
-        and isinstance(failure_detail, str)
-        and SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is not None
+        isinstance(failure_class, str)
+        and _valid_failure_detail(failure_class, failure_detail)
     )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES

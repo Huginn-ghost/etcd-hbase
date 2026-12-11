@@ -232,6 +232,31 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe_detail, "f" * 40, _provenance())
 
+    def test_timeout_report_allows_only_an_allowlisted_stage(self):
+        detail = "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation"
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
+        )
+        self.assertEqual("failed", report["status"])
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"failed at table-initialization-command-execution \(java-timeout\)"
+                r" \[j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\]"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_detail": "j59-3-fixture:InitializeFixture#secret=/private/keytab"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        wrong_shape = {
+            **report,
+            "failure_detail": "j59-3-fixture:InitializeFixture#await.identity.tableIdentityActivation",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(wrong_shape, "f" * 40, _provenance())
+        wrong_class = {**report, "failure_class": "java-no-such-field"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(wrong_class, "f" * 40, _provenance())
+
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -606,6 +631,36 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "fixture command failed", "java-no-such-field", "credential=/private/keytab",
             )
             self.assertIsNone(runner["_safe_failure_detail"](unsafe_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n",
+                encoding="ascii",
+            )
+            timeout_class, timeout_detail = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-timeout", timeout_class)
+            self.assertEqual(
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation",
+                timeout_detail,
+            )
+            timeout_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", timeout_class, timeout_detail,
+            )
+            self.assertEqual(timeout_detail, runner["_safe_failure_detail"](timeout_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.unbounded.tableIdentityActivation\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text("java-timeout\n", encoding="ascii")
+            self.assertEqual(
+                ("java-timeout", None), runner["_fixture_failure_marker_info"](marker),
+            )
 
             marker.write_text(
                 "java-no-such-field\nClass org.apache.hadoop.hbase.Permission field at "
