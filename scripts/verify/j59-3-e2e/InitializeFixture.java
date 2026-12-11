@@ -136,19 +136,35 @@ public final class InitializeFixture {
     if (!(root instanceof NoSuchFieldError)) return null;
     String message = root.getMessage();
     if (message == null) return null;
-    Matcher matcher = LINKAGE_FIELD_MESSAGE.matcher(message);
-    if (!matcher.matches()) return null;
-
-    String owner = matcher.group(1);
-    String fieldDeclaration = matcher.group(2);
-    String field = fieldDeclaration.substring(fieldDeclaration.lastIndexOf(' ') + 1);
-    if (field.startsWith(owner + ".")) field = field.substring(owner.length() + 1);
-    if (!isIdentifier(field)) return null;
+    String field = safeFieldSymbol(message);
+    if (field == null) return null;
+    StackTraceElement[] stack = root.getStackTrace();
+    if (stack.length == 0) return null;
+    StackTraceElement callSite = stack[0];
+    String owner = callSite.getClassName();
     String namespace = safeNamespace(owner);
     if (namespace == null) return null;
     String ownerName = owner.substring(owner.lastIndexOf('.') + 1);
     if (!isIdentifier(ownerName)) return null;
-    return namespace + ":" + ownerName + "#" + field;
+    String method = safeMethodName(callSite.getMethodName());
+    if (method == null) return null;
+    return namespace + ":" + ownerName + "#" + method + "." + field;
+  }
+
+  private static String safeFieldSymbol(String message) {
+    Matcher matcher = LINKAGE_FIELD_MESSAGE.matcher(message);
+    if (!matcher.matches()) return isIdentifier(message) ? message : null;
+    String owner = matcher.group(1);
+    String fieldDeclaration = matcher.group(2);
+    String field = fieldDeclaration.substring(fieldDeclaration.lastIndexOf(' ') + 1);
+    if (field.startsWith(owner + ".")) field = field.substring(owner.length() + 1);
+    return isIdentifier(field) ? field : null;
+  }
+
+  private static String safeMethodName(String method) {
+    if ("<init>".equals(method)) return "constructor";
+    if ("<clinit>".equals(method)) return "initializer";
+    return isIdentifier(method) ? method : null;
   }
 
   private static Throwable rootCause(Throwable failure) {
@@ -162,6 +178,9 @@ public final class InitializeFixture {
   }
 
   private static String safeNamespace(String owner) {
+    if (owner.equals("InitializeFixture") || owner.equals("SecureMiniCluster")) {
+      return "j59-3-fixture";
+    }
     if (owner.startsWith("org.apache.hadoop.hbase.")) return "hbase";
     if (owner.startsWith("org.apache.hadoop.")) return "hadoop";
     if (owner.startsWith("org.apache.zookeeper.")) return "zookeeper";
@@ -169,9 +188,10 @@ public final class InitializeFixture {
     if (owner.startsWith("com.google.")) return "google";
     if (owner.startsWith("io.etcdhbase.")) return "etcd-hbase";
     if (owner.startsWith("java.") || owner.startsWith("javax.")
-        || owner.startsWith("jdk.") || owner.startsWith("sun.")) return "jvm";
+        || owner.startsWith("jdk.") || owner.startsWith("sun.")
+        || owner.startsWith("com.sun.")) return "jvm";
     if (owner.startsWith("org.apache.")) return "apache";
-    return null;
+    return owner.contains(".") ? "dependency" : null;
   }
 
   private static boolean isIdentifier(String value) {
