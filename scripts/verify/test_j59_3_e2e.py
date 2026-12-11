@@ -827,6 +827,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         cases = (
             ("MasterNotRunningException", "hbase-master-unavailable"),
             ("NotServingRegionException", "hbase-regionserver-unavailable"),
+            (
+                "***** ABORTING region server server-name: private reason *****",
+                "hbase-regionserver-aborted",
+            ),
             ("RetriesExhaustedException", "hbase-rpc-timeout"),
             ("AccessDeniedException", "hbase-permission-denied"),
             ("TableExistsException", "hbase-table-state"),
@@ -845,6 +849,24 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 self.assertEqual(expected_category, category)
                 self.assertNotIn("private-table", category)
                 self.assertNotIn("private-detail", category)
+
+            abort_log = (
+                "ERROR ***** ABORTING region server server-name: private reason *****\n"
+            )
+            log.write_text(abort_log, encoding="utf-8")
+            category = classify(log, 0)
+            report = verify.failure_report(
+                "f" * 40,
+                "table-initialization-command-execution",
+                "java-timeout",
+                verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                failure_cause_category=category,
+                failure_hbase_state="no-live-regionservers-dead-entry",
+            )
+            safe_report = json.dumps(report)
+            self.assertEqual("hbase-regionserver-aborted", category)
+            self.assertNotIn("server-name", safe_report)
+            self.assertNotIn("private reason", safe_report)
 
             log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
             start_offset = log.stat().st_size

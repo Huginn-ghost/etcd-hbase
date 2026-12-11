@@ -67,6 +67,7 @@ HBASE_FAILURE_CATEGORIES = (
     (re.compile(r"\b(?:NoServerForRegionException|NotServingRegionException|"
                 r"RegionServerNotOnlineException|RegionOfflineException)\b"),
      "hbase-regionserver-unavailable"),
+    (re.compile(r"\*{5} ABORTING region server\b"), "hbase-regionserver-aborted"),
     (re.compile(r"\b(?:RetriesExhaustedException|CallTimeoutException|"
                 r"SocketTimeoutException|TimeoutException)\b"), "hbase-rpc-timeout"),
     (re.compile(r"\b(?:AccessDeniedException|AccessControlException)\b"),
