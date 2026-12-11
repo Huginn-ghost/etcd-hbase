@@ -102,12 +102,14 @@ class FixtureCommandExitError(FixtureError):
     def __init__(self, message: str, failure_class: str = "command-exit",
                  failure_detail: str | None = None,
                  failure_cause_category: str | None = None,
-                 failure_hbase_state: str | None = None):
+                 failure_hbase_state: str | None = None,
+                 failure_java_exception: str | None = None):
         super().__init__(message)
         self.failure_class = failure_class
         self.failure_detail = failure_detail
         self.failure_cause_category = failure_cause_category
         self.failure_hbase_state = failure_hbase_state
+        self.failure_java_exception = failure_java_exception
 
 
 @dataclass
@@ -439,8 +441,10 @@ class SecureRuntimeFixture:
             )
         except FixtureCommandExitError as failure:
             if failure.failure_class == "java-timeout":
-                failure.failure_cause_category = _hbase_log_failure_category(
-                    hbase_log, hbase_log_offset,
+                failure.failure_cause_category, failure.failure_java_exception = (
+                    _hbase_log_failure_diagnostics(
+                        hbase_log, hbase_log_offset,
+                    )
                 )
             raise
         self.failure_stage = "table-initialization-completion"
@@ -959,20 +963,26 @@ def _private_log_offset(path: Path) -> int | None:
 
 
 def _hbase_log_failure_category(path: Path, start_offset: int | None) -> str:
+    return _hbase_log_failure_diagnostics(path, start_offset)[0]
+
+
+def _hbase_log_failure_diagnostics(
+    path: Path, start_offset: int | None,
+) -> tuple[str, str | None]:
     if start_offset is None or start_offset < 0:
-        return "unknown"
+        return "unknown", None
     try:
         if path.is_symlink() or not path.is_file():
-            return "unknown"
+            return "unknown", None
         with path.open("rb") as log:
             metadata = os.fstat(log.fileno())
             if not stat.S_ISREG(metadata.st_mode) or start_offset > metadata.st_size:
-                return "unknown"
+                return "unknown", None
             start = max(start_offset, metadata.st_size - MAX_HBASE_DIAGNOSTIC_BYTES)
             log.seek(start)
             failure_log = log.read(metadata.st_size - start).decode("utf-8", errors="replace")
     except OSError:
-        return "unknown"
+        return "unknown", None
 
     latest_position = -1
     category = "unknown"
@@ -981,7 +991,33 @@ def _hbase_log_failure_category(path: Path, start_offset: int | None) -> str:
             if match.start() > latest_position:
                 latest_position = match.start()
                 category = candidate
-    return category
+    abort_markers = list(re.finditer(r"\*{5} ABORTING region server\b", failure_log))
+    if not abort_markers:
+        return category, None
+    abort_tail = failure_log[abort_markers[-1].end():]
+    return category, _safe_hbase_abort_exception(abort_tail)
+
+
+def _safe_hbase_abort_exception(abort_tail: str) -> str | None:
+    for line in abort_tail.splitlines()[:8]:
+        class_name = _java_exception_header(line)
+        if verify._valid_timeout_exception_class(class_name):
+            return class_name
+    return None
+
+
+def _java_exception_header(line: str) -> str | None:
+    value = line.strip()
+    if len(value) > 256:
+        return None
+    match = re.fullmatch(
+        r"(?:Caused by:\s*)?"
+        r"((?:java|javax|org\.apache\.(?:hadoop|hbase|zookeeper))"
+        r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
+        r"(?:Exception|Error|Throwable))(?::.*)?",
+        value,
+    )
+    return match.group(1) if match else None
 
 
 def _safe_failure_detail(failure: Exception) -> str | None:
@@ -1004,6 +1040,17 @@ def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(category, str) or category not in verify.SAFE_TIMEOUT_CAUSE_CATEGORIES:
         return "unknown"
     return category
+
+
+def _safe_failure_java_exception(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureCommandExitError):
+        return None
+    if failure.failure_class != "java-timeout":
+        return None
+    exception_class = failure.failure_java_exception
+    if not verify._valid_timeout_exception_class(exception_class):
+        return None
+    return exception_class
 
 
 def _safe_failure_hbase_state(failure: Exception) -> str | None:
@@ -1109,12 +1156,13 @@ def main(argv: list[str] | None = None) -> int:
         failure_detail = _safe_failure_detail(failure)
         failure_cause_category = _safe_failure_cause_category(failure)
         failure_hbase_state = _safe_failure_hbase_state(failure)
+        failure_java_exception = _safe_failure_java_exception(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(
             args.report,
             verify.failure_report(
                 args.candidate_sha, failure_stage, failure_class, failure_detail,
-                failure_cause_category, failure_hbase_state,
+                failure_cause_category, failure_hbase_state, failure_java_exception,
             ),
             0o600,
         )
@@ -1123,9 +1171,11 @@ def main(argv: list[str] | None = None) -> int:
                         if failure_cause_category is not None else "")
         hbase_state_suffix = (f" [hbase-state={failure_hbase_state}]"
                               if failure_hbase_state is not None else "")
+        exception_suffix = (f" [exception={failure_java_exception}]"
+                            if failure_java_exception is not None else "")
         print(
             f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-            f"{detail_suffix}{cause_suffix}{hbase_state_suffix}",
+            f"{detail_suffix}{cause_suffix}{hbase_state_suffix}{exception_suffix}",
             file=sys.stderr,
         )
         return 2
