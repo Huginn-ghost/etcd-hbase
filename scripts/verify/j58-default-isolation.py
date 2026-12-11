@@ -480,20 +480,32 @@ def _write_probe_source(source):
         "package io.etcdhbase.server;\n"
         "import java.nio.file.Files;\n"
         "import java.nio.file.Path;\n"
+        "import java.util.Set;\n"
+        "import io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability;\n"
         "import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;\n"
         "import io.etcdhbase.server.config.RuntimeConfigurationLoader;\n"
         "public final class J58ProviderStartupProbe {\n"
+        "  private static Set<Capability> requiredProviderCapabilities() {\n"
+        "    return Set.of(Capability.AUTHENTICATE, Capability.BORROW, Capability.RETIRE,\n"
+        "        Capability.CLOSE, Capability.DRAIN, Capability.CONNECTION_FACTORY);\n"
+        "  }\n"
         "  public static void main(String[] arguments) throws Exception {\n"
         "    if (arguments.length == 1 && arguments[0].equals(\"default\")) {\n"
         "      var factories = BackendIdentityProviderFactories.discover();\n"
-        "      factories.require(\"dev-no-auth\", java.util.Set.of(\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.AUTHENTICATE,\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.BORROW,\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.RETIRE,\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.CLOSE,\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.DRAIN,\n"
-        "          io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.CONNECTION_FACTORY));\n"
+        "      factories.require(\"dev-no-auth\", requiredProviderCapabilities());\n"
         "      System.out.println(\"J58_DEFAULT_PROVIDER_SELECTED=dev-no-auth\");\n"
+        "      return;\n"
+        "    }\n"
+        "    // DEV_NO_AUTH correctly permits only dev-no-auth; test external selection before config load.\n"
+        "    if (arguments.length == 2 && arguments[0].equals(\"select\")) {\n"
+        "      try {\n"
+        "        BackendIdentityProviderFactories.discover().require(arguments[1],\n"
+        "            requiredProviderCapabilities());\n"
+        "        System.out.println(\"J58_PROVIDER_SELECTED=\" + arguments[1]);\n"
+        "      } catch (RuntimeException failure) {\n"
+        "        System.err.println(\"J58_PROVIDER_STARTUP_ERROR=\" + failure.getMessage());\n"
+        "        System.exit(1);\n"
+        "      }\n"
         "      return;\n"
         "    }\n"
         "    try (var configurationInput = Files.newInputStream(Path.of(arguments[0]));\n"
@@ -532,26 +544,14 @@ def compile_startup_probe(runtime, output, environment, timeout):
     return classes
 
 
-def _write_profile(runtime, output, provider_id):
-    server = json.loads((ROOT / "config/examples/m3/server.json").read_text(encoding="utf-8"))
-    for table_group in server["table_groups"]:
-        table_group["identity_provider_id"] = provider_id
-    server_path = output / f"server-{provider_id}.json"
-    server_path.write_text(json.dumps(server) + "\n", encoding="utf-8")
-    activation_path = output / "activation.json"
-    shutil.copyfile(ROOT / "config/examples/m3/activation.json", activation_path)
-    return server_path, activation_path
-
-
-def run_startup_probe(runtime, probe_classes, extra_jars, output, environment, timeout,
-                      provider_id, expected_error, case_name):
-    server_path, activation_path = _write_profile(runtime, output, provider_id)
+def run_provider_selection_probe(runtime, probe_classes, extra_jars, output, environment,
+                                 timeout, provider_id, expected_error, case_name):
     classpath = [str(probe_classes), *_runtime_classpath(runtime),
                  *(str(path.resolve()) for path in extra_jars)]
     log_file = output / f"{case_name}.log"
     command = [str(Path(environment["ETCD_HBASE_JDK21_HOME"]) / "bin/java"), "-cp",
                os.pathsep.join(classpath), "io.etcdhbase.server.J58ProviderStartupProbe",
-               str(server_path), str(activation_path)]
+               "select", provider_id]
     return_code = run_process(command, log_file, environment, timeout, runtime)
     output_text = log_file.read_text(encoding="utf-8")
     if not startup_error_matches(return_code, output_text, expected_error):
@@ -621,18 +621,19 @@ def verify_explicit_provider_errors(runtime, extension_jar, output, environment,
     verify_default_provider_selection(runtime, probe_classes, [extension_jar], output,
                                       environment, timeout)
     missing_message = "backend identity provider factory is not available: minimal-example"
-    run_startup_probe(runtime, probe_classes, [], output, environment, timeout,
-                      "minimal-example", missing_message, "explicit-missing-provider")
+    run_provider_selection_probe(runtime, probe_classes, [], output, environment, timeout,
+                                 "minimal-example", missing_message,
+                                 "explicit-missing-provider")
     duplicate_jar = _build_duplicate_factory(output, runtime, environment, timeout)
     duplicate_message = "duplicate backend identity provider factory ID: minimal-example"
-    run_startup_probe(runtime, probe_classes, [extension_jar, duplicate_jar], output,
-                      environment, timeout, "minimal-example", duplicate_message,
-                      "explicit-duplicate-provider")
+    run_provider_selection_probe(runtime, probe_classes, [extension_jar, duplicate_jar], output,
+                                 environment, timeout, "minimal-example", duplicate_message,
+                                 "explicit-duplicate-provider")
     incompatible_message = (
         "backend identity provider factory lacks required capabilities: minimal-example")
-    run_startup_probe(runtime, probe_classes, [extension_jar], output, environment, timeout,
-                      "minimal-example", incompatible_message,
-                      "explicit-incompatible-provider")
+    run_provider_selection_probe(runtime, probe_classes, [extension_jar], output, environment,
+                                 timeout, "minimal-example", incompatible_message,
+                                 "explicit-incompatible-provider")
 
 
 def _find_extension_jar():

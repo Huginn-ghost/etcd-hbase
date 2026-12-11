@@ -304,6 +304,17 @@ class J58DefaultIsolationTest(unittest.TestCase):
         self.assertFalse(VERIFY.startup_error_matches(0, output, message))
         self.assertFalse(VERIFY.startup_error_matches(1, output, "different provider error"))
 
+    def test_explicit_provider_probe_resolves_factory_before_loading_runtime_configuration(self):
+        source = self.directory / "probe-source/J58ProviderStartupProbe.java"
+        VERIFY._write_probe_source(source)
+        java_source = source.read_text(encoding="utf-8")
+
+        selection = java_source.index('arguments[0].equals("select")')
+        configuration = java_source.index("Files.newInputStream")
+        self.assertLess(selection, configuration)
+        self.assertIn("BackendIdentityProviderFactories.discover().require(arguments[1]", java_source)
+        self.assertIn("Capability.CONNECTION_FACTORY", java_source)
+
     def test_expected_artifact_digest_is_a_sha256_value(self):
         digest = VERIFY.EXPECTED_ARTIFACT["digest"].removeprefix("sha256:")
         self.assertEqual(64, len(digest))
