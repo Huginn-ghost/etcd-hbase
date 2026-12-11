@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
@@ -41,6 +43,8 @@ public final class InitializeFixture {
   private static final Set<String> TIMEOUT_FAILURE_TYPES = Set.of(
       "java.net.SocketTimeoutException",
       "org.apache.hadoop.hbase.client.RetriesExhaustedException");
+  private static final Pattern LINKAGE_FIELD_MESSAGE = Pattern.compile(
+      "^Class ([A-Za-z_$][A-Za-z0-9_$.]+) does not have member field '(.+)'$");
 
   private InitializeFixture() {}
 
@@ -53,7 +57,11 @@ public final class InitializeFixture {
       initialize(arguments);
     } catch (Throwable failure) {
       try {
-        Files.writeString(failureMarker, safeFailureClass(failure));
+        String failureClass = safeFailureClass(failure);
+        String failureDetail = safeFailureDetail(failure);
+        String markerValue = failureDetail == null
+            ? failureClass : failureClass + "\n" + failureDetail;
+        Files.writeString(failureMarker, markerValue);
       } catch (IOException ignored) {
         // The caller reports command-exit when the allowlisted marker cannot be written.
       }
@@ -93,12 +101,7 @@ public final class InitializeFixture {
   }
 
   private static String safeFailureClass(Throwable failure) {
-    Throwable root = failure;
-    for (int depth = 0; depth < 8; depth++) {
-      Throwable cause = root.getCause();
-      if (cause == null || cause == root) break;
-      root = cause;
-    }
+    Throwable root = rootCause(failure);
 
     String type = root.getClass().getName();
     if (AUTHENTICATION_FAILURE_TYPES.contains(type)) return "java-authentication";
@@ -126,6 +129,58 @@ public final class InitializeFixture {
     if (root instanceof UnsatisfiedLinkError) return "java-native-link";
     if (root instanceof LinkageError) return "java-linkage";
     return "java-other";
+  }
+
+  private static String safeFailureDetail(Throwable failure) {
+    Throwable root = rootCause(failure);
+    if (!(root instanceof NoSuchFieldError)) return null;
+    String message = root.getMessage();
+    if (message == null) return null;
+    Matcher matcher = LINKAGE_FIELD_MESSAGE.matcher(message);
+    if (!matcher.matches()) return null;
+
+    String owner = matcher.group(1);
+    String fieldDeclaration = matcher.group(2);
+    String field = fieldDeclaration.substring(fieldDeclaration.lastIndexOf(' ') + 1);
+    if (field.startsWith(owner + ".")) field = field.substring(owner.length() + 1);
+    if (!isIdentifier(field)) return null;
+    String namespace = safeNamespace(owner);
+    if (namespace == null) return null;
+    String ownerName = owner.substring(owner.lastIndexOf('.') + 1);
+    if (!isIdentifier(ownerName)) return null;
+    return namespace + ":" + ownerName + "#" + field;
+  }
+
+  private static Throwable rootCause(Throwable failure) {
+    Throwable root = failure;
+    for (int depth = 0; depth < 8; depth++) {
+      Throwable cause = root.getCause();
+      if (cause == null || cause == root) break;
+      root = cause;
+    }
+    return root;
+  }
+
+  private static String safeNamespace(String owner) {
+    if (owner.startsWith("org.apache.hadoop.hbase.")) return "hbase";
+    if (owner.startsWith("org.apache.hadoop.")) return "hadoop";
+    if (owner.startsWith("org.apache.zookeeper.")) return "zookeeper";
+    if (owner.startsWith("com.google.protobuf.")) return "protobuf";
+    if (owner.startsWith("com.google.")) return "google";
+    if (owner.startsWith("io.etcdhbase.")) return "etcd-hbase";
+    if (owner.startsWith("java.") || owner.startsWith("javax.")
+        || owner.startsWith("jdk.") || owner.startsWith("sun.")) return "jvm";
+    if (owner.startsWith("org.apache.")) return "apache";
+    return null;
+  }
+
+  private static boolean isIdentifier(String value) {
+    if (value.isEmpty() || value.length() > 64
+        || !Character.isJavaIdentifierStart(value.charAt(0))) return false;
+    for (int index = 1; index < value.length(); index++) {
+      if (!Character.isJavaIdentifierPart(value.charAt(index))) return false;
+    }
+    return true;
   }
 
   private static long initializeTables(M3TableGroupPlan plan, Configuration hbase,

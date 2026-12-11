@@ -208,19 +208,25 @@ class ScenarioReportTest(unittest.TestCase):
 
     def test_failure_report_preserves_pinned_pr_identity(self):
         report = verify.failure_report(
-            "f" * 40, "published-runtime-fixture-compile", "command-exit",
+            "f" * 40, "table-initialization-command-execution", "java-no-such-field",
+            "hbase:Permission$Action#CREATE",
         )
         self.assertEqual(verify.J591_PR, report["j591_pr"])
         self.assertEqual("failed", report["status"])
-        self.assertEqual("published-runtime-fixture-compile", report["failure_stage"])
-        self.assertEqual("command-exit", report["failure_class"])
+        self.assertEqual("table-initialization-command-execution", report["failure_stage"])
+        self.assertEqual("java-no-such-field", report["failure_class"])
+        self.assertEqual("hbase:Permission$Action#CREATE", report["failure_detail"])
         with self.assertRaisesRegex(
                 verify.E2EError,
-                "failed at published-runtime-fixture-compile \\(command-exit\\)"):
+                r"failed at table-initialization-command-execution \(java-no-such-field\)"
+                r" \[hbase:Permission\$Action#CREATE\]"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_class": "token=/private/secret"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
+        unsafe_detail = {**report, "failure_detail": "hbase:Permission#token=/private/keytab"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe_detail, "f" * 40, _provenance())
 
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -551,21 +557,44 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         runner = self._load_runner()
         with tempfile.TemporaryDirectory() as temporary:
             marker = Path(temporary) / "failure-class"
-            marker.write_text("java-no-such-method\n", encoding="ascii")
-            failure_class = runner["_fixture_failure_marker_class"](marker)
-            self.assertEqual("java-no-such-method", failure_class)
+            marker.write_text(
+                "java-no-such-field\nhbase:Permission$Action#CREATE\n", encoding="ascii",
+            )
+            failure_class, failure_detail = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-no-such-field", failure_class)
+            self.assertEqual("hbase:Permission$Action#CREATE", failure_detail)
+            exit_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", failure_class, failure_detail,
+            )
+            self.assertEqual(
+                "hbase:Permission$Action#CREATE", runner["_safe_failure_detail"](exit_failure),
+            )
             report = verify.failure_report("f" * 40, "table-initialization-command-execution",
-                                           failure_class)
+                                           failure_class, failure_detail)
             self.assertEqual("failed", report["status"])
             report_text = json.dumps(report)
             self.assertNotIn("credential", report_text)
             self.assertNotIn("/private/keytab", report_text)
-            with self.assertRaisesRegex(verify.E2EError, "java-no-such-method"):
+            with self.assertRaisesRegex(verify.E2EError, "java-no-such-field"):
                 verify.validate_report(report, "f" * 40, _provenance())
 
             marker.write_text("credential=/private/keytab", encoding="ascii")
-            fallback_class = runner["_fixture_failure_marker_class"](marker)
+            fallback_class, fallback_detail = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("command-exit", fallback_class)
+            self.assertIsNone(fallback_detail)
+            unsafe_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", "java-no-such-field", "credential=/private/keytab",
+            )
+            self.assertIsNone(runner["_safe_failure_detail"](unsafe_failure))
+
+            marker.write_text(
+                "java-no-such-field\nClass org.apache.hadoop.hbase.Permission field at "
+                "/private/keytab",
+                encoding="ascii",
+            )
+            fallback_class, fallback_detail = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("command-exit", fallback_class)
+            self.assertIsNone(fallback_detail)
             fallback_report = verify.failure_report(
                 "f" * 40, "table-initialization-command-execution", fallback_class,
             )
