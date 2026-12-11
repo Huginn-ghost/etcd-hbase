@@ -75,7 +75,7 @@
 | M2 | 提交、MVCC、恢复与热点可行性 | 10 | 0 | 10 | 进行中 | Codex | — / — | 任务状态待逐项核对；阶段门未通过 |
 | M3 | KV / Range / Txn | 7 | 0 | 7 | 进行中 | Codex | — / — | 任务状态待逐项核对；阶段门未通过 |
 | M4 | Lease、注册监听与 Watch | 8 | 8 | 0 | 待评审 | Codex | — / 2026-11-20 | J40–J47 的 PR #47–#54 均已合并、正式 review 为 APPROVED，合计 294/294 GitHub 状态检查成功；J29.4 MiniCluster 混合负载报告已核验。阶段验收建议与容量/生产边界见 [M4 阶段验收记录](docs/testing/m4-stage-acceptance-report.md)，维护者阶段评审待完成 |
-| M5 | Auth、GC、运维与生命周期 | 10 | 0 | 10 | 未开始 | 待分配 | — / — | — |
+| M5 | Auth、GC、运维与生命周期 | 10 | 0 | 10 | 进行中 | Codex | — / — | J59.5 文档候选进行中；上级核验 PR #112 的 J59.3 专属检查失败，PR #104 的 required M5 检查失败；J50–J58 同候选收据缺失，未作 M5 阶段验收。 |
 | M6 | Milvus 新集群接入 | 8 | 0 | 8 | 未开始 | 待分配 | — / — | — |
 | M7 | HBase 压力、故障与长期运行 | 8 | 0 | 8 | 未开始 | 待分配 | — / — | — |
 | M8 | 新集群灰度与交付 | 7 | 0 | 7 | 未开始 | 待分配 | — / — | — |
@@ -904,7 +904,7 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
 
 ### M5：Auth、GC、运维与生命周期
 
-**状态：未开始｜已完成 0 / 10｜未完成 10｜负责人：待分配｜计划/实际日期：— / —**
+**状态：进行中｜已完成 0 / 10｜未完成 10｜负责人：Codex（J59.5 文档切片）｜计划/实际日期：— / —**
 
 **进入条件：** 基础认证、运行包、初始化与身份生命周期子项按各自依赖提前开发；完整 M5 验收要求 M2–M4 的状态/读保护/事件/Lease 接口可用，部署与运行规范明确。
 
@@ -995,7 +995,7 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
   - 依赖：J09/J18/J19/J56/J58、M3/M4。
   - 完成标准：新环境仅使用公开仓库和依赖即可构建/启动 JDK 21 默认发行包；示例完成认证范围内的 KV、Txn、Lease、Watch 流程；README 明示 Count/其他兼容边界；打包默认不包含或解析扩展工程。
   - 验证层次：L1 内核/生命周期 + L2 协议；运行/制品另记工程验收。
-  - 跟踪：状态=未开始；负责人=待分配；完成日期=—；PR/commit=—；验证报告=—；评审人/结论=—。
+  - 跟踪：主任务仍未验收；J59.5a–c 文档候选以用户指定的 PR #104 pinned head `90b19c4cb01eaec823935fb24b44bab454e0b172` 为起点，当前无 J59.5 PR/提交；负责人=Codex。J59.5 文档 PR 可在独立定向检查通过后开放；同候选 J59.3/J59.4 报告、J50–J58 收据和 J59 gate 是最终 M5 阶段证据，不是创建 J59.5 PR 的前置条件。上级核验 PR #104 OPEN、base `main`/`df9bcbd17b85fecd5cb6022415367522f77af063`、head `7ee6bac52d55d62e1d5eb683c6302260790dd68d`；J59.4 dedicated job `149812562574`=`SUCCESS`，required M5 job `149819122025` 和 CI summary job `149819808184`=`FAILURE`，输入状态为 J50/J52/J54/J55 失败、J51/J53.2/J53.4/J56/J56.2/J56.3/J59.4 通过。PR #112 本轮核验为 OPEN、base `main` at `2bbf28606566278aed59e8a84f6b5fdfa7b00706`、head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d`。check `J59.3 实际发行工件端到端链路` run `48758787894` / job `149893019066`=`FAILURE`；report candidate_sha 与 run log `GITHUB_SHA` 均为 `a3d7e350f5e3b532bb57e0fc5d65e9775205852a`，failure_stage=`table-initialization-command-execution`、failure_class=`java-timeout`、failure_detail=`j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable`、cause=`unknown`。artifact `16506619351` 名 `j59-3-e2e-48758787894-1`；GitHub diagnostic ZIP digest 为 `sha256:542ad991a2b645e3809b947090a1da875ccac62e98d95c085d97e3efd3c47d24`，report.json SHA-256 为 `f7ca06891faa2eb0a9b2c335a9da7843bf5ae5d54d176dc8c710ccea6ccc01e0`，provenance.json SHA-256 为 `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f`。provenance 内 `artifact_digest=sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0` 指被测 J59.1 输入包，不是诊断 ZIP digest。前序 J59.3 runs `48739626301`、`48743657947`、`48744799699`、`48749380054`、`48751982698` 均为历史失败。较早查询记录 J09、J59.1a 和多个未具名 M3/M4/M5 checks 为 `IN_PROGRESS`；未提供完整 check/job 清单，该快照不外推为当前状态。J59.3 当前检查失败，J59.4 required M5/CI summary 检查失败，且无两者绑定同一 source commit/tree 的通过报告；J50–J58 九项 task-summary 与 manifest 缺失，J59 gate 未通过。精确检查、摘要、覆盖和缺口见 [J59/M5 阶段证据矩阵](docs/reports/m5-j59-stage-evidence.md)。未标记 J59 完成或正式 M5 验收。
 
 **退出条件：** etcd Authenticate 提供 HBase 凭据的完整链路、跨副本身份、凭据轮换与后台恢复验证通过；压缩和回收不破坏有效读/Watch；初始化幂等、生命周期及一致边界备份恢复可操作。默认发行包 Quickstart 和公开 CI 可复现，SPI/API 兼容与示例扩展契约通过。
 

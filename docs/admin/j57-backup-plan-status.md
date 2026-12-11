@@ -1,6 +1,10 @@
 # J57.1 备份清单计划与状态
 
-J57.1 提供 version 1 的备份 `manifest` 格式、严格的 `plan` 命令和只读 `status` 命令。它建立可读取的清单边界，不建立一致切点，也不证明快照或恢复可用。
+J57 源码包含 version 1 备份 `manifest`、严格的 `plan` 和只读 `status`，以及持久维护 fence、一致切点协调器、snapshot/export 和隔离 restore/verify 组件。源码与测试定义不能替代同候选门禁报告；当前可见的 J57 门禁记录为 failed，未测得 RPO/RTO，完整阶段收据仍缺失。
+
+`BackupConsistentCutCoordinator` 先关闭控制行中的 writer admission，再等待登记 writer 和已选择 publication 排空、published/finalized sequence 与 revision 对齐，并核验物理闭包后记录 cut。`CUT_ESTABLISHED` 状态仍关闭新 writer admission；`BackupMaintenanceFence` 不允许从该状态 abort/thaw。当前 snapshot-export 命令读取并核验已持久化的 cut，但它自身不启动 cut coordinator；源码中的 coordinator 调用点在 J57 集成测试中。因此，不能将 plan/status 命令描述为完整备份操作入口，也不能把当前组件拼接视作可操作的完整备份工作流。
+
+隔离恢复会将完整 artifact 导入全新物理表组，并通过 restore operation ID 推导非零 target cluster ID，确保它不同于来源 cluster ID。业务 revision/Lease 状态按恢复闭包处理；认证 session/token 和来源 owner 不继承，客户端需在新集群重新认证。目标仍须单独完成身份配置、Lease 到期校验、owner 接管及实际运行验证。源码集成测试对 target 与 source cluster ID 做不等断言，但当前文档记录的 J57 临时集群尝试未进入 snapshot/restore 场景，不能据此声称目标验收通过。
 
 `manifest` 只保存非敏感的 `source`、`schema/profile`、边界、`coverage`、`table`、`artifact` 和引用闭包元数据。JSON 输入和输出最多 8 MiB；默认限制为 256 张表、1024 个 `artifact`、单个 `artifact` 1 TiB、全部 `artifact` 4 TiB。这些限制不是存储容量或恢复时间承诺。未知字段、重复 JSON 字段、不支持的版本、超限输入和非法 SHA-256 会被拒绝。
 

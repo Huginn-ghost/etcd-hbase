@@ -1,6 +1,6 @@
 # J09 公开构建与运行包
 
-M0 当前提供配置校验、请求生命周期、协议骨架、HBase 基础接入和测试工具。生产 RPC 的业务 handler 返回 `UNIMPLEMENTED`。运行包的启动、错误互通与关闭证据不代表完整 KV、Txn、Watch、Lease 或 Auth 已实现，也不代表目标集群验收。
+J09 的 `m0.sh --scope public` 验证 M0/J06 协议骨架、运行包及镜像，不代表独立 M3 table-group runtime 的业务 handler。M3 runtime 已在源码中装配 KV/Watch/Auth/成员列表/Maintenance handler，Lease 受 M4 激活条件限制；完整调用和目标 HBase 组合仍需对应任务的实际报告。J09 的运行包启动、错误互通与关闭证据也不表示 M5 组合或目标集群已验收。当前兼容矩阵见[服务兼容与镜像边界](service-image-release.md)。
 
 ## 1 公开完整验证
 
@@ -16,8 +16,8 @@ scripts/verify/m0.sh --scope public
 
 1. 验证工具的负例、公开依赖配置、Go 实际隔离环境、模块锁、API 清单和 proto 原始摘要。
 2. 执行全部 Go 单测、race、vet；运行两次原生 embed etcd 场景并拒绝十种损坏 trace。
-3. 使用 `m0-public` profile 执行两次 `clean install`。首轮包含完整 `verify` 生命周期和 J03/J07 三个互通 IT，没有跳过测试参数；第二轮只做干净制品重建，不重复运行测试。首轮真实 XML 必须零失败、错误或跳过，两轮八个模块及 HBase test JAR 共九个 JAR 的 SHA-256 必须完全一致。
-4. 对编译后的 SPI 执行 JDK-only 边界检查；从已验证 JAR 构造运行包，启动真实 Java 进程，以固定 Go client 验证 bytes、int64、`UNIMPLEMENTED` 和有界退出。
+3. 使用 `m0-public` profile 执行两次 `clean install`。首轮包含完整 `verify` 生命周期和 J03/J07 三个互通 IT，没有跳过测试参数；第二轮只做干净制品重建，不重复运行测试。核对首轮真实测试报告，要求零失败、错误或跳过；两轮八个模块及 HBase test JAR 共九个 JAR 的 SHA-256 必须完全一致。
+4. 对编译后的 SPI 执行 JDK-only 边界检查；从已验证 JAR 构造 M0/J06 运行包，启动真实 Java 进程，以固定 Go client 验证 bytes、int64、该骨架路径的 `UNIMPLEMENTED` 和有界退出。此步骤不调用 M3 table-group handler。
 5. 构建并运行固定镜像，核对实际 Java vendor/patch、非 root 用户、错误互通、SIGTERM 退出与资源删除；记录 I07/I08 决策状态和最终索引。
 
 Maven SNAPSHOT 依赖安装到本工作树专用的 `.artifacts/m0/j09/maven-repository`，避免其他工作树覆盖同坐标产物。运行入口对本工作树加排他锁。Go 仅使用公开 proxy/checksum 服务，禁用私有包配置、VCS 回退和自动升级 toolchain。公开构建不需要目标凭据或扩展工程；J00 已接受的静态调用审计另有固定来源报告，此入口不重新克隆完整 Milvus 工程。
