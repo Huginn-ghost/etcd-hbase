@@ -3,15 +3,17 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Properties;
-import java.nio.file.StandardCopyOption;
+import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
+import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.hbase.testing.TestingHBaseCluster;
@@ -21,6 +23,9 @@ import org.apache.hadoop.security.UserGroupInformation;
 
 /** Disposable Kerberos HBase fixture. All credentials are generated for this process run. */
 public final class SecureMiniCluster {
+  private static final int REGION_SERVER_COUNT = 1;
+  private static final long REGION_SERVER_READY_TIMEOUT_SECONDS = 60;
+  private static final long REGION_SERVER_READY_POLL_MILLIS = 250;
   private static final EnumSet<PosixFilePermission> PRIVATE_FILE = EnumSet.of(
       PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
 
@@ -64,7 +69,7 @@ public final class SecureMiniCluster {
       var option = TestingHBaseClusterOption.builder()
           .conf(configuration)
           .numMasters(1)
-          .numRegionServers(1)
+          .numRegionServers(REGION_SERVER_COUNT)
           .numDataNodes(0)
           .numZkServers(1)
           .useExternalDfs("file:///")
@@ -182,9 +187,26 @@ public final class SecureMiniCluster {
       String adminPrincipalName) throws Exception {
     var admin = UserGroupInformation.loginUserFromKeytabAndReturnUGI(
         adminPrincipalName + "@" + realm, adminKeytab.toString());
-    try (var connection = ConnectionFactory.createConnection(configuration, User.create(admin))) {
-      return connection.getAdmin().getClusterMetrics().getClusterId();
+    try (var connection = ConnectionFactory.createConnection(configuration, User.create(admin));
+         var hbaseAdmin = connection.getAdmin()) {
+      awaitRegionServer(hbaseAdmin);
+      return hbaseAdmin.getClusterMetrics().getClusterId();
     }
+  }
+
+  private static void awaitRegionServer(Admin admin) throws Exception {
+    long deadline = System.nanoTime()
+        + TimeUnit.SECONDS.toNanos(REGION_SERVER_READY_TIMEOUT_SECONDS);
+    while (System.nanoTime() < deadline) {
+      if (admin.getRegionServers().size() >= REGION_SERVER_COUNT) return;
+      try {
+        Thread.sleep(REGION_SERVER_READY_POLL_MILLIS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
+      }
+    }
+    throw new IllegalStateException("secure HBase fixture has no live region server");
   }
 
   private static String randomPassword() {
