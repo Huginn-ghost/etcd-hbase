@@ -122,10 +122,12 @@ final class SnapshotRecordArtifactWriter {
       }
       writeFooter(data, counts);
     } catch (ArithmeticException overflow) {
-      deleteQuietly(output);
-      throw new IOException("snapshot artifact record count exceeds its limit", overflow);
+      IOException failure = new IOException("snapshot artifact record count exceeds its limit",
+          overflow);
+      deleteOutputOnFailure(output, failure);
+      throw failure;
     } catch (IOException | RuntimeException failure) {
-      deleteQuietly(output);
+      deleteOutputOnFailure(output, failure);
       throw failure;
     }
     return summarize(tableProof.tableArtifactId(), output, counts);
@@ -767,9 +769,13 @@ final class SnapshotRecordArtifactWriter {
         || cell.tags().length > MAX_FIELD_BYTES) throw new IOException("snapshot cell field is too large");
   }
 
-  private static void deleteQuietly(Path path) {
+  static void deleteOutputOnFailure(Path path, Throwable failure) {
     if (path == null) return;
-    try { Files.deleteIfExists(path); } catch (IOException ignored) { /* retain original failure */ }
+    try {
+      Files.deleteIfExists(path);
+    } catch (IOException | RuntimeException cleanupFailure) {
+      failure.addSuppressed(cleanupFailure);
+    }
   }
 
   private static MessageDigest newDigest() {
