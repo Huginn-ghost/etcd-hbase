@@ -4,18 +4,21 @@ CI 对 PR 的完整 base/head 差异运行影响选择器；main push 使用 `be
 
 merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运行所有已登记验证组。普通 main push 不再无条件全量；缺少有效 push 基线时回退全量。CI 不使用 workflow 级 `paths` 过滤，也不在 `codex/**` 分支 push 上重复触发。
 
-## 路径与任务映射
+## 1. 路径与任务映射
+
+表 1：代码路径与验证组/任务的影响映射
 
 | 改动路径 | 运行的验证 |
 | --- | --- |
 | 仅 `*.md` | 文档差异空白校验（`git diff --check`） |
 | Lease Java/Go 实现 | M4 J40–J43；其它未登记 Lease 路径回退到完整 M4 |
 | Watch Java/Go 实现 | M4 J44–J47；路径影响只选择 M4 回归，不构成阶段签收 |
-| `testkit/go/internal/scenario/m3_put.go` | M3 J30 |
-| `testkit/go/internal/scenario/m3_txn.go` | M3 J31、J32 |
-| `testkit/go/internal/scenario/m3_nested_txn.go` | M3 J32 |
-| `testkit/go/internal/scenario/m3_delete.go` | M3 J33 |
-| `testkit/go/internal/scenario/m3_range.go` | M3 J34、J35；路径影响只选择 M3 回归，不构成阶段签收 |
+| `testkit/go/internal/scenario/m3_put.go` | M3 J30–J35；共享 `m3Put` 被事务、嵌套事务、删除、Range 和排序场景调用 |
+| `testkit/go/internal/scenario/m3_txn.go` | M3 J31–J35；共享 `m3Txn`、`m3Range`、`m3PutOp` 被这些任务的场景调用 |
+| `testkit/go/internal/scenario/m3_nested.go` | M3 J32、J33；共享 `m3Nested` 也由删除场景调用 |
+| `testkit/go/internal/scenario/m3_delete.go` | M3 J33、J34；`m3Delete` 由 Range 场景调用 |
+| `testkit/go/internal/scenario/m3_range.go` | M3 J34、J35；`m3Range` 由排序场景调用 |
+| `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
@@ -32,9 +35,9 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 
 完整组共 19 个：J03、J04、J05、J06、J07、J08、J09、J10、J11、J23、J24、J36-proof、M1、M3、M4、M5、J53-1、J56 Kubernetes、J57.1 backup。组内任务由同一选择器输出给 reusable workflow；已选任务必须成功，未选任务必须跳过。J57.1 独立验证受限于清单 plan/status；M5 的 J50–J56 注册表不代表 J57 完整备份验收。不能通过改少断言或跳过真实后端来缩小覆盖。
 
-## 单元测试和汇总门禁
+## 2. 单元测试和汇总门禁
 
-Maven 依赖准备成功后，`shared-unit-tests` 使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，随后才启动选中的任务/集成 workflow。单元模块选择由相同依赖映射生成。开发者可在本地打印本次选择，或运行同一共享单测入口：
+Maven 依赖准备成功后，`shared-unit-tests` 使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，随后才启动选中的任务/集成 workflow。它是提前暴露共享单测失败的前置检查，不会向下游传递编译产物或测试结果。已选任务保留各自登记的 `clean verify` 或打包 CLI 命令及专用断言，所以部分单测会在后续任务中再次运行；该前置检查不承诺减少重复测试或总耗时。单元模块选择由相同依赖映射生成。开发者可在本地打印本次选择，或运行同一共享单测入口：
 
 ```sh
 python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --head "$HEAD_SHA" --print-selection
@@ -43,7 +46,7 @@ python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --he
 
 `CI · 所有验证组汇总` 校验 selector 成功、`full` 标志与所有组一致、模块/任务集合合法、共享单测和 Maven 准备成功、每个选中组成功且未选组跳过。任何缺项、取消、失败、伪造额外成功或无效阶段声明都会使汇总失败。J09 保留原有独立公开发行检查。
 
-## 阶段候选与当前限制
+## 3. 阶段候选与当前限制
 
 手动 `workflow_dispatch` 覆盖 M0–M5，必须声明对应最终任务和完整候选 SHA；SHA 必须等于本次 workflow checkout。所有候选运行全部 19 个组，并保存候选 SHA、阶段必需任务、任务映射、job 结果和 run URL 的 JSON artifact。当前 J09、J36、J47 已有对应检查；M1/J19、M2/J29、M5/J57 完整集成、J59.4/J59.5 尚无对应登记，仍运行全量检查，但汇总必须 fail-closed 并保存 `blocked` 证据。M6–M8 不在候选入口中，直接声明也会失败关闭。普通 J35/J47 代码变更只选择受影响任务，不等同阶段签收。
 

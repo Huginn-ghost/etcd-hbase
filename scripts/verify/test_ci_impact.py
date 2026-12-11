@@ -545,9 +545,44 @@ class StableSummaryGateTest(unittest.TestCase):
                     summary,
                 )
 
+    def test_m3_task_map_covers_real_shared_consumers_and_registered_paths(self):
+        expected_tasks = {
+            "testkit/go/internal/scenario/m3_put.go": [
+                "J30", "J31", "J32", "J33", "J34", "J35",
+            ],
+            "testkit/go/internal/scenario/m3_txn.go": [
+                "J31", "J32", "J33", "J34", "J35",
+            ],
+            "testkit/go/internal/scenario/m3_nested.go": ["J32", "J33"],
+            "testkit/go/internal/scenario/m3_delete.go": ["J33", "J34"],
+            "testkit/go/internal/scenario/m3_range.go": ["J34", "J35"],
+            "testkit/go/internal/scenario/m3_sort.go": ["J35"],
+        }
+        registered_tasks = {
+            **CI_IMPACT.M3_SCENARIO_TASKS,
+            **CI_IMPACT.M3_SHARED_HELPER_TASKS,
+        }
+        self.assertEqual(
+            expected_tasks, {path: list(tasks) for path, tasks in registered_tasks.items()}
+        )
+        matrix = (ROOT / "docs/build/ci-impact-matrix.md").read_text(encoding="utf-8")
+        self.assertIn("testkit/go/internal/scenario/m3_nested.go", matrix)
+        self.assertNotIn("m3_nested_txn.go", matrix)
+        for path, tasks in expected_tasks.items():
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), f"missing registered M3 source: {path}")
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertEqual(tasks, selection["tasks"]["m3"])
+                self.assertEqual(["m3"], selection["groups"])
+
+        unregistered = CI_IMPACT.classify_paths((
+            "testkit/go/internal/scenario/m3_unregistered.go",
+        ))
+        self.assertEqual(CI_IMPACT.STAGE_TASKS["m3"], unregistered["tasks"]["m3"])
+
     def test_task_selection_is_narrowed_only_for_registered_inputs(self):
         m3 = CI_IMPACT.classify_paths(("testkit/go/internal/scenario/m3_txn.go",))
-        self.assertEqual(["J31", "J32"], m3["tasks"]["m3"])
+        self.assertEqual(["J31", "J32", "J33", "J34", "J35"], m3["tasks"]["m3"])
         self.assertEqual([], m3["tasks"]["m4"])
         self.assertEqual([], m3["tasks"]["m5"])
 
@@ -627,7 +662,7 @@ class StableSummaryGateTest(unittest.TestCase):
         ]):
             selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
         self.assertEqual(["m3"], selection["groups"])
-        self.assertEqual(["J31", "J32"], selection["tasks"]["m3"])
+        self.assertEqual(["J31", "J32", "J33", "J34", "J35"], selection["tasks"]["m3"])
 
     def test_final_task_changes_do_not_claim_stage_closeout(self):
         m3_final = CI_IMPACT.classify_paths(("testkit/go/internal/scenario/m3_range.go",))

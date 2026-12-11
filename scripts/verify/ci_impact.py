@@ -41,6 +41,18 @@ STAGE_TASKS = {
     "m4": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
     "m5": ["J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3"],
 }
+M3_SCENARIO_TASKS = {
+    "testkit/go/internal/scenario/m3_put.go": (
+        "J30", "J31", "J32", "J33", "J34", "J35",
+    ),
+    "testkit/go/internal/scenario/m3_nested.go": ("J32", "J33"),
+    "testkit/go/internal/scenario/m3_delete.go": ("J33", "J34"),
+    "testkit/go/internal/scenario/m3_range.go": ("J34", "J35"),
+    "testkit/go/internal/scenario/m3_sort.go": ("J35",),
+}
+M3_SHARED_HELPER_TASKS = {
+    "testkit/go/internal/scenario/m3_txn.go": ("J31", "J32", "J33", "J34", "J35"),
+}
 WORKFLOW_TASK_REGISTRY = {
     "j09": ("J09",),
     "j36-proof": ("J36",),
@@ -292,18 +304,13 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
 
 def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
     file_name = Path(path).name
-    if stage == "m3" and path.startswith("testkit/go/"):
-        if file_name == "m3_put.go":
-            return ["J30"]
-        if file_name == "m3_txn.go":
-            return ["J31", "J32"]
-        if file_name == "m3_nested_txn.go":
-            return ["J32"]
-        if file_name == "m3_delete.go":
-            return ["J33"]
-        if file_name == "m3_range.go":
-            return ["J34", "J35"]
-        return None
+    if stage == "m3":
+        if path in M3_SHARED_HELPER_TASKS:
+            return list(M3_SHARED_HELPER_TASKS[path])
+        if path in M3_SCENARIO_TASKS:
+            return list(M3_SCENARIO_TASKS[path])
+        if path.startswith("testkit/go/"):
+            return None
     if stage == "m4":
         if "/io/etcdhbase/core/lease/" in f"/{path}" or "m4_lease" in file_name:
             return ["J40", "J41", "J42", "J43"]
@@ -450,7 +457,6 @@ def validate_results(
     statuses: dict[str, str],
     stage_error: str = "",
 ) -> list[str]:
-    issues = []
     if plan_result != "success":
         return [f"selection job: expected success, received {plan_result or 'missing'}"]
 
@@ -460,6 +466,21 @@ def validate_results(
     if len(groups) != len(set(groups)):
         return ["selection output contains duplicate groups"]
 
+    issues = _validate_selection_metadata(selection, groups, stage_error)
+    expected_full = groups == list(WORKFLOW_GROUPS)
+    issues.extend(_validate_task_selection(selection, groups, expected_full))
+    expected_docs = selection.get("docs")
+    if not isinstance(expected_docs, bool):
+        issues.append("selection docs flag is missing or invalid")
+
+    issues.extend(_validate_result_statuses(groups, selection, statuses))
+    return issues
+
+
+def _validate_selection_metadata(
+    selection: dict[str, object], groups: list[str], stage_error: str
+) -> list[str]:
+    issues = []
     expected_full = groups == list(WORKFLOW_GROUPS)
     if selection.get("full") is not expected_full:
         issues.append("selection full flag does not match the selected validation groups")
@@ -469,49 +490,77 @@ def validate_results(
     expected_maven = any(group in MAVEN_GROUPS for group in groups)
     if selection.get("maven") is not expected_maven:
         issues.append("selection Maven flag does not match the selected groups")
-    modules = selection.get("modules")
-    if modules != _maven_modules_for_groups(groups):
+    if selection.get("modules") != _maven_modules_for_groups(groups):
         issues.append("shared unit-test module selection does not match the validation groups")
+    return issues
+
+
+def _validate_task_selection(
+    selection: dict[str, object], groups: list[str], expected_full: bool
+) -> list[str]:
     task_selection = selection.get("tasks")
     if not isinstance(task_selection, dict):
-        issues.append("selected task map is missing or invalid")
-    else:
-        workflow_task_inputs = selection.get("workflow_task_inputs")
-        if not isinstance(workflow_task_inputs, dict):
-            issues.append("reusable workflow task inputs are missing or invalid")
-        for stage, task_ids in STAGE_TASKS.items():
-            selected_tasks = task_selection.get(stage)
-            if (not isinstance(selected_tasks, list)
-                    or any(task not in task_ids for task in selected_tasks)
-                    or len(selected_tasks) != len(set(selected_tasks))):
-                issues.append(f"{stage} task selection is missing, invalid, or duplicated")
-                continue
-            if (stage in groups) != bool(selected_tasks):
-                issues.append(f"{stage} task selection does not match the selected validation group")
-            if expected_full and selected_tasks != task_ids:
-                issues.append(f"full validation omitted one or more {stage} tasks")
-            if isinstance(workflow_task_inputs, dict):
-                workflow_tasks = workflow_task_inputs.get(stage)
-                if workflow_tasks != selected_tasks:
-                    issues.append(
-                        f"{stage} reusable workflow task input does not match the selected task map"
-                    )
-        m5_tasks = task_selection.get("m5", [])
-        if isinstance(m5_tasks, list):
-            expanded_m5_tasks = set(m5_tasks)
-            _include_required_m5_tasks(expanded_m5_tasks)
-            if expanded_m5_tasks != set(m5_tasks):
-                issues.append("M5 task selection omitted a required packaged-task prerequisite")
-    expected_docs = selection.get("docs")
-    if not isinstance(expected_docs, bool):
-        issues.append("selection docs flag is missing or invalid")
+        return ["selected task map is missing or invalid"]
 
+    issues = []
+    workflow_task_inputs = selection.get("workflow_task_inputs")
+    if not isinstance(workflow_task_inputs, dict):
+        issues.append("reusable workflow task inputs are missing or invalid")
+    for stage, task_ids in STAGE_TASKS.items():
+        _validate_stage_tasks(
+            stage, task_selection, workflow_task_inputs, groups, task_ids, expected_full, issues
+        )
+
+    m5_tasks = task_selection.get("m5", [])
+    if isinstance(m5_tasks, list):
+        expanded_m5_tasks = set(m5_tasks)
+        _include_required_m5_tasks(expanded_m5_tasks)
+        if expanded_m5_tasks != set(m5_tasks):
+            issues.append("M5 task selection omitted a required packaged-task prerequisite")
+    return issues
+
+
+def _validate_stage_tasks(
+    stage: str,
+    task_selection: dict[str, object],
+    workflow_task_inputs: object,
+    groups: list[str],
+    task_ids: list[str],
+    expected_full: bool,
+    issues: list[str],
+) -> None:
+    selected_tasks = task_selection.get(stage)
+    invalid = (
+        not isinstance(selected_tasks, list)
+        or any(task not in task_ids for task in selected_tasks)
+        or len(selected_tasks) != len(set(selected_tasks))
+    )
+    if invalid:
+        issues.append(f"{stage} task selection is missing, invalid, or duplicated")
+        return
+    if (stage in groups) != bool(selected_tasks):
+        issues.append(f"{stage} task selection does not match the selected validation group")
+    if expected_full and selected_tasks != task_ids:
+        issues.append(f"full validation omitted one or more {stage} tasks")
+    if (isinstance(workflow_task_inputs, dict)
+            and workflow_task_inputs.get(stage) != selected_tasks):
+        issues.append(
+            f"{stage} reusable workflow task input does not match the selected task map"
+        )
+
+
+def _validate_result_statuses(
+    groups: list[str], selection: dict[str, object], statuses: dict[str, str]
+) -> list[str]:
+    expected_maven = any(group in MAVEN_GROUPS for group in groups)
+    expected_docs = selection.get("docs") is True
     required = {
         "maven-dependencies": expected_maven,
         "shared-unit-tests": expected_maven,
-        "docs-validation": expected_docs is True,
+        "docs-validation": expected_docs,
     }
     required.update({group: group in groups for group in WORKFLOW_GROUPS})
+    issues = []
     for check_id, selected in required.items():
         expected = "success" if selected else "skipped"
         actual = statuses.get(check_id, "missing")
@@ -534,29 +583,27 @@ def _read_json_environment(name: str) -> object:
         return None
 
 
-def check_results_from_environment() -> int:
-    try:
-        groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
-        selection = {
-            "groups": groups,
-            "full": _read_bool_environment("RUN_FULL"),
-            "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
-            "modules": json.loads(os.environ.get("MAVEN_MODULES", "")),
-            "workflow_task_inputs": {
-                stage: _read_json_environment(f"{stage.upper()}_TASKS")
-                for stage in STAGE_TASKS
-            },
-            "maven": _read_bool_environment("RUN_MAVEN"),
-            "docs": _read_bool_environment("RUN_DOCS"),
-            "stage": os.environ.get("STAGE", ""),
-            "final_task": os.environ.get("FINAL_TASK", ""),
-            "candidate_sha": os.environ.get("CANDIDATE_SHA", ""),
-            "stage_valid": _read_bool_environment("STAGE_VALID"),
-        }
-    except (json.JSONDecodeError, ValueError) as exc:
-        print(f"invalid CI selection output: {exc}", file=sys.stderr)
-        return 1
+def _selection_from_environment() -> dict[str, object]:
+    groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
+    return {
+        "groups": groups,
+        "full": _read_bool_environment("RUN_FULL"),
+        "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
+        "modules": json.loads(os.environ.get("MAVEN_MODULES", "")),
+        "workflow_task_inputs": {
+            stage: _read_json_environment(f"{stage.upper()}_TASKS")
+            for stage in STAGE_TASKS
+        },
+        "maven": _read_bool_environment("RUN_MAVEN"),
+        "docs": _read_bool_environment("RUN_DOCS"),
+        "stage": os.environ.get("STAGE", ""),
+        "final_task": os.environ.get("FINAL_TASK", ""),
+        "candidate_sha": os.environ.get("CANDIDATE_SHA", ""),
+        "stage_valid": _read_bool_environment("STAGE_VALID"),
+    }
 
+
+def _statuses_from_environment() -> dict[str, str]:
     statuses = {
         "maven-dependencies": os.environ.get("MAVEN_RESULT", ""),
         "shared-unit-tests": os.environ.get("SHARED_UNIT_TESTS_RESULT", ""),
@@ -565,40 +612,58 @@ def check_results_from_environment() -> int:
     for group in WORKFLOW_GROUPS:
         env_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
         statuses[group] = os.environ.get(env_name, "")
+    return statuses
 
-    event_name = os.environ.get("EVENT_NAME", "")
-    stage_error = ""
+
+def _stage_error_from_environment(event_name: str, selection: dict[str, object]) -> str:
     if event_name == "workflow_dispatch":
-        stage_error = stage_declaration_error(
+        return stage_declaration_error(
             event_name,
             str(selection["stage"]),
             str(selection["final_task"]),
             str(selection["candidate_sha"]),
             os.environ.get("HEAD_SHA", ""),
         )
-    elif any(selection[name] for name in ("stage", "final_task", "candidate_sha")):
-        stage_error = "non-dispatch event contains a stage candidate declaration"
+    declarations = (selection[name] for name in ("stage", "final_task", "candidate_sha"))
+    if any(declarations):
+        return "non-dispatch event contains a stage candidate declaration"
+    return ""
 
-    issues = validate_results(
-        os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error
+
+def _write_result_stage_evidence(
+    event_name: str, selection: dict[str, object], statuses: dict[str, str], issues: list[str]
+) -> None:
+    if event_name != "workflow_dispatch":
+        return
+    write_stage_evidence(
+        selection,
+        statuses,
+        Path(".artifacts/ci-impact/stage-candidate.json"),
+        status="blocked" if issues else "passed",
+        errors=issues,
     )
+
+
+def check_results_from_environment() -> int:
+    try:
+        selection = _selection_from_environment()
+    except (json.JSONDecodeError, ValueError) as exc:
+        print(f"invalid CI selection output: {exc}", file=sys.stderr)
+        return 1
+
+    statuses = _statuses_from_environment()
+    event_name = os.environ.get("EVENT_NAME", "")
+    stage_error = _stage_error_from_environment(event_name, selection)
+    issues = validate_results(os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error)
     for check_id, status in statuses.items():
         print(f"{check_id}: {status or 'missing'}")
     if issues:
         for issue in issues:
             print(f"ERROR: {issue}", file=sys.stderr)
-        if event_name == "workflow_dispatch":
-            write_stage_evidence(
-                selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
-                status="blocked", errors=issues,
-            )
+        _write_result_stage_evidence(event_name, selection, statuses, issues)
         return 1
     print("all selected validation groups succeeded; unselected groups were skipped")
-    if event_name == "workflow_dispatch":
-        write_stage_evidence(
-            selection, statuses, Path(".artifacts/ci-impact/stage-candidate.json"),
-            status="passed", errors=[],
-        )
+    _write_result_stage_evidence(event_name, selection, statuses, issues)
     return 0
 
 
