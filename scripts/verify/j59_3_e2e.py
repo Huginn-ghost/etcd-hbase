@@ -106,7 +106,7 @@ SAFE_TIMEOUT_CAUSE_CATEGORIES = frozenset({
     "hbase-io",
     "unknown",
 })
-SAFE_COMMAND_FAILURE_CATEGORIES = frozenset({
+SAFE_MAVEN_FAILURE_CATEGORIES = frozenset({
     "maven-central-rate-limited",
     "maven-checksum-mismatch",
     "maven-lock-rejected",
@@ -119,6 +119,19 @@ SAFE_COMMAND_FAILURE_CATEGORIES = frozenset({
     "maven-build-failure",
     "unknown",
 })
+SAFE_AUTH_REGISTRY_FAILURE_CATEGORIES = frozenset({
+    "auth-registry-conflict",
+    "auth-registry-write-outcome-unknown",
+    "auth-registry-input-or-backend-unavailable",
+    "unknown",
+})
+SAFE_COMMAND_FAILURE_CATEGORIES = (
+    SAFE_MAVEN_FAILURE_CATEGORIES | SAFE_AUTH_REGISTRY_FAILURE_CATEGORIES
+)
+SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE = {
+    "fixture-dependencies": SAFE_MAVEN_FAILURE_CATEGORIES,
+    "auth-registry": SAFE_AUTH_REGISTRY_FAILURE_CATEGORIES,
+}
 SAFE_TIMEOUT_HBASE_STATES = frozenset({
     "master-not-reported",
     "no-live-regionservers-dead-entry",
@@ -536,11 +549,12 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         if (failure_java_exception in MISSING_CLASS_EXCEPTION_TYPES
                 and _valid_timeout_missing_java_class(failure_missing_java_class)):
             report["failure_missing_java_class"] = failure_missing_java_class
-    if failure_stage == "fixture-dependencies" and failure_class == "command-exit":
+    allowed_command_categories = SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE.get(failure_stage)
+    if failure_class == "command-exit" and allowed_command_categories is not None:
         report["failure_command_category"] = (
             failure_command_category
             if isinstance(failure_command_category, str)
-            and failure_command_category in SAFE_COMMAND_FAILURE_CATEGORIES
+            and failure_command_category in allowed_command_categories
             else "unknown"
         )
     return report
@@ -596,7 +610,9 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     failure_class = report.get("failure_class")
     if failure_class == "java-timeout":
         allowed_fields.add("failure_cause_category")
-    if (report.get("failure_stage") == "fixture-dependencies"
+    failure_stage = report.get("failure_stage")
+    if (isinstance(failure_stage, str)
+            and failure_stage in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE
             and failure_class == "command-exit"):
         allowed_fields.add("failure_command_category")
     if "failure_java_exception" in report and failure_class == "java-timeout":
@@ -607,7 +623,6 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         allowed_fields.add("failure_hbase_state")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
-    failure_stage = report.get("failure_stage")
     failure_detail = report.get("failure_detail")
     cause_category = report.get("failure_cause_category")
     hbase_state = report.get("failure_hbase_state")
@@ -631,11 +646,17 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         and report.get("failure_java_exception") in MISSING_CLASS_EXCEPTION_TYPES
         and _valid_timeout_missing_java_class(report.get("failure_missing_java_class"))
     )
-    valid_command_category = not (
-        failure_stage == "fixture-dependencies" and failure_class == "command-exit"
-    ) or (
-        isinstance(command_category, str)
-        and command_category in SAFE_COMMAND_FAILURE_CATEGORIES
+    allowed_command_categories = (
+        SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE.get(failure_stage)
+        if isinstance(failure_stage, str) else None
+    )
+    valid_command_category = (
+        failure_class != "command-exit"
+        or allowed_command_categories is None
+        or (
+            isinstance(command_category, str)
+            and command_category in allowed_command_categories
+        )
     )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
