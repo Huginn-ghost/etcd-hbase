@@ -61,7 +61,10 @@ FAILURE_CLASSES = frozenset({
     "fixture", "verification", "timeout", "subprocess", "command-start", "command-error",
     "command-timeout", "command-exit", "javac-missing-type", "javac-unresolved-symbol",
     "javac-type-mismatch", "javac-signature-mismatch", "javac-toolchain", "javac-classpath",
-    "javac-error", "io", "unexpected", "not-run",
+    "javac-error", "io", "io-permission", "io-not-found", "io-not-directory",
+    "io-is-directory", "io-no-space", "io-read-only", "io-descriptor-limit", "io-device",
+    "io-pipe", "io-already-exists", "io-busy", "io-invalid-operation", "io-name-too-long",
+    "io-cross-device", "io-other", "unexpected", "not-run",
 })
 
 
