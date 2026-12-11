@@ -204,12 +204,17 @@ class SecureRuntimeFixture:
         ], "secure HBase fixture compilation", timeout=180, classify_javac=True)
         self.failure_stage = "published-runtime-classpath"
         artifact_classpath = self._artifact_classpath()
+        runtime_classpath = self._published_runtime_first_classpath(artifact_classpath)
         self.failure_stage = "published-runtime-fixture-compile"
         self._run_private([
             "javac", "--release", "21", "-XDrawDiagnostics", "-Xmaxerrs", "20", "-cp",
-            os.pathsep.join((self.fixture_classpath, artifact_classpath)),
+            runtime_classpath,
             "-d", str(self.helper_classes), str(FIXTURE_DIR / "InitializeFixture.java"),
         ], "published runtime fixture compilation", timeout=180, classify_javac=True)
+
+    def _published_runtime_first_classpath(self, artifact_classpath: str) -> str:
+        """Keep shared dependencies from the package under test ahead of fixture-only jars."""
+        return os.pathsep.join((artifact_classpath, self.fixture_classpath))
 
     def _artifact_classpath(self) -> str:
         runtime = self.runtime_root / "runtime"
@@ -384,9 +389,9 @@ class SecureRuntimeFixture:
         self.failure_stage = "table-initialization-classpath"
         artifact_classpath = self._artifact_classpath()
         self.failure_stage = "table-initialization-command-prepare"
+        runtime_classpath = self._published_runtime_first_classpath(artifact_classpath)
         command = [
-            "java", "-cp", os.pathsep.join((str(self.helper_classes), self.fixture_classpath,
-                                              artifact_classpath)),
+            "java", "-cp", os.pathsep.join((str(self.helper_classes), runtime_classpath)),
             "InitializeFixture", str(self.config_dir / "secure-initialize.json"), str(site),
             _required(values, "admin_principal"), str(admin_keytab), "auth-control", str(completion),
             self.client_principal, _required(values, "service_principal"),
