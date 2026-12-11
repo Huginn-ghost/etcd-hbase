@@ -501,6 +501,33 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 verify.E2EError, "failed at table-initialization-command-execution"):
             verify.validate_report(report, "f" * 40, _provenance())
 
+    def test_private_command_result_io_uses_a_command_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+
+        class BrokenResult:
+            @property
+            def returncode(self):
+                raise OSError("private")
+
+        run_patch = mock.patch.object(
+            fixture_type._run_private.__globals__["subprocess"], "run",
+            return_value=BrokenResult(),
+        )
+        with run_patch:
+            with self.assertRaises(runner["FixtureCommandError"]) as captured:
+                fixture._run_private(["java"], "private command", timeout=1)
+
+        self.assertEqual("command-error", runner["_failure_class"](captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "command-error",
+        )
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaisesRegex(
+                verify.E2EError, "failed at table-initialization-command-execution"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
     def _assert_private_command_failure(
             self, runner, fixture, command_patch, expected_class, classify_javac):
         with command_patch:
