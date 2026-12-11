@@ -414,58 +414,142 @@ class BackupWriterTicketIntegrationTest {
 
   @Test
   void eventBackfillRetryFinalizesPublicationLeftPendingByUnknownOutcome() {
-    var control = new MemoryControl(readyState());
-    CommitState initial = control.state.get();
-    var owner = new CommitOwnerService.OwnerToken("owner", initial.ownerEpoch());
-    var invocationId = InvocationId.create();
-    var transactionId = TransactionId.create();
-    var manifestRoot = ByteKey.copyOf(new byte[] {9});
-    Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
-    var binding = InvocationBinding.begin(invocationId, PROFILE, PROFILE, transactionId,
-        owner.epoch(), initial.publishedSequence(), initial.publishedRevision())
-        .seal(manifestRoot).selected(ByteKey.copyOf(new byte[] {8}));
-    var slot = new PublicationSlot(transactionId, invocationId, owner.epoch(),
-        initial.publishedSequence(), initial.publishedRevision(), initial.publishedSequence() + 1,
-        initial.publishedRevision(), false, manifestRoot, ByteKey.copyOf(new byte[32]));
-    mutate(control, state -> state.publish(slot));
-    InvocationRepository invocations = invocationRepository(binding);
-    var attempts = new AtomicInteger();
-    CommitFinalizer finalizer = (invocation, publication, scope) -> {
-      if (attempts.getAndIncrement() == 0) {
-        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-      }
-      return finalizeSelectedForTest(control, transactionId, publication, scope);
-    };
+    var fixture = new SelectedLeaseRecoveryFixture(1, 1);
+    var owner = fixture.originalOwner;
+    UUID selectedTicketId = BackupWriterTicketWork.ticketIdForInvocation(
+        fixture.control.state.get().publication().orElseThrow().invocationId());
+    UUID workerTicketId = BackupWriterTicketGuard.workerTicketId("table-group", owner,
+        BackupWriterTicket.Kind.EVENT_BACKFILL,
+        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
 
     try (var failedScope = RequestScope.withoutDeadline()) {
-      var failed = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
-          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", failedScope,
-          admitted -> SelectedPublicationRecovery.resumeIfPending(control, invocations, finalizer,
-              owner, clock, admitted));
+      var failed = resumeEventBackfill(fixture, fixture.invocations, fixture.finalizer,
+          failedScope);
 
       assertEquals(BackendFailure.Category.UNAVAILABLE,
           assertInstanceOf(BackendFailure.class, failure(failed)).category());
-      assertEquals(1, control.state.get().backupWriterTickets().size());
-      assertTrue(control.state.get().publication().isPresent());
+      assertEquals(Set.of(selectedTicketId, workerTicketId), fixture.control.state.get()
+          .backupWriterTickets().stream().map(BackupWriterTicket::ticketId)
+          .collect(java.util.stream.Collectors.toSet()));
+      assertTrue(fixture.control.state.get().publication().isPresent());
+      assertEquals(List.of(BackupWriterTicket.Kind.LEASE_RENEWAL), fixture.finalizationKinds);
     }
-    mutate(control, state -> state.beginBackupMaintenance(
+    mutate(fixture.control, state -> state.beginBackupMaintenance(
         UUID.fromString("00000000-0000-0000-0000-000000000089")));
-    assertTrue(control.state.get().backupMaintenanceFence().orElseThrow().admissionClosed());
+    assertTrue(fixture.control.state.get().backupMaintenanceFence().orElseThrow().admissionClosed());
 
     try (var retryScope = RequestScope.withoutDeadline()) {
-      var retried = BackupWriterTicketGuard.runForWorker(control, "table-group", owner,
-          BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", retryScope,
-          admitted -> SelectedPublicationRecovery.resumeIfPending(control, invocations, finalizer,
-              owner, clock, admitted));
+      var retried = resumeEventBackfill(fixture, fixture.invocations, fixture.finalizer,
+          retryScope);
 
       retried.join();
-      CommitState recovered = control.state.get();
+      CommitState recovered = fixture.control.state.get();
       assertTrue(recovered.publication().isEmpty());
       assertEquals(recovered.publishedSequence(), recovered.finalizedSequence());
       assertEquals(recovered.publishedRevision(), recovered.finalizedRevision());
       assertTrue(recovered.backupWriterTickets().isEmpty());
-      assertEquals(2, attempts.get());
+      assertEquals(List.of(BackupWriterTicket.Kind.LEASE_RENEWAL,
+          BackupWriterTicket.Kind.LEASE_RENEWAL), fixture.finalizationKinds);
     }
+  }
+
+  @Test
+  void eventBackfillRecoveryRejectsMismatchedWorkerAndInvocationIdentities() {
+    var fixture = new SelectedLeaseRecoveryFixture(0);
+    CommitState selectedState = fixture.control.state.get();
+    BackupWriterTicket invocationTicket = selectedState.backupWriterTickets().getFirst();
+    var owner = fixture.originalOwner;
+    UUID expectedWorkerId = BackupWriterTicketGuard.workerTicketId("table-group", owner,
+        BackupWriterTicket.Kind.EVENT_BACKFILL,
+        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
+    long generation = selectedState.backupFenceGeneration();
+
+    BackupWriterTicket wrongGroup = new BackupWriterTicket(expectedWorkerId, "other-table-group",
+        PROFILE, generation, owner.instance(), owner.epoch(), BackupWriterTicket.Kind.EVENT_BACKFILL);
+    assertWorkerTicketRejected(fixture, wrongGroup);
+
+    byte[] wrongProfileBytes = new byte[32];
+    wrongProfileBytes[0] = 1;
+    BackupWriterTicket wrongProfile = new BackupWriterTicket(expectedWorkerId, "table-group",
+        ByteKey.copyOf(wrongProfileBytes), generation, owner.instance(), owner.epoch(),
+        BackupWriterTicket.Kind.EVENT_BACKFILL);
+    assertWorkerTicketRejected(fixture, wrongProfile);
+
+    BackupWriterTicket wrongKind = new BackupWriterTicket(expectedWorkerId, "table-group",
+        PROFILE, generation, owner.instance(), owner.epoch(), BackupWriterTicket.Kind.OWNER_MUTATION);
+    assertWorkerTicketRejected(fixture, wrongKind);
+
+    BackupWriterTicket staleOwner = new BackupWriterTicket(expectedWorkerId, "table-group",
+        PROFILE, generation, owner.instance(), owner.epoch() - 1,
+        BackupWriterTicket.Kind.EVENT_BACKFILL);
+    assertWorkerTicketRejected(fixture, staleOwner);
+
+    UUID otherWorkerId = BackupWriterTicketGuard.workerTicketId("table-group", owner,
+        BackupWriterTicket.Kind.EVENT_BACKFILL, "different-worker");
+    BackupWriterTicket wrongWorker = new BackupWriterTicket(otherWorkerId, "table-group",
+        PROFILE, generation, owner.instance(), owner.epoch(), BackupWriterTicket.Kind.EVENT_BACKFILL);
+    mutate(fixture.control, state -> state.admitBackupWriter(wrongWorker));
+    assertWorkerTicketRejected(fixture, wrongWorker);
+
+    var selected = selectedState.publication().orElseThrow();
+    InvocationBinding wrongInvocation = InvocationBinding.begin(InvocationId.create(), PROFILE,
+        PROFILE, selected.transactionId(), selected.ownerEpoch(), selected.baseSequence(),
+        selected.baseRevision()).seal(selected.manifestRoot());
+    InvocationRepository mismatchedInvocations = mock(InvocationRepository.class);
+    when(mismatchedInvocations.read(any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(Optional.of(wrongInvocation)));
+    try (var scope = RequestScope.withoutDeadline()) {
+      var mismatch = failure(resumeEventBackfill(fixture, mismatchedInvocations,
+          fixture.finalizer, scope));
+
+      assertInstanceOf(IllegalStateException.class, mismatch);
+      assertTrue(fixture.control.state.get().publication().isPresent());
+      assertTrue(fixture.control.state.get().backupWriterTickets().contains(invocationTicket));
+      assertTrue(fixture.finalizationKinds.isEmpty());
+    }
+  }
+
+  @Test
+  void eventBackfillRecoveryCancelsInvocationScopeAndWaitsForPhysicalDrain() {
+    var fixture = new SelectedLeaseRecoveryFixture(0);
+    var workerScope = RequestScope.withoutDeadline();
+    var physicalProducer = new CompletableFuture<Void>();
+    var finalization = new CompletableFuture<CommitOutcomeResolver.Resolution>();
+    var invocationScope = new AtomicReference<RequestScope>();
+    Set<UUID> expectedTickets = Set.of(
+        BackupWriterTicketWork.ticketIdForInvocation(fixture.invocation.invocationId()),
+        BackupWriterTicketGuard.workerTicketId("table-group", fixture.originalOwner,
+            BackupWriterTicket.Kind.EVENT_BACKFILL,
+            BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER));
+    CommitFinalizer blockedFinalizer = (invocation, publication, serviceScope) -> {
+      assertTrue(serviceScope.backupWriterTicket().isEmpty());
+      invocationScope.set(serviceScope);
+      serviceScope.trackPhysicalProducer(physicalProducer);
+      serviceScope.registerCleanup(() -> finalization.completeExceptionally(
+          new BackendFailure(BackendFailure.Category.CANCELLED)));
+      return finalization;
+    };
+    var attempt = resumeEventBackfill(fixture, fixture.invocations, blockedFinalizer,
+        workerScope);
+
+    try {
+      assertTrue(workerScope.cancel());
+      RequestScope detachedScope = assertInstanceOf(RequestScope.class, invocationScope.get());
+      assertTrue(detachedScope.isCancelled());
+      assertFalse(attempt.isDone());
+      assertFalse(detachedScope.physicalProducersCompletion().toCompletableFuture().isDone());
+      assertEquals(expectedTickets, fixture.control.state.get().backupWriterTickets().stream()
+          .map(BackupWriterTicket::ticketId).collect(java.util.stream.Collectors.toSet()));
+    } finally {
+      physicalProducer.complete(null);
+      workerScope.close();
+    }
+
+    assertEquals(BackendFailure.Category.CANCELLED,
+        assertInstanceOf(BackendFailure.class, failure(attempt)).category());
+    assertEquals(expectedTickets, fixture.control.state.get().backupWriterTickets().stream()
+        .map(BackupWriterTicket::ticketId).collect(java.util.stream.Collectors.toSet()),
+        "neither unresolved selected work nor its worker ticket is released before drain");
   }
 
   @Test
@@ -792,6 +876,32 @@ class BackupWriterTicketIntegrationTest {
     assertTrue(state.backupWriterTickets().isEmpty());
   }
 
+  private static CompletableFuture<Void> resumeEventBackfill(SelectedLeaseRecoveryFixture fixture,
+      InvocationRepository invocations, CommitFinalizer finalizer, RequestScope scope) {
+    var owner = fixture.originalOwner;
+    Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
+    return BackupWriterTicketGuard.runForWorker(fixture.control, "table-group", owner,
+        BackupWriterTicket.Kind.EVENT_BACKFILL,
+        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER, scope,
+        admitted -> SelectedPublicationRecovery.resumeIfPending(fixture.control, invocations,
+            finalizer, owner, clock, admitted));
+  }
+
+  private static void assertWorkerTicketRejected(SelectedLeaseRecoveryFixture fixture,
+      BackupWriterTicket ticket) {
+    try (var scope = RequestScope.withoutDeadline()) {
+      scope.attachBackupWriterTicket(ticket);
+      var rejected = SelectedPublicationRecovery.resumeIfPending(fixture.control,
+          fixture.invocations, fixture.finalizer, fixture.originalOwner,
+          Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC), scope);
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure(rejected)).category());
+      assertTrue(fixture.control.state.get().publication().isPresent());
+      assertTrue(fixture.finalizationKinds.isEmpty());
+    }
+  }
+
   private static InvocationRepository invocationRepository(InvocationBinding binding) {
     return new InvocationRepository() {
       @Override public CompletableFuture<Optional<InvocationBinding>> read(
@@ -808,24 +918,6 @@ class BackupWriterTicketIntegrationTest {
         return CompletableFuture.failedFuture(new UnsupportedOperationException());
       }
     };
-  }
-
-  private static CompletableFuture<CommitOutcomeResolver.Resolution> finalizeSelectedForTest(
-      MemoryControl control, TransactionId transactionId,
-      CommitOutcomeResolver.Resolution publication, RequestScope scope) {
-    var ticket = scope.backupWriterTicket().orElseThrow();
-    return new BackupWriterTicketManager(control).isAdmitted(ticket, scope).thenCompose(admitted -> {
-      assertTrue(admitted, "the pre-freeze worker ticket must remain admitted for finalization");
-      return control.read(scope).thenCompose(found -> {
-        CommitState state = found.orElseThrow().state();
-        CommitState finalized = state.finalizePublication(transactionId);
-        return control.compareAndSet(found.orElseThrow(), finalized, scope).thenApply(updated -> {
-          assertTrue(updated);
-          return new CommitOutcomeResolver.Resolution(CommitOutcomeResolver.State.SELECTED_FINALIZED,
-              publication.decision(), Optional.empty());
-        });
-      });
-    });
   }
 
   private static Throwable failure(CompletableFuture<?> future) {
@@ -877,18 +969,27 @@ class BackupWriterTicketIntegrationTest {
     private final MemoryControl control;
     private final RecoveryManager recovery;
     private final long originalOwnerEpoch;
+    private final CommitOwnerService.OwnerToken originalOwner;
+    private final InvocationBinding invocation;
+    private final InvocationRepository invocations;
+    private final CommitFinalizer finalizer;
     private final List<BackupWriterTicket.Kind> finalizationKinds = new java.util.ArrayList<>();
 
     private SelectedLeaseRecoveryFixture(int decisionReadFailures) {
+      this(decisionReadFailures, 0);
+    }
+
+    private SelectedLeaseRecoveryFixture(int decisionReadFailures,
+        int decisionCreateUnknownResponses) {
       CommitState initial = readyState();
       originalOwnerEpoch = initial.ownerEpoch();
-      var originalOwner = new CommitOwnerService.OwnerToken(
+      originalOwner = new CommitOwnerService.OwnerToken(
           initial.ownerInstance().orElseThrow(), initial.ownerEpoch());
       TransactionId transactionId = TransactionId.create();
       InvocationId invocationId = InvocationId.create();
       ManifestRoot root = ManifestRoot.create(transactionId, originalOwner.epoch(),
           initial.publishedSequence(), initial.publishedRevision(), 0, 0, Optional.empty());
-      InvocationBinding invocation = InvocationBinding.begin(invocationId, PROFILE, PROFILE,
+      invocation = InvocationBinding.begin(invocationId, PROFILE, PROFILE,
           transactionId, originalOwner.epoch(), initial.publishedSequence(), initial.publishedRevision())
           .seal(root.systemIdentity());
       PublicationSlot slot = new PublicationSlot(transactionId, invocationId, originalOwner.epoch(),
@@ -903,15 +1004,17 @@ class BackupWriterTicketIntegrationTest {
       control = new MemoryControl(initial.admitBackupWriter(ticket).publish(slot));
 
       CommitDecision decision = CommitDecision.from(slot);
-      var decisions = new RecoveryDecisionRepository(decision, decisionReadFailures, finalizationKinds);
+      var decisions = new RecoveryDecisionRepository(decision, decisionReadFailures,
+          decisionCreateUnknownResponses, finalizationKinds);
       CommitOutcomeResolver outcomes = new CommitOutcomeResolver(control, decisions);
       ManifestRepository manifests = mock(ManifestRepository.class);
       when(manifests.readRoot(eq(root.systemIdentity()), any(RequestScope.class)))
           .thenReturn(CompletableFuture.completedFuture(Optional.of(root)));
-      var finalizer = new CommitFinalizationService(control, outcomes, decisions,
+      finalizer = new CommitFinalizationService(control, outcomes, decisions,
           new ManifestCatalog(manifests), noOpMaterialization());
+      invocations = invocationRepository(invocation);
       recovery = new RecoveryManager(PROFILE, control, new CommitOwnerService(control),
-          invocationRepository(invocation), outcomes, finalizer);
+          invocations, outcomes, finalizer);
     }
   }
 
@@ -933,12 +1036,15 @@ class BackupWriterTicketIntegrationTest {
   private static final class RecoveryDecisionRepository implements CommitDecisionRepository {
     private final CommitDecision decision;
     private final AtomicInteger readFailuresRemaining;
+    private final AtomicInteger createUnknownResponsesRemaining;
     private final List<BackupWriterTicket.Kind> finalizationKinds;
 
     private RecoveryDecisionRepository(CommitDecision decision, int readFailures,
+        int createUnknownResponses,
         List<BackupWriterTicket.Kind> finalizationKinds) {
       this.decision = decision;
       readFailuresRemaining = new AtomicInteger(readFailures);
+      createUnknownResponsesRemaining = new AtomicInteger(createUnknownResponses);
       this.finalizationKinds = finalizationKinds;
     }
 
@@ -955,6 +1061,10 @@ class BackupWriterTicketIntegrationTest {
     public CompletableFuture<SystemRecordStore.CreateResult> createIfAbsent(
         CommitDecision proposed, RequestScope scope) {
       finalizationKinds.add(scope.backupWriterTicket().orElseThrow().kind());
+      if (createUnknownResponsesRemaining.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+        // The durable row exists, but this create acknowledgement is deliberately ambiguous.
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
+      }
       return CompletableFuture.completedFuture(SystemRecordStore.CreateResult.ALREADY_PRESENT);
     }
   }

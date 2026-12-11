@@ -40,7 +40,8 @@ final class EventHistoryCycle {
     if (backfillComplete.get() || owner.isEmpty()) return tailer.run(owner, scope);
     var token = owner.orElseThrow();
     return BackupWriterTicketGuard.runForWorker(control, tableGroup, token,
-        BackupWriterTicket.Kind.EVENT_BACKFILL, "event-history-backfill", scope,
+        BackupWriterTicket.Kind.EVENT_BACKFILL,
+        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER, scope,
         admitted -> backfill.run(token, admitted).handle(EventHistoryCycle::settleBackfillAttempt))
         .handle((result, failure) -> {
           if (failure != null) {

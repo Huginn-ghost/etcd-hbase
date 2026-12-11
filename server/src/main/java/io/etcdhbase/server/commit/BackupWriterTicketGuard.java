@@ -13,6 +13,8 @@ import java.util.function.Function;
 
 /** Server worker entry point for the shared durable ticket lifecycle. */
 final class BackupWriterTicketGuard {
+  static final String EVENT_HISTORY_BACKFILL_WORKER = "event-history-backfill";
+
   private BackupWriterTicketGuard() {}
 
   static <T> CompletableFuture<T> run(CommitControlStore control, String tableGroupId,
