@@ -13,6 +13,7 @@ import java.nio.file.StandardCopyOption;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.hbase.testing.TestingHBaseCluster;
 import org.apache.hadoop.hbase.testing.TestingHBaseClusterOption;
 import org.apache.hadoop.minikdc.MiniKdc;
@@ -181,7 +182,7 @@ public final class SecureMiniCluster {
       String adminPrincipalName) throws Exception {
     var admin = UserGroupInformation.loginUserFromKeytabAndReturnUGI(
         adminPrincipalName + "@" + realm, adminKeytab.toString());
-    try (var connection = ConnectionFactory.createConnection(configuration, admin)) {
+    try (var connection = ConnectionFactory.createConnection(configuration, User.create(admin))) {
       return connection.getAdmin().getClusterMetrics().getClusterId();
     }
   }
