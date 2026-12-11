@@ -21,6 +21,27 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 CANDIDATE = ("a" * 40, "b" * 40)
+
+
+class PublicM5HelpTest(unittest.TestCase):
+    def test_j59_help_documents_required_evidence_roots(self):
+        root = SCRIPT.parents[2]
+        result = subprocess.run(
+            [str(root / "scripts/verify/m5.sh"), "--help"],
+            cwd=root,
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        task_line = next(line for line in result.stdout.splitlines() if "--task J59 " in line)
+        all_line = next(line for line in result.stdout.splitlines() if "--all " in line)
+        self.assertIn("--predecessor-summary-root", task_line)
+        self.assertIn("--j59-evidence-root", task_line)
+        self.assertIn("--j59-evidence-root", all_line)
+        self.assertNotIn("--predecessor-summary-root", all_line)
+        self.assertIn("report.json and provenance.json from the same candidate", result.stdout)
 REPORT_STUB = r'''#!/usr/bin/env python3
 import hashlib
 import json

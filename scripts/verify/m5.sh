@@ -46,8 +46,10 @@ while (($#)); do
       cat <<'USAGE'
 用法：
   scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3|J57 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
-  scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root .artifacts/m5/<J50-J58-summaries> --artifact-root .artifacts/m5/<fresh-run-id>
-  scripts/verify/m5.sh --scope public --all --artifact-root .artifacts/m5/<fresh-run-id>
+  scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root .artifacts/m5/<J50-J58-summaries> --j59-evidence-root .artifacts/m5/<J59.3-evidence> --artifact-root .artifacts/m5/<fresh-run-id>
+  scripts/verify/m5.sh --scope public --all --j59-evidence-root .artifacts/m5/<J59.3-evidence> --artifact-root .artifacts/m5/<fresh-run-id>
+
+J59 evidence must contain report.json and provenance.json from the same candidate.
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
