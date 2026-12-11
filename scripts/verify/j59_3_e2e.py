@@ -97,6 +97,7 @@ SAFE_TIMEOUT_FAILURE_DETAILS = frozenset({
 SAFE_TIMEOUT_CAUSE_CATEGORIES = frozenset({
     "hbase-master-unavailable",
     "hbase-regionserver-unavailable",
+    "hbase-regionserver-aborted",
     "hbase-rpc-timeout",
     "hbase-permission-denied",
     "hbase-table-state",
