@@ -209,17 +209,17 @@ class ScenarioReportTest(unittest.TestCase):
     def test_failure_report_preserves_pinned_pr_identity(self):
         report = verify.failure_report(
             "f" * 40, "table-initialization-command-execution", "java-no-such-field",
-            "hbase:Permission$Action#CREATE",
+            "hbase:Permission$Action#grant.CREATE",
         )
         self.assertEqual(verify.J591_PR, report["j591_pr"])
         self.assertEqual("failed", report["status"])
         self.assertEqual("table-initialization-command-execution", report["failure_stage"])
         self.assertEqual("java-no-such-field", report["failure_class"])
-        self.assertEqual("hbase:Permission$Action#CREATE", report["failure_detail"])
+        self.assertEqual("hbase:Permission$Action#grant.CREATE", report["failure_detail"])
         with self.assertRaisesRegex(
                 verify.E2EError,
                 r"failed at table-initialization-command-execution \(java-no-such-field\)"
-                r" \[hbase:Permission\$Action#CREATE\]"):
+                r" \[hbase:Permission\$Action#grant\.CREATE\]"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_class": "token=/private/secret"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
@@ -558,16 +558,16 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             marker = Path(temporary) / "failure-class"
             marker.write_text(
-                "java-no-such-field\nhbase:Permission$Action#CREATE\n", encoding="ascii",
+                "java-no-such-field\nhbase:Permission$Action#grant.CREATE\n", encoding="ascii",
             )
             failure_class, failure_detail = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("java-no-such-field", failure_class)
-            self.assertEqual("hbase:Permission$Action#CREATE", failure_detail)
+            self.assertEqual("hbase:Permission$Action#grant.CREATE", failure_detail)
             exit_failure = runner["FixtureCommandExitError"](
                 "fixture command failed", failure_class, failure_detail,
             )
             self.assertEqual(
-                "hbase:Permission$Action#CREATE", runner["_safe_failure_detail"](exit_failure),
+                "hbase:Permission$Action#grant.CREATE", runner["_safe_failure_detail"](exit_failure),
             )
             report = verify.failure_report("f" * 40, "table-initialization-command-execution",
                                            failure_class, failure_detail)

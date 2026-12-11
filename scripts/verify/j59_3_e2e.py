@@ -71,8 +71,9 @@ FAILURE_CLASSES = frozenset({
     "java-linkage", "java-other", "unexpected", "not-run",
 })
 SAFE_FAILURE_DETAIL = re.compile(
-    r"(?:hbase|hadoop|zookeeper|protobuf|google|etcd-hbase|jvm|apache):"
-    r"[A-Za-z_$][A-Za-z0-9_$]{0,63}#[A-Za-z_$][A-Za-z0-9_$]{0,63}"
+    r"(?:hbase|hadoop|zookeeper|protobuf|google|etcd-hbase|jvm|apache|dependency|j59-3-fixture):"
+    r"[A-Za-z_$][A-Za-z0-9_$]{0,63}#[A-Za-z_$][A-Za-z0-9_$]{0,63}\."
+    r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 )
 
 
