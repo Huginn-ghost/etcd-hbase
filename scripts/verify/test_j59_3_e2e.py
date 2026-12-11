@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 import runpy
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import j59_3_e2e as verify
 
@@ -189,12 +191,16 @@ class ScenarioReportTest(unittest.TestCase):
             verify.validate_report(unexpected, "f" * 40, provenance)
 
     def test_failure_report_preserves_pinned_pr_identity(self):
-        report = verify.failure_report("f" * 40, "package-runtime", "fixture")
+        report = verify.failure_report(
+            "f" * 40, "published-runtime-fixture-compile", "command-exit",
+        )
         self.assertEqual(verify.J591_PR, report["j591_pr"])
         self.assertEqual("failed", report["status"])
-        self.assertEqual("package-runtime", report["failure_stage"])
-        self.assertEqual("fixture", report["failure_class"])
-        with self.assertRaisesRegex(verify.E2EError, "failed at package-runtime \\(fixture\\)"):
+        self.assertEqual("published-runtime-fixture-compile", report["failure_stage"])
+        self.assertEqual("command-exit", report["failure_class"])
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                "failed at published-runtime-fixture-compile \\(command-exit\\)"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_class": "token=/private/secret"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
@@ -215,6 +221,13 @@ class ScenarioReportTest(unittest.TestCase):
 
 
 class RuntimeFixtureSetupTest(unittest.TestCase):
+    def _load_runner(self):
+        original_path = sys.path[:]
+        try:
+            return runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
+        finally:
+            sys.path[:] = original_path
+
     def test_private_logs_are_created_after_the_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -223,17 +236,82 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             runtime.mkdir(parents=True)
             (runtime / "etcd-hbase").write_text("runtime", encoding="utf-8")
             workspace = root / "run"
-            original_path = sys.path[:]
-            try:
-                runner = runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
-            finally:
-                sys.path[:] = original_path
+            runner = self._load_runner()
             fixture = runner["SecureRuntimeFixture"](
                 workspace, runtime_root, "f" * 40, root / "provenance.json",
             )
             self.assertFalse(workspace.exists())
             fixture._prepare_paths()
             self.assertEqual(0o700, stat.S_IMODE(fixture.logs.stat().st_mode))
+
+    def test_fixture_compilation_reports_the_failing_substep(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.fixture_classpath = "fixture-classpath"
+        fixture.helper_classes = Path("fixture-classes")
+        observed_stages = []
+
+        def record_command(*_args, **_kwargs):
+            observed_stages.append(fixture.failure_stage)
+
+        def record_artifact_classpath():
+            observed_stages.append(fixture.failure_stage)
+            return "published-artifact-classpath"
+
+        with mock.patch.object(fixture, "_run_private", side_effect=record_command), \
+                mock.patch.object(
+                    fixture, "_artifact_classpath", side_effect=record_artifact_classpath,
+                ):
+            fixture._compile_fixtures()
+
+        self.assertEqual([
+            "secure-hbase-fixture-compile",
+            "published-runtime-classpath",
+            "published-runtime-fixture-compile",
+        ], observed_stages)
+
+    def test_private_command_errors_use_allowlisted_categories_and_redacted_reports(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        cases = (
+            (mock.patch("subprocess.run", side_effect=OSError("private-token")), "command-start"),
+            (mock.patch(
+                "subprocess.run",
+                side_effect=subprocess.TimeoutExpired(["javac", "private-path"], 1),
+            ), "command-timeout"),
+            (mock.patch("subprocess.run", side_effect=subprocess.SubprocessError("private-token")),
+             "command-error"),
+            (mock.patch(
+                "subprocess.run", return_value=subprocess.CompletedProcess(["javac"], 1),
+            ), "command-exit"),
+        )
+        for command_patch, expected_class in cases:
+            with self.subTest(failure_class=expected_class):
+                self._assert_private_command_failure(
+                    runner, fixture, command_patch, expected_class,
+                )
+
+    def _assert_private_command_failure(self, runner, fixture, command_patch, expected_class):
+        with command_patch:
+            with self.assertRaises(runner["FixtureError"]) as captured:
+                fixture._run_private(
+                    ["javac", "private-argument"], "private fixture command", timeout=1,
+                )
+
+        self.assertEqual(expected_class, runner["_failure_class"](captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "published-runtime-fixture-compile", expected_class,
+        )
+        report_text = json.dumps(report)
+        self.assertNotIn("private-token", report_text)
+        self.assertNotIn("private-path", report_text)
+        self.assertNotIn("private-argument", report_text)
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                f"failed at published-runtime-fixture-compile \\({expected_class}\\)"):
+            verify.validate_report(report, "f" * 40, _provenance())
 
 
 class WorkflowContractTest(unittest.TestCase):
