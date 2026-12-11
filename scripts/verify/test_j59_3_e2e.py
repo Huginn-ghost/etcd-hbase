@@ -325,6 +325,49 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe_exception, "f" * 40, _provenance())
 
+    def test_timeout_report_exposes_only_an_allowlisted_missing_java_class(self):
+        exception_class = "java.lang.NoClassDefFoundError"
+        missing_class = "org.apache.hadoop.hbase.client.MissingClientClass"
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception=exception_class,
+            failure_missing_java_class=missing_class,
+        )
+        self.assertEqual("failed", report["status"])
+        self.assertEqual(exception_class, report["failure_java_exception"])
+        self.assertEqual(missing_class, report["failure_missing_java_class"])
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"\[exception=java\.lang\.NoClassDefFoundError\] "
+                r"\[missing-class=org\.apache\.hadoop\.hbase\.client\.MissingClientClass\]"
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_missing_java_class": "private.package.Secret"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception=exception_class,
+            failure_missing_java_class="private=/secret/path",
+        )
+        self.assertNotIn("failure_missing_java_class", sanitized)
+        self.assertNotIn("/secret/path", json.dumps(sanitized))
+
+        wrong_exception = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception="java.lang.IllegalStateException",
+            failure_missing_java_class=missing_class,
+        )
+        self.assertNotIn("failure_missing_java_class", wrong_exception)
+
     def test_timeout_report_requires_allowlisted_hbase_state_snapshot(self):
         state = "one-live-regionserver-no-hosted-regions"
         report = verify.failure_report(
@@ -873,7 +916,9 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "java.lang.IllegalStateException: private stack message\n"
             )
             log.write_text(abort_log, encoding="utf-8")
-            category, exception_class = runner["_hbase_log_failure_diagnostics"](log, 0)
+            category, exception_class, _ = (
+                runner["_hbase_log_failure_diagnostics"](log, 0)
+            )
             report = verify.failure_report(
                 "f" * 40,
                 "table-initialization-command-execution",
@@ -897,6 +942,50 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                     r"\[exception=java\.lang\.IllegalStateException\]"
             ):
                 verify.validate_report(report, "f" * 40, _provenance())
+
+            abort_log = (
+                "ERROR ***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.NoClassDefFoundError: "
+                "org/apache/hadoop/hbase/client/MissingClientClass\n"
+                "    at private.Stack.frame(Stack.java:123)\n"
+            )
+            log.write_text(abort_log, encoding="utf-8")
+            category, exception_class, missing_class = (
+                runner["_hbase_log_failure_diagnostics"](log, 0)
+            )
+            report = verify.failure_report(
+                "f" * 40,
+                "table-initialization-command-execution",
+                "java-timeout",
+                verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                failure_cause_category=category,
+                failure_hbase_state="no-live-regionservers-dead-entry",
+                failure_java_exception=exception_class,
+                failure_missing_java_class=missing_class,
+            )
+            safe_report = json.dumps(report)
+            self.assertEqual("java.lang.NoClassDefFoundError", exception_class)
+            self.assertEqual(
+                "org.apache.hadoop.hbase.client.MissingClientClass", missing_class,
+            )
+            self.assertIn("MissingClientClass", safe_report)
+            self.assertNotIn("server-name", safe_report)
+            self.assertNotIn("private reason", safe_report)
+            self.assertNotIn("private.Stack.frame", safe_report)
+            with self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"\[exception=java\.lang\.NoClassDefFoundError\] "
+                    r"\[missing-class=org\.apache\.hadoop\.hbase\.client\.MissingClientClass\]"
+            ):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+            log.write_text(
+                "***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.NoClassDefFoundError: private=/secret/path\n",
+                encoding="utf-8",
+            )
+            _, _, missing_class = runner["_hbase_log_failure_diagnostics"](log, 0)
+            self.assertIsNone(missing_class)
 
             log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
             start_offset = log.stat().st_size
@@ -939,7 +1028,8 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 fixture, "_artifact_classpath", return_value="artifact-classpath",
             )
             diagnostics = mock.Mock(return_value=(
-                "hbase-rpc-timeout", "java.lang.IllegalStateException",
+                "hbase-rpc-timeout", "java.lang.NoClassDefFoundError",
+                "org.apache.hadoop.hbase.client.MissingClientClass",
             ))
             patch_classifier = mock.patch.dict(
                 runtime_globals, {"_hbase_log_failure_diagnostics": diagnostics},
@@ -951,7 +1041,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
         self.assertEqual("hbase-rpc-timeout", captured.exception.failure_cause_category)
         self.assertEqual(
-            "java.lang.IllegalStateException", captured.exception.failure_java_exception,
+            "java.lang.NoClassDefFoundError", captured.exception.failure_java_exception,
+        )
+        self.assertEqual(
+            "org.apache.hadoop.hbase.client.MissingClientClass",
+            captured.exception.failure_missing_java_class,
         )
         diagnostics.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
         safe_report = verify.failure_report(
@@ -961,6 +1055,9 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             captured.exception.failure_detail,
             runner["_safe_failure_cause_category"](captured.exception),
             failure_java_exception=runner["_safe_failure_java_exception"](captured.exception),
+            failure_missing_java_class=runner["_safe_failure_missing_java_class"](
+                captured.exception,
+            ),
         )
         self.assertNotIn("private exception message", json.dumps(safe_report))
 
