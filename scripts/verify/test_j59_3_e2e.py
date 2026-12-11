@@ -249,6 +249,10 @@ class ScenarioReportTest(unittest.TestCase):
             )
             self.assertEqual("failed", report["status"])
             self.assertEqual("unknown", report["failure_cause_category"])
+            if detail == verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
+                self.assertEqual("unknown", report["failure_hbase_state"])
+            else:
+                self.assertNotIn("failure_hbase_state", report)
             with self.subTest(stage=stage), self.assertRaisesRegex(
                     verify.E2EError,
                     r"failed at table-initialization-command-execution \(java-timeout\) \["
@@ -261,14 +265,18 @@ class ScenarioReportTest(unittest.TestCase):
             "java-timeout",
             "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable",
         )
-        unsafe = {**report, "failure_detail": "j59-3-fixture:InitializeFixture#secret=/private/keytab"}
+        unsafe = {
+            key: value for key, value in report.items()
+            if key != "failure_hbase_state"
+        }
+        unsafe["failure_detail"] = "j59-3-fixture:InitializeFixture#secret=/private/keytab"
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
         wrong_shape = {
             **report,
             "failure_detail": "j59-3-fixture:InitializeFixture#await.identity.tableGroupCreateTable",
         }
-        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+        with self.assertRaisesRegex(verify.E2EError, "missing or unapproved fields"):
             verify.validate_report(wrong_shape, "f" * 40, _provenance())
         wrong_class = {
             key: value for key, value in report.items()
@@ -298,6 +306,33 @@ class ScenarioReportTest(unittest.TestCase):
         )
         self.assertEqual("unknown", sanitized["failure_cause_category"])
         self.assertNotIn("principal", json.dumps(sanitized))
+
+    def test_timeout_report_requires_allowlisted_hbase_state_snapshot(self):
+        state = "one-live-regionserver-no-hosted-regions"
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+            failure_hbase_state=state,
+        )
+        self.assertEqual(state, report["failure_hbase_state"])
+        with self.assertRaisesRegex(verify.E2EError, r"\[hbase-state=one-live-regionserver-no-hosted-regions\]"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_hbase_state": "server=10.0.0.1"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+            failure_hbase_state="server=10.0.0.1",
+        )
+        self.assertEqual("unknown", sanitized["failure_hbase_state"])
+        self.assertNotIn("10.0.0.1", json.dumps(sanitized))
 
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -645,8 +680,9 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "java-no-such-field\njackson:EnumDeserializer#createContextual."
                 "READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE\n", encoding="ascii",
             )
-            failure_class, failure_detail = runner["_fixture_failure_marker_info"](marker)
+            failure_class, failure_detail, hbase_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("java-no-such-field", failure_class)
+            self.assertIsNone(hbase_state)
             self.assertEqual(
                 "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
                 failure_detail,
@@ -668,9 +704,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 verify.validate_report(report, "f" * 40, _provenance())
 
             marker.write_text("credential=/private/keytab", encoding="ascii")
-            fallback_class, fallback_detail = runner["_fixture_failure_marker_info"](marker)
+            fallback_class, fallback_detail, fallback_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("command-exit", fallback_class)
             self.assertIsNone(fallback_detail)
+            self.assertIsNone(fallback_state)
             unsafe_failure = runner["FixtureCommandExitError"](
                 "fixture command failed", "java-no-such-field", "credential=/private/keytab",
             )
@@ -681,8 +718,9 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n",
                 encoding="ascii",
             )
-            timeout_class, timeout_detail = runner["_fixture_failure_marker_info"](marker)
+            timeout_class, timeout_detail, timeout_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("java-timeout", timeout_class)
+            self.assertIsNone(timeout_state)
             self.assertEqual(
                 "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation",
                 timeout_detail,
@@ -694,16 +732,58 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
             marker.write_text(
                 "java-timeout\n"
+                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+                + "\none-live-regionserver-no-hosted-regions\n",
+                encoding="ascii",
+            )
+            timeout_class, timeout_detail, timeout_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-timeout", timeout_class)
+            self.assertEqual(verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL, timeout_detail)
+            self.assertEqual("one-live-regionserver-no-hosted-regions", timeout_state)
+            state_failure = runner["FixtureCommandExitError"](
+                "fixture command failed",
+                timeout_class,
+                timeout_detail,
+                failure_hbase_state=timeout_state,
+            )
+            self.assertEqual(
+                timeout_state, runner["_safe_failure_hbase_state"](state_failure),
+            )
+            state_failure.failure_hbase_state = "server=10.0.0.1"
+            self.assertEqual("unknown", runner["_safe_failure_hbase_state"](state_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+                + "\nserver=10.0.0.1\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n"
+                "one-live-regionserver-no-hosted-regions\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text(
+                "java-timeout\n"
                 "j59-3-fixture:InitializeFixture#await.unbounded.tableIdentityActivation\n",
                 encoding="ascii",
             )
             self.assertEqual(
-                ("command-exit", None), runner["_fixture_failure_marker_info"](marker),
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
             )
 
             marker.write_text("java-timeout\n", encoding="ascii")
             self.assertEqual(
-                ("java-timeout", None), runner["_fixture_failure_marker_info"](marker),
+                ("java-timeout", None, None), runner["_fixture_failure_marker_info"](marker),
             )
 
             marker.write_text(
@@ -711,9 +791,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "/private/keytab",
                 encoding="ascii",
             )
-            fallback_class, fallback_detail = runner["_fixture_failure_marker_info"](marker)
+            fallback_class, fallback_detail, fallback_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("command-exit", fallback_class)
             self.assertIsNone(fallback_detail)
+            self.assertIsNone(fallback_state)
             fallback_report = verify.failure_report(
                 "f" * 40, "table-initialization-command-execution", fallback_class,
             )
