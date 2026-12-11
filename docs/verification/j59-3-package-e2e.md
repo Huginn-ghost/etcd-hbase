@@ -20,7 +20,7 @@ CI 使用项目锁定的 Temurin JDK 21、HBase Testing Utility、Hadoop MiniKdc
 
 fixture 依赖解析失败时，Maven 命令的 stdout/stderr 合并写入自动删除的临时文件，仅读取末尾 64 KiB 并映射为固定 `failure_command_category`；artifact 与 CI 摘要不包含原始输出、依赖坐标、仓库地址、路径或凭据。分类覆盖限流、传输、依赖/插件解析、锁校验、校验和与 POM 模型错误；无法识别时记为 `unknown`，报告仍保持失败并由 fail-closed 校验器验证。
 
-发行包的 auth-registry 初始化命令只输出固定的冲突、写入结果不确定或输入/后端不可用提示。fixture 将该命令输出保留在自动删除的临时文件中，并只映射为相应白名单类别；其他输出记为 `unknown`，不公开原始异常、路径或配置值，失败仍保持 fail-closed。
+发行包的 auth-registry 初始化命令只输出固定的冲突、写入结果不确定或输入/后端不可用提示。fixture 将该命令输出保留在自动删除的临时文件中；对输入/后端不可用提示，还会运行发行包的只读 `plan` 命令。`plan` 失败只记为 `auth-registry-plan-failed`，不推断具体异常；`plan` 成功则表明输入检查完成，再检查本次新增的 HBase fixture 日志并只报告白名单故障类别。`plan` 的 JSON 输出同样只保留在临时文件中。其他输出记为 `unknown`，不公开原始异常、路径或配置值，失败仍保持 fail-closed。
 
 J59.2 的 secure 配置模板作为配置结构来源，测试在 runner 私有临时目录中替换实际 namespace、HBase ZooKeeper 端口、cluster ID、loopback TLS、主体和 `secret://` 引用。服务口令、用户口令、keytab、TLS 私钥和 credential-encryption key 都由运行时随机生成，文件按 owner-only 权限保存。服务进程和容器的标准输出只进 runner 私有日志，不上传。初始化 helper 编译和运行时将已发布包的 classpath 排在 fixture 依赖之前，让被测工件中的共享依赖优先；fixture classpath 只补充测试集群所需类。
 
