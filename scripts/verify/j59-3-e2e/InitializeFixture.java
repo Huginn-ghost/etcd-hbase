@@ -186,6 +186,7 @@ public final class InitializeFixture {
     if (owner.startsWith("org.apache.zookeeper.")) return "zookeeper";
     if (owner.startsWith("com.google.protobuf.")) return "protobuf";
     if (owner.startsWith("com.google.")) return "google";
+    if (owner.startsWith("com.fasterxml.jackson.")) return "jackson";
     if (owner.startsWith("io.etcdhbase.")) return "etcd-hbase";
     if (owner.startsWith("java.") || owner.startsWith("javax.")
         || owner.startsWith("jdk.") || owner.startsWith("sun.")

@@ -209,22 +209,26 @@ class ScenarioReportTest(unittest.TestCase):
     def test_failure_report_preserves_pinned_pr_identity(self):
         report = verify.failure_report(
             "f" * 40, "table-initialization-command-execution", "java-no-such-field",
-            "hbase:Permission$Action#grant.CREATE",
+            "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
         )
         self.assertEqual(verify.J591_PR, report["j591_pr"])
         self.assertEqual("failed", report["status"])
         self.assertEqual("table-initialization-command-execution", report["failure_stage"])
         self.assertEqual("java-no-such-field", report["failure_class"])
-        self.assertEqual("hbase:Permission$Action#grant.CREATE", report["failure_detail"])
+        self.assertEqual(
+            "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+            report["failure_detail"],
+        )
         with self.assertRaisesRegex(
                 verify.E2EError,
                 r"failed at table-initialization-command-execution \(java-no-such-field\)"
-                r" \[hbase:Permission\$Action#grant\.CREATE\]"):
+                r" \[jackson:EnumDeserializer#createContextual\."
+                r"READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE\]"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_class": "token=/private/secret"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
-        unsafe_detail = {**report, "failure_detail": "hbase:Permission#token=/private/keytab"}
+        unsafe_detail = {**report, "failure_detail": "jackson:Permission#token=/private/keytab"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe_detail, "f" * 40, _provenance())
 
@@ -273,9 +277,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture.fixture_classpath = "fixture-classpath"
         fixture.helper_classes = Path("fixture-classes")
         observed_stages = []
+        commands = []
 
-        def record_command(*_args, **_kwargs):
+        def record_command(command, *_args, **_kwargs):
             observed_stages.append(fixture.failure_stage)
+            commands.append(command)
 
         def record_artifact_classpath():
             observed_stages.append(fixture.failure_stage)
@@ -292,6 +298,15 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "published-runtime-classpath",
             "published-runtime-fixture-compile",
         ], observed_stages)
+        fixture_compile = commands[0]
+        fixture_classpath_index = fixture_compile.index("-cp") + 1
+        self.assertEqual("fixture-classpath", fixture_compile[fixture_classpath_index])
+        compile_command = commands[-1]
+        classpath_index = compile_command.index("-cp") + 1
+        self.assertEqual(
+            os.pathsep.join(("published-artifact-classpath", "fixture-classpath")),
+            compile_command[classpath_index],
+        )
 
     def test_table_initialization_reports_readiness_io_substep(self):
         runner = self._load_runner()
@@ -558,16 +573,21 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             marker = Path(temporary) / "failure-class"
             marker.write_text(
-                "java-no-such-field\nhbase:Permission$Action#grant.CREATE\n", encoding="ascii",
+                "java-no-such-field\njackson:EnumDeserializer#createContextual."
+                "READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE\n", encoding="ascii",
             )
             failure_class, failure_detail = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("java-no-such-field", failure_class)
-            self.assertEqual("hbase:Permission$Action#grant.CREATE", failure_detail)
+            self.assertEqual(
+                "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+                failure_detail,
+            )
             exit_failure = runner["FixtureCommandExitError"](
                 "fixture command failed", failure_class, failure_detail,
             )
             self.assertEqual(
-                "hbase:Permission$Action#grant.CREATE", runner["_safe_failure_detail"](exit_failure),
+                "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+                runner["_safe_failure_detail"](exit_failure),
             )
             report = verify.failure_report("f" * 40, "table-initialization-command-execution",
                                            failure_class, failure_detail)
@@ -648,6 +668,12 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         command, label = run_private.call_args.args[:2]
         marker = fixture.workspace / "table-initialization.failure-class"
         self.assertEqual("secure HBase table initialization", label)
+        classpath_index = command.index("-cp") + 1
+        self.assertEqual(
+            os.pathsep.join((str(fixture.helper_classes), "artifact-classpath",
+                             fixture.fixture_classpath)),
+            command[classpath_index],
+        )
         self.assertEqual(str(marker), command[-1])
         self.assertEqual(marker, run_private.call_args.kwargs["failure_marker"])
 
