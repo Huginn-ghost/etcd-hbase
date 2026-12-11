@@ -46,6 +46,8 @@ public final class InitializeFixture {
   private enum TimeoutStage {
     TABLE_IDENTITY_ACTIVATION("tableIdentityActivation"),
     TABLE_GROUP_INITIALIZATION("tableGroupInitialization"),
+    TABLE_GROUP_TABLE_CREATION("tableGroupTableCreation"),
+    TABLE_GROUP_METADATA_INITIALIZATION("tableGroupMetadataInitialization"),
     AUTH_CONTROL_IDENTITY_ACTIVATION("authControlIdentityActivation"),
     AUTH_CONTROL_INITIALIZATION("authControlInitialization"),
     RUNTIME_CONNECTION("runtimeConnection"),
@@ -166,7 +168,8 @@ public final class InitializeFixture {
     if (isTimeoutFailure(root)) {
       FixtureWaitTimeout waitTimeout = findWaitTimeout(failure);
       if (waitTimeout == null) return null;
-      return "j59-3-fixture:InitializeFixture#await.timeout." + waitTimeout.stage.marker;
+      TimeoutStage stage = specificTimeoutStage(failure, waitTimeout.stage);
+      return "j59-3-fixture:InitializeFixture#await.timeout." + stage.marker;
     }
 
     if (!(root instanceof NoSuchFieldError)) return null;
@@ -202,6 +205,21 @@ public final class InitializeFixture {
       current = current.getCause();
     }
     return null;
+  }
+
+  private static TimeoutStage specificTimeoutStage(Throwable failure, TimeoutStage fallback) {
+    if (fallback != TimeoutStage.TABLE_GROUP_INITIALIZATION) return fallback;
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 8; depth++) {
+      if (current instanceof M3TableGroupInitializer.TableCreationException) {
+        return TimeoutStage.TABLE_GROUP_TABLE_CREATION;
+      }
+      if (current instanceof M3TableGroupInitializer.MetadataInitializationException) {
+        return TimeoutStage.TABLE_GROUP_METADATA_INITIALIZATION;
+      }
+      current = current.getCause();
+    }
+    return fallback;
   }
 
   private static <T> T withTimeoutStage(TimeoutStage stage, FixtureOperation<T> operation)
