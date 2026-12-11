@@ -48,12 +48,14 @@ REQUIRED_LIFECYCLE_SCENARIOS = (
 )
 FAILURE_STAGES = frozenset({
     "artifact-input", "fixture-initialization", "fixture-paths", "fixture-dependencies",
-    "fixture-compile", "hbase-start", "secure-configuration", "table-initialization",
-    "auth-registry", "package-runtime", "image-build", "image-runtime",
-    "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
+    "fixture-compile", "secure-hbase-fixture-compile", "published-runtime-classpath",
+    "published-runtime-fixture-compile", "hbase-start", "secure-configuration",
+    "table-initialization", "auth-registry", "package-runtime", "image-build",
+    "image-runtime", "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
 })
 FAILURE_CLASSES = frozenset({
-    "fixture", "verification", "timeout", "subprocess", "io", "unexpected", "not-run",
+    "fixture", "verification", "timeout", "subprocess", "command-start", "command-error",
+    "command-timeout", "command-exit", "io", "unexpected", "not-run",
 })
 
 

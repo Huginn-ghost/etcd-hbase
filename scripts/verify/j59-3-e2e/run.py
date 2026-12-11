@@ -39,6 +39,22 @@ class FixtureError(RuntimeError):
     """Raised when an actual package or secure service lifecycle step fails."""
 
 
+class FixtureCommandStartError(FixtureError):
+    """Raised when a fixture command cannot be started."""
+
+
+class FixtureCommandError(FixtureError):
+    """Raised when subprocess execution fails before a command exit status."""
+
+
+class FixtureCommandTimeoutError(FixtureError):
+    """Raised when a fixture command exceeds its bounded timeout."""
+
+
+class FixtureCommandExitError(FixtureError):
+    """Raised when a fixture command returns a failure status."""
+
+
 @dataclass
 class RunningService:
     name: str
@@ -139,11 +155,14 @@ class SecureRuntimeFixture:
 
     def _compile_fixtures(self) -> None:
         source = FIXTURE_DIR / "SecureMiniCluster.java"
+        self.failure_stage = "secure-hbase-fixture-compile"
         self._run_private([
             "javac", "--release", "21", "-cp", self.fixture_classpath,
             "-d", str(self.helper_classes), str(source),
         ], "secure HBase fixture compilation", timeout=180)
+        self.failure_stage = "published-runtime-classpath"
         artifact_classpath = self._artifact_classpath()
+        self.failure_stage = "published-runtime-fixture-compile"
         self._run_private([
             "javac", "--release", "21", "-cp",
             os.pathsep.join((self.fixture_classpath, artifact_classpath)),
@@ -628,10 +647,14 @@ class SecureRuntimeFixture:
             result = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     check=False, timeout=timeout)
-        except (OSError, subprocess.SubprocessError) as failure:
-            raise FixtureError(f"{label} did not complete") from failure
+        except subprocess.TimeoutExpired:
+            raise FixtureCommandTimeoutError(f"{label} timed out") from None
+        except OSError:
+            raise FixtureCommandStartError(f"{label} could not start") from None
+        except subprocess.SubprocessError:
+            raise FixtureCommandError(f"{label} could not complete") from None
         if result.returncode != 0:
-            raise FixtureError(f"{label} failed")
+            raise FixtureCommandExitError(f"{label} returned a failure status")
 
     def _run_output(self, command: list[str], label: str, *, timeout: int) -> str:
         try:
@@ -759,6 +782,10 @@ def urlsplit_port(endpoint: str) -> int:
 
 def _failure_class(failure: Exception) -> str:
     classifications = (
+        (FixtureCommandTimeoutError, "command-timeout"),
+        (FixtureCommandStartError, "command-start"),
+        (FixtureCommandError, "command-error"),
+        (FixtureCommandExitError, "command-exit"),
         (subprocess.TimeoutExpired, "timeout"),
         (subprocess.CalledProcessError, "subprocess"),
         (FixtureError, "fixture"),
