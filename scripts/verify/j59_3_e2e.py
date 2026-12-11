@@ -107,7 +107,8 @@ SAFE_TIMEOUT_CAUSE_CATEGORIES = frozenset({
 })
 SAFE_TIMEOUT_HBASE_STATES = frozenset({
     "master-not-reported",
-    "no-live-regionservers",
+    "no-live-regionservers-dead-entry",
+    "no-live-regionservers-no-dead-entry",
     "one-live-regionserver-no-hosted-regions",
     "one-live-regionserver-with-hosted-regions",
     "multiple-live-regionservers",

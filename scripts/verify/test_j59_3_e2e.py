@@ -334,6 +334,22 @@ class ScenarioReportTest(unittest.TestCase):
         self.assertEqual("unknown", sanitized["failure_hbase_state"])
         self.assertNotIn("10.0.0.1", json.dumps(sanitized))
 
+        for no_live_state in (
+            "no-live-regionservers-dead-entry",
+            "no-live-regionservers-no-dead-entry",
+        ):
+            with self.subTest(state=no_live_state):
+                report = verify.failure_report(
+                    "f" * 40,
+                    "table-initialization-command-execution",
+                    "java-timeout",
+                    verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                    failure_hbase_state=no_live_state,
+                )
+                self.assertEqual(no_live_state, report["failure_hbase_state"])
+                with self.assertRaisesRegex(verify.E2EError, r"\[hbase-state=" + no_live_state + r"\]"):
+                    verify.validate_report(report, "f" * 40, _provenance())
+
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -734,13 +750,13 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             marker.write_text(
                 "java-timeout\n"
                 + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
-                + "\none-live-regionserver-no-hosted-regions\n",
+                + "\nno-live-regionservers-dead-entry\n",
                 encoding="ascii",
             )
             timeout_class, timeout_detail, timeout_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("java-timeout", timeout_class)
             self.assertEqual(verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL, timeout_detail)
-            self.assertEqual("one-live-regionserver-no-hosted-regions", timeout_state)
+            self.assertEqual("no-live-regionservers-dead-entry", timeout_state)
             state_failure = runner["FixtureCommandExitError"](
                 "fixture command failed",
                 timeout_class,
