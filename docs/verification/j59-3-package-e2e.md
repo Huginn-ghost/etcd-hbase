@@ -16,7 +16,7 @@ J59.3a 使用已经发布的 J59.1a artifact 执行安全端到端验收。验�
 
 ## 真实服务 fixture
 
-CI 使用项目锁定的 Temurin JDK 21、HBase Testing Utility、Hadoop MiniKdc 和官方 Go etcd client `v3.5.23`。MiniKdc 每次生成随机 Kerberos 凭据与 keytab；HBase Testing Cluster 启动一个启用 Kerberos、HBase ACL 和 AccessController 的真实本地集群。fixture 在发布 ready 文件前，通过认证的 HBase Admin 等待 HMaster 报告配置数量的 live RegionServer；等待有独立上限，不改变后续表操作的超时。fixture 用发布包中的表组与 auth-control 初始化实现创建表，并按安全配置给不同服务主体授予最小表权限。
+CI 使用项目锁定的 Temurin JDK 21、HBase Testing Utility、Hadoop MiniKdc 和官方 Go etcd client `v3.5.23`。MiniKdc 每次生成随机 Kerberos 凭据与 keytab；HBase Testing Cluster 启动一个启用 Kerberos、HBase ACL 和 AccessController 的真实本地集群。HBase fixture 进程依赖锁定的 protobuf 2.5.0 ABI；fixture POM 显式选用该版本，避免继承应用的 protobuf 4.x。表初始化客户端仍将发布包 classpath 放在 fixture classpath 前，应用继续使用发布包中的 protobuf。fixture 在发布 ready 文件前，通过认证的 HBase Admin 等待 HMaster 报告配置数量的 live RegionServer；等待有独立上限，不改变后续表操作的超时。fixture 用发布包中的表组与 auth-control 初始化实现创建表，并按安全配置给不同服务主体授予最小表权限。
 
 J59.2 的 secure 配置模板作为配置结构来源，测试在 runner 私有临时目录中替换实际 namespace、HBase ZooKeeper 端口、cluster ID、loopback TLS、主体和 `secret://` 引用。服务口令、用户口令、keytab、TLS 私钥和 credential-encryption key 都由运行时随机生成，文件按 owner-only 权限保存。服务进程和容器的标准输出只进 runner 私有日志，不上传。初始化 helper 编译和运行时将已发布包的 classpath 排在 fixture 依赖之前，让被测工件中的共享依赖优先；fixture classpath 只补充测试集群所需类。
 
