@@ -291,9 +291,18 @@ class ScenarioReportTest(unittest.TestCase):
         report = verify.failure_report(
             "f" * 40, "table-initialization-command-execution", "java-timeout",
             failure_cause_category=category,
+            failure_java_exception="org.apache.hadoop.hbase.NotServingRegionException",
         )
         self.assertEqual(category, report["failure_cause_category"])
-        with self.assertRaisesRegex(verify.E2EError, r"\[cause=hbase-regionserver-unavailable\]"):
+        self.assertEqual(
+            "org.apache.hadoop.hbase.NotServingRegionException",
+            report["failure_java_exception"],
+        )
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"\[cause=hbase-regionserver-unavailable\] "
+                r"\[exception=org\.apache\.hadoop\.hbase\.NotServingRegionException\]"
+        ):
             verify.validate_report(report, "f" * 40, _provenance())
 
         unsafe = {**report, "failure_cause_category": "principal=/private/keytab"}
@@ -303,9 +312,18 @@ class ScenarioReportTest(unittest.TestCase):
         sanitized = verify.failure_report(
             "f" * 40, "table-initialization-command-execution", "java-timeout",
             failure_cause_category="principal=/private/keytab",
+            failure_java_exception="org.example.SecretException",
         )
         self.assertEqual("unknown", sanitized["failure_cause_category"])
         self.assertNotIn("principal", json.dumps(sanitized))
+        self.assertNotIn("failure_java_exception", sanitized)
+
+        unsafe_exception = {
+            **report,
+            "failure_java_exception": "org.example.SecretException",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe_exception, "f" * 40, _provenance())
 
     def test_timeout_report_requires_allowlisted_hbase_state_snapshot(self):
         state = "one-live-regionserver-no-hosted-regions"
@@ -852,9 +870,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
             abort_log = (
                 "ERROR ***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.IllegalStateException: private stack message\n"
             )
             log.write_text(abort_log, encoding="utf-8")
-            category = classify(log, 0)
+            category, exception_class = runner["_hbase_log_failure_diagnostics"](log, 0)
             report = verify.failure_report(
                 "f" * 40,
                 "table-initialization-command-execution",
@@ -862,11 +881,22 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
                 failure_cause_category=category,
                 failure_hbase_state="no-live-regionservers-dead-entry",
+                failure_java_exception=exception_class,
             )
             safe_report = json.dumps(report)
             self.assertEqual("hbase-regionserver-aborted", category)
+            self.assertEqual("java.lang.IllegalStateException", exception_class)
+            self.assertIn("java.lang.IllegalStateException", safe_report)
             self.assertNotIn("server-name", safe_report)
             self.assertNotIn("private reason", safe_report)
+            self.assertNotIn("private stack message", safe_report)
+            with self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"\[cause=hbase-regionserver-aborted\] "
+                    r"\[hbase-state=no-live-regionservers-dead-entry\] "
+                    r"\[exception=java\.lang\.IllegalStateException\]"
+            ):
+                verify.validate_report(report, "f" * 40, _provenance())
 
             log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
             start_offset = log.stat().st_size
@@ -889,7 +919,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         timeout_failure.failure_cause_category = "secret=/private/keytab"
         self.assertEqual("unknown", runner["_safe_failure_cause_category"](timeout_failure))
 
-    def test_table_initialization_attaches_only_the_hbase_cause_category(self):
+    def test_table_initialization_attaches_only_safe_hbase_diagnostics(self):
         runner = self._load_runner()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -908,9 +938,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             patch_classpath = mock.patch.object(
                 fixture, "_artifact_classpath", return_value="artifact-classpath",
             )
-            classify = mock.Mock(return_value="hbase-rpc-timeout")
+            diagnostics = mock.Mock(return_value=(
+                "hbase-rpc-timeout", "java.lang.IllegalStateException",
+            ))
             patch_classifier = mock.patch.dict(
-                runtime_globals, {"_hbase_log_failure_category": classify},
+                runtime_globals, {"_hbase_log_failure_diagnostics": diagnostics},
             )
             with patch_readiness, patch_classpath, patch_classifier, \
                     mock.patch.object(fixture, "_run_private", side_effect=timeout):
@@ -918,13 +950,17 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                     fixture._initialize_real_tables()
 
         self.assertEqual("hbase-rpc-timeout", captured.exception.failure_cause_category)
-        classify.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
+        self.assertEqual(
+            "java.lang.IllegalStateException", captured.exception.failure_java_exception,
+        )
+        diagnostics.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
         safe_report = verify.failure_report(
             "f" * 40,
             fixture.failure_stage,
             captured.exception.failure_class,
             captured.exception.failure_detail,
             runner["_safe_failure_cause_category"](captured.exception),
+            failure_java_exception=runner["_safe_failure_java_exception"](captured.exception),
         )
         self.assertNotIn("private exception message", json.dumps(safe_report))
 
