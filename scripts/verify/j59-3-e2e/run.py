@@ -52,6 +52,10 @@ IO_FAILURE_CLASSES = {
     errno.ENAMETOOLONG: "io-name-too-long",
     errno.EXDEV: "io-cross-device",
 }
+JAVA_FAILURE_CLASSES = frozenset({
+    "java-authentication", "java-permission", "java-timeout", "java-io",
+    "java-state", "java-linkage", "java-other",
+})
 
 
 class FixtureError(RuntimeError):
@@ -385,8 +389,14 @@ class SecureRuntimeFixture:
             self.trust_domain,
         ]
         krb5 = Path(_required(values, "krb5_conf"))
+        failure_marker = self.workspace / "table-initialization.failure-class"
+        failure_marker.unlink(missing_ok=True)
+        command.append(str(failure_marker))
         self.failure_stage = "table-initialization-command-execution"
-        self._run_private(command, "secure HBase table initialization", timeout=300, krb5=krb5)
+        self._run_private(
+            command, "secure HBase table initialization", timeout=300, krb5=krb5,
+            failure_marker=failure_marker,
+        )
         self.failure_stage = "table-initialization-completion"
         try:
             self.table_group_cluster_id = completion.read_text(encoding="ascii").strip()
@@ -704,7 +714,8 @@ class SecureRuntimeFixture:
             self.host_secret_parent_created = False
 
     def _run_private(self, command: list[str], label: str, *, timeout: int,
-                     krb5: Path | None = None, classify_javac: bool = False) -> None:
+                     krb5: Path | None = None, classify_javac: bool = False,
+                     failure_marker: Path | None = None) -> None:
         try:
             environment = dict(os.environ)
             if krb5 is not None:
@@ -723,9 +734,12 @@ class SecureRuntimeFixture:
             except subprocess.SubprocessError:
                 raise FixtureCommandError(f"{label} could not complete") from None
             if result.returncode != 0:
-                failure_class = (
-                    _javac_failure_class(result.stderr) if classify_javac else "command-exit"
-                )
+                if classify_javac:
+                    failure_class = _javac_failure_class(result.stderr)
+                elif failure_marker is not None:
+                    failure_class = _fixture_failure_marker_class(failure_marker)
+                else:
+                    failure_class = "command-exit"
                 raise FixtureCommandExitError(
                     f"{label} returned a failure status", failure_class,
                 )
@@ -876,6 +890,16 @@ def _failure_class(failure: Exception) -> str:
         if isinstance(failure, exception_type):
             return failure_class
     return "unexpected"
+
+
+def _fixture_failure_marker_class(marker: Path) -> str:
+    try:
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 64:
+            return "command-exit"
+        failure_class = marker.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return "command-exit"
+    return failure_class if failure_class in JAVA_FAILURE_CLASSES else "command-exit"
 
 
 def _javac_failure_class(diagnostics: str | None) -> str:
