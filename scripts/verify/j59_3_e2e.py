@@ -106,6 +106,19 @@ SAFE_TIMEOUT_CAUSE_CATEGORIES = frozenset({
     "hbase-io",
     "unknown",
 })
+SAFE_COMMAND_FAILURE_CATEGORIES = frozenset({
+    "maven-central-rate-limited",
+    "maven-checksum-mismatch",
+    "maven-lock-rejected",
+    "maven-model-invalid",
+    "maven-plugin-resolution",
+    "maven-artifact-not-found",
+    "maven-transfer-failure",
+    "maven-dependency-resolution",
+    "maven-dependency-conflict",
+    "maven-build-failure",
+    "unknown",
+})
 SAFE_TIMEOUT_HBASE_STATES = frozenset({
     "master-not-reported",
     "no-live-regionservers-dead-entry",
@@ -497,7 +510,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_cause_category: str | None = None,
                    failure_hbase_state: str | None = None,
                    failure_java_exception: str | None = None,
-                   failure_missing_java_class: str | None = None) -> dict[str, object]:
+                   failure_missing_java_class: str | None = None,
+                   failure_command_category: str | None = None) -> dict[str, object]:
     report = _expected_report_identity(candidate_sha)
     report.update(
         status="failed", failure_stage=failure_stage, failure_class=failure_class,
@@ -522,6 +536,13 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         if (failure_java_exception in MISSING_CLASS_EXCEPTION_TYPES
                 and _valid_timeout_missing_java_class(failure_missing_java_class)):
             report["failure_missing_java_class"] = failure_missing_java_class
+    if failure_stage == "fixture-dependencies" and failure_class == "command-exit":
+        report["failure_command_category"] = (
+            failure_command_category
+            if isinstance(failure_command_category, str)
+            and failure_command_category in SAFE_COMMAND_FAILURE_CATEGORIES
+            else "unknown"
+        )
     return report
 
 
@@ -575,6 +596,9 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     failure_class = report.get("failure_class")
     if failure_class == "java-timeout":
         allowed_fields.add("failure_cause_category")
+    if (report.get("failure_stage") == "fixture-dependencies"
+            and failure_class == "command-exit"):
+        allowed_fields.add("failure_command_category")
     if "failure_java_exception" in report and failure_class == "java-timeout":
         allowed_fields.add("failure_java_exception")
     if "failure_missing_java_class" in report and failure_class == "java-timeout":
@@ -587,6 +611,7 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     failure_detail = report.get("failure_detail")
     cause_category = report.get("failure_cause_category")
     hbase_state = report.get("failure_hbase_state")
+    command_category = report.get("failure_command_category")
     valid_detail = failure_detail is None or (
         isinstance(failure_class, str)
         and _valid_failure_detail(failure_class, failure_detail)
@@ -606,10 +631,17 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         and report.get("failure_java_exception") in MISSING_CLASS_EXCEPTION_TYPES
         and _valid_timeout_missing_java_class(report.get("failure_missing_java_class"))
     )
+    valid_command_category = not (
+        failure_stage == "fixture-dependencies" and failure_class == "command-exit"
+    ) or (
+        isinstance(command_category, str)
+        and command_category in SAFE_COMMAND_FAILURE_CATEGORIES
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
-            or not valid_java_exception or not valid_missing_java_class):
+            or not valid_java_exception or not valid_missing_java_class
+            or not valid_command_category):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -618,10 +650,12 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     exception_suffix = f" [exception={java_exception}]" if java_exception is not None else ""
     missing_class = report.get("failure_missing_java_class")
     missing_class_suffix = f" [missing-class={missing_class}]" if missing_class is not None else ""
+    command_category_suffix = (f" [command-category={command_category}]"
+                               if command_category is not None else "")
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
-        f"{exception_suffix}{missing_class_suffix}"
+        f"{exception_suffix}{missing_class_suffix}{command_category_suffix}"
     )
 
 

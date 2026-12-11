@@ -460,6 +460,28 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertEqual(server_protobuf.text, fixture_protobuf[0])
         self.assertEqual("4.36.2", app_protobuf)
 
+    def test_fixture_dependency_resolution_requests_private_maven_classification(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.workspace = Path(temporary)
+
+            def write_classpath(command, _label, **_kwargs):
+                output_argument = next(
+                    argument for argument in command
+                    if argument.startswith("-Dmdep.outputFile=")
+                )
+                classpath_file = Path(output_argument.split("=", maxsplit=1)[1])
+                classpath_file.write_text("fixture-dependency.jar", encoding="utf-8")
+
+            with mock.patch.object(fixture, "_run_private", side_effect=write_classpath) as run_private:
+                fixture._resolve_fixture_dependencies()
+
+        self.assertEqual("fixture-dependency.jar", fixture.fixture_classpath)
+        self.assertEqual(1, run_private.call_count)
+        self.assertTrue(run_private.call_args.kwargs["classify_maven"])
+
     def test_private_logs_are_created_after_the_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -703,6 +725,84 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 self._assert_private_command_failure(
                     runner, fixture, command_patch, expected_class, classify_javac,
                 )
+
+    def test_fixture_dependency_failure_exposes_only_a_maven_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        secret_diagnostic = (
+            "Could not transfer artifact private.group:private-artifact:1.0; "
+            "status code: 429; token=private-marker"
+        )
+
+        def fail_with_private_output(command, **kwargs):
+            kwargs["stdout"].write(secret_diagnostic.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 1)
+
+        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["mvnw", "dependency:build-classpath"],
+                    "HBase fixture dependency resolution", timeout=900,
+                    classify_maven=True,
+                )
+
+        self.assertEqual(
+            "maven-central-rate-limited", captured.exception.failure_command_category,
+        )
+        self.assertEqual("command-exit", captured.exception.failure_class)
+        report = verify.failure_report(
+            "f" * 40, "fixture-dependencies", "command-exit",
+            failure_command_category=captured.exception.failure_command_category,
+        )
+        report_text = json.dumps(report)
+        self.assertIn('"failure_command_category": "maven-central-rate-limited"', report_text)
+        self.assertNotIn("private.group", report_text)
+        self.assertNotIn("private-artifact", report_text)
+        self.assertNotIn("token=private-marker", report_text)
+        with self.assertRaisesRegex(verify.E2EError, "maven-central-rate-limited") as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private.group", str(failure.exception))
+        self.assertNotIn("token=private-marker", str(failure.exception))
+
+    def test_maven_failure_classifier_uses_only_fixed_categories(self):
+        runner = self._load_runner()
+        cases = (
+            ("status code: 429", "maven-central-rate-limited"),
+            ("Checksum validation failed for private/artifact", "maven-checksum-mismatch"),
+            ("SHA-256 mismatch for private/artifact", "maven-checksum-mismatch"),
+            ("maven-lock: private coordinate is unapproved", "maven-lock-rejected"),
+            ("Non-parseable POM private/pom.xml", "maven-model-invalid"),
+            ("No plugin found for prefix dependency", "maven-plugin-resolution"),
+            ("Could not find artifact private:artifact:1", "maven-artifact-not-found"),
+            ("Could not transfer artifact private:artifact:1", "maven-transfer-failure"),
+            ("Non-resolvable import POM private:artifact", "maven-dependency-resolution"),
+            ("Dependency convergence error private:artifact", "maven-dependency-conflict"),
+            ("BUILD FAILURE private/path token=marker", "maven-build-failure"),
+            ("unrecognized private diagnostic token=marker", "unknown"),
+        )
+        for diagnostics, expected_category in cases:
+            with self.subTest(category=expected_category):
+                self.assertEqual(
+                    expected_category, runner["_maven_failure_category"](diagnostics),
+                )
+
+        report = verify.failure_report(
+            "f" * 40, "fixture-dependencies", "command-exit",
+            failure_command_category="repository=https://private.invalid/token",
+        )
+        self.assertEqual("unknown", report["failure_command_category"])
+        unsafe_report = {
+            **report,
+            "failure_command_category": "repository=https://private.invalid/token",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values") as failure:
+            verify.validate_report(unsafe_report, "f" * 40, _provenance())
+        self.assertNotIn("private.invalid", str(failure.exception))
+
+        wrong_stage = {**report, "failure_stage": "image-runtime"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(wrong_stage, "f" * 40, _provenance())
 
     def test_private_command_environment_io_uses_a_command_category(self):
         runner = self._load_runner()

@@ -18,6 +18,8 @@ J59.3a 使用已经发布的 J59.1a artifact 执行安全端到端验收。验�
 
 CI 使用项目锁定的 Temurin JDK 21、HBase Testing Utility、Hadoop MiniKdc 和官方 Go etcd client `v3.5.23`。MiniKdc 每次生成随机 Kerberos 凭据与 keytab；HBase Testing Cluster 启动一个启用 Kerberos、HBase ACL 和 AccessController 的真实本地集群。HBase fixture 进程依赖锁定的 protobuf 2.5.0 ABI；fixture POM 显式选用该版本，避免继承应用的 protobuf 4.x。表初始化客户端仍将发布包 classpath 放在 fixture classpath 前，应用继续使用发布包中的 protobuf。fixture 在发布 ready 文件前，通过认证的 HBase Admin 等待 HMaster 报告配置数量的 live RegionServer；等待有独立上限，不改变后续表操作的超时。fixture 用发布包中的表组与 auth-control 初始化实现创建表，并按安全配置给不同服务主体授予最小表权限。
 
+fixture 依赖解析失败时，Maven 命令的 stdout/stderr 合并写入自动删除的临时文件，仅读取末尾 64 KiB 并映射为固定 `failure_command_category`；artifact 与 CI 摘要不包含原始输出、依赖坐标、仓库地址、路径或凭据。分类覆盖限流、传输、依赖/插件解析、锁校验、校验和与 POM 模型错误；无法识别时记为 `unknown`，报告仍保持失败并由 fail-closed 校验器验证。
+
 J59.2 的 secure 配置模板作为配置结构来源，测试在 runner 私有临时目录中替换实际 namespace、HBase ZooKeeper 端口、cluster ID、loopback TLS、主体和 `secret://` 引用。服务口令、用户口令、keytab、TLS 私钥和 credential-encryption key 都由运行时随机生成，文件按 owner-only 权限保存。服务进程和容器的标准输出只进 runner 私有日志，不上传。初始化 helper 编译和运行时将已发布包的 classpath 排在 fixture 依赖之前，让被测工件中的共享依赖优先；fixture classpath 只补充测试集群所需类。
 
 Java fixture 源码只创建隔离的 HBase/KDC，并在 J59.1 实际 artifact classpath 上调用初始化器。被测服务由 artifact 内的 `runtime/etcd-hbase` launcher 或由该 artifact `runtime/` 重建的容器镜像启动；不会从 `target/classes`、源码 classpath、本地未发布 JAR、模拟服务或假后端启动服务。
