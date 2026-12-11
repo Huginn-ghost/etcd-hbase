@@ -80,9 +80,11 @@ class FixtureCommandTimeoutError(FixtureError):
 class FixtureCommandExitError(FixtureError):
     """Raised when a fixture command returns a failure status."""
 
-    def __init__(self, message: str, failure_class: str = "command-exit"):
+    def __init__(self, message: str, failure_class: str = "command-exit",
+                 failure_detail: str | None = None):
         super().__init__(message)
         self.failure_class = failure_class
+        self.failure_detail = failure_detail
 
 
 @dataclass
@@ -739,12 +741,14 @@ class SecureRuntimeFixture:
             if result.returncode != 0:
                 if classify_javac:
                     failure_class = _javac_failure_class(result.stderr)
+                    failure_detail = None
                 elif failure_marker is not None:
-                    failure_class = _fixture_failure_marker_class(failure_marker)
+                    failure_class, failure_detail = _fixture_failure_marker_info(failure_marker)
                 else:
                     failure_class = "command-exit"
+                    failure_detail = None
                 raise FixtureCommandExitError(
-                    f"{label} returned a failure status", failure_class,
+                    f"{label} returned a failure status", failure_class, failure_detail,
                 )
         except OSError:
             raise FixtureCommandError(f"{label} command handling failed") from None
@@ -895,14 +899,40 @@ def _failure_class(failure: Exception) -> str:
     return "unexpected"
 
 
+def _safe_failure_detail(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureCommandExitError):
+        return None
+    if failure.failure_class != "java-no-such-field":
+        return None
+    detail = failure.failure_detail
+    if not isinstance(detail, str) or verify.SAFE_FAILURE_DETAIL.fullmatch(detail) is None:
+        return None
+    return detail
+
+
 def _fixture_failure_marker_class(marker: Path) -> str:
+    return _fixture_failure_marker_info(marker)[0]
+
+
+def _fixture_failure_marker_info(marker: Path) -> tuple[str, str | None]:
     try:
-        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 64:
-            return "command-exit"
-        failure_class = marker.read_text(encoding="ascii").strip()
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 256:
+            return "command-exit", None
+        marker_lines = marker.read_text(encoding="ascii").splitlines()
     except (OSError, UnicodeDecodeError):
-        return "command-exit"
-    return failure_class if failure_class in JAVA_FAILURE_CLASSES else "command-exit"
+        return "command-exit", None
+    if not marker_lines or len(marker_lines) > 2:
+        return "command-exit", None
+    failure_class = marker_lines[0]
+    if failure_class not in JAVA_FAILURE_CLASSES:
+        return "command-exit", None
+    if len(marker_lines) == 1:
+        return failure_class, None
+    failure_detail = marker_lines[1]
+    if (failure_class != "java-no-such-field"
+            or verify.SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is None):
+        return "command-exit", None
+    return failure_class, failure_detail
 
 
 def _javac_failure_class(diagnostics: str | None) -> str:
@@ -961,14 +991,19 @@ def main(argv: list[str] | None = None) -> int:
         if fixture is not None:
             failure_stage = fixture.failure_stage
         failure_class = _failure_class(failure)
+        failure_detail = _safe_failure_detail(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(
             args.report,
-            verify.failure_report(args.candidate_sha, failure_stage, failure_class),
+            verify.failure_report(
+                args.candidate_sha, failure_stage, failure_class, failure_detail,
+            ),
             0o600,
         )
+        detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
         print(
-            f"J59.3 runtime verification failed at {failure_stage} ({failure_class})",
+            f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
+            f"{detail_suffix}",
             file=sys.stderr,
         )
         return 2
