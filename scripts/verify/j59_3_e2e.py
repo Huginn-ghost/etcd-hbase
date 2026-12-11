@@ -55,7 +55,9 @@ FAILURE_STAGES = frozenset({
 })
 FAILURE_CLASSES = frozenset({
     "fixture", "verification", "timeout", "subprocess", "command-start", "command-error",
-    "command-timeout", "command-exit", "io", "unexpected", "not-run",
+    "command-timeout", "command-exit", "javac-missing-type", "javac-unresolved-symbol",
+    "javac-type-mismatch", "javac-signature-mismatch", "javac-toolchain", "javac-classpath",
+    "javac-error", "io", "unexpected", "not-run",
 })
 
 
