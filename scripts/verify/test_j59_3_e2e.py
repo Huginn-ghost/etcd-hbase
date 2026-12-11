@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import stat
 import subprocess
@@ -233,23 +234,38 @@ class ScenarioReportTest(unittest.TestCase):
             verify.validate_report(unsafe_detail, "f" * 40, _provenance())
 
     def test_timeout_report_allows_only_an_allowlisted_stage(self):
-        detail = "j59-3-fixture:InitializeFixture#await.timeout.tableGroupMetadataInitialization"
-        report = verify.failure_report(
-            "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
+        details = (
+            "tableGroupTableCreation",
+            "tableGroupMetadataInitialization",
+            "tableGroupCreateTable",
+            "tableGroupGetDescriptor",
+            "tableGroupGetRegions",
+            "tableGroupCheckEmpty",
         )
-        self.assertEqual("failed", report["status"])
-        with self.assertRaisesRegex(
-                verify.E2EError,
-                r"failed at table-initialization-command-execution \(java-timeout\)"
-                r" \[j59-3-fixture:InitializeFixture#await.timeout.tableGroupMetadataInitialization\]"):
-            verify.validate_report(report, "f" * 40, _provenance())
+        for stage in details:
+            detail = f"j59-3-fixture:InitializeFixture#await.timeout.{stage}"
+            report = verify.failure_report(
+                "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
+            )
+            self.assertEqual("failed", report["status"])
+            with self.subTest(stage=stage), self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"failed at table-initialization-command-execution \(java-timeout\) \["
+                    + re.escape(detail) + r"\]"):
+                verify.validate_report(report, "f" * 40, _provenance())
 
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable",
+        )
         unsafe = {**report, "failure_detail": "j59-3-fixture:InitializeFixture#secret=/private/keytab"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
         wrong_shape = {
             **report,
-            "failure_detail": "j59-3-fixture:InitializeFixture#await.identity.tableIdentityActivation",
+            "failure_detail": "j59-3-fixture:InitializeFixture#await.identity.tableGroupCreateTable",
         }
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(wrong_shape, "f" * 40, _provenance())
