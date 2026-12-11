@@ -54,7 +54,10 @@ IO_FAILURE_CLASSES = {
 }
 JAVA_FAILURE_CLASSES = frozenset({
     "java-authentication", "java-permission", "java-timeout", "java-io",
-    "java-state", "java-linkage", "java-other",
+    "java-state", "java-class-not-found", "java-no-such-method", "java-no-such-field",
+    "java-incompatible-class-change", "java-verify", "java-unsupported-version",
+    "java-class-initialization", "java-class-format", "java-bootstrap", "java-native-link",
+    "java-linkage", "java-other",
 })
 
 
