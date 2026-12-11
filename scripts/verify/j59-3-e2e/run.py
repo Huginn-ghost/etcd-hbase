@@ -36,6 +36,7 @@ SERVICE_GID = 65532
 STARTUP_TIMEOUT_SECONDS = 360
 SHUTDOWN_TIMEOUT_SECONDS = 45
 MAX_HBASE_DIAGNOSTIC_BYTES = 512 * 1024
+MAX_COMMAND_DIAGNOSTIC_BYTES = 64 * 1024
 IO_FAILURE_CLASSES = {
     errno.EACCES: "io-permission",
     errno.EPERM: "io-permission",
@@ -104,7 +105,8 @@ class FixtureCommandExitError(FixtureError):
                  failure_cause_category: str | None = None,
                  failure_hbase_state: str | None = None,
                  failure_java_exception: str | None = None,
-                 failure_missing_java_class: str | None = None):
+                 failure_missing_java_class: str | None = None,
+                 failure_command_category: str | None = None):
         super().__init__(message)
         self.failure_class = failure_class
         self.failure_detail = failure_detail
@@ -112,6 +114,7 @@ class FixtureCommandExitError(FixtureError):
         self.failure_hbase_state = failure_hbase_state
         self.failure_java_exception = failure_java_exception
         self.failure_missing_java_class = failure_missing_java_class
+        self.failure_command_category = failure_command_category
 
 
 @dataclass
@@ -217,7 +220,10 @@ class SecureRuntimeFixture:
             "-f", str(FIXTURE_DIR / "pom.xml"), "dependency:build-classpath",
             f"-Dmdep.outputFile={classpath_file}", "-Dmdep.includeScope=runtime",
         ]
-        self._run_private(command, "HBase fixture dependency resolution", timeout=900)
+        self._run_private(
+            command, "HBase fixture dependency resolution", timeout=900,
+            classify_maven=True,
+        )
         if not classpath_file.is_file() or not classpath_file.read_text(encoding="utf-8").strip():
             raise FixtureError("locked HBase fixture dependencies are unavailable")
         self.fixture_classpath = classpath_file.read_text(encoding="utf-8").strip()
@@ -768,18 +774,27 @@ class SecureRuntimeFixture:
 
     def _run_private(self, command: list[str], label: str, *, timeout: int,
                      krb5: Path | None = None, classify_javac: bool = False,
-                     failure_marker: Path | None = None) -> None:
+                     failure_marker: Path | None = None,
+                     classify_maven: bool = False) -> None:
         try:
             environment = dict(os.environ)
             if krb5 is not None:
                 environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
             try:
-                result = subprocess.run(command, cwd=ROOT, env=environment,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE if classify_javac else subprocess.DEVNULL,
-                                        check=False, timeout=timeout, text=classify_javac,
-                                        encoding="utf-8" if classify_javac else None,
-                                        errors="replace" if classify_javac else None)
+                command_diagnostics = None
+                if classify_maven:
+                    result, command_diagnostics = _run_with_bounded_output(
+                        command, environment, timeout,
+                    )
+                else:
+                    result = subprocess.run(
+                        command, cwd=ROOT, env=environment,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE if classify_javac else subprocess.DEVNULL,
+                        check=False, timeout=timeout, text=classify_javac,
+                        encoding="utf-8" if classify_javac else None,
+                        errors="replace" if classify_javac else None,
+                    )
             except subprocess.TimeoutExpired:
                 raise FixtureCommandTimeoutError(f"{label} timed out") from None
             except OSError:
@@ -799,9 +814,14 @@ class SecureRuntimeFixture:
                     failure_class = "command-exit"
                     failure_detail = None
                     failure_hbase_state = None
+                failure_command_category = (
+                    _maven_failure_category(command_diagnostics)
+                    if classify_maven else None
+                )
                 raise FixtureCommandExitError(
                     f"{label} returned a failure status", failure_class, failure_detail,
                     failure_hbase_state=failure_hbase_state,
+                    failure_command_category=failure_command_category,
                 )
         except OSError:
             raise FixtureCommandError(f"{label} command handling failed") from None
@@ -952,6 +972,61 @@ def _failure_class(failure: Exception) -> str:
     return "unexpected"
 
 
+def _run_with_bounded_output(
+    command: list[str], environment: dict[str, str], timeout: int,
+) -> tuple[subprocess.CompletedProcess[bytes], str | None]:
+    with tempfile.TemporaryFile(mode="w+b") as diagnostic_log:
+        result = subprocess.run(
+            command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+            stdout=diagnostic_log, stderr=subprocess.STDOUT, check=False,
+            timeout=timeout,
+        )
+        if result.returncode == 0:
+            return result, None
+        diagnostic_log.seek(0, os.SEEK_END)
+        diagnostic_size = diagnostic_log.tell()
+        diagnostic_log.seek(max(0, diagnostic_size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+        diagnostics = diagnostic_log.read(MAX_COMMAND_DIAGNOSTIC_BYTES).decode(
+            "utf-8", errors="replace",
+        )
+        return result, diagnostics
+
+
+MAVEN_FAILURE_CATEGORIES = (
+    (re.compile(r"(?:status code:\s*429|\bToo Many Requests\b)", re.IGNORECASE),
+     "maven-central-rate-limited"),
+    (re.compile(r"(?:Checksum validation failed|SHA-256 mismatch|"
+                r"checksums? (?:do not|does not) match)", re.IGNORECASE),
+     "maven-checksum-mismatch"),
+    (re.compile(r"(?:maven-lock:|Maven lock metadata mismatch)", re.IGNORECASE),
+     "maven-lock-rejected"),
+    (re.compile(r"(?:Malformed POM|Non-parseable POM|Unrecognised tag)", re.IGNORECASE),
+     "maven-model-invalid"),
+    (re.compile(r"(?:No plugin found for prefix|Plugin .* could not be resolved)", re.IGNORECASE),
+     "maven-plugin-resolution"),
+    (re.compile(r"(?:Could not find artifact|artifact .* was not found|status code:\s*404)",
+                re.IGNORECASE), "maven-artifact-not-found"),
+    (re.compile(r"(?:Could not transfer artifact|transfer failed|Connection timed out|"
+                r"Remote host terminated the handshake)", re.IGNORECASE),
+     "maven-transfer-failure"),
+    (re.compile(r"(?:Non-resolvable import POM|Could not resolve dependencies|"
+                r"artifacts could not be resolved)", re.IGNORECASE),
+     "maven-dependency-resolution"),
+    (re.compile(r"(?:Dependency convergence error|dependency version conflict)", re.IGNORECASE),
+     "maven-dependency-conflict"),
+    (re.compile(r"\bBUILD FAILURE\b", re.IGNORECASE), "maven-build-failure"),
+)
+
+
+def _maven_failure_category(diagnostics: str | None) -> str:
+    if not diagnostics:
+        return "unknown"
+    for pattern, category in MAVEN_FAILURE_CATEGORIES:
+        if pattern.search(diagnostics):
+            return category
+    return "unknown"
+
+
 def _private_log_offset(path: Path) -> int | None:
     try:
         if path.is_symlink() or not path.is_file():
@@ -1100,6 +1175,19 @@ def _safe_failure_hbase_state(failure: Exception) -> str | None:
     return state
 
 
+def _safe_failure_command_category(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureCommandExitError):
+        return None
+    if failure.failure_class != "command-exit":
+        return None
+    category = failure.failure_command_category
+    if category is None:
+        return None
+    if not isinstance(category, str) or category not in verify.SAFE_COMMAND_FAILURE_CATEGORIES:
+        return "unknown"
+    return category
+
+
 def _fixture_failure_marker_class(marker: Path) -> str:
     return _fixture_failure_marker_info(marker)[0]
 
@@ -1192,13 +1280,14 @@ def main(argv: list[str] | None = None) -> int:
         failure_hbase_state = _safe_failure_hbase_state(failure)
         failure_java_exception = _safe_failure_java_exception(failure)
         failure_missing_java_class = _safe_failure_missing_java_class(failure)
+        failure_command_category = _safe_failure_command_category(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(
             args.report,
             verify.failure_report(
                 args.candidate_sha, failure_stage, failure_class, failure_detail,
                 failure_cause_category, failure_hbase_state, failure_java_exception,
-                failure_missing_java_class,
+                failure_missing_java_class, failure_command_category,
             ),
             0o600,
         )
@@ -1211,10 +1300,12 @@ def main(argv: list[str] | None = None) -> int:
                             if failure_java_exception is not None else "")
         missing_class_suffix = (f" [missing-class={failure_missing_java_class}]"
                                 if failure_missing_java_class is not None else "")
+        command_category_suffix = (f" [command-category={failure_command_category}]"
+                                   if failure_command_category is not None else "")
         print(
             f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
             f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
-            f"{exception_suffix}{missing_class_suffix}",
+            f"{exception_suffix}{missing_class_suffix}{command_category_suffix}",
             file=sys.stderr,
         )
         return 2
