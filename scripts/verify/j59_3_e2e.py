@@ -70,6 +70,10 @@ FAILURE_CLASSES = frozenset({
     "java-class-initialization", "java-class-format", "java-bootstrap", "java-native-link",
     "java-linkage", "java-other", "unexpected", "not-run",
 })
+SAFE_FAILURE_DETAIL = re.compile(
+    r"(?:hbase|hadoop|zookeeper|protobuf|google|etcd-hbase|jvm|apache):"
+    r"[A-Za-z_$][A-Za-z0-9_$]{0,63}#[A-Za-z_$][A-Za-z0-9_$]{0,63}"
+)
 
 
 class E2EError(RuntimeError):
@@ -431,9 +435,13 @@ def validate_report(
     )
 
 
-def failure_report(candidate_sha: str, failure_stage: str, failure_class: str) -> dict[str, object]:
+def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
+                   failure_detail: str | None = None) -> dict[str, object]:
     report = _expected_report_identity(candidate_sha)
-    report.update(status="failed", failure_stage=failure_stage, failure_class=failure_class)
+    report.update(
+        status="failed", failure_stage=failure_stage, failure_class=failure_class,
+        failure_detail=failure_detail,
+    )
     return report
 
 
@@ -451,15 +459,26 @@ def _expected_report_identity(candidate_sha: str) -> dict[str, object]:
 
 
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
-    allowed_fields = set(expected_identity) | {"failure_stage", "failure_class"}
+    allowed_fields = set(expected_identity) | {"failure_stage", "failure_class", "failure_detail"}
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_stage = report.get("failure_stage")
     failure_class = report.get("failure_class")
+    failure_detail = report.get("failure_detail")
+    valid_detail = failure_detail is None or (
+        failure_class == "java-no-such-field"
+        and isinstance(failure_detail, str)
+        and SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is not None
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
-            or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES):
+            or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
+            or not valid_detail):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    raise E2EError(f"J59.3 runtime verification failed at {failure_stage} ({failure_class})")
+    detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
+    raise E2EError(
+        f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
+        f"{detail_suffix}"
+    )
 
 
 def _validate_digest_inventory(value: object) -> None:
