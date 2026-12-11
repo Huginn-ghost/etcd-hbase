@@ -71,7 +71,8 @@ public final class InitializeFixture {
 
   private enum HBaseFailureState {
     MASTER_NOT_REPORTED("master-not-reported"),
-    NO_LIVE_REGION_SERVERS("no-live-regionservers"),
+    NO_LIVE_REGION_SERVERS_WITH_DEAD_ENTRY("no-live-regionservers-dead-entry"),
+    NO_LIVE_REGION_SERVERS_WITHOUT_DEAD_ENTRY("no-live-regionservers-no-dead-entry"),
     ONE_LIVE_REGION_SERVER_NO_REGIONS("one-live-regionserver-no-hosted-regions"),
     ONE_LIVE_REGION_SERVER_WITH_REGIONS("one-live-regionserver-with-hosted-regions"),
     MULTIPLE_LIVE_REGION_SERVERS("multiple-live-regionservers"),
@@ -365,12 +366,17 @@ public final class InitializeFixture {
       AsyncConnection connection = provider.connectionFor(identity).toCompletableFuture()
           .get(1, TimeUnit.SECONDS);
       var metrics = connection.getAdmin().getClusterMetrics(EnumSet.of(
-          ClusterMetrics.Option.MASTER, ClusterMetrics.Option.LIVE_SERVERS))
+          ClusterMetrics.Option.MASTER, ClusterMetrics.Option.LIVE_SERVERS,
+          ClusterMetrics.Option.DEAD_SERVERS))
           .get(2, TimeUnit.SECONDS);
       if (metrics.getMasterName() == null) return HBaseFailureState.MASTER_NOT_REPORTED;
 
       var servers = metrics.getLiveServerMetrics();
-      if (servers.isEmpty()) return HBaseFailureState.NO_LIVE_REGION_SERVERS;
+      if (servers.isEmpty()) {
+        return metrics.getDeadServerNames().isEmpty()
+            ? HBaseFailureState.NO_LIVE_REGION_SERVERS_WITHOUT_DEAD_ENTRY
+            : HBaseFailureState.NO_LIVE_REGION_SERVERS_WITH_DEAD_ENTRY;
+      }
       if (servers.size() > 1) return HBaseFailureState.MULTIPLE_LIVE_REGION_SERVERS;
       boolean hasHostedRegions = servers.values().stream()
           .anyMatch(server -> !server.getRegionMetrics().isEmpty());
