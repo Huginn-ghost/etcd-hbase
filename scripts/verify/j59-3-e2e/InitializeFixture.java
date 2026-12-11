@@ -9,6 +9,7 @@ import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
 import io.etcdhbase.hbase.storage.AuthControlBinding;
 import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import io.etcdhbase.spi.salt.SaltProfile;
@@ -16,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -23,8 +25,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.access.UserPermission;
@@ -65,6 +69,21 @@ public final class InitializeFixture {
     }
   }
 
+  private enum HBaseFailureState {
+    MASTER_NOT_REPORTED("master-not-reported"),
+    NO_LIVE_REGION_SERVERS("no-live-regionservers"),
+    ONE_LIVE_REGION_SERVER_NO_REGIONS("one-live-regionserver-no-hosted-regions"),
+    ONE_LIVE_REGION_SERVER_WITH_REGIONS("one-live-regionserver-with-hosted-regions"),
+    MULTIPLE_LIVE_REGION_SERVERS("multiple-live-regionservers"),
+    UNKNOWN("unknown");
+
+    private final String marker;
+
+    HBaseFailureState(String marker) {
+      this.marker = marker;
+    }
+  }
+
   @FunctionalInterface
   private interface FixtureOperation<T> {
     T run() throws Exception;
@@ -72,6 +91,7 @@ public final class InitializeFixture {
 
   private static final class FixtureWaitTimeout extends TimeoutException {
     private final TimeoutStage stage;
+    private HBaseFailureState hbaseFailureState;
 
     FixtureWaitTimeout(TimeoutStage stage, Exception cause) {
       this.stage = stage;
@@ -95,8 +115,10 @@ public final class InitializeFixture {
       try {
         String failureClass = safeFailureClass(failure);
         String failureDetail = safeFailureDetail(failure);
+        String hbaseFailureState = safeFailureHBaseState(failure);
         String markerValue = failureDetail == null
             ? failureClass : failureClass + "\n" + failureDetail;
+        if (hbaseFailureState != null) markerValue += "\n" + hbaseFailureState;
         Files.writeString(failureMarker, markerValue);
       } catch (IOException ignored) {
         // The caller reports command-exit when the allowlisted marker cannot be written.
@@ -195,6 +217,15 @@ public final class InitializeFixture {
       return detail + "." + field;
     }
     return null;
+  }
+
+  private static String safeFailureHBaseState(Throwable failure) {
+    FixtureWaitTimeout timeout = findWaitTimeout(failure);
+    if (timeout == null || timeout.hbaseFailureState == null) return null;
+    if (specificTimeoutStage(failure, timeout.stage) != TimeoutStage.TABLE_GROUP_CREATE_TABLE) {
+      return null;
+    }
+    return timeout.hbaseFailureState.marker;
   }
 
   private static boolean isTimeoutFailure(Throwable failure) {
@@ -314,10 +345,45 @@ public final class InitializeFixture {
       var identity = withTimeoutStage(TimeoutStage.TABLE_IDENTITY_ACTIVATION,
           () -> provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
               adminPrincipal, adminKeytab)).toCompletableFuture().get(60, TimeUnit.SECONDS));
-      var initialized = withTimeoutStage(TimeoutStage.TABLE_GROUP_INITIALIZATION,
-          () -> M3TableGroupInitializer.initializeFresh(plan,
-              "sha256:" + plan.source().fingerprint(), identity, provider, pins));
-      return initialized.clusterId();
+      try {
+        var initialized = withTimeoutStage(TimeoutStage.TABLE_GROUP_INITIALIZATION,
+            () -> M3TableGroupInitializer.initializeFresh(plan,
+                "sha256:" + plan.source().fingerprint(), identity, provider, pins));
+        return initialized.clusterId();
+      } catch (FixtureWaitTimeout timeout) {
+        if (specificTimeoutStage(timeout, timeout.stage) == TimeoutStage.TABLE_GROUP_CREATE_TABLE) {
+          timeout.hbaseFailureState = hbaseFailureState(provider, identity);
+        }
+        throw timeout;
+      }
+    }
+  }
+
+  private static HBaseFailureState hbaseFailureState(
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity) {
+    try {
+      AsyncConnection connection = provider.connectionFor(identity).toCompletableFuture()
+          .get(1, TimeUnit.SECONDS);
+      var metrics = connection.getAdmin().getClusterMetrics(EnumSet.of(
+          ClusterMetrics.Option.MASTER, ClusterMetrics.Option.LIVE_SERVERS))
+          .get(2, TimeUnit.SECONDS);
+      if (metrics.getMasterName() == null) return HBaseFailureState.MASTER_NOT_REPORTED;
+
+      var servers = metrics.getLiveServerMetrics();
+      if (servers.isEmpty()) return HBaseFailureState.NO_LIVE_REGION_SERVERS;
+      if (servers.size() > 1) return HBaseFailureState.MULTIPLE_LIVE_REGION_SERVERS;
+      boolean hasHostedRegions = servers.values().stream()
+          .anyMatch(server -> !server.getRegionMetrics().isEmpty());
+      return hasHostedRegions
+          ? HBaseFailureState.ONE_LIVE_REGION_SERVER_WITH_REGIONS
+          : HBaseFailureState.ONE_LIVE_REGION_SERVER_NO_REGIONS;
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return HBaseFailureState.UNKNOWN;
+    } catch (LinkageError probeFailure) {
+      return HBaseFailureState.UNKNOWN;
+    } catch (Exception probeFailure) {
+      return HBaseFailureState.UNKNOWN;
     }
   }
 

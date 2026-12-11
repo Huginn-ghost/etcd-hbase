@@ -100,11 +100,13 @@ class FixtureCommandExitError(FixtureError):
 
     def __init__(self, message: str, failure_class: str = "command-exit",
                  failure_detail: str | None = None,
-                 failure_cause_category: str | None = None):
+                 failure_cause_category: str | None = None,
+                 failure_hbase_state: str | None = None):
         super().__init__(message)
         self.failure_class = failure_class
         self.failure_detail = failure_detail
         self.failure_cause_category = failure_cause_category
+        self.failure_hbase_state = failure_hbase_state
 
 
 @dataclass
@@ -776,13 +778,18 @@ class SecureRuntimeFixture:
                 if classify_javac:
                     failure_class = _javac_failure_class(result.stderr)
                     failure_detail = None
+                    failure_hbase_state = None
                 elif failure_marker is not None:
-                    failure_class, failure_detail = _fixture_failure_marker_info(failure_marker)
+                    failure_class, failure_detail, failure_hbase_state = (
+                        _fixture_failure_marker_info(failure_marker)
+                    )
                 else:
                     failure_class = "command-exit"
                     failure_detail = None
+                    failure_hbase_state = None
                 raise FixtureCommandExitError(
                     f"{label} returned a failure status", failure_class, failure_detail,
+                    failure_hbase_state=failure_hbase_state,
                 )
         except OSError:
             raise FixtureCommandError(f"{label} command handling failed") from None
@@ -994,28 +1001,48 @@ def _safe_failure_cause_category(failure: Exception) -> str | None:
     return category
 
 
+def _safe_failure_hbase_state(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureCommandExitError):
+        return None
+    if failure.failure_class != "java-timeout":
+        return None
+    if failure.failure_detail != verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
+        return None
+    state = failure.failure_hbase_state
+    if not isinstance(state, str) or not verify._valid_failure_hbase_state(state):
+        return "unknown"
+    return state
+
+
 def _fixture_failure_marker_class(marker: Path) -> str:
     return _fixture_failure_marker_info(marker)[0]
 
 
-def _fixture_failure_marker_info(marker: Path) -> tuple[str, str | None]:
+def _fixture_failure_marker_info(marker: Path) -> tuple[str, str | None, str | None]:
     try:
         if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 256:
-            return "command-exit", None
+            return "command-exit", None, None
         marker_lines = marker.read_text(encoding="ascii").splitlines()
     except (OSError, UnicodeDecodeError):
-        return "command-exit", None
-    if not marker_lines or len(marker_lines) > 2:
-        return "command-exit", None
+        return "command-exit", None, None
+    if not marker_lines or len(marker_lines) > 3:
+        return "command-exit", None, None
     failure_class = marker_lines[0]
     if failure_class not in JAVA_FAILURE_CLASSES:
-        return "command-exit", None
+        return "command-exit", None, None
     if len(marker_lines) == 1:
-        return failure_class, None
+        return failure_class, None, None
     failure_detail = marker_lines[1]
     if not verify._valid_failure_detail(failure_class, failure_detail):
-        return "command-exit", None
-    return failure_class, failure_detail
+        return "command-exit", None, None
+    if len(marker_lines) == 2:
+        return failure_class, failure_detail, None
+    failure_hbase_state = marker_lines[2]
+    if (failure_class != "java-timeout"
+            or failure_detail != verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+            or not verify._valid_failure_hbase_state(failure_hbase_state)):
+        return "command-exit", None, None
+    return failure_class, failure_detail, failure_hbase_state
 
 
 def _javac_failure_class(diagnostics: str | None) -> str:
@@ -1076,21 +1103,24 @@ def main(argv: list[str] | None = None) -> int:
         failure_class = _failure_class(failure)
         failure_detail = _safe_failure_detail(failure)
         failure_cause_category = _safe_failure_cause_category(failure)
+        failure_hbase_state = _safe_failure_hbase_state(failure)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(
             args.report,
             verify.failure_report(
                 args.candidate_sha, failure_stage, failure_class, failure_detail,
-                failure_cause_category,
+                failure_cause_category, failure_hbase_state,
             ),
             0o600,
         )
         detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
         cause_suffix = (f" [cause={failure_cause_category}]"
                         if failure_cause_category is not None else "")
+        hbase_state_suffix = (f" [hbase-state={failure_hbase_state}]"
+                              if failure_hbase_state is not None else "")
         print(
             f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-            f"{detail_suffix}{cause_suffix}",
+            f"{detail_suffix}{cause_suffix}{hbase_state_suffix}",
             file=sys.stderr,
         )
         return 2
