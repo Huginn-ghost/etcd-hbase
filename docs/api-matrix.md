@@ -1,8 +1,8 @@
 # 首版 API 与验证矩阵（J00.2）
 
-状态：待评审，所有服务实现和行为测试均未开始。版本、部署范围及调用证据见 [Milvus 调用基线](milvus-etcd-usage.md)。
+状态：静态覆盖清单；M3 runtime 已接入部分业务 handler，但 M5 协议组合和阶段验收仍未完成。版本、部署范围及调用证据见 [Milvus 调用基线](milvus-etcd-usage.md)。
 
-本矩阵落实开发计划第 4 节的完整首版范围。直接调用、client 自动调用及需求承诺分别标注；未观察到业务调用不会移除已承诺功能。原已明确不支持的能力验收真实拒绝行为。M0 骨架尚未实现的 handler 返回 UNIMPLEMENTED，不能把本文的“首版支持”视为当前已支持。
+本矩阵落实开发计划第 4 节的完整首版范围，并同时区分当前代码装配和阶段验收。M0/J06 协议骨架没有业务 handler；M3 table-group runtime 通过真实组件装配 KV、Watch、Auth、MemberList 和 Maintenance handler，Lease 取决于 M4 激活配置。没有装配的入口仍明确拒绝。下表的“当前代码状态”只说明源码调用链，不表示协议矩阵、跨副本组合或目标环境验收已完成。直接调用、client 自动调用及需求承诺分别标注；未观察到业务调用不会移除已承诺功能。
 
 ## 1 共用协议契约
 
@@ -51,10 +51,10 @@ Range 首版支持 KEY 的升序和降序；VERSION/CREATE/MOD/VALUE 排序明�
 | 无 Limit 普通 Range | len(Kvs) | 完整结果，不能返回半份 |
 | 有 Limit 普通 Range | 本页 len(Kvs)，不是全范围总数 | More 真实；L+1 可见匹配用于判定 |
 | 精确 CountOnly | 真实 0/1，Kvs 空 | 成功不存在与读取失败分开 |
-| 范围 CountOnly + Limit=1 | 真实存在性 0/1，Kvs 空 | More=false；不以随机数或缓存猜测存在性 |
+| 范围 CountOnly + Limit=1 | 真实存在性 0/1，Kvs 空 | 只读 metadata 并在首个 live key 停止；不存在时仍需核验所有相关 bucket；不计算总数 |
 | 其他范围 CountOnly | 明确 UNIMPLEMENTED | 不发起准确全范围计数 |
 
-普通 Range 的 revision 条件过滤也会产生 Count 差异：例如 key 的 modRevision=2，min_mod_revision=3 时，首版返回 Kvs=[]、Count=0；固定原生 etcd v3.5.23 返回 Kvs=[]、Count=1。精确 Get 和无正 Limit 范围均按过滤后的 len(Kvs) 返回；有 Limit 普通范围返回本页 len(Kvs)，范围 CountOnly+Limit=1 返回真实存在性 0/1。`testkit/count-policy.json` 的 schema 2 分别记录这些成功 Count 规则；对照器按请求语义识别，不把规则限制为 case 标签。仅允许 Count 转换，Kvs、More、Header、revision、错误及其他字段仍严格比较；双方成功但目标 Count 非法时，即使两侧 Count 相同也必须拒绝。失败观察不应用成功 Count 规则，response=null 时仍完整比较错误身份，同 code 的 FutureRev 与 Compacted 不能视为相同。
+普通 Range 的 revision 条件过滤也会产生 Count 差异：例如 key 的 modRevision=2，min_mod_revision=3 时，首版返回 Kvs=[]、Count=0；固定原生 etcd v3.5.23 返回 Kvs=[]、Count=1。精确 Get 和无正 Limit 范围均按过滤后的 len(Kvs) 返回；有 Limit 普通范围返回本页 len(Kvs)。源码中的 `CountOnly` 在 revision 元数据过滤之前按首个 live key 判存在，`Limit=1` 范围返回 0/1，不保证该 key 满足 revision 条件；该分支不计算过滤后总数。`testkit/count-policy.json` 的 schema 2 分别记录这些成功 Count 规则；对照器按请求语义识别，不把规则限制为 case 标签。仅允许 Count 转换，Kvs、More、Header、revision、错误及其他字段仍严格比较；双方成功但目标 Count 非法时，即使两侧 Count 相同也必须拒绝。失败观察不应用成功 Count 规则，response=null 时仍完整比较错误身份，同 code 的 FutureRev 与 Compacted 不能视为相同。
 
 原生 [MVCC Count 路径][mvcc-count] 对普通分页返回匹配总数，而 [Range 组装][range-response] 会截断 Kvs 并保留真实 More；CountOnly 返回空 KVs，仅在返回 Kvs 超过 Limit 时设置 More，因此 CountOnly+Limit=1 的 More=false，即使匹配数大于一。C03/C05 都需执行正反运行对照；不能用普通 Range 的额外记录规则要求 CountOnly 再扫描第二条。消费者与迁移工具的区别见调用基线的 Count 审计。
 
@@ -82,7 +82,7 @@ CreatedNotify 是 Go client 对创建响应的交付选项，不是 WatchCreateR
 | ID / wire RPC | 首版结果要求 | 依据及请求字段 | 实现任务 / 用例 |
 |---|---|---|---|
 | A01 `/etcdserverpb.Auth/Authenticate` | 验证实际后端身份/表组权限后返回 token；失败不能发 token；core 管理 session，provider 提供后端身份 | U09/U16 的 client 工厂经 client.getToken 自动调用；name/password，后续 metadata token | J04/J50/J51；C29/C30 |
-| A02 `/etcdserverpb.Auth/*` 管理方法（清单如下） | 每个 RPC 交付真实后端映射或明确 UNIMPLEMENTED；B03 尚待输入，不能声称已确定可映射能力或完整原生 RBAC | 首版管理矩阵要求；本轮未发现 Kafka 主路径直接调用这些管理 RPC | J51；C31 |
+| A02 `/etcdserverpb.Auth/*` 管理方法（清单如下） | 当前 AuthService 对启停、用户和角色管理 RPC 明确返回 UNIMPLEMENTED；不提供 etcd RBAC | 首版管理矩阵要求；本轮未发现 Kafka 主路径直接调用这些管理 RPC | J51；C31 |
 | O01 `/etcdserverpb.Cluster/MemberList` | Header 和成员 ID/ClientURLs 对应真实可达服务端点；ClientURLs 不为空，表组隔离有效 | U16；client AutoSync 或用户显式 Sync 也可发出；linearizable 字段行为对照 | J54/J67；C28 |
 | O02 `/etcdserverpb.Maintenance/Alarm` | GET/memberID/alarm 查询返回真实可解释状态；ACTIVATE/DEACTIVATE 的支持或拒绝明确，不冒充 Raft alarm 管理 | U16 的 AlarmList 映射到 Alarm GET | J54；C28/C32 |
 | O03 `/etcdserverpb.Maintenance/Status` | Header/version/dbSize/leader/Raft专属字段/errors/dbSizeInUse/isLearner 等字段逐项有真实来源或明确兼容说明；不能简单返回零值健康状态 | 需求承诺、client 库/etcdctl 入口；本轮未发现直接业务调用 | J54/J67；C32 |
@@ -90,7 +90,7 @@ CreatedNotify 是 Go client 对创建响应的交付选项，不是 WatchCreateR
 | X02 Maintenance 原生管理 | Defragment/Hash/HashKV/Snapshot/MoveLeader/Downgrade 明确 UNIMPLEMENTED | 原生 Snapshot 不等于本服务的 admin 备份 | J54/J57；C33 |
 | X03 Lock / Election 服务 | Lock/Unlock、Campaign/Proclaim/Leader/Observe/Resign 明确 UNIMPLEMENTED | 原生专用服务不等于 Milvus 用 Txn/Lease/Watch 自行实现的主备协调 | J54；C33 |
 
-Status 的 `dbSize` 和 `dbSizeInUse` 是 HBase StoreFile 近似投影：分别为压缩和未压缩字节之和，后者可以大于前者。范围是当前表组配置的 system、primary 和可选 current 表的主 region；包含 StoreFile 中保留的历史版本等数据，不包含尚在 MemStore 中的数据，也不等同于有效 KV 大小、原生 etcd 的 bbolt in-use 空间或磁盘总占用。每次 Status 读取时采样，region 指标并非同一时刻的原子快照；进程内采样记录包含表组、表数量和完成时间。任一预期 region 的指标不可得时，两个字段为 0，`errors` 包含 `table-group size metrics unavailable`，不能当作空表。
+当前 M3 `Maintenance.Status` handler 已接线，但它返回的是非 Raft 兼容投影：`leader` 映射当前提交 owner 的 member ID；`raftIndex`、`raftTerm` 和 `raftAppliedIndex` 固定为 0，并在 `errors` 声明 Raft 指标不可用，不表示健康 Raft 状态。`version` 来自构建信息，Header revision 来自控制行。Status 的 `dbSize` 和 `dbSizeInUse` 是 HBase StoreFile 近似投影：分别为压缩和未压缩字节之和，后者可以大于前者。范围是当前表组配置的 system、primary 和可选 current 表的主 region；包含 StoreFile 中保留的历史版本等数据，不包含尚在 MemStore 中的数据，也不等同于有效 KV 大小、原生 etcd 的 bbolt in-use 空间或磁盘总占用。每次 Status 读取时采样，region 指标并非同一时刻的原子快照；进程内采样记录包含表组、表数量和完成时间。任一预期 region 的指标不可得时，两个字段为 0，`errors` 包含 `table-group size metrics unavailable`，不能当作空表。源码接线和字段投影不等于 C32/J54 验收通过。
 
 A02 管理方法完整清单：AuthEnable、AuthDisable、AuthStatus、UserAdd、UserGet、UserList、UserDelete、UserChangePassword、UserGrantRole、UserRevokeRole、RoleAdd、RoleGet、RoleList、RoleDelete、RoleGrantPermission、RoleRevokePermission。其 protobuf 请求/响应字段随固定 descriptor 校验；映射范围和实际后端权限在 J51 附逐方法报告。本轮保留这一完整验收责任，不虚构目标环境能力。
 
@@ -162,59 +162,59 @@ J07 建立请求/结果驱动；对应功能阶段执行协议对照；M6 再执
 
 ## 8 完整 gRPC 方法清单
 
-此清单核对固定 descriptor、请求/响应字段、Milvus 调用编号与实现任务；它是静态覆盖清单，不表示 C01–C33 完整业务验收通过。所有当前生产 handler 仍返回 `UNIMPLEMENTED`。
+此清单核对固定 descriptor、请求/响应字段、Milvus 调用编号与实现任务；它是静态覆盖清单，不表示 C01–C33 完整业务验收通过。M0/J06 默认骨架的业务 handler 仍为 `UNIMPLEMENTED`；M3 runtime 装配情况按下表逐 RPC 标出，不能把代码存在当作同候选验证结果。
 
-**表 7 完整 gRPC 方法清单与 M0 拒绝边界**
+**表 7 完整 gRPC 方法清单与当前代码状态**
 
-| RPC method | Request → response | Stream shape | First-release | usage_id | Tasks | Cases | M0 behavior / rejection |
+| RPC method | Request → response | Stream shape | First-release | usage_id | Tasks | Cases | 当前代码状态 / 拒绝边界 |
 |---|---|---|---|---|---|---|---|
-| `etcdserverpb.Auth/AuthDisable` | `etcdserverpb.AuthDisableRequest` → `etcdserverpb.AuthDisableResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/AuthEnable` | `etcdserverpb.AuthEnableRequest` → `etcdserverpb.AuthEnableResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/AuthStatus` | `etcdserverpb.AuthStatusRequest` → `etcdserverpb.AuthStatusResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/Authenticate` | `etcdserverpb.AuthenticateRequest` → `etcdserverpb.AuthenticateResponse` | unary | supported | U09, U16 | J04, J50, J51 | C29, C30 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Auth/RoleAdd` | `etcdserverpb.AuthRoleAddRequest` → `etcdserverpb.AuthRoleAddResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/RoleDelete` | `etcdserverpb.AuthRoleDeleteRequest` → `etcdserverpb.AuthRoleDeleteResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/RoleGet` | `etcdserverpb.AuthRoleGetRequest` → `etcdserverpb.AuthRoleGetResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/RoleGrantPermission` | `etcdserverpb.AuthRoleGrantPermissionRequest` → `etcdserverpb.AuthRoleGrantPermissionResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/RoleList` | `etcdserverpb.AuthRoleListRequest` → `etcdserverpb.AuthRoleListResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/RoleRevokePermission` | `etcdserverpb.AuthRoleRevokePermissionRequest` → `etcdserverpb.AuthRoleRevokePermissionResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserAdd` | `etcdserverpb.AuthUserAddRequest` → `etcdserverpb.AuthUserAddResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserChangePassword` | `etcdserverpb.AuthUserChangePasswordRequest` → `etcdserverpb.AuthUserChangePasswordResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserDelete` | `etcdserverpb.AuthUserDeleteRequest` → `etcdserverpb.AuthUserDeleteResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserGet` | `etcdserverpb.AuthUserGetRequest` → `etcdserverpb.AuthUserGetResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserGrantRole` | `etcdserverpb.AuthUserGrantRoleRequest` → `etcdserverpb.AuthUserGrantRoleResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserList` | `etcdserverpb.AuthUserListRequest` → `etcdserverpb.AuthUserListResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Auth/UserRevokeRole` | `etcdserverpb.AuthUserRevokeRoleRequest` → `etcdserverpb.AuthUserRevokeRoleResponse` | unary | conditional | — | J51 | C31 | 当前 M0：UNIMPLEMENTED；后续支持范围须经后端映射验收。 |
-| `etcdserverpb.Cluster/MemberAdd` | `etcdserverpb.MemberAddRequest` → `etcdserverpb.MemberAddResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Cluster/MemberList` | `etcdserverpb.MemberListRequest` → `etcdserverpb.MemberListResponse` | unary | supported | U16 | J54, J67 | C28 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Cluster/MemberPromote` | `etcdserverpb.MemberPromoteRequest` → `etcdserverpb.MemberPromoteResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Cluster/MemberRemove` | `etcdserverpb.MemberRemoveRequest` → `etcdserverpb.MemberRemoveResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Cluster/MemberUpdate` | `etcdserverpb.MemberUpdateRequest` → `etcdserverpb.MemberUpdateResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.KV/Compact` | `etcdserverpb.CompactionRequest` → `etcdserverpb.CompactionResponse` | unary | supported | — | J52 | C14 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.KV/DeleteRange` | `etcdserverpb.DeleteRangeRequest` → `etcdserverpb.DeleteRangeResponse` | unary | supported | U04, U11, U15 | J33, J43, J44 | C09, C10, C18, C27 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.KV/Put` | `etcdserverpb.PutRequest` → `etcdserverpb.PutResponse` | unary | supported | U04, U05, U12, U14, U15 | J30, J41, J66 | C01, C07, C08, C16, C24, C26, C27 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.KV/Range` | `etcdserverpb.RangeRequest` → `etcdserverpb.RangeResponse` | unary | supported | U01, U02, U03, U05, U07, U08, U09, U10, U13, U14, U15, U16 | J14, J15, J25, J34, J35, J36, J63 | C01, C02, C03, C04, C05, C06, C23, C26, C27, C28 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.KV/Txn` | `etcdserverpb.TxnRequest` → `etcdserverpb.TxnResponse` | unary | supported | U04, U05, U12, U13 | J31, J32, J41, J43, J44 | C11, C12, C13, C16, C24, C25 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Lease/LeaseGrant` | `etcdserverpb.LeaseGrantRequest` → `etcdserverpb.LeaseGrantResponse` | unary | supported | U05 | J40 | C08, C15, C16 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Lease/LeaseKeepAlive` | `etcdserverpb.LeaseKeepAliveRequest` → `etcdserverpb.LeaseKeepAliveResponse` | bidirectional-streaming | supported | U06 | J42 | C17 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Lease/LeaseLeases` | `etcdserverpb.LeaseLeasesRequest` → `etcdserverpb.LeaseLeasesResponse` | unary | supported | — | J40 | C15 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Lease/LeaseRevoke` | `etcdserverpb.LeaseRevokeRequest` → `etcdserverpb.LeaseRevokeResponse` | unary | supported | U06 | J41, J43 | C18 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Lease/LeaseTimeToLive` | `etcdserverpb.LeaseTimeToLiveRequest` → `etcdserverpb.LeaseTimeToLiveResponse` | unary | supported | U06 | J40 | C15, C18 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Maintenance/Alarm` | `etcdserverpb.AlarmRequest` → `etcdserverpb.AlarmResponse` | unary | mixed | U16 | J54 | C28, C32 | 当前 M0：UNIMPLEMENTED；后续仅实现已明确映射的操作。 |
-| `etcdserverpb.Maintenance/Defragment` | `etcdserverpb.DefragmentRequest` → `etcdserverpb.DefragmentResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/Downgrade` | `etcdserverpb.DowngradeRequest` → `etcdserverpb.DowngradeResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/Hash` | `etcdserverpb.HashRequest` → `etcdserverpb.HashResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/HashKV` | `etcdserverpb.HashKVRequest` → `etcdserverpb.HashKVResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/MoveLeader` | `etcdserverpb.MoveLeaderRequest` → `etcdserverpb.MoveLeaderResponse` | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/Snapshot` | `etcdserverpb.SnapshotRequest` → `etcdserverpb.SnapshotResponse` | server-streaming | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `etcdserverpb.Maintenance/Status` | `etcdserverpb.StatusRequest` → `etcdserverpb.StatusResponse` | unary | supported | — | J54, J67 | C32 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `etcdserverpb.Watch/Watch` | `etcdserverpb.WatchRequest` → `etcdserverpb.WatchResponse` | bidirectional-streaming | supported | U07, U08, U13 | J44, J45, J46, J47 | C19, C20, C21, C22 | 当前 M0：UNIMPLEMENTED；后续按协议交付真实结果与错误。 |
-| `v3lockpb.Lock/Lock` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3lockpb.Lock/Unlock` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3electionpb.Election/Campaign` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3electionpb.Election/Proclaim` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3electionpb.Election/Leader` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3electionpb.Election/Observe` | external proto | server-streaming | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
-| `v3electionpb.Election/Resign` | external proto | unary | unsupported | — | J54 | C33 | 当前 M0：UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Auth/AuthDisable` | `etcdserverpb.AuthDisableRequest` → `etcdserverpb.AuthDisableResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/AuthEnable` | `etcdserverpb.AuthEnableRequest` → `etcdserverpb.AuthEnableResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/AuthStatus` | `etcdserverpb.AuthStatusRequest` → `etcdserverpb.AuthStatusResponse` | unary | conditional | — | J51 | C31 | M3 authenticated runtime installs read-only AuthStatus; M0/J06 skeleton has no handler. J51/C31 receipt remains missing. |
+| `etcdserverpb.Auth/Authenticate` | `etcdserverpb.AuthenticateRequest` → `etcdserverpb.AuthenticateResponse` | unary | supported | U09, U16 | J04, J50, J51 | C29, C30 | M3 authenticated runtime bridges to persistent AuthSessionService; M0/J06 skeleton has no handler. Cross-replica and full M5 receipts remain missing. |
+| `etcdserverpb.Auth/RoleAdd` | `etcdserverpb.AuthRoleAddRequest` → `etcdserverpb.AuthRoleAddResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/RoleDelete` | `etcdserverpb.AuthRoleDeleteRequest` → `etcdserverpb.AuthRoleDeleteResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/RoleGet` | `etcdserverpb.AuthRoleGetRequest` → `etcdserverpb.AuthRoleGetResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/RoleGrantPermission` | `etcdserverpb.AuthRoleGrantPermissionRequest` → `etcdserverpb.AuthRoleGrantPermissionResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/RoleList` | `etcdserverpb.AuthRoleListRequest` → `etcdserverpb.AuthRoleListResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/RoleRevokePermission` | `etcdserverpb.AuthRoleRevokePermissionRequest` → `etcdserverpb.AuthRoleRevokePermissionResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserAdd` | `etcdserverpb.AuthUserAddRequest` → `etcdserverpb.AuthUserAddResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserChangePassword` | `etcdserverpb.AuthUserChangePasswordRequest` → `etcdserverpb.AuthUserChangePasswordResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserDelete` | `etcdserverpb.AuthUserDeleteRequest` → `etcdserverpb.AuthUserDeleteResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserGet` | `etcdserverpb.AuthUserGetRequest` → `etcdserverpb.AuthUserGetResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserGrantRole` | `etcdserverpb.AuthUserGrantRoleRequest` → `etcdserverpb.AuthUserGrantRoleResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserList` | `etcdserverpb.AuthUserListRequest` → `etcdserverpb.AuthUserListResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Auth/UserRevokeRole` | `etcdserverpb.AuthUserRevokeRoleRequest` → `etcdserverpb.AuthUserRevokeRoleResponse` | unary | conditional | — | J51 | C31 | M0/J06 与 M3 AuthService 对认证启停及用户/角色管理均返回 UNIMPLEMENTED；本版不提供这些管理能力。 |
+| `etcdserverpb.Cluster/MemberAdd` | `etcdserverpb.MemberAddRequest` → `etcdserverpb.MemberAddResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Cluster/MemberList` | `etcdserverpb.MemberListRequest` → `etcdserverpb.MemberListResponse` | unary | supported | U16 | J54, J67 | C28 | M3 runtime installs table-group-scoped MemberListGateway; M0/J06 skeleton has no handler. J54/C28 receipt remains missing. |
+| `etcdserverpb.Cluster/MemberPromote` | `etcdserverpb.MemberPromoteRequest` → `etcdserverpb.MemberPromoteResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Cluster/MemberRemove` | `etcdserverpb.MemberRemoveRequest` → `etcdserverpb.MemberRemoveResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Cluster/MemberUpdate` | `etcdserverpb.MemberUpdateRequest` → `etcdserverpb.MemberUpdateResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.KV/Compact` | `etcdserverpb.CompactionRequest` → `etcdserverpb.CompactionResponse` | unary | supported | — | J52 | C14 | M3 runtime installs CompactGateway; `physical=true` waits service KV/system-record completion proofs, not HBase HFile reclamation. M0/J06 skeleton has no handler. J52 receipt remains incomplete. |
+| `etcdserverpb.KV/DeleteRange` | `etcdserverpb.DeleteRangeRequest` → `etcdserverpb.DeleteRangeResponse` | unary | supported | U04, U11, U15 | J33, J43, J44 | C09, C10, C18, C27 | M3 runtime routes DeleteRange through the table-group TxnGateway; M0/J06 skeleton has no handler. |
+| `etcdserverpb.KV/Put` | `etcdserverpb.PutRequest` → `etcdserverpb.PutResponse` | unary | supported | U04, U05, U12, U14, U15 | J30, J41, J66 | C01, C07, C08, C16, C24, C26, C27 | M3 runtime installs PutGateway; M0/J06 skeleton has no handler. |
+| `etcdserverpb.KV/Range` | `etcdserverpb.RangeRequest` → `etcdserverpb.RangeResponse` | unary | supported | U01, U02, U03, U05, U07, U08, U09, U10, U13, U14, U15, U16 | J14, J15, J25, J34, J35, J36, J63 | C01, C02, C03, C04, C05, C06, C23, C26, C27, C28 | M3 runtime routes Range through TxnGateway/TxnReadExecutor; M0/J06 skeleton has no handler. Count boundary is documented above. |
+| `etcdserverpb.KV/Txn` | `etcdserverpb.TxnRequest` → `etcdserverpb.TxnResponse` | unary | supported | U04, U05, U12, U13 | J31, J32, J41, J43, J44 | C11, C12, C13, C16, C24, C25 | M3 runtime installs TxnGateway; M0/J06 skeleton has no handler. |
+| `etcdserverpb.Lease/LeaseGrant` | `etcdserverpb.LeaseGrantRequest` → `etcdserverpb.LeaseGrantResponse` | unary | supported | U05 | J40 | C08, C15, C16 | M3 runtime installs only when `m4_lease_api_enabled=true` and activation validates; otherwise `UNIMPLEMENTED`. M4/J50-J51 receipts remain required. |
+| `etcdserverpb.Lease/LeaseKeepAlive` | `etcdserverpb.LeaseKeepAliveRequest` → `etcdserverpb.LeaseKeepAliveResponse` | bidirectional-streaming | supported | U06 | J42 | C17 | M3 runtime installs only when `m4_lease_api_enabled=true` and activation validates; otherwise `UNIMPLEMENTED`. M4/J50-J51 receipts remain required. |
+| `etcdserverpb.Lease/LeaseLeases` | `etcdserverpb.LeaseLeasesRequest` → `etcdserverpb.LeaseLeasesResponse` | unary | supported | — | J40 | C15 | M3 runtime installs only when `m4_lease_api_enabled=true` and activation validates; otherwise `UNIMPLEMENTED`. |
+| `etcdserverpb.Lease/LeaseRevoke` | `etcdserverpb.LeaseRevokeRequest` → `etcdserverpb.LeaseRevokeResponse` | unary | supported | U06 | J41, J43 | C18 | M3 runtime installs only when `m4_lease_api_enabled=true` and activation validates; otherwise `UNIMPLEMENTED`. |
+| `etcdserverpb.Lease/LeaseTimeToLive` | `etcdserverpb.LeaseTimeToLiveRequest` → `etcdserverpb.LeaseTimeToLiveResponse` | unary | supported | U06 | J40 | C15, C18 | M3 runtime installs only when `m4_lease_api_enabled=true` and activation validates; otherwise `UNIMPLEMENTED`. |
+| `etcdserverpb.Maintenance/Alarm` | `etcdserverpb.AlarmRequest` → `etcdserverpb.AlarmResponse` | unary | mixed | U16 | J54 | C28, C32 | M3 runtime installs GET for persisted NOSPACE/CORRUPT alarm records only when the stores provide alarm support; other actions and unavailable-handler paths return `UNIMPLEMENTED`. M0/J06 skeleton has no handler. |
+| `etcdserverpb.Maintenance/Defragment` | `etcdserverpb.DefragmentRequest` → `etcdserverpb.DefragmentResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/Downgrade` | `etcdserverpb.DowngradeRequest` → `etcdserverpb.DowngradeResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/Hash` | `etcdserverpb.HashRequest` → `etcdserverpb.HashResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/HashKV` | `etcdserverpb.HashKVRequest` → `etcdserverpb.HashKVResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/MoveLeader` | `etcdserverpb.MoveLeaderRequest` → `etcdserverpb.MoveLeaderResponse` | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/Snapshot` | `etcdserverpb.SnapshotRequest` → `etcdserverpb.SnapshotResponse` | server-streaming | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `etcdserverpb.Maintenance/Status` | `etcdserverpb.StatusRequest` → `etcdserverpb.StatusResponse` | unary | supported | — | J54, J67 | C32 | M3 runtime installs the non-Raft projection documented above; M0/J06 skeleton has no handler. J54/C32 receipt remains missing. |
+| `etcdserverpb.Watch/Watch` | `etcdserverpb.WatchRequest` → `etcdserverpb.WatchResponse` | bidirectional-streaming | supported | U07, U08, U13 | J44, J45, J46, J47 | C19, C20, C21, C22 | M3 runtime installs WatchGateway only when M4 Lease activation supplies the event-history runtime; M0/J06 skeleton has no handler. Full C19-C22 receipts remain required. |
+| `v3lockpb.Lock/Lock` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3lockpb.Lock/Unlock` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3electionpb.Election/Campaign` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3electionpb.Election/Proclaim` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3electionpb.Election/Leader` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3electionpb.Election/Observe` | external proto | server-streaming | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
+| `v3electionpb.Election/Resign` | external proto | unary | unsupported | — | J54 | C33 | M0/J06 未装配；M3 runtime 不实现此 RPC，gRPC 返回 UNIMPLEMENTED；首版明确不支持。 |
 
 这七项 Lock/Election 方法固定于 etcd v3.5.23，上游源文件路径记录在 `testkit/cases/m0-wire.json`；它们不属于已 vendored 的三个公共 API proto，当前明确返回 `UNIMPLEMENTED`。J07 还使用固定 Go server 模块生成的服务描述验证这七项方法的流形态。
