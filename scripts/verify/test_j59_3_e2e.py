@@ -546,6 +546,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture.fixture_ready = root / "ready.properties"
         fixture.helper_classes = root / "classes"
         fixture.fixture_classpath = "fixture-classpath"
+        fixture.hbase_diagnostic_offset = None
         fixture.client_principal = "client@EXAMPLE"
         fixture.trust_domain = "example"
         return fixture
@@ -855,6 +856,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fixture = self._table_initialization_fixture(runner, root)
+            fixture.hbase_diagnostic_offset = 31
             values = self._table_initialization_values(root)
             runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
             timeout = runner["FixtureCommandExitError"](
@@ -868,14 +870,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             patch_classpath = mock.patch.object(
                 fixture, "_artifact_classpath", return_value="artifact-classpath",
             )
-            patch_offset = mock.patch.dict(
-                runtime_globals, {"_private_log_offset": mock.Mock(return_value=31)},
-            )
             classify = mock.Mock(return_value="hbase-rpc-timeout")
             patch_classifier = mock.patch.dict(
                 runtime_globals, {"_hbase_log_failure_category": classify},
             )
-            with patch_readiness, patch_classpath, patch_offset, patch_classifier, \
+            with patch_readiness, patch_classpath, patch_classifier, \
                     mock.patch.object(fixture, "_run_private", side_effect=timeout):
                 with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
                     fixture._initialize_real_tables()
@@ -890,6 +889,38 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             runner["_safe_failure_cause_category"](captured.exception),
         )
         self.assertNotIn("private exception message", json.dumps(safe_report))
+
+    def test_hbase_diagnostic_window_starts_when_fixture_becomes_ready(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        startup_log = b"ERROR private startup detail\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture.logs = root / "private-logs"
+            fixture.logs.mkdir()
+            fixture.fixture_root = root / "fixture"
+            fixture.fixture_root.mkdir()
+            fixture.helper_classes = root / "classes"
+            fixture.fixture_classpath = "fixture-classpath"
+            ready = fixture.fixture_root / "ready.properties"
+            ready.write_text("ready=true\n", encoding="ascii")
+
+            def start_fixture(command, **kwargs):
+                kwargs["stdout"].write(startup_log)
+                kwargs["stdout"].flush()
+                return mock.Mock()
+
+            try:
+                with mock.patch.object(
+                    fixture_type._start_hbase.__globals__["subprocess"],
+                    "Popen",
+                    side_effect=start_fixture,
+                ):
+                    fixture._start_hbase()
+                self.assertEqual(len(startup_log), fixture.hbase_diagnostic_offset)
+            finally:
+                fixture._close_fixture_log()
 
     def test_private_java_command_uses_only_a_valid_failure_marker(self):
         runner = self._load_runner()
