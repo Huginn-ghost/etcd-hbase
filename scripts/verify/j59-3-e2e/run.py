@@ -477,13 +477,48 @@ class SecureRuntimeFixture:
     def _initialize_auth_registry(self) -> None:
         command = [
             "java", "-cp", self._artifact_classpath(), "io.etcdhbase.server.AuthRegistryAdminCommand",
-            "initialize", "--config", str(self._config_path(PACKAGE_ENDPOINTS[0])),
+        ]
+        options = [
+            "--config", str(self._config_path(PACKAGE_ENDPOINTS[0])),
             "--m3-config", str(self._activation_path(PACKAGE_ENDPOINTS[0])),
             "--inventory", str(self.config_dir / "inventory.json"),
         ]
-        self._run_private(command, "published runtime authentication registry initialization", timeout=180,
-                          krb5=self.package_secrets / "krb5.conf",
-                          classify_auth_registry=True)
+        krb5 = self.package_secrets / "krb5.conf"
+        command.extend(("initialize", *options))
+        plan_command = [*command[:4], "plan", *options]
+        hbase_log = self.logs / "secure-hbase-fixture.log"
+        hbase_log_offset = _private_log_offset(hbase_log)
+        try:
+            self._run_private(
+                command, "published runtime authentication registry initialization", timeout=180,
+                krb5=krb5, classify_auth_registry=True,
+            )
+        except FixtureCommandExitError as failure:
+            self._classify_auth_registry_failure(
+                failure, plan_command, krb5, hbase_log, hbase_log_offset,
+            )
+            raise
+
+    def _classify_auth_registry_failure(
+        self, failure: FixtureCommandExitError, plan_command: list[str], krb5: Path,
+        hbase_log: Path, hbase_log_offset: int | None,
+    ) -> None:
+        if failure.failure_command_category != "auth-registry-input-or-backend-unavailable":
+            return
+        try:
+            self._run_private(
+                plan_command, "published authentication registry read-only plan", timeout=180,
+                krb5=krb5, classify_auth_registry=True,
+            )
+        except FixtureCommandExitError:
+            failure.failure_command_category = "auth-registry-plan-failed"
+            return
+        except FixtureError:
+            return
+        hbase_category = _hbase_log_failure_category(hbase_log, hbase_log_offset)
+        failure.failure_command_category = _auth_registry_hbase_failure_category(
+            "auth-registry-backend-unavailable", hbase_category,
+        )
 
     def _exercise_package_instances(self) -> None:
         for endpoint in PACKAGE_ENDPOINTS:
@@ -1039,6 +1074,17 @@ AUTH_REGISTRY_FAILURE_MESSAGES = (
     ("auth-registry input or backend unavailable",
      "auth-registry-input-or-backend-unavailable"),
 )
+AUTH_REGISTRY_HBASE_FAILURE_CATEGORIES = {
+    "hbase-master-unavailable": "auth-registry-hbase-master-unavailable",
+    "hbase-regionserver-unavailable": "auth-registry-hbase-regionserver-unavailable",
+    "hbase-regionserver-aborted": "auth-registry-hbase-regionserver-aborted",
+    "hbase-rpc-timeout": "auth-registry-hbase-rpc-timeout",
+    "hbase-permission-denied": "auth-registry-hbase-permission-denied",
+    "hbase-table-state": "auth-registry-hbase-table-state",
+    "zookeeper-unavailable": "auth-registry-zookeeper-unavailable",
+    "jvm-resource-exhausted": "auth-registry-jvm-resource-exhausted",
+    "hbase-io": "auth-registry-hbase-io",
+}
 
 
 def _auth_registry_failure_category(diagnostics: str | None) -> str:
@@ -1049,6 +1095,15 @@ def _auth_registry_failure_category(diagnostics: str | None) -> str:
         if message in lines:
             return category
     return "unknown"
+
+
+def _auth_registry_hbase_failure_category(
+    command_category: str | None, hbase_category: str,
+) -> str | None:
+    backend_category = "auth-registry-backend-unavailable"
+    if command_category != backend_category:
+        return command_category
+    return AUTH_REGISTRY_HBASE_FAILURE_CATEGORIES.get(hbase_category, backend_category)
 
 
 def _private_log_offset(path: Path) -> int | None:

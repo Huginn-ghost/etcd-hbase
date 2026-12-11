@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import re
 import runpy
@@ -486,6 +487,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         runner = self._load_runner()
         fixture_type = runner["SecureRuntimeFixture"]
         fixture = fixture_type.__new__(fixture_type)
+        fixture.logs = Path("fixture-logs")
         fixture.package_secrets = Path("fixture-secrets")
         fixture.config_dir = Path("fixture-config")
         with mock.patch.object(fixture, "_artifact_classpath", return_value="published.jar"):
@@ -838,13 +840,46 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                     runner["_auth_registry_failure_category"](diagnostics),
                 )
 
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-backend-unavailable", "hbase-permission-denied",
+            ),
+        )
+        self.assertEqual(
+            "auth-registry-backend-unavailable",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-backend-unavailable", "unknown",
+            ),
+        )
+        self.assertEqual(
+            "auth-registry-conflict",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-conflict", "hbase-permission-denied",
+            ),
+        )
+
         report = verify.failure_report(
             "f" * 40, "auth-registry", "command-exit",
-            failure_command_category="auth-registry-conflict",
+            failure_command_category="auth-registry-hbase-permission-denied",
         )
-        self.assertEqual("auth-registry-conflict", report["failure_command_category"])
+        plan_report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="auth-registry-plan-failed",
+        )
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied", report["failure_command_category"],
+        )
+        self.assertEqual("auth-registry-plan-failed", plan_report["failure_command_category"])
         self.assertNotIn("private", json.dumps(report))
-        with self.assertRaisesRegex(verify.E2EError, "auth-registry-conflict") as failure:
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-plan-failed",
+        ) as plan_failure:
+            verify.validate_report(plan_report, "f" * 40, _provenance())
+        self.assertNotIn("private", str(plan_failure.exception))
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-hbase-permission-denied",
+        ) as failure:
             verify.validate_report(report, "f" * 40, _provenance())
         self.assertNotIn("private", str(failure.exception))
 
@@ -857,6 +892,66 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             failure_command_category="maven-build-failure",
         )
         self.assertEqual("unknown", wrong_category["failure_command_category"])
+
+    def test_auth_registry_failure_uses_only_new_hbase_log_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.logs = Path("fixture-logs")
+        fixture.package_secrets = Path("fixture-secrets")
+        fixture.config_dir = Path("fixture-config")
+        failure = runner["FixtureCommandExitError"](
+            "private command failure", failure_command_category=(
+                "auth-registry-input-or-backend-unavailable"
+            ),
+        )
+        plan_command_succeeded = None
+        offset_reader = mock.Mock(return_value=32)
+        hbase_classifier = mock.Mock(return_value="hbase-permission-denied")
+        run_private = mock.Mock(side_effect=[failure, plan_command_succeeded])
+
+        with ExitStack() as patches:
+            patches.enter_context(mock.patch.object(
+                fixture, "_artifact_classpath", return_value="published.jar",
+            ))
+            patches.enter_context(mock.patch.object(fixture, "_run_private", run_private))
+            patches.enter_context(mock.patch.dict(fixture_type._run_private.__globals__, {
+                "_private_log_offset": offset_reader,
+                "_hbase_log_failure_category": hbase_classifier,
+            }))
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._initialize_auth_registry()
+
+        log_path = fixture.logs / "secure-hbase-fixture.log"
+        offset_reader.assert_called_once_with(log_path)
+        hbase_classifier.assert_called_once_with(log_path, 32)
+        self.assertEqual(2, run_private.call_count)
+        self.assertEqual("initialize", run_private.call_args_list[0].args[0][4])
+        self.assertEqual("plan", run_private.call_args_list[1].args[0][4])
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied",
+            captured.exception.failure_command_category,
+        )
+
+    def test_auth_registry_read_only_plan_failure_classifies_original_failure(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        plan_failure = runner["FixtureCommandExitError"]("private plan failure")
+        initialization_failure = runner["FixtureCommandExitError"](
+            "private init failure",
+            failure_command_category="auth-registry-input-or-backend-unavailable",
+        )
+        with mock.patch.object(fixture, "_run_private", side_effect=plan_failure):
+            fixture._classify_auth_registry_failure(
+                initialization_failure,
+                ["java", "-cp", "published", "AuthRegistryAdminCommand", "plan"],
+                Path("krb5.conf"), Path("hbase.log"), None,
+            )
+
+        self.assertEqual(
+            "auth-registry-plan-failed", initialization_failure.failure_command_category,
+        )
+        self.assertIsNone(plan_failure.failure_command_category)
 
     def test_auth_registry_command_failure_never_exposes_private_output(self):
         runner = self._load_runner()

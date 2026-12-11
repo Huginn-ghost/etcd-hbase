@@ -123,6 +123,17 @@ SAFE_AUTH_REGISTRY_FAILURE_CATEGORIES = frozenset({
     "auth-registry-conflict",
     "auth-registry-write-outcome-unknown",
     "auth-registry-input-or-backend-unavailable",
+    "auth-registry-plan-failed",
+    "auth-registry-backend-unavailable",
+    "auth-registry-hbase-master-unavailable",
+    "auth-registry-hbase-regionserver-unavailable",
+    "auth-registry-hbase-regionserver-aborted",
+    "auth-registry-hbase-rpc-timeout",
+    "auth-registry-hbase-permission-denied",
+    "auth-registry-hbase-table-state",
+    "auth-registry-zookeeper-unavailable",
+    "auth-registry-jvm-resource-exhausted",
+    "auth-registry-hbase-io",
     "unknown",
 })
 SAFE_COMMAND_FAILURE_CATEGORIES = (
