@@ -7,6 +7,7 @@ require a source-bound package, validated image archive, and completed observer 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -31,6 +32,7 @@ PREDECESSOR_TASKS = tuple(f"J{number}" for number in range(50, 59))
 TASK_REPORT_SCHEMA = "etcd-hbase-m5-task-report/v1"
 TASK_SELECTOR_SCHEMA = "etcd-hbase-m5-task-cases/v1"
 PREDECESSOR_SUMMARY_SCHEMA = "etcd-hbase-m5-predecessor-summary-set/v1"
+J59_E2E_EVIDENCE_SCHEMA = "etcd-hbase-m5-j59-3-evidence/v1"
 MAX_TASK_SUMMARY_BYTES = 4 * 1024 * 1024
 REQUIREMENTS = {
     "history-table-layout", "native-cell-versions-layout", "authenticated-identity",
@@ -41,6 +43,37 @@ REQUIREMENTS = {
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+J59_E2E_IDENTITY = {
+    "j591_pr": 93,
+    "j591_head": "e2edb0a300ad55fcdf66656f46fa5b857e88f251",
+    "workflow_run_id": 48540973738,
+    "artifact_name": "j59-1-public-build-48540973738-1",
+    "artifact_digest": "sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0",
+    "j592_head": "1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0",
+}
+J59_E2E_ENDPOINTS = ("https://127.0.0.1:23791", "https://127.0.0.1:23792")
+J59_E2E_SCENARIOS = (
+    "authenticate", "kv", "txn", "lease-grant-register", "lease-keepalive",
+    "watch", "lease-expiry", "lease-revoke", "compact", "graceful-close",
+    "authenticate-rejection", "request-timeout", "request-cancellation",
+)
+J59_E2E_LIFECYCLE = (
+    "dual-instance", "service-recreation", "graceful-shutdown",
+    "container-stop", "credential-cleanup", "cancel-cleanup",
+)
+J59_E2E_REQUIREMENTS = frozenset({
+    "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
+    "native-client-end-to-end", "restart-and-shutdown",
+})
+J59_E2E_REPORT_FIELDS = frozenset({
+    "candidate_sha", "j591_pr", "j591_head", "workflow_run_id", "artifact_name",
+    "artifact_digest", "j592_head", "status", "client_version", "image_digest",
+    "endpoints", "runs", "runtime_package", "lifecycle",
+})
+J59_E2E_PROVENANCE_FIELDS = frozenset({
+    "j591_pr", "j591_head", "workflow_run_id", "artifact_name", "artifact_digest",
+    "j592_head", "runtime_root", "runtime_package", "status",
+})
 
 
 def unique_pairs(pairs):
@@ -324,6 +357,229 @@ def validate_task_summary_document(summary, registry, commit, tree, task_id):
     if (summary["tasks"] != expected_tasks or summary["profiles"] != expected_profiles
             or summary["stage_requirements"] != expected_requirements):
         raise ValueError(f"{task_id} task summary has missing or out-of-scope evidence")
+    return summary
+
+
+def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
+    """Map a passing J59.3 report and verified provenance to one J59 task summary."""
+    validate_registry_document(registry)
+    if not COMMIT.fullmatch(commit) or not COMMIT.fullmatch(tree) or not isinstance(run_id, str) \
+            or not NAME.fullmatch(run_id):
+        raise ValueError("invalid J59.3 candidate or task-summary run identity")
+    if not isinstance(report, dict) or report.get("status") != "passed":
+        raise ValueError("J59.3 report is missing or not passing")
+    if set(report) != J59_E2E_REPORT_FIELDS:
+        raise ValueError("J59.3 report has missing or unapproved fields")
+    if not isinstance(provenance, dict) or set(provenance) != J59_E2E_PROVENANCE_FIELDS:
+        raise ValueError("J59.1 provenance has missing or unapproved fields")
+
+    expected_report_identity = {
+        "candidate_sha": commit,
+        **J59_E2E_IDENTITY,
+        "status": "passed",
+    }
+    for field, expected in expected_report_identity.items():
+        if report.get(field) != expected:
+            raise ValueError(f"J59.3 report has invalid or stale {field}")
+        if field != "candidate_sha" and field != "status" and provenance.get(field) != expected:
+            raise ValueError(f"J59.1 provenance does not match the pinned {field}")
+    if provenance.get("status") != "provenance-verified":
+        raise ValueError("J59.1 provenance was not verified")
+
+    runtime_root = provenance.get("runtime_root")
+    if not isinstance(runtime_root, str):
+        raise ValueError("J59.1 provenance runtime root is invalid")
+    evidence_path(runtime_root)
+    package = provenance.get("runtime_package")
+    if not isinstance(package, dict) or set(package) != {"package_files", "jars", "j591_image_id"}:
+        raise ValueError("J59.1 package provenance has missing or unapproved fields")
+    for inventory_name in ("package_files", "jars"):
+        inventory = package[inventory_name]
+        if not isinstance(inventory, dict) or not inventory:
+            raise ValueError("J59.1 package provenance inventory is empty or invalid")
+        for filename, digest in inventory.items():
+            if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_./+-]+", filename):
+                raise ValueError("J59.1 package provenance contains an invalid file name")
+            relative = PurePosixPath(filename)
+            if relative.is_absolute() or ".." in relative.parts or "\\" in filename:
+                raise ValueError("J59.1 package provenance contains an unsafe file name")
+            if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+                raise ValueError("J59.1 package provenance contains an invalid file digest")
+    image_id = package.get("j591_image_id")
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("J59.1 provenance has no valid immutable image ID")
+    if report.get("runtime_package") != package:
+        raise ValueError("J59.3 report package inventory differs from verified provenance")
+    if report.get("client_version") != "v3.5.23":
+        raise ValueError("J59.3 report does not use the pinned Go client")
+    image_digest = report.get("image_digest")
+    if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+        raise ValueError("J59.3 report has no valid runtime image digest")
+    if image_digest != image_id:
+        raise ValueError("J59.3 runtime image digest differs from the pinned J59.1 image ID")
+
+    endpoints = report.get("endpoints")
+    if (not isinstance(endpoints, list) or len(endpoints) != len(J59_E2E_ENDPOINTS)
+            or any(not isinstance(endpoint, str) for endpoint in endpoints)
+            or set(endpoints) != set(J59_E2E_ENDPOINTS)):
+        raise ValueError("J59.3 report does not cover both pinned runtime endpoints")
+    expected_runs = {(target, endpoint) for target in ("package", "image")
+                     for endpoint in J59_E2E_ENDPOINTS}
+    runs = report.get("runs")
+    if not isinstance(runs, list) or len(runs) != len(expected_runs):
+        raise ValueError("J59.3 report has an incomplete package/image scenario matrix")
+    observed_runs = set()
+    for run in runs:
+        if not isinstance(run, dict) or set(run) != {"target", "endpoint", "scenarios"}:
+            raise ValueError("J59.3 scenario execution record is invalid")
+        target, endpoint = run.get("target"), run.get("endpoint")
+        if not isinstance(target, str) or not isinstance(endpoint, str):
+            raise ValueError("J59.3 scenario execution target or endpoint is invalid")
+        identity = (target, endpoint)
+        if identity not in expected_runs or identity in observed_runs:
+            raise ValueError("J59.3 scenario execution target or endpoint is invalid")
+        observed_runs.add(identity)
+        scenarios = run.get("scenarios")
+        if not isinstance(scenarios, list) or len(scenarios) != len(J59_E2E_SCENARIOS):
+            raise ValueError("J59.3 scenario execution record is incomplete")
+        observed_scenarios = []
+        for item in scenarios:
+            if not isinstance(item, dict) or set(item) != {"name", "status"}:
+                raise ValueError("J59.3 scenario outcome is invalid")
+            if item.get("status") != "passed" or item.get("name") not in J59_E2E_SCENARIOS:
+                raise ValueError("a required J59.3 API scenario failed or was skipped")
+            observed_scenarios.append(item["name"])
+        if Counter(observed_scenarios) != Counter(J59_E2E_SCENARIOS):
+            raise ValueError("J59.3 scenario execution record omits or duplicates a required scenario")
+    if observed_runs != expected_runs:
+        raise ValueError("J59.3 report omits a package/image endpoint execution")
+
+    lifecycle = report.get("lifecycle")
+    if not isinstance(lifecycle, list) or len(lifecycle) != len(J59_E2E_LIFECYCLE):
+        raise ValueError("J59.3 report has incomplete lifecycle evidence")
+    lifecycle_names = []
+    for item in lifecycle:
+        if (not isinstance(item, dict) or set(item) != {"name", "status"}
+                or item.get("status") != "passed" or item.get("name") not in J59_E2E_LIFECYCLE):
+            raise ValueError("a required J59.3 lifecycle check failed or was skipped")
+        lifecycle_names.append(item["name"])
+    if Counter(lifecycle_names) != Counter(J59_E2E_LIFECYCLE):
+        raise ValueError("J59.3 report omits or duplicates a required lifecycle check")
+
+    task = next(item for item in registry["tasks"] if item["id"] == "J59")
+    if not task["profiles"]:
+        raise ValueError("J59 task report has no registered profiles")
+    _, selector_digest, selected_profiles = load_task_selector(
+        registry, "J59", require_committed=True)
+    selected_requirements = {
+        requirement for profile in task["profiles"] for requirement in profile["requirements"]
+    }
+    if selected_requirements != J59_E2E_REQUIREMENTS:
+        raise ValueError("J59 selector requirements do not match the J59.3 evidence scope")
+    selected_test_names = [
+        case["test"] for profile in selected_profiles.values() for case in profile["cases"]
+    ]
+    expected_test_names = [*J59_E2E_SCENARIOS, *J59_E2E_LIFECYCLE]
+    expected_tests = sum(
+        len(suite["tests"]) for profile in task["profiles"] for suite in profile["suites"]
+    )
+    if (expected_tests <= 0 or expected_tests != len(expected_test_names)
+            or Counter(selected_test_names) != Counter(expected_test_names)):
+        raise ValueError("J59 committed selector is missing required J59.3 tests or has zero tests")
+
+    summary = {
+        "schema": TASK_REPORT_SCHEMA,
+        "scope": "task-only",
+        "task": "J59",
+        "status": "passed",
+        "aggregate_status": "pending",
+        "source_commit": commit,
+        "source_tree": tree,
+        "run_id": run_id,
+        "tasks": {
+            registered_task["id"]: "passed" if registered_task["id"] == "J59" else "pending"
+            for registered_task in registry["tasks"]
+        },
+        "profiles": {profile["id"]: "passed" for profile in task["profiles"]},
+        "stage_requirements": {
+            requirement: "passed" if requirement in selected_requirements else "pending"
+            for requirement in registry["stage_requirements"]
+        },
+        "tests": expected_tests,
+    }
+    validate_task_summary_document(summary, registry, commit, tree, "J59")
+    return summary, selector_digest
+
+
+def read_bounded_regular_file(path, label, *, limit=MAX_TASK_SUMMARY_BYTES):
+    """Read one stable regular file without following a final-component symlink."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f"{label} is missing, linked, or oversized")
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as failure:
+        raise ValueError(f"{label} is missing, linked, or oversized") from failure
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+            raise ValueError(f"{label} is missing, linked, or oversized")
+        chunks = []
+        size = 0
+        while True:
+            block = os.read(descriptor, min(1024 * 1024, limit + 1 - size))
+            if not block:
+                break
+            size += len(block)
+            if size > limit:
+                raise ValueError(f"{label} is missing, linked, or oversized")
+            chunks.append(block)
+        after = os.fstat(descriptor)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError(f"{label} changed while being read")
+        return b"".join(chunks)
+    except OSError as failure:
+        raise ValueError(f"{label} changed while being read") from failure
+    finally:
+        os.close(descriptor)
+
+
+def validate_j59_e2e_bundle(run_root, manifest, registry, commit, tree, run_id):
+    """Revalidate the copied J59.3 report and provenance attached to an M5 run."""
+    fields = {"schema", "source_commit", "source_tree", "report_file", "report_sha256",
+              "provenance_file", "provenance_sha256", "selector_sha256"}
+    if (not isinstance(manifest, dict) or set(manifest) != fields
+            or manifest["schema"] != J59_E2E_EVIDENCE_SCHEMA
+            or manifest["source_commit"] != commit or manifest["source_tree"] != tree
+            or manifest["report_file"] != "j59-3-evidence/report.json"
+            or manifest["provenance_file"] != "j59-3-evidence/provenance.json"
+            or not isinstance(manifest["report_sha256"], str)
+            or not DIGEST.fullmatch(manifest["report_sha256"])
+            or not isinstance(manifest["provenance_sha256"], str)
+            or not DIGEST.fullmatch(manifest["provenance_sha256"])
+            or not isinstance(manifest["selector_sha256"], str)
+            or not DIGEST.fullmatch(manifest["selector_sha256"])):
+        raise ValueError("J59.3 evidence manifest is invalid or bound to another candidate")
+    root = Path(run_root)
+    directory = root / "j59-3-evidence"
+    if root.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        raise ValueError("J59.3 evidence bundle is missing or linked")
+    report_data = read_bounded_regular_file(directory / "report.json", "J59.3 report")
+    provenance_data = read_bounded_regular_file(directory / "provenance.json", "J59.1 provenance")
+    if (hashlib.sha256(report_data).hexdigest() != manifest["report_sha256"]
+            or hashlib.sha256(provenance_data).hexdigest() != manifest["provenance_sha256"]):
+        raise ValueError("J59.3 report or provenance differs from its evidence manifest")
+    try:
+        report = json.loads(report_data.decode("utf-8"), object_pairs_hook=unique_pairs)
+        provenance = json.loads(provenance_data.decode("utf-8"), object_pairs_hook=unique_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError) as failure:
+        raise ValueError("J59.3 report or provenance is not valid UTF-8 JSON") from failure
+    summary, selector_digest = validate_j59_3_receipt(
+        report, provenance, registry, commit, tree, run_id)
+    if selector_digest != manifest["selector_sha256"]:
+        raise ValueError("J59 committed selector differs from its J59.3 evidence manifest")
     return summary
 
 
@@ -662,9 +918,10 @@ def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=
             or not DIGEST.fullmatch(registry_digest)):
         raise ValueError("invalid artifact root or source identity")
     run = read_json(root / "run.json")
+    run_fields = {"schema", "run_id", "source_commit", "registry_sha256", "dependency_status",
+                  "source_tree", "started_ns", "finished_ns", "tasks"}
     if (not isinstance(run, dict)
-            or set(run) != {"schema", "run_id", "source_commit", "registry_sha256", "dependency_status",
-                            "source_tree", "started_ns", "finished_ns", "tasks"}
+            or frozenset(run) not in {frozenset(run_fields), frozenset(run_fields | {"j59_3_evidence"})}
             or run["schema"] != "etcd-hbase-m5-run/v1" or run["run_id"] != root.name
             or not isinstance(run["run_id"], str) or not NAME.fullmatch(run["run_id"])
             or run["source_commit"] != commit or run["source_tree"] != tree
@@ -673,6 +930,10 @@ def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=
         raise ValueError("run identity or dependency status differs")
     if selected_task_id == "J59":
         validate_predecessor_summary_bundle(root, registry, commit, tree)
+    j59_summary = None
+    if selected_task_id in (None, "J59") and "j59_3_evidence" in run:
+        j59_summary = validate_j59_e2e_bundle(
+            root, run["j59_3_evidence"], registry, commit, tree, run["run_id"])
     started, finished = run["started_ns"], run["finished_ns"]
     if (type(started) is not int or type(finished) is not int
             or not 0 < started <= finished <= time.time_ns()):
@@ -701,6 +962,20 @@ def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=
             actual[item["id"]] = item
         if set(actual) != {profile["id"] for profile in task["profiles"]}:
             raise ValueError("profile results are incomplete or unexpected")
+        if current_task_id == "J59" and j59_summary is not None:
+            expected_pending = {
+                profile["id"]: {"id": profile["id"], "status": "pending"}
+                for profile in task["profiles"]
+            }
+            if actual != expected_pending:
+                raise ValueError("J59 task profiles must be derived only from the validated J59.3 receipt")
+            summary["profiles"][current_task_id] = j59_summary["profiles"]
+            summary["tasks"][current_task_id] = "passed"
+            summary["tests"] += j59_summary["tests"]
+            for requirement, status in j59_summary["stage_requirements"].items():
+                if status == "passed":
+                    summary["stage_requirements"][requirement] = "passed"
+            continue
         if selected_task_id is not None and selected_task_id != current_task_id:
             expected_pending = {
                 profile["id"]: {"id": profile["id"], "status": "pending"}
@@ -774,6 +1049,30 @@ def committed_registry():
     return commit, tree, hashlib.sha256(data).hexdigest()
 
 
+def validate_j59_3_input_root(evidence_root, registry, commit, tree, run_id):
+    root = Path(evidence_root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("J59.3 evidence input root is missing or linked")
+    children = list(root.iterdir())
+    if {path.name for path in children} != {"report.json", "provenance.json"} or len(children) != 2:
+        raise ValueError("J59.3 evidence input must contain only report.json and provenance.json")
+    report_data = read_bounded_regular_file(root / "report.json", "J59.3 report")
+    provenance_data = read_bounded_regular_file(root / "provenance.json", "J59.1 provenance")
+    try:
+        report = json.loads(report_data.decode("utf-8"), object_pairs_hook=unique_pairs)
+        provenance = json.loads(provenance_data.decode("utf-8"), object_pairs_hook=unique_pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError) as failure:
+        raise ValueError("J59.3 report or provenance is not valid UTF-8 JSON") from failure
+    summary, selector_digest = validate_j59_3_receipt(
+        report, provenance, registry, commit, tree, run_id)
+    return {
+        "summary": summary,
+        "report_sha256": hashlib.sha256(report_data).hexdigest(),
+        "provenance_sha256": hashlib.sha256(provenance_data).hexdigest(),
+        "selector_sha256": selector_digest,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -782,14 +1081,19 @@ def main():
     mode.add_argument("--validate-task-contract", choices=sorted(TASKS))
     mode.add_argument("--validate-task-selector", choices=sorted(TASKS))
     mode.add_argument("--validate-predecessor-summaries", type=Path)
+    mode.add_argument("--validate-j59-3-evidence-root", type=Path)
     parser.add_argument("--task", choices=sorted(TASKS))
+    parser.add_argument("--run-id")
     args = parser.parse_args()
     try:
         if args.task is not None and args.artifact_root is None:
             raise ValueError("--task requires --artifact-root")
         if args.task is not None and (args.validate_task_selector is not None
-                                      or args.validate_predecessor_summaries is not None):
+                                      or args.validate_predecessor_summaries is not None
+                                      or args.validate_j59_3_evidence_root is not None):
             raise ValueError("--task cannot be combined with task-input validation")
+        if args.run_id is not None and args.validate_j59_3_evidence_root is None:
+            raise ValueError("--run-id only applies to J59.3 evidence validation")
         registry = read_json(REGISTRY)
         if args.validate_registry:
             summary = pending_summary(registry)
@@ -815,6 +1119,14 @@ def main():
                 args.validate_predecessor_summaries, registry, identity[0], identity[1])
             if committed_registry() != identity:
                 raise ValueError("candidate changed during predecessor-summary validation")
+        elif args.validate_j59_3_evidence_root is not None:
+            if args.run_id is None:
+                raise ValueError("J59.3 evidence validation requires --run-id")
+            identity = committed_registry()
+            summary = validate_j59_3_input_root(
+                args.validate_j59_3_evidence_root, registry, identity[0], identity[1], args.run_id)
+            if committed_registry() != identity:
+                raise ValueError("candidate changed during J59.3 evidence validation")
         else:
             commit, tree, digest = committed_registry()
             if args.task is None:
@@ -829,6 +1141,7 @@ def main():
         return (0 if args.validate_registry or args.validate_task_contract is not None
                 or args.validate_task_selector is not None
                 or args.validate_predecessor_summaries is not None
+                or args.validate_j59_3_evidence_root is not None
                 or args.task is not None or summary["status"] == "passed" else 1)
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, ET.ParseError) as failure:
         print(f"M5 evidence validation failed: {failure}", file=sys.stderr)

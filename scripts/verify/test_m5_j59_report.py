@@ -140,6 +140,194 @@ def task_summary(registry, task_id, commit, tree, run_id):
     }
 
 
+def j59_e2e_profile():
+    tests = [*m5.J59_E2E_SCENARIOS, *m5.J59_E2E_LIFECYCLE]
+    return {
+        "id": "j59-runtime-e2e",
+        "selector": "j59-runtime-e2e",
+        "producer": {"path": "scripts/verify/fixture-producer.sh", "args": [],
+                     "timeout_seconds": 60},
+        "suites": [{"name": "j59-3.e2e", "path": "reports/j59-3.xml", "tests": tests}],
+        "artifacts": [{"path": "j59-result.json", "kind": "m5-result"}],
+        "requirements": sorted(m5.J59_E2E_REQUIREMENTS),
+        "image": None,
+        "runtime_image": {"runtime_root": "runtime/root", "archive": "image/runtime.tar",
+                          "observation": "image/observation.json"},
+    }
+
+
+def j59_e2e_documents(candidate):
+    package = {
+        "package_files": {"runtime/etcd-hbase": "a" * 64, "runtime/classpath.txt": "b" * 64},
+        "jars": {"lib/server.jar": "c" * 64},
+        "j591_image_id": "sha256:" + "d" * 64,
+    }
+    provenance = {
+        **m5.J59_E2E_IDENTITY,
+        "runtime_root": "runtime",
+        "runtime_package": package,
+        "status": "provenance-verified",
+    }
+    report = {
+        "candidate_sha": candidate,
+        **m5.J59_E2E_IDENTITY,
+        "status": "passed",
+        "client_version": "v3.5.23",
+        "image_digest": "sha256:" + "d" * 64,
+        "endpoints": list(m5.J59_E2E_ENDPOINTS),
+        "runs": [
+            {"target": target, "endpoint": endpoint,
+             "scenarios": [{"name": scenario, "status": "passed"}
+                           for scenario in m5.J59_E2E_SCENARIOS]}
+            for target in ("package", "image") for endpoint in m5.J59_E2E_ENDPOINTS
+        ],
+        "runtime_package": package,
+        "lifecycle": [{"name": name, "status": "passed"} for name in m5.J59_E2E_LIFECYCLE],
+    }
+    return report, provenance
+
+
+def committed_selector(registry, root):
+    selector_root = root / "testkit/cases/m5"
+    selector_root.mkdir(parents=True, exist_ok=True)
+    task = next(item for item in registry["tasks"] if item["id"] == "J59")
+    selectors = {
+        profile["selector"]: sorted(
+            [{"suite": suite["name"], "test": test}
+             for suite in profile["suites"] for test in suite["tests"]],
+            key=lambda item: (item["suite"], item["test"]))
+        for profile in task["profiles"]
+    }
+    document = {"schema": m5.TASK_SELECTOR_SCHEMA, "task": "J59", "selectors": selectors}
+    data = json.dumps(document, sort_keys=True).encode("utf-8")
+    (selector_root / "J59.json").write_bytes(data)
+    blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    return selector_root, f"100644 {blob} 0\ttestkit/cases/m5/J59.json\n", data
+
+
+class J59E2EReceiptTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="m5-j59-e2e-receipt-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.registry = pending_registry()
+        next(task for task in self.registry["tasks"] if task["id"] == "J59")["profiles"] = [
+            j59_e2e_profile(),
+        ]
+        self.commit = "a" * 40
+        self.tree = "b" * 40
+        self.run_id = "j59-e2e-run"
+        self.report, self.provenance = j59_e2e_documents(self.commit)
+        self.selector_root, self.tracked, self.selector_bytes = committed_selector(
+            self.registry, self.root)
+
+    def validate(self, report=None, provenance=None):
+        with mock.patch.object(m5, "REPOSITORY", self.root), \
+             mock.patch.object(m5, "SELECTOR_ROOT", self.selector_root), \
+             mock.patch.object(m5.subprocess, "check_output",
+                               side_effect=[self.tracked, self.selector_bytes]):
+            return m5.validate_j59_3_receipt(
+                self.report if report is None else report,
+                self.provenance if provenance is None else provenance,
+                self.registry, self.commit, self.tree, self.run_id)
+
+    def test_passing_receipt_maps_to_candidate_bound_j59_task_summary(self):
+        summary, selector_digest = self.validate()
+        self.assertEqual(m5.TASK_REPORT_SCHEMA, summary["schema"])
+        self.assertEqual(self.commit, summary["source_commit"])
+        self.assertEqual(self.tree, summary["source_tree"])
+        self.assertEqual(self.run_id, summary["run_id"])
+        self.assertEqual("passed", summary["tasks"]["J59"])
+        self.assertEqual("pending", summary["aggregate_status"])
+        self.assertEqual(len(m5.J59_E2E_SCENARIOS) + len(m5.J59_E2E_LIFECYCLE), summary["tests"])
+        self.assertEqual(hashlib.sha256(self.selector_bytes).hexdigest(), selector_digest)
+
+    def test_stale_candidate_and_failed_report_are_rejected(self):
+        stale = copy.deepcopy(self.report)
+        stale["candidate_sha"] = "f" * 40
+        with self.assertRaisesRegex(ValueError, "stale candidate_sha"):
+            self.validate(report=stale)
+        failed = copy.deepcopy(self.report)
+        failed["status"] = "failed"
+        with self.assertRaisesRegex(ValueError, "not passing"):
+            self.validate(report=failed)
+
+    def test_runtime_image_digest_must_match_pinned_j591_image_id(self):
+        mismatched = copy.deepcopy(self.report)
+        mismatched["image_digest"] = "sha256:" + "e" * 64
+        with self.assertRaisesRegex(ValueError, "differs from the pinned J59.1 image ID"):
+            self.validate(report=mismatched)
+
+    def test_missing_report_fields_and_invalid_provenance_are_rejected(self):
+        missing = copy.deepcopy(self.report)
+        missing.pop("runs")
+        with self.assertRaisesRegex(ValueError, "unapproved fields"):
+            self.validate(report=missing)
+        invalid = copy.deepcopy(self.provenance)
+        invalid["status"] = "unverified"
+        with self.assertRaisesRegex(ValueError, "was not verified"):
+            self.validate(provenance=invalid)
+        invalid = copy.deepcopy(self.provenance)
+        invalid["runtime_package"]["jars"]["lib/server.jar"] = "bad"
+        with self.assertRaisesRegex(ValueError, "invalid file digest"):
+            self.validate(provenance=invalid)
+
+    def test_failed_or_missing_required_scenario_and_lifecycle_are_rejected(self):
+        failed = copy.deepcopy(self.report)
+        failed["runs"][0]["scenarios"][0]["status"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "failed or was skipped"):
+            self.validate(report=failed)
+        missing = copy.deepcopy(self.report)
+        missing["lifecycle"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete lifecycle"):
+            self.validate(report=missing)
+
+    def test_zero_tests_and_missing_committed_selector_are_rejected(self):
+        profile = next(task for task in self.registry["tasks"] if task["id"] == "J59")["profiles"][0]
+        profile["suites"][0]["tests"] = []
+        self.selector_root.joinpath("J59.json").write_text(
+            json.dumps({"schema": m5.TASK_SELECTOR_SCHEMA, "task": "J59", "selectors": {
+                profile["selector"]: []}}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.validate()
+
+        self.registry["tasks"][-1]["profiles"] = [j59_e2e_profile()]
+        self.selector_root.joinpath("J59.json").unlink()
+        with mock.patch.object(m5, "REPOSITORY", self.root), \
+             mock.patch.object(m5, "SELECTOR_ROOT", self.selector_root):
+            with self.assertRaisesRegex(ValueError, "missing, linked or oversized"):
+                m5.validate_j59_3_receipt(
+                    self.report, self.provenance, self.registry, self.commit, self.tree, self.run_id)
+
+    def test_copied_evidence_bundle_is_hash_bound_and_revalidated(self):
+        summary, selector_digest = self.validate()
+        run_root = self.root / "run"
+        evidence_root = run_root / "j59-3-evidence"
+        evidence_root.mkdir(parents=True)
+        report_data = json.dumps(self.report, sort_keys=True).encode()
+        provenance_data = json.dumps(self.provenance, sort_keys=True).encode()
+        (evidence_root / "report.json").write_bytes(report_data)
+        (evidence_root / "provenance.json").write_bytes(provenance_data)
+        manifest = {
+            "schema": m5.J59_E2E_EVIDENCE_SCHEMA,
+            "source_commit": self.commit,
+            "source_tree": self.tree,
+            "report_file": "j59-3-evidence/report.json",
+            "report_sha256": hashlib.sha256(report_data).hexdigest(),
+            "provenance_file": "j59-3-evidence/provenance.json",
+            "provenance_sha256": hashlib.sha256(provenance_data).hexdigest(),
+            "selector_sha256": selector_digest,
+        }
+        with mock.patch.object(m5, "REPOSITORY", self.root), \
+             mock.patch.object(m5, "SELECTOR_ROOT", self.selector_root), \
+             mock.patch.object(m5.subprocess, "check_output",
+                               side_effect=[self.tracked, self.selector_bytes]):
+            self.assertEqual(summary, m5.validate_j59_e2e_bundle(
+                run_root, manifest, self.registry, self.commit, self.tree, self.run_id))
+        (evidence_root / "report.json").write_bytes(report_data + b"\n")
+        with self.assertRaisesRegex(ValueError, "differs from its evidence manifest"):
+            m5.validate_j59_e2e_bundle(run_root, manifest, self.registry,
+                                       self.commit, self.tree, self.run_id)
 def write_predecessor_summary_bundle(run_root, registry, commit, tree):
     summary_root = Path(run_root) / "predecessor-summaries"
     summary_root.mkdir(parents=True, exist_ok=True)

@@ -76,6 +76,45 @@ if len(sys.argv) == 3 and sys.argv[1] == "--validate-task-selector":
     }, sort_keys=True))
     raise SystemExit(0)
 
+if len(sys.argv) == 5 and sys.argv[1] == "--validate-j59-3-evidence-root":
+    evidence_root = Path(sys.argv[2])
+    run_id = sys.argv[4]
+    report_data = (evidence_root / "report.json").read_bytes()
+    provenance_data = (evidence_root / "provenance.json").read_bytes()
+    report = json.loads(report_data)
+    provenance = json.loads(provenance_data)
+    if (report.get("candidate_sha") != "a" * 40 or report.get("status") != "passed"
+            or provenance.get("status") != "provenance-verified"):
+        raise SystemExit(1)
+    task = next(item for item in registry["tasks"] if item["id"] == "J59")
+    requirements = {name for profile in task["profiles"] for name in profile["requirements"]}
+    summary = {
+        "schema": "etcd-hbase-m5-task-report/v1",
+        "scope": "task-only",
+        "task": "J59",
+        "status": "passed",
+        "aggregate_status": "pending",
+        "source_commit": "a" * 40,
+        "source_tree": "b" * 40,
+        "run_id": run_id,
+        "tasks": {task_id: "passed" if task_id == "J59" else "pending" for task_id in task_ids},
+        "profiles": {profile["id"]: "passed" for profile in task["profiles"]},
+        "stage_requirements": {
+            name: "passed" if name in requirements else "pending"
+            for name in registry["stage_requirements"]
+        },
+        "tests": sum(len(suite["tests"]) for profile in task["profiles"]
+                     for suite in profile["suites"]),
+    }
+    selector = (root / "testkit/cases/m5/J59.json").read_bytes()
+    print(json.dumps({
+        "summary": summary,
+        "report_sha256": hashlib.sha256(report_data).hexdigest(),
+        "provenance_sha256": hashlib.sha256(provenance_data).hexdigest(),
+        "selector_sha256": hashlib.sha256(selector).hexdigest(),
+    }, sort_keys=True))
+    raise SystemExit(0)
+
 if len(sys.argv) == 3 and sys.argv[1] == "--validate-predecessor-summaries":
     summary_root = Path(sys.argv[2])
     predecessor_tasks = [f"J{number}" for number in range(50, 59)]
@@ -135,6 +174,12 @@ if (len(sys.argv) == 3 or len(sys.argv) == 5) and sys.argv[1] == "--artifact-roo
         raise SystemExit(1)
     run_root = Path(sys.argv[2])
     run = json.loads((run_root / "run.json").read_text())
+    evidence_manifest = run["j59_3_evidence"]
+    for key in ("report", "provenance"):
+        filename = evidence_manifest[key + "_file"]
+        data = (run_root / filename).read_bytes()
+        if hashlib.sha256(data).hexdigest() != evidence_manifest[key + "_sha256"]:
+            raise SystemExit(1)
     if task_only:
         manifest = json.loads((run_root / "predecessor-summary-manifest.json").read_text())
         if set(manifest["predecessors"]) != {f"J{number}" for number in range(50, 59)}:
@@ -231,32 +276,35 @@ def registry_with_profiles(*, populated):
         "stage_requirements": sorted(runner.REQUIRED_STAGE_REQUIREMENTS),
     }
     requirements_by_task = {task_id: [] for task_id in runner.TASKS}
-    requirements = sorted(runner.REQUIRED_STAGE_REQUIREMENTS - {"runtime-image"})
+    requirements = sorted(runner.REQUIRED_STAGE_REQUIREMENTS - runner.J59_E2E_REQUIREMENTS)
+    other_tasks = [task_id for task_id in runner.TASKS if task_id != "J59"]
     for index, requirement in enumerate(requirements):
-        requirements_by_task[runner.TASKS[index % len(runner.TASKS)]].append(requirement)
-    requirements_by_task["J59"].append("runtime-image")
+        requirements_by_task[other_tasks[index % len(other_tasks)]].append(requirement)
+    requirements_by_task["J59"] = sorted(runner.J59_E2E_REQUIREMENTS)
 
     for task_id in runner.TASKS:
         profiles = []
         if populated:
+            is_j59 = task_id == "J59"
             profile = {
-                "id": "required",
-                "selector": f"{task_id}-required",
+                "id": "j59-runtime-e2e" if is_j59 else "required",
+                "selector": "j59-runtime-e2e" if is_j59 else f"{task_id}-required",
                 "producer": {
                     "path": "scripts/verify/fixture-producer.sh",
                     "args": [],
                     "timeout_seconds": 60,
                 },
                 "suites": [{
-                    "name": f"fixture.{task_id}",
-                    "path": f"reports/TEST-{task_id}.xml",
-                    "tests": [f"{task_id}Required"],
+                    "name": "j59-3.e2e" if is_j59 else f"fixture.{task_id}",
+                    "path": "reports/j59-3.xml" if is_j59 else f"reports/TEST-{task_id}.xml",
+                    "tests": ([*runner.J59_E2E_SCENARIOS, *runner.J59_E2E_LIFECYCLE]
+                              if is_j59 else [f"{task_id}Required"]),
                 }],
                 "artifacts": [{"path": "result.json", "kind": "m5-result"}],
                 "requirements": requirements_by_task[task_id],
                 "image": None,
             }
-            if task_id == "J59":
+            if is_j59:
                 profile["runtime_image"] = {
                     "runtime_root": "public-build/runtime",
                     "archive": "image/runtime.tar",
@@ -357,6 +405,13 @@ class RunnerFixture(unittest.TestCase):
         self.predecessor_temporary = tempfile.TemporaryDirectory(prefix="m5-predecessor-inputs-")
         self.addCleanup(self.predecessor_temporary.cleanup)
         self.predecessor_root = Path(self.predecessor_temporary.name)
+        self.j59_evidence_temporary = tempfile.TemporaryDirectory(prefix="m5-j59-evidence-input-")
+        self.addCleanup(self.j59_evidence_temporary.cleanup)
+        self.j59_evidence_root = Path(self.j59_evidence_temporary.name)
+        (self.j59_evidence_root / "report.json").write_text(
+            json.dumps({"candidate_sha": CANDIDATE[0], "status": "passed"}), encoding="utf-8")
+        (self.j59_evidence_root / "provenance.json").write_text(
+            json.dumps({"status": "provenance-verified"}), encoding="utf-8")
 
     def create_repository(self, *, populated=False, omit_selector=None, covered_requirements=None):
         git(self.root, "init", "-q")
@@ -390,10 +445,10 @@ class RunnerFixture(unittest.TestCase):
                 continue
             task = next(item for item in registry["tasks"] if item["id"] == task_id)
             selectors = {
-                profile["selector"]: [
-                    {"suite": suite["name"], "test": test}
-                    for suite in profile["suites"] for test in suite["tests"]
-                ]
+                profile["selector"]: sorted(
+                    [{"suite": suite["name"], "test": test}
+                     for suite in profile["suites"] for test in suite["tests"]],
+                    key=lambda item: (item["suite"], item["test"]))
                 for profile in task["profiles"]
             }
             (selector_root / f"{task_id}.json").write_text(
@@ -409,7 +464,8 @@ class RunnerFixture(unittest.TestCase):
         return registry
 
     def run_main(self, registry, *, report_mode="pass", producer_exit=0, producer_error=None,
-                 observer_exit=0, run_id=None, task_id=None, include_predecessors=True):
+                 observer_exit=0, run_id=None, task_id=None, include_predecessors=True,
+                 include_j59_evidence=True):
         run_id = run_id or self.artifact_root.name
         artifact_root = self.root / ".artifacts/m5" / run_id
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -471,6 +527,8 @@ class RunnerFixture(unittest.TestCase):
         task_arguments = ["--task", task_id] if task_id is not None else ["--all"]
         if task_id == "J59" and include_predecessors:
             task_arguments.extend(["--predecessor-summary-root", str(self.predecessor_root)])
+        if include_j59_evidence:
+            task_arguments.extend(["--j59-evidence-root", str(self.j59_evidence_root)])
         with mock.patch.object(runner, "ROOT", self.root), \
              mock.patch.object(runner, "candidate_source_identity", return_value=CANDIDATE), \
              mock.patch.object(runner, "run_logged", side_effect=fake_producer), \
@@ -626,7 +684,8 @@ class TaskSummaryTest(RunnerFixture):
             "source_commit": CANDIDATE[0],
             "source_tree": CANDIDATE[1],
             "run_id": self.artifact_root.name,
-            "tests": 1,
+            "tests": sum(len(suite["tests"]) for profile in selected["profiles"]
+                         for suite in profile["suites"]),
         }
 
     def validate(self, summary):
@@ -642,7 +701,8 @@ class TaskSummaryTest(RunnerFixture):
                 ("other task pass", lambda value: value["tasks"].__setitem__("J50", "passed")),
                 ("missing task", lambda value: value["tasks"].pop("J59")),
                 ("missing profile", lambda value: value["profiles"].clear()),
-                ("skipped profile", lambda value: value["profiles"].__setitem__("required", "pending")),
+                ("skipped profile", lambda value: value["profiles"].__setitem__(
+                    next(iter(value["profiles"])), "pending")),
                 ("out-of-scope requirement", lambda value: value["stage_requirements"].__setitem__(
                     next(requirement for requirement, status in value["stage_requirements"].items()
                          if status == "pending"), "passed")),
@@ -674,7 +734,7 @@ class TaskOnlyExecutionTest(RunnerFixture):
                 with self.assertRaisesRegex(runner.NotReady, "changed while being snapshotted"):
                     runner.read_summary_snapshot(path, "J50", "0" * 64)
 
-    def test_task_only_runs_only_j59_and_preserves_pending_aggregate(self):
+    def test_task_only_maps_j59_3_receipt_and_preserves_pending_aggregate(self):
         registry = self.create_repository(populated=True, omit_selector="J50")
         result, output, errors, artifact_root, observer_invocations = self.run_main(
             registry, task_id="J59")
@@ -687,9 +747,8 @@ class TaskOnlyExecutionTest(RunnerFixture):
         self.assertEqual(CANDIDATE[0], summary["source_commit"])
         self.assertEqual(CANDIDATE[1], summary["source_tree"])
         self.assertEqual(artifact_root.name, summary["run_id"])
-        self.assertEqual(["J59"], self.profile_invocations)
-        self.assertEqual(1, len(observer_invocations))
-        self.assertEqual(CANDIDATE[1], observer_invocations[0]["environment"]["M5_SOURCE_TREE"])
+        self.assertEqual([], self.profile_invocations)
+        self.assertEqual([], observer_invocations)
 
         manifest = json.loads((artifact_root / "predecessor-summary-manifest.json").read_text())
         self.assertEqual(set(runner.PREDECESSOR_TASKS), set(manifest["predecessors"]))
@@ -702,8 +761,12 @@ class TaskOnlyExecutionTest(RunnerFixture):
 
         run = json.loads((artifact_root / "run.json").read_text())
         self.assertEqual("passed", run["dependency_status"])
+        self.assertEqual(CANDIDATE[0], run["j59_3_evidence"]["source_commit"])
+        self.assertEqual(CANDIDATE[1], run["j59_3_evidence"]["source_tree"])
+        self.assertTrue((artifact_root / "j59-3-evidence/report.json").is_file())
+        self.assertTrue((artifact_root / "j59-3-evidence/provenance.json").is_file())
         task_statuses = {item["id"]: item["profiles"] for item in run["tasks"]}
-        self.assertEqual("passed", task_statuses["J59"][0]["status"])
+        self.assertEqual("pending", task_statuses["J59"][0]["status"])
         self.assertTrue(all(
             all(profile["status"] == "pending" for profile in task_statuses[task_id])
             for task_id in runner.TASKS if task_id != "J59"
@@ -755,6 +818,23 @@ class TaskOnlyExecutionTest(RunnerFixture):
         self.assertIn("same-candidate J50-J58 task summaries", errors)
         self.assertFalse(artifact_root.exists())
 
+    def test_task_only_requires_j59_3_report_and_verified_provenance(self):
+        registry = self.create_repository(populated=True)
+        result, _, errors, artifact_root, _ = self.run_main(
+            registry, task_id="J59", include_j59_evidence=False,
+            run_id="not-ready-no-j59-evidence")
+        self.assertEqual(2, result)
+        self.assertIn("J59.3 report.json and provenance.json", errors)
+        self.assertFalse(artifact_root.exists())
+
+        (self.j59_evidence_root / "report.json").write_text(
+            json.dumps({"candidate_sha": CANDIDATE[0], "status": "failed"}), encoding="utf-8")
+        result, _, errors, artifact_root, _ = self.run_main(
+            registry, task_id="J59", run_id="not-ready-failed-j59-report")
+        self.assertEqual(2, result)
+        self.assertIn("J59.3 report or verified provenance is unavailable or invalid", errors)
+        self.assertFalse(artifact_root.exists())
+
     def test_missing_j59_profiles_is_not_ready_without_artifacts(self):
         registry = self.create_repository(populated=False)
         result, _, errors, artifact_root, _ = self.run_main(
@@ -804,22 +884,6 @@ class TaskOnlyExecutionTest(RunnerFixture):
                 self.assertEqual(1, result)
                 self.assertIn("M5 runner failed", errors)
                 self.assertFalse((artifact_root / "required-summary-J59.json").exists())
-
-    def test_task_producer_dependency_and_image_failures_write_failed_run(self):
-        registry = self.create_repository(populated=True)
-        cases = ((1, None, 0), (0, OSError("synthetic dependency preparation failure"), 0),
-                 (0, None, 1))
-        for index, (producer_exit, producer_error, observer_exit) in enumerate(cases):
-            with self.subTest(index=index):
-                result, _, errors, artifact_root, _ = self.run_main(
-                    registry, producer_exit=producer_exit, producer_error=producer_error,
-                    observer_exit=observer_exit, run_id=f"task-failure-{index}", task_id="J59")
-                self.assertEqual(1, result)
-                self.assertIn("M5 runner failed", errors)
-                run = json.loads((artifact_root / "run.json").read_text())
-                self.assertEqual("failed", run["dependency_status"])
-                self.assertFalse((artifact_root / "required-summary-J59.json").exists())
-
 
 class EvidencePathTest(unittest.TestCase):
     def test_profile_evidence_rejects_linked_roots_and_files(self):
@@ -886,11 +950,7 @@ class AggregateExecutionTest(RunnerFixture):
         self.assertEqual(set(runner.TASKS), {task["id"] for task in run["tasks"]})
         saved = json.loads((artifact_root / "required-summary.json").read_text())
         self.assertEqual(summary, saved)
-        self.assertEqual(1, len(observer_invocations))
-        self.assertEqual(CANDIDATE[1], observer_invocations[0]["environment"]["M5_SOURCE_TREE"])
-        self.assertIn("--runtime-root", observer_invocations[0]["command"])
-        self.assertIn("--archive", observer_invocations[0]["command"])
-        self.assertIn("--observation", observer_invocations[0]["command"])
+        self.assertEqual([], observer_invocations)
 
     def test_report_rejections_never_become_success(self):
         rejection_modes = (
@@ -938,17 +998,6 @@ class AggregateExecutionTest(RunnerFixture):
                 run = json.loads((artifact_root / "run.json").read_text())
                 self.assertEqual("failed", run["dependency_status"])
                 self.assertFalse((artifact_root / "required-summary.json").exists())
-
-    def test_runtime_image_observer_failure_keeps_run_failed(self):
-        result, _, errors, artifact_root, observer_invocations = self.run_main(
-            self.registry, observer_exit=1, run_id="observer-failure")
-        self.assertEqual(1, result)
-        self.assertIn("runtime-image observer exited 1", errors)
-        self.assertEqual(1, len(observer_invocations))
-        run = json.loads((artifact_root / "run.json").read_text())
-        self.assertEqual("failed", run["dependency_status"])
-        self.assertFalse((artifact_root / "required-summary.json").exists())
-
 
 if __name__ == "__main__":
     unittest.main()
