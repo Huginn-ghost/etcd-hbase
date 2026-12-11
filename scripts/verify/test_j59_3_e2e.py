@@ -547,6 +547,81 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 verify.E2EError, r"failed at table-initialization-command-execution \(io-permission\)"):
             verify.validate_report(report, "f" * 40, _provenance())
 
+    def test_fixture_failure_marker_is_allowlisted_and_report_stays_failed(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
+            marker.write_text("java-permission\n", encoding="ascii")
+            failure_class = runner["_fixture_failure_marker_class"](marker)
+            self.assertEqual("java-permission", failure_class)
+            report = verify.failure_report("f" * 40, "table-initialization-command-execution",
+                                           failure_class)
+            self.assertEqual("failed", report["status"])
+            report_text = json.dumps(report)
+            self.assertNotIn("credential", report_text)
+            self.assertNotIn("/private/keytab", report_text)
+            with self.assertRaisesRegex(verify.E2EError, "java-permission"):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+            marker.write_text("credential=/private/keytab", encoding="ascii")
+            fallback_class = runner["_fixture_failure_marker_class"](marker)
+            self.assertEqual("command-exit", fallback_class)
+            fallback_report = verify.failure_report(
+                "f" * 40, "table-initialization-command-execution", fallback_class,
+            )
+            fallback_text = json.dumps(fallback_report)
+            self.assertNotIn("credential", fallback_text)
+            self.assertNotIn("/private/keytab", fallback_text)
+            with self.assertRaisesRegex(verify.E2EError, "command-exit"):
+                verify.validate_report(fallback_report, "f" * 40, _provenance())
+
+    def test_private_java_command_uses_only_a_valid_failure_marker(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
+            marker.write_text("java-authentication\n", encoding="ascii")
+            run_patch = mock.patch.object(
+                fixture_type._run_private.__globals__["subprocess"], "run",
+                return_value=mock.Mock(returncode=1),
+            )
+            with run_patch:
+                with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                    fixture._run_private(
+                        ["java"], "secure HBase table initialization", timeout=1,
+                        failure_marker=marker,
+                    )
+
+        self.assertEqual("java-authentication", captured.exception.failure_class)
+        self.assertEqual("java-authentication", runner["_failure_class"](captured.exception))
+
+    def test_table_initialization_passes_private_failure_marker_to_fixture(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            run_patch = mock.patch.object(
+                fixture, "_run_private", side_effect=runner["FixtureCommandStartError"]("private"),
+            )
+            with patch_readiness, patch_classpath, run_patch as run_private:
+                with self.assertRaises(runner["FixtureCommandStartError"]):
+                    fixture._initialize_real_tables()
+
+        command, label = run_private.call_args.args[:2]
+        marker = fixture.workspace / "table-initialization.failure-class"
+        self.assertEqual("secure HBase table initialization", label)
+        self.assertEqual(str(marker), command[-1])
+        self.assertEqual(marker, run_private.call_args.kwargs["failure_marker"])
+
     def test_execute_restores_secret_ownership_when_a_fixture_step_fails(self):
         runner = self._load_runner()
         fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])

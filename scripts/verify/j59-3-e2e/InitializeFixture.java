@@ -12,11 +12,14 @@ import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import io.etcdhbase.spi.salt.SaltProfile;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
@@ -27,12 +30,38 @@ import org.apache.hadoop.security.UserGroupInformation;
 
 /** Initializes real disposable HBase tables using the published runtime classes. */
 public final class InitializeFixture {
+  private static final Set<String> AUTHENTICATION_FAILURE_TYPES = Set.of(
+      "javax.security.auth.login.LoginException",
+      "org.ietf.jgss.GSSException",
+      "org.apache.hadoop.security.authentication.client.AuthenticationException");
+  private static final Set<String> PERMISSION_FAILURE_TYPES = Set.of(
+      "java.nio.file.AccessDeniedException",
+      "org.apache.hadoop.security.AccessControlException",
+      "org.apache.hadoop.hbase.security.AccessDeniedException");
+  private static final Set<String> TIMEOUT_FAILURE_TYPES = Set.of(
+      "java.net.SocketTimeoutException",
+      "org.apache.hadoop.hbase.client.RetriesExhaustedException");
+
   private InitializeFixture() {}
 
   public static void main(String[] arguments) throws Exception {
-    if (arguments.length != 11) {
-      throw new IllegalArgumentException("expected secure initialization, identity, table and result inputs");
+    if (arguments.length != 12) {
+      throw new IllegalArgumentException("expected secure initialization and failure marker inputs");
     }
+    Path failureMarker = Path.of(arguments[11]);
+    try {
+      initialize(arguments);
+    } catch (Throwable failure) {
+      try {
+        Files.writeString(failureMarker, safeFailureClass(failure));
+      } catch (IOException ignored) {
+        // The caller reports command-exit when the allowlisted marker cannot be written.
+      }
+      System.exit(2);
+    }
+  }
+
+  private static void initialize(String[] arguments) throws Exception {
     Path initializationPath = Path.of(arguments[0]);
     Path hbaseSitePath = Path.of(arguments[1]);
     String adminPrincipal = arguments[2];
@@ -61,6 +90,30 @@ public final class InitializeFixture {
         clientPrincipal, servicePrincipal, authControlPrincipal, backgroundPrincipal);
     Files.writeString(resultPath, Long.toUnsignedString(tableGroupClusterId) + "\n");
     System.out.println("J59.3 real HBase table fixture initialized");
+  }
+
+  private static String safeFailureClass(Throwable failure) {
+    Throwable root = failure;
+    for (int depth = 0; depth < 8; depth++) {
+      Throwable cause = root.getCause();
+      if (cause == null || cause == root) break;
+      root = cause;
+    }
+
+    String type = root.getClass().getName();
+    if (AUTHENTICATION_FAILURE_TYPES.contains(type)) return "java-authentication";
+    if (PERMISSION_FAILURE_TYPES.contains(type) || root instanceof SecurityException) {
+      return "java-permission";
+    }
+    if (TIMEOUT_FAILURE_TYPES.contains(type) || root instanceof TimeoutException) {
+      return "java-timeout";
+    }
+    if (root instanceof IOException) return "java-io";
+    if (root instanceof IllegalArgumentException || root instanceof IllegalStateException) {
+      return "java-state";
+    }
+    if (root instanceof LinkageError) return "java-linkage";
+    return "java-other";
   }
 
   private static long initializeTables(M3TableGroupPlan plan, Configuration hbase,
