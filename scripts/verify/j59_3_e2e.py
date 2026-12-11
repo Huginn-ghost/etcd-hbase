@@ -79,6 +79,8 @@ SAFE_FAILURE_DETAIL = re.compile(
 SAFE_TIMEOUT_FAILURE_DETAILS = frozenset({
     "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation",
     "j59-3-fixture:InitializeFixture#await.timeout.tableGroupInitialization",
+    "j59-3-fixture:InitializeFixture#await.timeout.tableGroupTableCreation",
+    "j59-3-fixture:InitializeFixture#await.timeout.tableGroupMetadataInitialization",
     "j59-3-fixture:InitializeFixture#await.timeout.authControlIdentityActivation",
     "j59-3-fixture:InitializeFixture#await.timeout.authControlInitialization",
     "j59-3-fixture:InitializeFixture#await.timeout.runtimeConnection",
