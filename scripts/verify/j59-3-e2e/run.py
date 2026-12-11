@@ -142,6 +142,7 @@ class SecureRuntimeFixture:
         self.fixture_process: subprocess.Popen[bytes] | None = None
         self.fixture_log = None
         self.fixture_ready: Path | None = None
+        self.hbase_diagnostic_offset: int | None = None
         self.fixture_root = workspace / "hbase-fixture"
         self.package_secrets = workspace / "package-secrets"
         self.image_secrets = workspace / "image-secrets"
@@ -274,6 +275,9 @@ class SecureRuntimeFixture:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if ready.is_file():
+                self.hbase_diagnostic_offset = _private_log_offset(
+                    self.logs / "secure-hbase-fixture.log",
+                )
                 return
             if self.fixture_process.poll() is not None:
                 break
@@ -426,7 +430,7 @@ class SecureRuntimeFixture:
         command.append(str(failure_marker))
         self.failure_stage = "table-initialization-command-execution"
         hbase_log = self.logs / "secure-hbase-fixture.log"
-        hbase_log_offset = _private_log_offset(hbase_log)
+        hbase_log_offset = self.hbase_diagnostic_offset
         try:
             self._run_private(
                 command, "secure HBase table initialization", timeout=300, krb5=krb5,
