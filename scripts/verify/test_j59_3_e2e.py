@@ -248,10 +248,11 @@ class ScenarioReportTest(unittest.TestCase):
                 "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
             )
             self.assertEqual("failed", report["status"])
+            self.assertEqual("unknown", report["failure_cause_category"])
             with self.subTest(stage=stage), self.assertRaisesRegex(
                     verify.E2EError,
                     r"failed at table-initialization-command-execution \(java-timeout\) \["
-                    + re.escape(detail) + r"\]"):
+                    + re.escape(detail) + r"\] \[cause=unknown\]"):
                 verify.validate_report(report, "f" * 40, _provenance())
 
         report = verify.failure_report(
@@ -269,9 +270,34 @@ class ScenarioReportTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(wrong_shape, "f" * 40, _provenance())
-        wrong_class = {**report, "failure_class": "java-no-such-field"}
+        wrong_class = {
+            key: value for key, value in report.items()
+            if key != "failure_cause_category"
+        }
+        wrong_class["failure_class"] = "java-no-such-field"
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(wrong_class, "f" * 40, _provenance())
+
+    def test_timeout_report_requires_allowlisted_cause_category(self):
+        category = "hbase-regionserver-unavailable"
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-timeout",
+            failure_cause_category=category,
+        )
+        self.assertEqual(category, report["failure_cause_category"])
+        with self.assertRaisesRegex(verify.E2EError, r"\[cause=hbase-regionserver-unavailable\]"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_cause_category": "principal=/private/keytab"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-timeout",
+            failure_cause_category="principal=/private/keytab",
+        )
+        self.assertEqual("unknown", sanitized["failure_cause_category"])
+        self.assertNotIn("principal", json.dumps(sanitized))
 
     def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -478,6 +504,8 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture = fixture_type.__new__(fixture_type)
         fixture.workspace = root / "workspace"
         fixture.workspace.mkdir(parents=True, exist_ok=True)
+        fixture.logs = root / "private-logs"
+        fixture.logs.mkdir(parents=True, exist_ok=True)
         fixture.config_dir = root / "configs"
         fixture.config_dir.mkdir(parents=True, exist_ok=True)
         fixture.fixture_ready = root / "ready.properties"
@@ -694,6 +722,93 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             self.assertNotIn("/private/keytab", fallback_text)
             with self.assertRaisesRegex(verify.E2EError, "command-exit"):
                 verify.validate_report(fallback_report, "f" * 40, _provenance())
+
+    def test_hbase_failure_log_exposes_only_allowlisted_categories(self):
+        runner = self._load_runner()
+        classify = runner["_hbase_log_failure_category"]
+        cases = (
+            ("MasterNotRunningException", "hbase-master-unavailable"),
+            ("NotServingRegionException", "hbase-regionserver-unavailable"),
+            ("RetriesExhaustedException", "hbase-rpc-timeout"),
+            ("AccessDeniedException", "hbase-permission-denied"),
+            ("TableExistsException", "hbase-table-state"),
+            ("KeeperException", "zookeeper-unavailable"),
+            ("OutOfMemoryError", "jvm-resource-exhausted"),
+            ("IOException", "hbase-io"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
+            for exception_name, expected_category in cases:
+                log.write_text(
+                    f"ERROR private-table: org.example.{exception_name}: private-detail\n",
+                    encoding="utf-8",
+                )
+                category = classify(log, 0)
+                self.assertEqual(expected_category, category)
+                self.assertNotIn("private-table", category)
+                self.assertNotIn("private-detail", category)
+
+            log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
+            start_offset = log.stat().st_size
+            log.write_text(
+                log.read_text(encoding="utf-8") + "ERROR RetriesExhaustedException\n",
+                encoding="utf-8",
+            )
+            self.assertEqual("hbase-rpc-timeout", classify(log, start_offset))
+
+            log.write_text("ERROR private-detail\n", encoding="utf-8")
+            self.assertEqual("unknown", classify(log, 0))
+            self.assertEqual("unknown", classify(log, None))
+
+        timeout_failure = runner["FixtureCommandExitError"](
+            "private command failure",
+            "java-timeout",
+            failure_cause_category="hbase-rpc-timeout",
+        )
+        self.assertEqual("hbase-rpc-timeout", runner["_safe_failure_cause_category"](timeout_failure))
+        timeout_failure.failure_cause_category = "secret=/private/keytab"
+        self.assertEqual("unknown", runner["_safe_failure_cause_category"](timeout_failure))
+
+    def test_table_initialization_attaches_only_the_hbase_cause_category(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            timeout = runner["FixtureCommandExitError"](
+                "private exception message",
+                "java-timeout",
+                "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable",
+            )
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            patch_offset = mock.patch.dict(
+                runtime_globals, {"_private_log_offset": mock.Mock(return_value=31)},
+            )
+            classify = mock.Mock(return_value="hbase-rpc-timeout")
+            patch_classifier = mock.patch.dict(
+                runtime_globals, {"_hbase_log_failure_category": classify},
+            )
+            with patch_readiness, patch_classpath, patch_offset, patch_classifier, \
+                    mock.patch.object(fixture, "_run_private", side_effect=timeout):
+                with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("hbase-rpc-timeout", captured.exception.failure_cause_category)
+        classify.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
+        safe_report = verify.failure_report(
+            "f" * 40,
+            fixture.failure_stage,
+            captured.exception.failure_class,
+            captured.exception.failure_detail,
+            runner["_safe_failure_cause_category"](captured.exception),
+        )
+        self.assertNotIn("private exception message", json.dumps(safe_report))
 
     def test_private_java_command_uses_only_a_valid_failure_marker(self):
         runner = self._load_runner()
