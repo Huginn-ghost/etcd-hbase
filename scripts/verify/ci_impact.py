@@ -312,7 +312,9 @@ def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
         if path.startswith("testkit/go/"):
             return None
     if stage == "m4":
-        if "/io/etcdhbase/core/lease/" in f"/{path}" or "m4_lease" in file_name:
+        if "/io/etcdhbase/core/lease/" in f"/{path}":
+            return list(STAGE_TASKS["m4"])
+        if "m4_lease" in file_name:
             return ["J40", "J41", "J42", "J43"]
         if ("/io/etcdhbase/core/watch/" in f"/{path}"
                 or "m4_watch" in file_name):

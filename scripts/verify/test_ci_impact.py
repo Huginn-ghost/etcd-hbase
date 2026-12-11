@@ -589,10 +589,29 @@ class StableSummaryGateTest(unittest.TestCase):
         m4 = CI_IMPACT.classify_paths((
             "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
         ))
-        self.assertEqual(["J40", "J41", "J42", "J43"], m4["tasks"]["m4"])
+        self.assertEqual(CI_IMPACT.STAGE_TASKS["m4"], m4["tasks"]["m4"])
 
         m5 = CI_IMPACT.classify_paths(("testkit/cases/m5/J56.3.json",))
         self.assertEqual(["J56", "J56.2", "J56.3"], m5["tasks"]["m5"])
+
+    def test_shared_core_lease_sources_select_all_m4_tasks_including_j47(self):
+        paths = (
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseState.java",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertFalse(selection["full"])
+                self.assertEqual(["m4"], selection["groups"])
+                self.assertEqual(CI_IMPACT.STAGE_TASKS["m4"], selection["tasks"]["m4"])
+                self.assertIn("J47", selection["tasks"]["m4"])
+
+        go_scenario = "testkit/go/internal/scenario/m4_lease.go"
+        self.assertTrue((ROOT / go_scenario).is_file())
+        selection = CI_IMPACT.classify_paths((go_scenario,))
+        self.assertEqual(["J40", "J41", "J42", "J43"], selection["tasks"]["m4"])
 
     def test_stage_task_maps_reach_workflow_job_conditions_and_summary(self):
         ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -651,7 +670,7 @@ class StableSummaryGateTest(unittest.TestCase):
         ]):
             selection = CI_IMPACT.classify_event("push", "a" * 40, "b" * 40)
         self.assertEqual(["m4"], selection["groups"])
-        self.assertEqual(["J40", "J41", "J42", "J43"], selection["tasks"]["m4"])
+        self.assertEqual(CI_IMPACT.STAGE_TASKS["m4"], selection["tasks"]["m4"])
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=None):
             incomplete = CI_IMPACT.classify_event("push", "a" * 40, "b" * 40)
         self.assertTrue(incomplete["full"])

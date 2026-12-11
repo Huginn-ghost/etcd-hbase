@@ -6,12 +6,13 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 
 ## 1. 路径与任务映射
 
-表 1：代码路径与验证组/任务的影响映射
+**表 1 代码路径与验证组/任务的影响映射**
 
 | 改动路径 | 运行的验证 |
 | --- | --- |
 | 仅 `*.md` | 文档差异空白校验（`git diff --check`） |
-| Lease Java/Go 实现 | M4 J40–J43；其它未登记 Lease 路径回退到完整 M4 |
+| `core/src/**/io/etcdhbase/core/lease/**` | 完整 M4 J40–J47；J47 混合 Lease/Watch 集成直接消费 Lease 状态与时间规则 |
+| `testkit/go/internal/scenario/m4_lease*.go` | M4 J40–J43 |
 | Watch Java/Go 实现 | M4 J44–J47；路径影响只选择 M4 回归，不构成阶段签收 |
 | `testkit/go/internal/scenario/m3_put.go` | M3 J30–J35；共享 `m3Put` 被事务、嵌套事务、删除、Range 和排序场景调用 |
 | `testkit/go/internal/scenario/m3_txn.go` | M3 J31–J35；共享 `m3Txn`、`m3Range`、`m3PutOp` 被这些任务的场景调用 |
