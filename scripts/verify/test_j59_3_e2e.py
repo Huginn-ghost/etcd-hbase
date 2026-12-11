@@ -158,6 +158,19 @@ class ScenarioReportTest(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 self.assertFalse(verify._loopback_endpoint(endpoint))
 
+    def test_table_initialization_substeps_are_allowlisted_but_still_fail_closed(self):
+        stages = (
+            "table-initialization-readiness", "table-initialization-classpath",
+            "table-initialization-command", "table-initialization-completion",
+            "table-initialization-inventory",
+        )
+        for stage in stages:
+            with self.subTest(stage=stage):
+                report = verify.failure_report("f" * 40, stage, "io")
+                with self.assertRaisesRegex(
+                        verify.E2EError, f"failed at {stage} \\(io\\)"):
+                    verify.validate_report(report, "f" * 40, _provenance())
+
     def test_scenario_evidence_rejects_duplicate_target_endpoint_records(self):
         evidence = _complete_evidence()
         evidence["runs"].append(dict(evidence["runs"][0]))
@@ -270,6 +283,130 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "published-runtime-classpath",
             "published-runtime-fixture-compile",
         ], observed_stages)
+
+    def test_table_initialization_reports_readiness_io_substep(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.workspace = Path("unused")
+        fixture.fixture_ready = Path("private-readiness")
+        runtime_globals = fixture_type._initialize_real_tables.__globals__
+        patch_readiness = mock.patch.dict(
+            runtime_globals,
+            {"_read_properties": mock.Mock(side_effect=OSError("private"))},
+        )
+        with patch_readiness:
+            with self.assertRaises(OSError):
+                fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-readiness", fixture.failure_stage)
+
+    def test_table_initialization_reports_classpath_io_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", side_effect=OSError("private")):
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-classpath", fixture.failure_stage)
+
+    def test_table_initialization_reports_command_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            command_failure = runner["FixtureCommandStartError"]("private")
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"), \
+                    mock.patch.object(fixture, "_run_private", side_effect=command_failure):
+                with self.assertRaises(runner["FixtureCommandStartError"]):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-command", fixture.failure_stage)
+
+    def test_table_initialization_reports_completion_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"), \
+                    mock.patch.object(fixture, "_run_private"):
+                with self.assertRaisesRegex(runner["FixtureError"], "did not complete"):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-completion", fixture.failure_stage)
+
+    def test_table_initialization_reports_inventory_io_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            completion = fixture.workspace / "tables-initialized"
+
+            def create_completion(*_args, **_kwargs):
+                completion.write_text("123", encoding="ascii")
+
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patches = (
+                mock.patch.dict(
+                    runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+                ),
+                mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"),
+                mock.patch.object(fixture, "_run_private", side_effect=create_completion),
+                mock.patch.dict(
+                    runtime_globals, {"_write_json": mock.Mock(side_effect=OSError("private"))},
+                ),
+            )
+            with patches[0], patches[1], patches[2], patches[3]:
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-inventory", fixture.failure_stage)
+
+    def _table_initialization_fixture(self, runner, root):
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.workspace = root / "workspace"
+        fixture.workspace.mkdir(parents=True, exist_ok=True)
+        fixture.config_dir = root / "configs"
+        fixture.config_dir.mkdir(parents=True, exist_ok=True)
+        fixture.fixture_ready = root / "ready.properties"
+        fixture.helper_classes = root / "classes"
+        fixture.fixture_classpath = "fixture-classpath"
+        fixture.client_principal = "client@EXAMPLE"
+        fixture.trust_domain = "example"
+        return fixture
+
+    def _table_initialization_values(self, root):
+        return {
+            "hbase_site": str(root / "hbase-site.xml"),
+            "admin_keytab": str(root / "admin.keytab"),
+            "admin_principal": "admin@EXAMPLE",
+            "service_principal": "service@EXAMPLE",
+            "auth_control_principal": "auth-control@EXAMPLE",
+            "background_principal": "background@EXAMPLE",
+            "krb5_conf": str(root / "krb5.conf"),
+        }
 
     def test_private_command_errors_use_allowlisted_categories_and_redacted_reports(self):
         runner = self._load_runner()

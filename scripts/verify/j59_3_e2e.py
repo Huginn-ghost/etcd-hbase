@@ -50,6 +50,9 @@ FAILURE_STAGES = frozenset({
     "artifact-input", "fixture-initialization", "fixture-paths", "fixture-dependencies",
     "fixture-compile", "secure-hbase-fixture-compile", "published-runtime-classpath",
     "published-runtime-fixture-compile", "hbase-start", "secure-configuration",
+    "table-initialization-readiness", "table-initialization-classpath",
+    "table-initialization-command", "table-initialization-completion",
+    "table-initialization-inventory",
     "table-initialization", "auth-registry", "package-runtime", "image-build",
     "image-runtime", "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
 })

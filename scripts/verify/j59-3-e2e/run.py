@@ -340,12 +340,16 @@ class SecureRuntimeFixture:
 
     def _initialize_real_tables(self) -> None:
         completion = self.workspace / "tables-initialized"
+        self.failure_stage = "table-initialization-readiness"
         values = _read_properties(self.fixture_ready)
         site = Path(_required(values, "hbase_site"))
         admin_keytab = Path(_required(values, "admin_keytab"))
+        self.failure_stage = "table-initialization-classpath"
+        artifact_classpath = self._artifact_classpath()
+        self.failure_stage = "table-initialization-command"
         self._run_private([
             "java", "-cp", os.pathsep.join((str(self.helper_classes), self.fixture_classpath,
-                                              self._artifact_classpath())),
+                                              artifact_classpath)),
             "InitializeFixture", str(self.config_dir / "secure-initialize.json"), str(site),
             _required(values, "admin_principal"), str(admin_keytab), "auth-control", str(completion),
             self.client_principal, _required(values, "service_principal"),
@@ -353,12 +357,14 @@ class SecureRuntimeFixture:
             self.trust_domain,
         ], "secure HBase table initialization", timeout=300,
             krb5=Path(_required(values, "krb5_conf")))
+        self.failure_stage = "table-initialization-completion"
         try:
             self.table_group_cluster_id = completion.read_text(encoding="ascii").strip()
         except OSError as failure:
             raise FixtureError("secure HBase table initialization did not complete") from failure
         if not re.fullmatch(r"[1-9][0-9]{0,19}", self.table_group_cluster_id):
             raise FixtureError("secure HBase table initialization returned an invalid cluster ID")
+        self.failure_stage = "table-initialization-inventory"
         inventory = {
             "groups": [{
                 "configuration_file": str(self._config_path(PACKAGE_ENDPOINTS[0]).resolve()),
