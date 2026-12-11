@@ -161,7 +161,8 @@ class ScenarioReportTest(unittest.TestCase):
     def test_table_initialization_substeps_are_allowlisted_but_still_fail_closed(self):
         stages = (
             "table-initialization-readiness", "table-initialization-classpath",
-            "table-initialization-command", "table-initialization-completion",
+            "table-initialization-command-prepare", "table-initialization-command-execution",
+            "table-initialization-completion",
             "table-initialization-inventory",
         )
         for stage in stages:
@@ -335,7 +336,32 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 with self.assertRaises(runner["FixtureCommandStartError"]):
                     fixture._initialize_real_tables()
 
-        self.assertEqual("table-initialization-command", fixture.failure_stage)
+        self.assertEqual("table-initialization-command-execution", fixture.failure_stage)
+
+    def test_table_initialization_reports_command_preparation_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_inputs = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_required = mock.patch.dict(
+                runtime_globals,
+                {"_required": mock.Mock(side_effect=[
+                    values["hbase_site"], values["admin_keytab"], OSError("private"),
+                ])},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            with patch_inputs, patch_required, patch_classpath:
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-command-prepare", fixture.failure_stage)
 
     def test_table_initialization_reports_completion_substep(self):
         runner = self._load_runner()
