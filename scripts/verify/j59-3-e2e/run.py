@@ -653,9 +653,12 @@ class SecureRuntimeFixture:
 
     def _run_private(self, command: list[str], label: str, *, timeout: int,
                      krb5: Path | None = None, classify_javac: bool = False) -> None:
-        environment = dict(os.environ)
-        if krb5 is not None:
-            environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
+        try:
+            environment = dict(os.environ)
+            if krb5 is not None:
+                environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
+        except OSError:
+            raise FixtureCommandError(f"{label} environment could not be prepared") from None
         try:
             result = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL,
