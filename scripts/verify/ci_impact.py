@@ -290,9 +290,14 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
         return all_checks("no-classifiable-changes", include_docs)
 
     ordered_groups = [group for group in WORKFLOW_GROUPS if group in selected_groups]
+    full = ordered_groups == list(WORKFLOW_GROUPS)
     task_selection = _tasks_for_paths(paths, ordered_groups)
+    if full:
+        task_selection = {
+            stage: list(task_ids) for stage, task_ids in STAGE_TASKS.items()
+        }
     return {
-        "full": False,
+        "full": full,
         "groups": ordered_groups,
         "tasks": task_selection,
         "modules": _maven_modules_for_groups(ordered_groups),

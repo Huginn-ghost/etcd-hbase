@@ -45,6 +45,32 @@ def summary_selection(groups, docs=False):
     }
 
 
+def summary_selection_for_paths(paths):
+    selection = CI_IMPACT.classify_paths(paths)
+    selection.update({
+        "stage": "",
+        "final_task": "",
+        "candidate_sha": "",
+        "stage_valid": True,
+        "workflow_task_inputs": {
+            stage: list(task_ids) for stage, task_ids in selection["tasks"].items()
+        },
+    })
+    return selection
+
+
+R4_DEPENDENCY_PATHS = (
+    "grpc/src/main/java/io/etcdhbase/grpc/RequestCompletionRecorder.java",
+    "core/src/main/java/io/etcdhbase/core/scan/PointResult.java",
+    "scripts/dev/admin-command.sh",
+    "scripts/verify/j05.sh",
+    "scripts/verify/j08.sh",
+    "scripts/verify/j36-proof.sh",
+    "scripts/verify/j53_1.sh",
+    "scripts/verify/j56_kubernetes_chart.py",
+)
+
+
 class ImpactSelectionTest(unittest.TestCase):
     def test_markdown_only_change_runs_document_validation(self):
         selection = CI_IMPACT.classify_paths(("README.md", "docs/build/j09-public-delivery.md"))
@@ -307,6 +333,39 @@ class FullFallbackTest(unittest.TestCase):
 
 
 class StableSummaryGateTest(unittest.TestCase):
+    def test_dependency_union_covering_every_group_passes_full_summary(self):
+        self.assertTrue(all((ROOT / path).is_file() for path in R4_DEPENDENCY_PATHS))
+        selection = summary_selection_for_paths(R4_DEPENDENCY_PATHS)
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+        self.assertTrue(selection["full"])
+        self.assertEqual(CI_IMPACT.STAGE_TASKS, selection["tasks"])
+        self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, selection["modules"])
+        self.assertTrue(selection["maven"])
+
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "skipped",
+            **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_dependency_union_missing_one_group_stays_partial_and_passes(self):
+        selection = summary_selection_for_paths(R4_DEPENDENCY_PATHS[1:])
+        self.assertEqual(13, len(selection["groups"]))
+        self.assertFalse(selection["full"])
+
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "skipped",
+            **{
+                group: "success" if group in selection["groups"] else "skipped"
+                for group in CI_IMPACT.WORKFLOW_GROUPS
+            },
+        }
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+
     def test_docs_only_run_passes_when_maven_and_code_groups_are_skipped(self):
         selection = summary_selection([], docs=True)
         statuses = {
