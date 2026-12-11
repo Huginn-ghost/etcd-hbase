@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 import j59_3_e2e as verify
@@ -432,6 +433,32 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             return runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
         finally:
             sys.path[:] = original_path
+
+    def test_fixture_pins_legacy_protobuf_for_the_isolated_hbase_server(self):
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        repo = Path(__file__).resolve().parents[2]
+        fixture_pom = ET.parse(repo / "scripts/verify/j59-3-e2e/pom.xml").getroot()
+        fixture_protobuf = [
+            dependency.findtext("m:version", namespaces=namespace)
+            for dependency in fixture_pom.findall("m:dependencies/m:dependency", namespace)
+            if dependency.findtext("m:groupId", namespaces=namespace) == "com.google.protobuf"
+            and dependency.findtext("m:artifactId", namespaces=namespace) == "protobuf-java"
+        ]
+        hbase_pom = ET.parse(repo / "hbase/pom.xml").getroot()
+        server_protobuf = hbase_pom.find(
+            ".//m:execution[m:id='stage-hbase-server-protobuf']"
+            "/m:configuration/m:artifactItems/m:artifactItem/m:version",
+            namespace,
+        )
+        app_pom = ET.parse(repo / "pom.xml").getroot()
+        app_protobuf = app_pom.findtext(
+            "m:properties/m:protobuf.version", namespaces=namespace,
+        )
+
+        self.assertEqual(["2.5.0"], fixture_protobuf)
+        self.assertIsNotNone(server_protobuf)
+        self.assertEqual(server_protobuf.text, fixture_protobuf[0])
+        self.assertEqual("4.36.2", app_protobuf)
 
     def test_private_logs_are_created_after_the_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1076,8 +1103,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             fixture.fixture_classpath = "fixture-classpath"
             ready = fixture.fixture_root / "ready.properties"
             ready.write_text("ready=true\n", encoding="ascii")
+            launched_commands = []
 
             def start_fixture(command, **kwargs):
+                launched_commands.append(command)
                 kwargs["stdout"].write(startup_log)
                 kwargs["stdout"].flush()
                 return mock.Mock()
@@ -1089,6 +1118,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                     side_effect=start_fixture,
                 ):
                     fixture._start_hbase()
+                classpath_index = launched_commands[0].index("-cp") + 1
+                self.assertEqual(
+                    os.pathsep.join((str(fixture.helper_classes), "fixture-classpath")),
+                    launched_commands[0][classpath_index],
+                )
                 self.assertEqual(len(startup_log), fixture.hbase_diagnostic_offset)
             finally:
                 fixture._close_fixture_log()
