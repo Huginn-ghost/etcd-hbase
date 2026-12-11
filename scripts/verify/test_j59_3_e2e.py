@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import stat
@@ -527,6 +529,72 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(
                 verify.E2EError, "failed at table-initialization-command-execution"):
             verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_os_error_reports_allowlisted_errno_categories_without_details(self):
+        runner = self._load_runner()
+        failure = PermissionError(errno.EACCES, "private", "/private/keytab")
+        failure_class = runner["_failure_class"](failure)
+        self.assertEqual("io-permission", failure_class)
+        self.assertEqual("io-other", runner["_failure_class"](OSError(9999, "private")))
+
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", failure_class,
+        )
+        report_text = json.dumps(report)
+        self.assertNotIn("private", report_text)
+        self.assertNotIn("/private/keytab", report_text)
+        with self.assertRaisesRegex(
+                verify.E2EError, r"failed at table-initialization-command-execution \(io-permission\)"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_execute_restores_secret_ownership_when_a_fixture_step_fails(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "fixture-initialization"
+        fixture._prepare_paths = mock.Mock(side_effect=runner["FixtureError"]("private"))
+        fixture._stop_all_services = mock.Mock()
+        fixture._stop_hbase = mock.Mock()
+        fixture._remove_image = mock.Mock()
+        fixture._remove_host_secret_link = mock.Mock()
+        fixture._restore_image_secret_ownership = mock.Mock()
+
+        with self.assertRaises(runner["FixtureError"]):
+            fixture.execute()
+
+        fixture._stop_all_services.assert_called_once_with()
+        fixture._stop_hbase.assert_called_once_with()
+        fixture._remove_image.assert_called_once_with()
+        fixture._remove_host_secret_link.assert_called_once_with()
+        fixture._restore_image_secret_ownership.assert_called_once_with()
+        self.assertEqual("fixture-paths", fixture.failure_stage)
+
+    def test_secret_ownership_restore_makes_nested_directories_removable(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        with tempfile.TemporaryDirectory() as temporary:
+            image_secrets = Path(temporary) / "image-secrets"
+            tls_secrets = image_secrets / "tls"
+            tls_secrets.mkdir(parents=True)
+            private_key = tls_secrets / "server.key"
+            private_key.write_text("temporary", encoding="ascii")
+            image_secrets.chmod(0o755)
+            tls_secrets.chmod(0o755)
+            private_key.chmod(0o600)
+            fixture = fixture_type.__new__(fixture_type)
+            fixture.image_secrets = image_secrets
+            fixture.image_secret_owner_changed = True
+
+            with mock.patch.object(fixture, "_run_private") as run_private:
+                fixture._restore_image_secret_ownership()
+
+            run_private.assert_called_once_with(
+                ["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(image_secrets)],
+                "temporary image secret ownership cleanup", timeout=30,
+            )
+            self.assertEqual(0o700, stat.S_IMODE(image_secrets.stat().st_mode))
+            self.assertEqual(0o700, stat.S_IMODE(tls_secrets.stat().st_mode))
+            self.assertEqual(0o600, stat.S_IMODE(private_key.stat().st_mode))
+            self.assertFalse(fixture.image_secret_owner_changed)
 
     def _assert_private_command_failure(
             self, runner, fixture, command_patch, expected_class, classify_javac):

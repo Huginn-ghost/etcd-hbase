@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,24 @@ SERVICE_UID = 65532
 SERVICE_GID = 65532
 STARTUP_TIMEOUT_SECONDS = 360
 SHUTDOWN_TIMEOUT_SECONDS = 45
+IO_FAILURE_CLASSES = {
+    errno.EACCES: "io-permission",
+    errno.EPERM: "io-permission",
+    errno.ENOENT: "io-not-found",
+    errno.ENOTDIR: "io-not-directory",
+    errno.EISDIR: "io-is-directory",
+    errno.ENOSPC: "io-no-space",
+    errno.EROFS: "io-read-only",
+    errno.EMFILE: "io-descriptor-limit",
+    errno.ENFILE: "io-descriptor-limit",
+    errno.EIO: "io-device",
+    errno.EPIPE: "io-pipe",
+    errno.EEXIST: "io-already-exists",
+    errno.EBUSY: "io-busy",
+    errno.EINVAL: "io-invalid-operation",
+    errno.ENAMETOOLONG: "io-name-too-long",
+    errno.EXDEV: "io-cross-device",
+}
 
 
 class FixtureError(RuntimeError):
@@ -85,6 +104,7 @@ class SecureRuntimeFixture:
         self.secret_password = ""
         self.client_password = ""
         self.client_principal = ""
+        self.image_secret_owner_changed = False
         self.trust_domain = ""
         self.cluster_id = ""
         self.table_group_cluster_id = ""
@@ -124,11 +144,19 @@ class SecureRuntimeFixture:
         finally:
             previous_stage = self.failure_stage
             self.failure_stage = "cleanup"
-            self._stop_all_services()
-            self._stop_hbase()
-            self._remove_image()
-            self._remove_host_secret_link()
-            self.failure_stage = previous_stage
+            try:
+                try:
+                    self._stop_all_services()
+                    self._stop_hbase()
+                    self._remove_image()
+                    self._remove_host_secret_link()
+                finally:
+                    self._restore_image_secret_ownership()
+            except Exception:
+                self.failure_stage = "cleanup"
+                raise
+            else:
+                self.failure_stage = previous_stage
 
     def _prepare_paths(self) -> None:
         self.workspace.mkdir(parents=True, exist_ok=False)
@@ -625,8 +653,32 @@ class SecureRuntimeFixture:
                 path.chmod(0o644)
                 continue
             path.chmod(0o600)
+        self.image_secret_owner_changed = True
         self._run_private(["sudo", "chown", "-R", f"{SERVICE_UID}:{SERVICE_GID}",
                            str(self.image_secrets)], "container secret ownership", timeout=30)
+
+    def _restore_image_secret_ownership(self) -> None:
+        if not self.image_secret_owner_changed:
+            return
+        if self.image_secrets.is_symlink():
+            raise FixtureError("temporary image secret directory is unsafe")
+        if not self.image_secrets.exists():
+            self.image_secret_owner_changed = False
+            return
+        if not self.image_secrets.is_dir():
+            raise FixtureError("temporary image secret directory is invalid")
+
+        paths = [self.image_secrets, *self.image_secrets.rglob("*")]
+        if any(path.is_symlink() for path in paths):
+            raise FixtureError("temporary image secret tree contains a symbolic link")
+        self._run_private(
+            ["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(self.image_secrets)],
+            "temporary image secret ownership cleanup", timeout=30,
+        )
+        for path in paths:
+            if path.is_dir():
+                path.chmod(0o700)
+        self.image_secret_owner_changed = False
 
     def _make_host_secret_link(self) -> None:
         destination = Path(IMAGE_SECRET_ROOT)
@@ -809,6 +861,8 @@ def _failure_class(failure: Exception) -> str:
         if failure.failure_class in verify.FAILURE_CLASSES:
             return failure.failure_class
         return "command-exit"
+    if isinstance(failure, OSError):
+        return IO_FAILURE_CLASSES.get(failure.errno, "io-other")
     classifications = (
         (FixtureCommandTimeoutError, "command-timeout"),
         (FixtureCommandStartError, "command-start"),
@@ -817,7 +871,6 @@ def _failure_class(failure: Exception) -> str:
         (subprocess.CalledProcessError, "subprocess"),
         (FixtureError, "fixture"),
         (verify.E2EError, "verification"),
-        (OSError, "io"),
     )
     for exception_type, failure_class in classifications:
         if isinstance(failure, exception_type):
