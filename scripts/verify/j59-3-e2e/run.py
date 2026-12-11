@@ -482,7 +482,8 @@ class SecureRuntimeFixture:
             "--inventory", str(self.config_dir / "inventory.json"),
         ]
         self._run_private(command, "published runtime authentication registry initialization", timeout=180,
-                          krb5=self.package_secrets / "krb5.conf")
+                          krb5=self.package_secrets / "krb5.conf",
+                          classify_auth_registry=True)
 
     def _exercise_package_instances(self) -> None:
         for endpoint in PACKAGE_ENDPOINTS:
@@ -775,14 +776,15 @@ class SecureRuntimeFixture:
     def _run_private(self, command: list[str], label: str, *, timeout: int,
                      krb5: Path | None = None, classify_javac: bool = False,
                      failure_marker: Path | None = None,
-                     classify_maven: bool = False) -> None:
+                     classify_maven: bool = False,
+                     classify_auth_registry: bool = False) -> None:
         try:
             environment = dict(os.environ)
             if krb5 is not None:
                 environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
             try:
                 command_diagnostics = None
-                if classify_maven:
+                if classify_maven or classify_auth_registry:
                     result, command_diagnostics = _run_with_bounded_output(
                         command, environment, timeout,
                     )
@@ -814,10 +816,13 @@ class SecureRuntimeFixture:
                     failure_class = "command-exit"
                     failure_detail = None
                     failure_hbase_state = None
-                failure_command_category = (
-                    _maven_failure_category(command_diagnostics)
-                    if classify_maven else None
-                )
+                failure_command_category = None
+                if classify_maven:
+                    failure_command_category = _maven_failure_category(command_diagnostics)
+                elif classify_auth_registry:
+                    failure_command_category = _auth_registry_failure_category(
+                        command_diagnostics,
+                    )
                 raise FixtureCommandExitError(
                     f"{label} returned a failure status", failure_class, failure_detail,
                     failure_hbase_state=failure_hbase_state,
@@ -1023,6 +1028,25 @@ def _maven_failure_category(diagnostics: str | None) -> str:
         return "unknown"
     for pattern, category in MAVEN_FAILURE_CATEGORIES:
         if pattern.search(diagnostics):
+            return category
+    return "unknown"
+
+
+AUTH_REGISTRY_FAILURE_MESSAGES = (
+    ("auth-registry conflict: inspect status before retry", "auth-registry-conflict"),
+    ("auth-registry write outcome may be unknown; inspect status before retry",
+     "auth-registry-write-outcome-unknown"),
+    ("auth-registry input or backend unavailable",
+     "auth-registry-input-or-backend-unavailable"),
+)
+
+
+def _auth_registry_failure_category(diagnostics: str | None) -> str:
+    if not diagnostics:
+        return "unknown"
+    lines = diagnostics.splitlines()
+    for message, category in AUTH_REGISTRY_FAILURE_MESSAGES:
+        if message in lines:
             return category
     return "unknown"
 

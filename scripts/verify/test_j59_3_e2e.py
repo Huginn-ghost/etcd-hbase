@@ -482,6 +482,19 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertEqual(1, run_private.call_count)
         self.assertTrue(run_private.call_args.kwargs["classify_maven"])
 
+    def test_auth_registry_command_requests_private_failure_classification(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.package_secrets = Path("fixture-secrets")
+        fixture.config_dir = Path("fixture-config")
+        with mock.patch.object(fixture, "_artifact_classpath", return_value="published.jar"):
+            with mock.patch.object(fixture, "_run_private") as run_private:
+                fixture._initialize_auth_registry()
+
+        self.assertEqual(1, run_private.call_count)
+        self.assertTrue(run_private.call_args.kwargs["classify_auth_registry"])
+
     def test_private_logs_are_created_after_the_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -803,6 +816,83 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         wrong_stage = {**report, "failure_stage": "image-runtime"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
             verify.validate_report(wrong_stage, "f" * 40, _provenance())
+
+        malformed_stage = {**report, "failure_stage": ["auth-registry"]}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(malformed_stage, "f" * 40, _provenance())
+
+    def test_auth_registry_failure_classifier_uses_only_fixed_messages(self):
+        runner = self._load_runner()
+        cases = (
+            ("auth-registry conflict: inspect status before retry", "auth-registry-conflict"),
+            ("auth-registry write outcome may be unknown; inspect status before retry",
+             "auth-registry-write-outcome-unknown"),
+            ("auth-registry input or backend unavailable",
+             "auth-registry-input-or-backend-unavailable"),
+            ("private message with token=marker", "unknown"),
+        )
+        for diagnostics, expected_category in cases:
+            with self.subTest(category=expected_category):
+                self.assertEqual(
+                    expected_category,
+                    runner["_auth_registry_failure_category"](diagnostics),
+                )
+
+        report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="auth-registry-conflict",
+        )
+        self.assertEqual("auth-registry-conflict", report["failure_command_category"])
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaisesRegex(verify.E2EError, "auth-registry-conflict") as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private", str(failure.exception))
+
+        wrong_stage = {**report, "failure_stage": "image-runtime"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(wrong_stage, "f" * 40, _provenance())
+
+        wrong_category = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="maven-build-failure",
+        )
+        self.assertEqual("unknown", wrong_category["failure_command_category"])
+
+    def test_auth_registry_command_failure_never_exposes_private_output(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        private_output = (
+            "auth-registry write outcome may be unknown; inspect status before retry\n"
+            "path=/private/config token=private-marker"
+        )
+
+        def fail_with_private_output(command, **kwargs):
+            kwargs["stdout"].write(private_output.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 2)
+
+        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["java", "AuthRegistryAdminCommand"],
+                    "published runtime authentication registry initialization",
+                    timeout=180, classify_auth_registry=True,
+                )
+
+        self.assertEqual(
+            "auth-registry-write-outcome-unknown",
+            captured.exception.failure_command_category,
+        )
+        self.assertNotIn("private-marker", str(captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category=captured.exception.failure_command_category,
+        )
+        self.assertNotIn("private-marker", json.dumps(report))
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-write-outcome-unknown",
+        ) as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private-marker", str(failure.exception))
 
     def test_private_command_environment_io_uses_a_command_category(self):
         runner = self._load_runner()
