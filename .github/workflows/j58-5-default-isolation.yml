@@ -11,8 +11,11 @@ on:
       - '**/pom.xml'
       - 'build/dependency-lock.json'
       - 'build/maven-settings-public.xml'
+      - '.mvn/**'
+      - 'config/examples/j06/**'
       - 'config/examples/m3/**'
       - 'examples/extensions/minimal-provider/**'
+      - 'mvnw'
       - 'scripts/dev/**'
       - 'scripts/verify/j58-example.py'
       - 'scripts/verify/build_process.py'
@@ -25,9 +28,16 @@ on:
       - 'scripts/verify/packaged-runtime.py'
       - 'scripts/verify/runtime_probe.py'
       - 'scripts/verify/release-readiness.py'
+      - 'scripts/verify/test_maven_lock.py'
+      - 'scripts/verify/test_mvn21_args.sh'
+      - 'protocol/src/**'
+      - 'core/src/**'
       - 'server/src/**'
       - 'hbase/src/**'
       - 'spi/src/**'
+      - 'grpc/src/**'
+      - 'admin/src/**'
+      - 'testkit/src/**'
   workflow_dispatch:
 
 permissions:

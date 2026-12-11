@@ -159,6 +159,24 @@ class J58DefaultIsolationTest(unittest.TestCase):
             'echo "ETCD_HBASE_JDK21_HOME=$jdk_home" >> "$GITHUB_ENV"', workflow)
         self.assertIn('echo "$jdk_home/bin" >> "$GITHUB_PATH"', workflow)
 
+    def test_dedicated_workflow_tracks_runtime_tck_and_packaging_inputs(self):
+        workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
+        required_paths = {f"{module}/src/**" for module in VERIFY.RUNTIME_MODULES}
+        required_paths.update({
+            "testkit/src/**",
+            "examples/extensions/minimal-provider/**",
+            "config/examples/j06/**",
+            "config/examples/m3/**",
+            ".mvn/**",
+            "mvnw",
+            "scripts/verify/maven-lock.py",
+            "scripts/verify/test_maven_lock.py",
+            "scripts/verify/test_mvn21_args.sh",
+        })
+
+        for path in required_paths:
+            self.assertIn(f"      - '{path}'", workflow)
+
     def test_temporary_artifact_directory_creates_missing_parent_and_cleans_up(self):
         fresh_checkout = self.directory / "fresh-checkout"
         fresh_checkout.mkdir()
