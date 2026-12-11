@@ -54,6 +54,10 @@ class FixtureCommandTimeoutError(FixtureError):
 class FixtureCommandExitError(FixtureError):
     """Raised when a fixture command returns a failure status."""
 
+    def __init__(self, message: str, failure_class: str = "command-exit"):
+        super().__init__(message)
+        self.failure_class = failure_class
+
 
 @dataclass
 class RunningService:
@@ -157,17 +161,18 @@ class SecureRuntimeFixture:
         source = FIXTURE_DIR / "SecureMiniCluster.java"
         self.failure_stage = "secure-hbase-fixture-compile"
         self._run_private([
-            "javac", "--release", "21", "-cp", self.fixture_classpath,
+            "javac", "--release", "21", "-XDrawDiagnostics", "-Xmaxerrs", "20",
+            "-cp", self.fixture_classpath,
             "-d", str(self.helper_classes), str(source),
-        ], "secure HBase fixture compilation", timeout=180)
+        ], "secure HBase fixture compilation", timeout=180, classify_javac=True)
         self.failure_stage = "published-runtime-classpath"
         artifact_classpath = self._artifact_classpath()
         self.failure_stage = "published-runtime-fixture-compile"
         self._run_private([
-            "javac", "--release", "21", "-cp",
+            "javac", "--release", "21", "-XDrawDiagnostics", "-Xmaxerrs", "20", "-cp",
             os.pathsep.join((self.fixture_classpath, artifact_classpath)),
             "-d", str(self.helper_classes), str(FIXTURE_DIR / "InitializeFixture.java"),
-        ], "published runtime fixture compilation", timeout=180)
+        ], "published runtime fixture compilation", timeout=180, classify_javac=True)
 
     def _artifact_classpath(self) -> str:
         runtime = self.runtime_root / "runtime"
@@ -639,14 +644,17 @@ class SecureRuntimeFixture:
             self.host_secret_parent_created = False
 
     def _run_private(self, command: list[str], label: str, *, timeout: int,
-                     krb5: Path | None = None) -> None:
+                     krb5: Path | None = None, classify_javac: bool = False) -> None:
         environment = dict(os.environ)
         if krb5 is not None:
             environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
         try:
             result = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    check=False, timeout=timeout)
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE if classify_javac else subprocess.DEVNULL,
+                                    check=False, timeout=timeout, text=classify_javac,
+                                    encoding="utf-8" if classify_javac else None,
+                                    errors="replace" if classify_javac else None)
         except subprocess.TimeoutExpired:
             raise FixtureCommandTimeoutError(f"{label} timed out") from None
         except OSError:
@@ -654,7 +662,12 @@ class SecureRuntimeFixture:
         except subprocess.SubprocessError:
             raise FixtureCommandError(f"{label} could not complete") from None
         if result.returncode != 0:
-            raise FixtureCommandExitError(f"{label} returned a failure status")
+            failure_class = (
+                _javac_failure_class(result.stderr) if classify_javac else "command-exit"
+            )
+            raise FixtureCommandExitError(
+                f"{label} returned a failure status", failure_class,
+            )
 
     def _run_output(self, command: list[str], label: str, *, timeout: int) -> str:
         try:
@@ -781,11 +794,14 @@ def urlsplit_port(endpoint: str) -> int:
 
 
 def _failure_class(failure: Exception) -> str:
+    if isinstance(failure, FixtureCommandExitError):
+        if failure.failure_class in verify.FAILURE_CLASSES:
+            return failure.failure_class
+        return "command-exit"
     classifications = (
         (FixtureCommandTimeoutError, "command-timeout"),
         (FixtureCommandStartError, "command-start"),
         (FixtureCommandError, "command-error"),
-        (FixtureCommandExitError, "command-exit"),
         (subprocess.TimeoutExpired, "timeout"),
         (subprocess.CalledProcessError, "subprocess"),
         (FixtureError, "fixture"),
@@ -796,6 +812,25 @@ def _failure_class(failure: Exception) -> str:
         if isinstance(failure, exception_type):
             return failure_class
     return "unexpected"
+
+
+def _javac_failure_class(diagnostics: str | None) -> str:
+    if not diagnostics:
+        return "javac-error"
+    codes = set(re.findall(r"compiler\.err\.[A-Za-z0-9_.]+", diagnostics))
+    categories = (
+        ("compiler.err.doesnt.exist", "javac-missing-type"),
+        ("compiler.err.cant.resolve.location", "javac-unresolved-symbol"),
+        ("compiler.err.cant.resolve.location.args", "javac-unresolved-symbol"),
+        ("compiler.err.prob.found.req", "javac-type-mismatch"),
+        ("compiler.err.cant.apply.symbol", "javac-signature-mismatch"),
+        ("compiler.err.invalid.source.release", "javac-toolchain"),
+        ("compiler.err.bad.class.file", "javac-classpath"),
+    )
+    for diagnostic_code, failure_class in categories:
+        if diagnostic_code in codes:
+            return failure_class
+    return "javac-error"
 
 
 def main(argv: list[str] | None = None) -> int:

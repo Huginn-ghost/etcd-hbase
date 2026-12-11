@@ -276,41 +276,62 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture_type = runner["SecureRuntimeFixture"]
         fixture = fixture_type.__new__(fixture_type)
         cases = (
-            (mock.patch("subprocess.run", side_effect=OSError("private-token")), "command-start"),
+            (mock.patch("subprocess.run", side_effect=OSError("diagnostic-message-marker")),
+             "command-start", False),
             (mock.patch(
                 "subprocess.run",
-                side_effect=subprocess.TimeoutExpired(["javac", "private-path"], 1),
-            ), "command-timeout"),
-            (mock.patch("subprocess.run", side_effect=subprocess.SubprocessError("private-token")),
-             "command-error"),
+                side_effect=subprocess.TimeoutExpired(["javac", "diagnostic-path-marker"], 1),
+            ), "command-timeout", False),
+            (mock.patch(
+                "subprocess.run", side_effect=subprocess.SubprocessError("diagnostic-message-marker"),
+            ),
+             "command-error", False),
             (mock.patch(
                 "subprocess.run", return_value=subprocess.CompletedProcess(["javac"], 1),
-            ), "command-exit"),
+            ), "command-exit", False),
+            (mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["javac"], 1,
+                    stderr="SecureMiniCluster.java:1: compiler.err.doesnt.exist: diagnostic-type-marker",
+                ),
+            ), "javac-missing-type", True),
+            (mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["javac"], 1, stderr="unrecognized diagnostic text marker",
+                ),
+            ), "javac-error", True),
         )
-        for command_patch, expected_class in cases:
+        for command_patch, expected_class, classify_javac in cases:
             with self.subTest(failure_class=expected_class):
                 self._assert_private_command_failure(
-                    runner, fixture, command_patch, expected_class,
+                    runner, fixture, command_patch, expected_class, classify_javac,
                 )
 
-    def _assert_private_command_failure(self, runner, fixture, command_patch, expected_class):
+    def _assert_private_command_failure(
+            self, runner, fixture, command_patch, expected_class, classify_javac):
         with command_patch:
             with self.assertRaises(runner["FixtureError"]) as captured:
                 fixture._run_private(
-                    ["javac", "private-argument"], "private fixture command", timeout=1,
+                    ["javac", "diagnostic-argument-marker"], "fixture command", timeout=1,
+                    classify_javac=classify_javac,
                 )
 
         self.assertEqual(expected_class, runner["_failure_class"](captured.exception))
         report = verify.failure_report(
-            "f" * 40, "published-runtime-fixture-compile", expected_class,
+            "f" * 40, "secure-hbase-fixture-compile", expected_class,
         )
         report_text = json.dumps(report)
-        self.assertNotIn("private-token", report_text)
-        self.assertNotIn("private-path", report_text)
-        self.assertNotIn("private-argument", report_text)
+        self.assertNotIn("diagnostic-message-marker", report_text)
+        self.assertNotIn("diagnostic-path-marker", report_text)
+        self.assertNotIn("diagnostic-argument-marker", report_text)
+        self.assertNotIn("diagnostic-type-marker", report_text)
+        self.assertNotIn("compiler.err.doesnt.exist", report_text)
+        self.assertNotIn("SecureMiniCluster.java", report_text)
         with self.assertRaisesRegex(
                 verify.E2EError,
-                f"failed at published-runtime-fixture-compile \\({expected_class}\\)"):
+                f"failed at secure-hbase-fixture-compile \\({expected_class}\\)"):
             verify.validate_report(report, "f" * 40, _provenance())
 
 
