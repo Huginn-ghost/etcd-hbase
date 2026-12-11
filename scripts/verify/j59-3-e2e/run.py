@@ -44,7 +44,7 @@ class FixtureCommandStartError(FixtureError):
 
 
 class FixtureCommandError(FixtureError):
-    """Raised when subprocess execution fails before a command exit status."""
+    """Raised when a private command cannot be prepared or completed."""
 
 
 class FixtureCommandTimeoutError(FixtureError):
@@ -657,28 +657,28 @@ class SecureRuntimeFixture:
             environment = dict(os.environ)
             if krb5 is not None:
                 environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={krb5}"
+            try:
+                result = subprocess.run(command, cwd=ROOT, env=environment,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE if classify_javac else subprocess.DEVNULL,
+                                        check=False, timeout=timeout, text=classify_javac,
+                                        encoding="utf-8" if classify_javac else None,
+                                        errors="replace" if classify_javac else None)
+            except subprocess.TimeoutExpired:
+                raise FixtureCommandTimeoutError(f"{label} timed out") from None
+            except OSError:
+                raise FixtureCommandStartError(f"{label} could not start") from None
+            except subprocess.SubprocessError:
+                raise FixtureCommandError(f"{label} could not complete") from None
+            if result.returncode != 0:
+                failure_class = (
+                    _javac_failure_class(result.stderr) if classify_javac else "command-exit"
+                )
+                raise FixtureCommandExitError(
+                    f"{label} returned a failure status", failure_class,
+                )
         except OSError:
-            raise FixtureCommandError(f"{label} environment could not be prepared") from None
-        try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE if classify_javac else subprocess.DEVNULL,
-                                    check=False, timeout=timeout, text=classify_javac,
-                                    encoding="utf-8" if classify_javac else None,
-                                    errors="replace" if classify_javac else None)
-        except subprocess.TimeoutExpired:
-            raise FixtureCommandTimeoutError(f"{label} timed out") from None
-        except OSError:
-            raise FixtureCommandStartError(f"{label} could not start") from None
-        except subprocess.SubprocessError:
-            raise FixtureCommandError(f"{label} could not complete") from None
-        if result.returncode != 0:
-            failure_class = (
-                _javac_failure_class(result.stderr) if classify_javac else "command-exit"
-            )
-            raise FixtureCommandExitError(
-                f"{label} returned a failure status", failure_class,
-            )
+            raise FixtureCommandError(f"{label} command handling failed") from None
 
     def _run_output(self, command: list[str], label: str, *, timeout: int) -> str:
         try:
