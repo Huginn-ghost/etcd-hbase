@@ -1,19 +1,7 @@
 name: J56 Kubernetes chart preflight
 
 on:
-  pull_request:
-    paths:
-      - "deploy/kubernetes/**"
-      - "scripts/verify/j56_kubernetes_*"
-      - "scripts/verify/test_j56_kubernetes_cluster.py"
-      - "scripts/verify/fixtures/j56-kubernetes-values.json"
-      - "testkit/go/cmd/j56k8s/**"
-      - "testkit/go/go.mod"
-      - "testkit/go/go.sum"
-      - "scripts/dev/go-j03.sh"
-      - "build/dependency-lock.json"
-      - ".github/workflows/j56-kubernetes.yml"
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

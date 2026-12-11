@@ -544,6 +544,14 @@ def _validate_j51(task: dict[str, object], repo: Path) -> None:
 
 
 J52_REQUIRED_TESTS = {
+    ('core', 'surefire', 'io.etcdhbase.core.commit.PagedWorksetIndexTest'): {
+        'pagesLargeOperationAndReadsOnlyCompletedBucketKeyOrder',
+        'incompleteOperationNeverChangesTheCommittedRootAndFailureFencesTheAttempt',
+        'detectsCorruptPagesAndDoesNotReuseAnotherTransaction',
+        'durableStartPreventsBlindReplayOfAnUnfinishedInvocation',
+        'laterCompletedOperationReplacesOneKeyButKeepsAllEventOrdinals',
+        'cancelledCursorFutureDoesNotReleaseItsInFlightReadOrSuppressFailure',
+    },
     ('core', 'surefire', 'io.etcdhbase.core.commit.ResultCatalogLoadTest'): {
         'revokedProtectionStopsBeforeTheNextPageAndReturnsNoPartialResult',
     },

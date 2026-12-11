@@ -6,6 +6,10 @@ on:
         description: Result of the shared Maven preparation job.
         required: true
         type: string
+      selected_tasks:
+        description: JSON task IDs selected by the shared CI impact map.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   j50:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J50') }}
     name: J50 认证会话与跨副本身份
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -68,7 +72,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j51:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J51') }}
     name: J51 身份生命周期与授权屏障
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -122,7 +126,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j52:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J52') }}
     name: J52 逻辑压缩与历史回收存储验证
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -176,7 +180,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j53:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J53') }}
     name: J53.2 Lease GC 与 J53.4 闭包导入组合门禁
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -230,7 +234,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j54:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J54') }}
     name: J54.4 成员目录与发现
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -284,7 +288,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j55:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J55') }}
     name: J55 Bootstrap 与 EventRevisionIndex 格式升级
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -338,7 +342,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   j56:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J56') }}
     name: J56 Java 21 runtime package and image
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -397,7 +401,7 @@ jobs:
   j56_2:
     needs:
       - j56
-    if: ${{ !cancelled() && success() && needs.j56.result == 'success' }}
+    if: ${{ !cancelled() && success() && contains(fromJSON(inputs.selected_tasks), 'J56.2') && needs.j56.result == 'success' }}
     name: J56.2 packaged startup readiness
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -462,7 +466,7 @@ jobs:
     needs:
       - j56
       - j56_2
-    if: ${{ !cancelled() && success() && needs.j56.result == 'success' && needs.j56_2.result == 'success' }}
+    if: ${{ !cancelled() && success() && contains(fromJSON(inputs.selected_tasks), 'J56.3') && needs.j56.result == 'success' && needs.j56_2.result == 'success' }}
     name: J56.3 graceful shutdown and packaged SIGTERM
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -537,8 +541,9 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: 检查 M5 必需任务门禁（J50、J51、J52、J53.2/J53.4、J54、J55、J56、J56.2、J56.3）
+      - name: 检查选中任务成功且未选任务跳过
         env:
+          SELECTED_TASKS: ${{ inputs.selected_tasks }}
           J50_RESULT: ${{ needs.j50.result }}
           J51_RESULT: ${{ needs.j51.result }}
           J52_RESULT: ${{ needs.j52.result }}
@@ -550,12 +555,15 @@ jobs:
           J56_3_RESULT: ${{ needs.j56_3.result }}
         run: |
           set -u
+          selected_tasks="$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ["SELECTED_TASKS"])))')"
           failed=0
-          for check in "j50=$J50_RESULT" "j51=$J51_RESULT" "j52=$J52_RESULT" "j53=$J53_RESULT" "j54=$J54_RESULT" "j55=$J55_RESULT" "j56=$J56_RESULT" "j56_2=$J56_2_RESULT" "j56_3=$J56_3_RESULT"
+          for check in "J50=j50=$J50_RESULT" "J51=j51=$J51_RESULT" "J52=j52=$J52_RESULT" "J53=j53=$J53_RESULT" "J54=j54=$J54_RESULT" "J55=j55=$J55_RESULT" "J56=j56=$J56_RESULT" "J56.2=j56_2=$J56_2_RESULT" "J56.3=j56_3=$J56_3_RESULT"
           do
-            IFS='=' read -r check_id result <<< "$check"
-            printf '%s: %s\n' "$check_id" "$result"
-            if [[ "$result" != success ]]; then
+            IFS='=' read -r task_id check_id result <<< "$check"
+            expected=skipped
+            if [[ " $selected_tasks " == *" $task_id "* ]]; then expected=success; fi
+            printf '%s: expected %s, received %s\n' "$check_id" "$expected" "$result"
+            if [[ "$result" != "$expected" ]]; then
               failed=1
             fi
           done

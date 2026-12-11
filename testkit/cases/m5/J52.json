@@ -280,6 +280,19 @@
     {
       "module": "core",
       "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.PagedWorksetIndexTest",
+      "methods": [
+        "pagesLargeOperationAndReadsOnlyCompletedBucketKeyOrder",
+        "incompleteOperationNeverChangesTheCommittedRootAndFailureFencesTheAttempt",
+        "detectsCorruptPagesAndDoesNotReuseAnotherTransaction",
+        "durableStartPreventsBlindReplayOfAnUnfinishedInvocation",
+        "laterCompletedOperationReplacesOneKeyButKeepsAllEventOrdinals",
+        "cancelledCursorFutureDoesNotReleaseItsInFlightReadOrSuppressFailure"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
       "class": "io.etcdhbase.core.commit.SystemRecordPageTest",
       "methods": [
         "preservesStorageOrderForLengthFramedIdentities",
