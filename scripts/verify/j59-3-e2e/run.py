@@ -346,8 +346,8 @@ class SecureRuntimeFixture:
         admin_keytab = Path(_required(values, "admin_keytab"))
         self.failure_stage = "table-initialization-classpath"
         artifact_classpath = self._artifact_classpath()
-        self.failure_stage = "table-initialization-command"
-        self._run_private([
+        self.failure_stage = "table-initialization-command-prepare"
+        command = [
             "java", "-cp", os.pathsep.join((str(self.helper_classes), self.fixture_classpath,
                                               artifact_classpath)),
             "InitializeFixture", str(self.config_dir / "secure-initialize.json"), str(site),
@@ -355,8 +355,10 @@ class SecureRuntimeFixture:
             self.client_principal, _required(values, "service_principal"),
             _required(values, "auth_control_principal"), _required(values, "background_principal"),
             self.trust_domain,
-        ], "secure HBase table initialization", timeout=300,
-            krb5=Path(_required(values, "krb5_conf")))
+        ]
+        krb5 = Path(_required(values, "krb5_conf"))
+        self.failure_stage = "table-initialization-command-execution"
+        self._run_private(command, "secure HBase table initialization", timeout=300, krb5=krb5)
         self.failure_stage = "table-initialization-completion"
         try:
             self.table_group_cluster_id = completion.read_text(encoding="ascii").strip()
