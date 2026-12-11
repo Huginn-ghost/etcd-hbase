@@ -405,6 +405,26 @@ class CommitStateTest {
     assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
         new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
             takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(), BackupWriterTicket.Kind.GC)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group",
+            ByteKey.copyOf(ByteBuffer.allocate(32).put((byte) 1).array()),
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "other-table-group", FINGERPRINT,
+            takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+    assertThrows(IllegalStateException.class, () -> takeover.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+            takeover.backupFenceGeneration() + 1, "owner-b", takeover.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
+
+    CommitState frozen = selected.beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-000000000110"));
+    assertThrows(IllegalStateException.class, () -> frozen.rebindSelectedPublicationWriter(
+        new BackupWriterTicket(ticketId, "table-group", FINGERPRINT,
+            frozen.backupFenceGeneration(), "owner-a", frozen.ownerEpoch(),
+            BackupWriterTicket.Kind.OWNER_MUTATION)));
   }
 
   @Test

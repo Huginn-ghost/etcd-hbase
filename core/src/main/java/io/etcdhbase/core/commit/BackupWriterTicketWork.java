@@ -7,6 +7,7 @@ import io.etcdhbase.core.request.RequestScope;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
@@ -183,6 +184,56 @@ public final class BackupWriterTicketWork {
     });
   }
 
+  /**
+   * Resumes the durable invocation ticket with the writer kind admitted before publication
+   * selection, rather than assigning recovery work a synthetic kind.
+   */
+  static <T> CompletableFuture<T> runForSelectedPublication(
+      CommitControlStore control, String tableGroupId, InvocationId invocationId, RequestScope parent,
+      Function<RequestScope, CompletableFuture<T>> operation,
+      Predicate<? super T> releaseWhenComplete) {
+    Objects.requireNonNull(control, "control");
+    Objects.requireNonNull(tableGroupId, "tableGroupId");
+    Objects.requireNonNull(invocationId, "invocationId");
+    Objects.requireNonNull(parent, "parent");
+    Objects.requireNonNull(operation, "operation");
+    Objects.requireNonNull(releaseWhenComplete, "releaseWhenComplete");
+    if (control.tableGroupId().filter(tableGroupId::equals).isEmpty()) return unavailable();
+
+    UUID ticketId = ticketIdForInvocation(invocationId);
+    return control.read(parent).thenCompose(found -> {
+      if (found.isEmpty()) return unavailable();
+      CommitState state = found.orElseThrow().state();
+      boolean selectedInvocation = state.publication()
+          .filter(slot -> slot.invocationId().equals(invocationId)).isPresent();
+      if (!selectedInvocation) return unavailable();
+      if (!supportsWriterTickets(state)) {
+        return parent.backupWriterTicket().isEmpty() ? invoke(operation, parent) : unavailable();
+      }
+
+      Optional<BackupWriterTicket> selectedTicket = state.backupWriterTickets().stream()
+          .filter(candidate -> candidate.ticketId().equals(ticketId)).findFirst();
+      if (selectedTicket.isEmpty()) return unavailable();
+      BackupWriterTicket ticket = selectedTicket.orElseThrow();
+      if (!ticket.tableGroupId().equals(tableGroupId)
+          || !ticket.profileFingerprint().equals(state.profileFingerprint())) {
+        return unavailable();
+      }
+      var inherited = parent.backupWriterTicket();
+      if (inherited.isPresent()) {
+        if (!ticket.equals(inherited.orElseThrow())) return unavailable();
+        return new BackupWriterTicketManager(control).isAdmitted(ticket, parent)
+            .thenCompose(admitted -> admitted ? invoke(operation, parent) : unavailable());
+      }
+      if (state.ownerInstance().isEmpty()) return unavailable();
+
+      CommitOwnerService.OwnerToken owner = new CommitOwnerService.OwnerToken(
+          state.ownerInstance().orElseThrow(), state.ownerEpoch());
+      return runForObservedState(control, tableGroupId, owner, ticket.kind(), ticketId, state,
+          parent, operation, releaseWhenComplete, false);
+    });
+  }
+
   private static boolean owns(CommitState state, CommitOwnerService.OwnerToken owner) {
     return state.ownerInstance().filter(owner.instance()::equals).isPresent()
         && state.ownerEpoch() == owner.epoch();
@@ -209,6 +260,10 @@ public final class BackupWriterTicketWork {
     } catch (RuntimeException | Error failure) {
       return CompletableFuture.failedFuture(failure);
     }
+  }
+
+  private static <T> CompletableFuture<T> unavailable() {
+    return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
   }
 
   private static <T> CompletableFuture<T> runAdmitted(BackupWriterTicketManager tickets,

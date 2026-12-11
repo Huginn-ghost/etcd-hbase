@@ -19,7 +19,9 @@ import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.BackupWriterTicketManager;
 import io.etcdhbase.core.commit.BackupWriterTicketWork;
 import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.CommitDecisionRepository;
 import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.CommitFinalizationService;
 import io.etcdhbase.core.commit.CommitFinalizer;
 import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.CommitOwnerService;
@@ -32,10 +34,15 @@ import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.InvocationRepository;
 import io.etcdhbase.core.commit.InvocationService;
 import io.etcdhbase.core.commit.ManifestChildReference;
+import io.etcdhbase.core.commit.ManifestCatalog;
+import io.etcdhbase.core.commit.ManifestRepository;
 import io.etcdhbase.core.commit.ManifestRoot;
+import io.etcdhbase.core.commit.MaterializationStore;
 import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.OwnerForwarding;
+import io.etcdhbase.core.commit.PreparedCandidate;
 import io.etcdhbase.core.commit.PublicationSlot;
+import io.etcdhbase.core.commit.RecoveryManager;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SnapshotGcBoundary;
 import io.etcdhbase.core.commit.SystemRecordEntry;
@@ -117,6 +124,56 @@ class BackupWriterTicketIntegrationTest {
       handoff.close();
       handoff.drained().get(5, java.util.concurrent.TimeUnit.SECONDS);
       assertTrue(handoff.awaitTermination(Duration.ofSeconds(5)));
+    }
+  }
+
+  @Test
+  void recoveryFinalizesSelectedLeasePublicationAfterOneOwnerTakeover() {
+    var fixture = new SelectedLeaseRecoveryFixture(0);
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      RecoveryManager.Result recovered = fixture.recovery.recover("owner-b", 100, 500, scope).join();
+
+      assertEquals(RecoveryManager.State.FINALIZED, recovered.state());
+      assertEquals(fixture.originalOwnerEpoch + 1, recovered.owner().orElseThrow().epoch());
+      assertEquals(CommitOutcomeResolver.State.SELECTED_FINALIZED,
+          recovered.resolution().orElseThrow().state());
+      assertEquals(List.of(BackupWriterTicket.Kind.LEASE_RENEWAL), fixture.finalizationKinds);
+      assertFinalizedAndDrained(fixture.control.state.get());
+    }
+  }
+
+  @Test
+  void recoveryPreservesSelectedLeaseTicketAcrossRepeatedOwnerTakeovers() {
+    var fixture = new SelectedLeaseRecoveryFixture(1);
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      BackendFailure firstFailure = assertInstanceOf(BackendFailure.class,
+          failure(fixture.recovery.recover("owner-b", 100, 500, scope)));
+
+      assertEquals(BackendFailure.Category.UNAVAILABLE, firstFailure.category());
+      CommitState reboundByB = fixture.control.state.get();
+      assertEquals("owner-b", reboundByB.ownerInstance().orElseThrow());
+      assertEquals(fixture.originalOwnerEpoch + 1, reboundByB.ownerEpoch());
+      BackupWriterTicket reboundTicket = reboundByB.backupWriterTickets().getFirst();
+      assertEquals(BackupWriterTicketWork.ticketIdForInvocation(
+          reboundByB.publication().orElseThrow().invocationId()), reboundTicket.ticketId());
+      assertEquals("table-group", reboundTicket.tableGroupId());
+      assertEquals(PROFILE, reboundTicket.profileFingerprint());
+      assertEquals("owner-b", reboundTicket.ownerInstance());
+      assertEquals(reboundByB.ownerEpoch(), reboundTicket.ownerEpoch());
+      assertEquals(BackupWriterTicket.Kind.LEASE_RENEWAL, reboundTicket.kind());
+      assertTrue(reboundByB.publication().isPresent());
+    }
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      RecoveryManager.Result recovered = fixture.recovery.recover("owner-c", 600, 900, scope).join();
+
+      assertEquals(RecoveryManager.State.FINALIZED, recovered.state());
+      assertEquals(fixture.originalOwnerEpoch + 2, recovered.owner().orElseThrow().epoch());
+      assertEquals(List.of(BackupWriterTicket.Kind.LEASE_RENEWAL,
+          BackupWriterTicket.Kind.LEASE_RENEWAL), fixture.finalizationKinds);
+      assertFinalizedAndDrained(fixture.control.state.get());
     }
   }
 
@@ -728,6 +785,13 @@ class BackupWriterTicketIntegrationTest {
         .enableAuthorizationBarrier("owner", 7, 17);
   }
 
+  private static void assertFinalizedAndDrained(CommitState state) {
+    assertTrue(state.publication().isEmpty());
+    assertEquals(state.publishedSequence(), state.finalizedSequence());
+    assertEquals(state.publishedRevision(), state.finalizedRevision());
+    assertTrue(state.backupWriterTickets().isEmpty());
+  }
+
   private static InvocationRepository invocationRepository(InvocationBinding binding) {
     return new InvocationRepository() {
       @Override public CompletableFuture<Optional<InvocationBinding>> read(
@@ -806,6 +870,92 @@ class BackupWriterTicketIntegrationTest {
     }
     private byte[] token(CommitState current) {
       return java.nio.ByteBuffer.allocate(Long.BYTES).putLong(current.stateVersion()).array();
+    }
+  }
+
+  private static final class SelectedLeaseRecoveryFixture {
+    private final MemoryControl control;
+    private final RecoveryManager recovery;
+    private final long originalOwnerEpoch;
+    private final List<BackupWriterTicket.Kind> finalizationKinds = new java.util.ArrayList<>();
+
+    private SelectedLeaseRecoveryFixture(int decisionReadFailures) {
+      CommitState initial = readyState();
+      originalOwnerEpoch = initial.ownerEpoch();
+      var originalOwner = new CommitOwnerService.OwnerToken(
+          initial.ownerInstance().orElseThrow(), initial.ownerEpoch());
+      TransactionId transactionId = TransactionId.create();
+      InvocationId invocationId = InvocationId.create();
+      ManifestRoot root = ManifestRoot.create(transactionId, originalOwner.epoch(),
+          initial.publishedSequence(), initial.publishedRevision(), 0, 0, Optional.empty());
+      InvocationBinding invocation = InvocationBinding.begin(invocationId, PROFILE, PROFILE,
+          transactionId, originalOwner.epoch(), initial.publishedSequence(), initial.publishedRevision())
+          .seal(root.systemIdentity());
+      PublicationSlot slot = new PublicationSlot(transactionId, invocationId, originalOwner.epoch(),
+          initial.publishedSequence(), initial.publishedRevision(), initial.publishedSequence() + 1,
+          initial.publishedRevision(), false, root.systemIdentity(), root.digest());
+      long generation = initial.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+          ? 1 : initial.backupFenceGeneration();
+      BackupWriterTicket ticket = new BackupWriterTicket(
+          BackupWriterTicketWork.ticketIdForInvocation(invocationId), "table-group", PROFILE,
+          generation, originalOwner.instance(), originalOwner.epoch(),
+          BackupWriterTicket.Kind.LEASE_RENEWAL);
+      control = new MemoryControl(initial.admitBackupWriter(ticket).publish(slot));
+
+      CommitDecision decision = CommitDecision.from(slot);
+      var decisions = new RecoveryDecisionRepository(decision, decisionReadFailures, finalizationKinds);
+      CommitOutcomeResolver outcomes = new CommitOutcomeResolver(control, decisions);
+      ManifestRepository manifests = mock(ManifestRepository.class);
+      when(manifests.readRoot(eq(root.systemIdentity()), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.completedFuture(Optional.of(root)));
+      var finalizer = new CommitFinalizationService(control, outcomes, decisions,
+          new ManifestCatalog(manifests), noOpMaterialization());
+      recovery = new RecoveryManager(PROFILE, control, new CommitOwnerService(control),
+          invocationRepository(invocation), outcomes, finalizer);
+    }
+  }
+
+  private static MaterializationStore noOpMaterialization() {
+    return new MaterializationStore() {
+      @Override
+      public CompletableFuture<ApplyResult> applySelected(
+          CommitDecision decision, PreparedCandidate candidate, RequestScope scope) {
+        return CompletableFuture.completedFuture(ApplyResult.APPLIED);
+      }
+
+      @Override
+      public CompletableFuture<Void> preflight(PreparedCandidate candidate, RequestScope scope) {
+        return CompletableFuture.completedFuture(null);
+      }
+    };
+  }
+
+  private static final class RecoveryDecisionRepository implements CommitDecisionRepository {
+    private final CommitDecision decision;
+    private final AtomicInteger readFailuresRemaining;
+    private final List<BackupWriterTicket.Kind> finalizationKinds;
+
+    private RecoveryDecisionRepository(CommitDecision decision, int readFailures,
+        List<BackupWriterTicket.Kind> finalizationKinds) {
+      this.decision = decision;
+      readFailuresRemaining = new AtomicInteger(readFailures);
+      this.finalizationKinds = finalizationKinds;
+    }
+
+    @Override
+    public CompletableFuture<Optional<CommitDecision>> read(long sequence, RequestScope scope) {
+      if (readFailuresRemaining.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+      }
+      return CompletableFuture.completedFuture(sequence == decision.sequence()
+          ? Optional.of(decision) : Optional.empty());
+    }
+
+    @Override
+    public CompletableFuture<SystemRecordStore.CreateResult> createIfAbsent(
+        CommitDecision proposed, RequestScope scope) {
+      finalizationKinds.add(scope.backupWriterTicket().orElseThrow().kind());
+      return CompletableFuture.completedFuture(SystemRecordStore.CreateResult.ALREADY_PRESENT);
     }
   }
 }

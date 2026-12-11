@@ -83,9 +83,8 @@ public final class CommitFinalizationService implements CommitFinalizer {
     }
     var tableGroupId = control.tableGroupId();
     if (tableGroupId.isPresent()) {
-      return BackupWriterTicketWork.runForCurrentOwner(control, tableGroupId.orElseThrow(),
-          BackupWriterTicket.Kind.OWNER_MUTATION,
-          BackupWriterTicketWork.ticketIdForInvocation(invocation.invocationId()), serviceScope,
+      return BackupWriterTicketWork.runForSelectedPublication(control, tableGroupId.orElseThrow(),
+          invocation.invocationId(), serviceScope,
           admitted -> finishAdmitted(invocation, publication, admitted),
           CommitFinalizationService::ticketCanBeReleased);
     }
