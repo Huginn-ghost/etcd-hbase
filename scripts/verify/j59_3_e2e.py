@@ -64,7 +64,8 @@ FAILURE_CLASSES = frozenset({
     "javac-error", "io", "io-permission", "io-not-found", "io-not-directory",
     "io-is-directory", "io-no-space", "io-read-only", "io-descriptor-limit", "io-device",
     "io-pipe", "io-already-exists", "io-busy", "io-invalid-operation", "io-name-too-long",
-    "io-cross-device", "io-other", "unexpected", "not-run",
+    "io-cross-device", "io-other", "java-authentication", "java-permission", "java-timeout",
+    "java-io", "java-state", "java-linkage", "java-other", "unexpected", "not-run",
 })
 
 
