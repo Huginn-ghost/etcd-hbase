@@ -2,9 +2,11 @@
 """Implementation behind the supported public M5 aggregate entrypoint.
 
 Invoke ``scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root
-<directory> --artifact-root .artifacts/m5/<run-id>`` for a source-bound J59
-report. The directory must contain same-candidate J50-J58 task summaries. Use
-``--all`` to execute every committed J50-J59 profile in one aggregate summary.
+<directory> --j59-evidence-root <directory> --artifact-root .artifacts/m5/<run-id>``
+for a source-bound J59 report. The input directories contain the J50-J58 task
+summaries and the J59.3 ``report.json``/``provenance.json`` pair. Use ``--all``
+to execute every committed J50-J58 profile and compose J59 from the same-candidate
+J59.3 receipt in one aggregate summary.
 The shell wrapper is the stable public command.
 """
 
@@ -36,6 +38,20 @@ TASKS = tuple(f"J{number}" for number in range(50, 60))
 PREDECESSOR_TASKS = tuple(f"J{number}" for number in range(50, 59))
 TASK_SELECTOR_SCHEMA = "etcd-hbase-m5-task-cases/v1"
 PREDECESSOR_SUMMARY_SCHEMA = "etcd-hbase-m5-predecessor-summary-set/v1"
+J59_E2E_EVIDENCE_SCHEMA = "etcd-hbase-m5-j59-3-evidence/v1"
+J59_E2E_SCENARIOS = (
+    "authenticate", "kv", "txn", "lease-grant-register", "lease-keepalive",
+    "watch", "lease-expiry", "lease-revoke", "compact", "graceful-close",
+    "authenticate-rejection", "request-timeout", "request-cancellation",
+)
+J59_E2E_LIFECYCLE = (
+    "dual-instance", "service-recreation", "graceful-shutdown",
+    "container-stop", "credential-cleanup", "cancel-cleanup",
+)
+J59_E2E_REQUIREMENTS = frozenset({
+    "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
+    "native-client-end-to-end", "restart-and-shutdown",
+})
 REQUIRED_STAGE_REQUIREMENTS = frozenset({
     "history-table-layout",
     "native-cell-versions-layout",
@@ -284,6 +300,104 @@ def copy_predecessor_summaries(root, manifest, snapshot):
         filename = manifest["predecessors"][task_id]["file"]
         (directory / filename).write_bytes(snapshot[task_id])
     write_json(Path(root) / "predecessor-summary-manifest.json", manifest)
+
+
+def read_j59_evidence_file(path, label):
+    """Read one bounded J59.3 artifact file without following links or accepting races."""
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as failure:
+        raise NotReady(f"{label} is missing, linked, or oversized") from failure
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_SUMMARY_BYTES:
+            raise NotReady(f"{label} is missing, linked, or oversized")
+        chunks = []
+        size = 0
+        while True:
+            block = os.read(descriptor, min(1024 * 1024, MAX_SUMMARY_BYTES + 1 - size))
+            if not block:
+                break
+            size += len(block)
+            if size > MAX_SUMMARY_BYTES:
+                raise NotReady(f"{label} is missing, linked, or oversized")
+            chunks.append(block)
+        after = os.fstat(descriptor)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise NotReady(f"{label} changed while being snapshotted")
+        return b"".join(chunks)
+    except OSError as failure:
+        raise NotReady(f"{label} changed while being snapshotted") from failure
+    finally:
+        os.close(descriptor)
+
+
+def j59_evidence_snapshot(root, evidence_root, candidate, registry, run_id):
+    """Validate J59.3 report/provenance and preserve the exact input bytes for this run."""
+    if evidence_root is None:
+        raise NotReady("J59 composition requires J59.3 report.json and provenance.json")
+    evidence_root = Path(os.path.abspath(
+        evidence_root if evidence_root.is_absolute() else Path(root) / evidence_root))
+    if evidence_root.is_symlink() or not evidence_root.is_dir():
+        raise NotReady("J59.3 evidence input root is missing or linked")
+    children = list(evidence_root.iterdir())
+    if ({path.name for path in children} != {"report.json", "provenance.json"}
+            or len(children) != 2):
+        raise NotReady("J59.3 evidence input must contain only report.json and provenance.json")
+    snapshot = {
+        filename: read_j59_evidence_file(evidence_root / filename, f"J59.3 {filename}")
+        for filename in ("report.json", "provenance.json")
+    }
+    result = report_command(
+        root, ["--validate-j59-3-evidence-root", str(evidence_root), "--run-id", run_id], timeout=30)
+    if result.returncode != 0:
+        raise NotReady("J59.3 report or verified provenance is unavailable or invalid for this candidate")
+    validated = decode_json(result.stdout.encode("utf-8"), "J59.3 task-summary mapping")
+    expected_fields = {"summary", "report_sha256", "provenance_sha256", "selector_sha256"}
+    if not isinstance(validated, dict) or set(validated) != expected_fields:
+        raise NotReady("J59.3 report validator returned an invalid task-summary mapping")
+    summary = validated["summary"]
+    validate_task_summary(summary, registry, candidate, run_id, "J59")
+    passed_requirements = {
+        requirement for requirement, status in summary["stage_requirements"].items()
+        if status == "passed"
+    }
+    if passed_requirements != J59_E2E_REQUIREMENTS:
+        raise NotReady("J59.3 report mapping returned out-of-scope required evidence")
+    hashes = {
+        "report_sha256": hashlib.sha256(snapshot["report.json"]).hexdigest(),
+        "provenance_sha256": hashlib.sha256(snapshot["provenance.json"]).hexdigest(),
+    }
+    if any(validated[field] != digest for field, digest in hashes.items()):
+        raise NotReady("J59.3 report or provenance changed after validation")
+    selector_digest = validated["selector_sha256"]
+    if not isinstance(selector_digest, str) or not SHA256.fullmatch(selector_digest):
+        raise NotReady("J59 committed selector digest is invalid")
+    manifest = {
+        "schema": J59_E2E_EVIDENCE_SCHEMA,
+        "source_commit": candidate[0],
+        "source_tree": candidate[1],
+        "report_file": "j59-3-evidence/report.json",
+        "report_sha256": hashes["report_sha256"],
+        "provenance_file": "j59-3-evidence/provenance.json",
+        "provenance_sha256": hashes["provenance_sha256"],
+        "selector_sha256": selector_digest,
+    }
+    return manifest, snapshot
+
+
+def copy_j59_evidence(root, manifest, snapshot):
+    """Copy the prevalidated J59.3 files into the immutable M5 run artifact."""
+    directory = Path(root) / "j59-3-evidence"
+    directory.mkdir(mode=0o700)
+    for filename, digest_field in (("report.json", "report_sha256"),
+                                   ("provenance.json", "provenance_sha256")):
+        data = snapshot[filename]
+        if hashlib.sha256(data).hexdigest() != manifest[digest_field]:
+            raise ValueError("J59.3 evidence changed before being copied")
+        (directory / filename).write_bytes(data)
 
 
 def load_committed_registry(root):
@@ -585,8 +699,9 @@ def task_results(registry, completed):
     ]
 
 
-def run_document(root, registry_digest, candidate, started, finished, dependency_status, completed, registry):
-    return {
+def run_document(root, registry_digest, candidate, started, finished, dependency_status, completed, registry,
+                 j59_evidence=None):
+    document = {
         "schema": "etcd-hbase-m5-run/v1",
         "run_id": root.name,
         "source_commit": candidate[0],
@@ -597,6 +712,9 @@ def run_document(root, registry_digest, candidate, started, finished, dependency
         "finished_ns": finished,
         "tasks": task_results(registry, completed),
     }
+    if j59_evidence is not None:
+        document["j59_3_evidence"] = j59_evidence
+    return document
 
 
 def validate_required_summary(summary, registry, candidate, run_id):
@@ -698,11 +816,14 @@ def report_task(root, registry, candidate, task_id):
     return summary
 
 
-def execute_all(root, registry, registry_digest, candidate):
+def execute_all(root, registry, registry_digest, candidate, j59_evidence_manifest, j59_evidence_bytes):
     run_started = time.time_ns()
     completed = {task_id: {} for task_id in TASKS}
     try:
+        copy_j59_evidence(root, j59_evidence_manifest, j59_evidence_bytes)
         for task_id in TASKS:
+            if task_id == "J59":
+                continue
             task = next(item for item in registry["tasks"] if item["id"] == task_id)
             for profile in task["profiles"]:
                 completed[task_id][profile["id"]] = execute_profile(
@@ -710,11 +831,13 @@ def execute_all(root, registry, registry_digest, candidate):
         assert_candidate(candidate)
         run_finished = time.time_ns()
         write_json(root / "run.json", run_document(
-            root, registry_digest, candidate, run_started, run_finished, "passed", completed, registry))
+            root, registry_digest, candidate, run_started, run_finished, "passed", completed, registry,
+            j59_evidence_manifest))
     except Exception:
         try:
             write_json(root / "run.json", run_document(
-                root, registry_digest, candidate, run_started, time.time_ns(), "failed", completed, registry))
+                root, registry_digest, candidate, run_started, time.time_ns(), "failed", completed, registry,
+                j59_evidence_manifest))
         except OSError:
             # Preserve the original execution failure; the incomplete run directory remains inspectable.
             pass
@@ -723,23 +846,23 @@ def execute_all(root, registry, registry_digest, candidate):
 
 
 def execute_task_only(root, registry, registry_digest, candidate, task_id,
-                      predecessor_manifest, predecessor_snapshots):
+                      predecessor_manifest, predecessor_snapshots,
+                      j59_evidence_manifest, j59_evidence_bytes):
     run_started = time.time_ns()
     completed = {task_id: {}}
-    task = next(item for item in registry["tasks"] if item["id"] == task_id)
     try:
+        copy_j59_evidence(root, j59_evidence_manifest, j59_evidence_bytes)
         copy_predecessor_summaries(root, predecessor_manifest, predecessor_snapshots)
-        for profile in task["profiles"]:
-            completed[task_id][profile["id"]] = execute_profile(
-                root, task_id, profile, candidate, run_started)
         assert_candidate(candidate)
         run_finished = time.time_ns()
         write_json(root / "run.json", run_document(
-            root, registry_digest, candidate, run_started, run_finished, "passed", completed, registry))
+            root, registry_digest, candidate, run_started, run_finished, "passed", completed, registry,
+            j59_evidence_manifest))
     except Exception:
         try:
             write_json(root / "run.json", run_document(
-                root, registry_digest, candidate, run_started, time.time_ns(), "failed", completed, registry))
+                root, registry_digest, candidate, run_started, time.time_ns(), "failed", completed, registry,
+                j59_evidence_manifest))
         except OSError:
             # Preserve the original execution failure; the incomplete run directory remains inspectable.
             pass
@@ -763,13 +886,19 @@ def _main(argv=None):
     mode.add_argument("--all", action="store_true")
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--predecessor-summary-root", type=Path)
+    parser.add_argument("--j59-evidence-root", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.task == "J59" and args.predecessor_summary_root is None:
             raise NotReady("J59 task requires same-candidate J50-J58 task summaries")
+        if args.j59_evidence_root is None:
+            raise NotReady("J59 composition requires J59.3 report.json and provenance.json")
         if args.all and args.predecessor_summary_root is not None:
             raise ValueError("--predecessor-summary-root only applies to --task J59")
         registry, registry_digest = load_committed_registry(ROOT)
+        requested_root = Path(os.path.abspath(
+            args.artifact_root if args.artifact_root.is_absolute() else ROOT / args.artifact_root))
+        run_id = requested_root.name
         if args.task == "J59":
             task = next(item for item in registry["tasks"] if item["id"] == "J59")
             if not task["profiles"]:
@@ -784,10 +913,12 @@ def _main(argv=None):
                 raise NotReady("J59 task verification requires a clean candidate checkout") from failure
             predecessor_manifest, predecessor_snapshots = predecessor_summary_snapshot(
                 ROOT, args.predecessor_summary_root, candidate)
+            j59_manifest, j59_snapshots = j59_evidence_snapshot(
+                ROOT, args.j59_evidence_root, candidate, registry, run_id)
             artifact_root = fresh_root(args.artifact_root)
             summary = execute_task_only(
                 artifact_root, registry, registry_digest, candidate, "J59",
-                predecessor_manifest, predecessor_snapshots)
+                predecessor_manifest, predecessor_snapshots, j59_manifest, j59_snapshots)
             print(json.dumps(summary, sort_keys=True))
             return 0
 
@@ -802,8 +933,11 @@ def _main(argv=None):
             candidate = candidate_source_identity(ROOT)
         except EvidenceError as failure:
             raise NotReady("M5 aggregate verification requires a clean candidate checkout") from failure
+        j59_manifest, j59_snapshots = j59_evidence_snapshot(
+            ROOT, args.j59_evidence_root, candidate, registry, run_id)
         artifact_root = fresh_root(args.artifact_root)
-        summary = execute_all(artifact_root, registry, registry_digest, candidate)
+        summary = execute_all(artifact_root, registry, registry_digest, candidate,
+                              j59_manifest, j59_snapshots)
         print(json.dumps(summary, sort_keys=True))
         return 0
     except NotReady as failure:
