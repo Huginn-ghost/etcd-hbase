@@ -660,7 +660,7 @@ final class SnapshotRecordArtifactWriter {
       SystemTableBinding binding) throws IOException {
     if (identity.length != Long.BYTES) throw new IOException("event index identity is invalid");
     long revision = ByteBuffer.wrap(identity).getLong();
-    if (revision < Math.max(1, cut.compactRevision()) || revision > cut.revision()) return;
+    if (revision < firstRetainedEventRevision(cut) || revision > cut.revision()) return;
     if (!revisions.contains(revision)) throw new IOException("event index is outside retained coverage");
     byte[] payload = null;
     for (CellValue cell : row.cells()) {
@@ -676,9 +676,9 @@ final class SnapshotRecordArtifactWriter {
         || !revisions.add(revision)) throw new IOException("event index differs from its frozen revision");
   }
 
-  private static void verifyRetainedEventCoverage(HBaseBackupCutReader.PersistedCut cut,
+  static void verifyRetainedEventCoverage(HBaseBackupCutReader.PersistedCut cut,
       EventRevisionCoverage revisions) throws IOException {
-    long start = Math.max(1, cut.compactRevision());
+    long start = firstRetainedEventRevision(cut);
     long expected;
     try {
       expected = Math.addExact(Math.subtractExact(cut.revision(), start), 1);
@@ -689,6 +689,10 @@ final class SnapshotRecordArtifactWriter {
         || !revisions.complete()) {
       throw new IOException("retained event revision index is incomplete");
     }
+  }
+
+  private static long firstRetainedEventRevision(HBaseBackupCutReader.PersistedCut cut) {
+    return Math.max(2L, cut.compactRevision());
   }
 
   private static HBaseBackupCutReader.PersistedCut cutFromManifest(BackupManifest manifest,
@@ -875,15 +879,15 @@ final class SnapshotRecordArtifactWriter {
   }
 
   /** Fixed-size coverage bitmap avoids retaining boxed revision numbers for a large event range. */
-  private static final class EventRevisionCoverage {
+  static final class EventRevisionCoverage {
     private final long firstRevision;
     private final long lastRevision;
     private final int expectedCount;
     private final BitSet seen;
     private long count;
 
-    private EventRevisionCoverage(HBaseBackupCutReader.PersistedCut cut) {
-      firstRevision = Math.max(1, cut.compactRevision());
+    EventRevisionCoverage(HBaseBackupCutReader.PersistedCut cut) {
+      firstRevision = firstRetainedEventRevision(cut);
       lastRevision = cut.revision();
       long length;
       try {
@@ -899,11 +903,11 @@ final class SnapshotRecordArtifactWriter {
       seen = new BitSet((int) length);
     }
 
-    private boolean contains(long revision) {
+    boolean contains(long revision) {
       return revision >= firstRevision && revision <= lastRevision;
     }
 
-    private boolean add(long revision) {
+    boolean add(long revision) {
       if (!contains(revision)) return false;
       int offset = Math.toIntExact(revision - firstRevision);
       if (seen.get(offset)) return false;
@@ -914,7 +918,7 @@ final class SnapshotRecordArtifactWriter {
 
     private long size() { return count; }
 
-    private boolean complete() {
+    boolean complete() {
       return count == expectedCount && seen.nextClearBit(0) >= expectedCount;
     }
   }

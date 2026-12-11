@@ -21,6 +21,8 @@ import org.apache.hadoop.hbase.client.Result;
 /** Reads and verifies the durable J57.2 cut without returning or persisting its fencing token. */
 public final class HBaseBackupCutReader {
   private static final byte[] STATE_QUALIFIER = {'s'};
+  private static final long SANITIZED_LEASE_DEADLINE_EPOCH_MILLIS = 1L;
+  private static final long MINIMUM_SANITIZED_STATE_VERSION = 1L;
 
   public record PersistedCut(
       UUID operationId,
@@ -96,12 +98,19 @@ public final class HBaseBackupCutReader {
         cut.closureDigest(), ByteKey.copyOf(sha256(sanitized)));
   }
 
-  /** Removes the private maintenance cut and its token while retaining recoverable control state. */
+  /** Removes volatile liveness and private maintenance data from the stable cut identity. */
   public static byte[] sanitizedState(CommitState state) {
     Objects.requireNonNull(state, "state");
+    // Preserve owner fencing while ensuring a copied backup never carries a live lease.
+    long stableLeaseDeadline = state.ownerEpoch() == 0
+        ? 0 : SANITIZED_LEASE_DEADLINE_EPOCH_MILLIS;
+    // Keep the minimum version that still validates retained receipt and fence generations.
+    long stableStateVersion = state.physicalCompactionSummary()
+        .map(summary -> summary.generation()).orElse(MINIMUM_SANITIZED_STATE_VERSION);
+    stableStateVersion = Math.max(stableStateVersion, state.backupFenceGeneration());
     CommitState sanitized = CommitState.restore(state.formatVersion(), state.profileFingerprint(),
-        state.ownerInstance(), state.ownerEpoch(), state.ownerLeaseDeadlineEpochMillis(),
-        state.stateVersion(), state.publishedSequence(), state.publishedRevision(),
+        state.ownerInstance(), state.ownerEpoch(), stableLeaseDeadline,
+        stableStateVersion, state.publishedSequence(), state.publishedRevision(),
         state.finalizedSequence(), state.finalizedRevision(), state.publication(),
         state.compactRevision(), state.eventRegistryNamespace(),
         state.pendingEventRegistryNamespace(), state.eventRegistryAttempts(),
