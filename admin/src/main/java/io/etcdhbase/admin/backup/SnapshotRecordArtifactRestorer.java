@@ -5,7 +5,6 @@ import io.etcdhbase.hbase.storage.SystemTableBinding;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 
 /** Narrow bridge for verified logical table artifacts consumed by the J53 restore importer. */
 public final class SnapshotRecordArtifactRestorer {
@@ -17,12 +16,6 @@ public final class SnapshotRecordArtifactRestorer {
   @FunctionalInterface
   public interface RowConsumer {
     void accept(byte[] row, List<Cell> cells) throws IOException;
-  }
-
-  /** Validates table/domain correspondence and reads the original logical cluster ID row. */
-  public static long verifiedSourceClusterId(BackupManifest manifest,
-      Map<String, Path> artifactPaths, SystemTableBinding binding) throws IOException {
-    return SnapshotRecordArtifactWriter.verifiedSourceClusterId(manifest, artifactPaths, binding);
   }
 
   /** Streams a semantically checked table artifact and verifies its digest during the read. */

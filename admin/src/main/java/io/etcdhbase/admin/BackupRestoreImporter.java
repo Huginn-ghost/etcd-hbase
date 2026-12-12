@@ -52,7 +52,6 @@ import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Durability;
-import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
@@ -91,6 +90,72 @@ public final class BackupRestoreImporter {
       StorageTableBinding target, PlannedHBaseTable sourceTable,
       PlannedHBaseTable targetTable) {}
 
+  private record ValidatedBackup(BackupManifest manifest, Map<String, Path> artifacts,
+      M3TableGroupPlan sourcePlan, RestoreRoot.SourceCut sourceCut) {
+    private ValidatedBackup {
+      artifacts = Map.copyOf(artifacts);
+      Objects.requireNonNull(manifest, "manifest");
+      Objects.requireNonNull(sourcePlan, "sourcePlan");
+      Objects.requireNonNull(sourceCut, "sourceCut");
+    }
+  }
+
+  private record RestoreTablePlans(M3TableGroupPlan stagePlan,
+      M3TableGroupPlan targetPlan, List<TableInput> inputs, List<TablePair> pairs,
+      Map<TableName, PlannedHBaseTable> stageDescriptors,
+      Map<TableName, PlannedHBaseTable> targetDescriptors, TableInput systemInput) {
+    private RestoreTablePlans {
+      Objects.requireNonNull(stagePlan, "stagePlan");
+      Objects.requireNonNull(targetPlan, "targetPlan");
+      inputs = List.copyOf(inputs);
+      pairs = List.copyOf(pairs);
+      stageDescriptors = Map.copyOf(stageDescriptors);
+      targetDescriptors = Map.copyOf(targetDescriptors);
+      Objects.requireNonNull(systemInput, "systemInput");
+    }
+  }
+
+  private record RewrittenRestoreTables(M3TableGroupPlan stagePlan,
+      M3TableGroupPlan targetPlan, List<TableInput> inputs) {
+    private RewrittenRestoreTables {
+      Objects.requireNonNull(stagePlan, "stagePlan");
+      Objects.requireNonNull(targetPlan, "targetPlan");
+      inputs = List.copyOf(inputs);
+    }
+  }
+
+  private record ProgressTablePlan(TableName table, PlannedHBaseTable planned) {
+    private ProgressTablePlan {
+      Objects.requireNonNull(table, "table");
+      Objects.requireNonNull(planned, "planned");
+    }
+  }
+
+  private record RebuildExecutionPlan(GenerationRebuildPlan plan,
+      List<HBaseGenerationRebuildImporter.StorageTablePair> storagePairs,
+      ProgressTablePlan progress, HBaseStorageTableImporter.Limits limits,
+      long targetGeneration, long targetClusterId) {
+    private RebuildExecutionPlan {
+      storagePairs = List.copyOf(storagePairs);
+      Objects.requireNonNull(plan, "plan");
+      Objects.requireNonNull(progress, "progress");
+      Objects.requireNonNull(limits, "limits");
+    }
+  }
+
+  private record RebuildGenerations(Generation source, Generation target) {}
+
+  private record RestorePlan(UUID operationId, HistoryLayout selectedLayout,
+      ValidatedBackup backup, RestoreTablePlans tables, RebuildExecutionPlan rebuild) {
+    private RestorePlan {
+      Objects.requireNonNull(operationId, "operationId");
+      Objects.requireNonNull(selectedLayout, "selectedLayout");
+      Objects.requireNonNull(backup, "backup");
+      Objects.requireNonNull(tables, "tables");
+      Objects.requireNonNull(rebuild, "rebuild");
+    }
+  }
+
   private BackupRestoreImporter() {}
 
   /**
@@ -101,6 +166,25 @@ public final class BackupRestoreImporter {
       InitializationConfiguration initialization, String tableGroupId,
       HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
       Path backupDirectory, UUID restoreOperationId, Duration timeout) throws Exception {
+    validateArguments(connection, asyncConnection, initialization, selectedLayout,
+        backupDirectory, restoreOperationId, timeout);
+    ValidatedBackup backup = validateBackup(initialization, tableGroupId, selectedLayout,
+        expectedTrustDomain, backupDirectory, restoreOperationId);
+    RestorePlan plan = planRestore(connection, initialization, selectedLayout,
+        targetSaltProfileId, restoreOperationId, timeout, backup);
+
+    createOrResumeRestoreTables(connection, plan);
+    materializeStagingTables(connection, plan);
+    RestoreRoot restoreRoot = importAndVerifyTarget(asyncConnection, plan);
+    return new RestoreResult(plan.operationId(), plan.rebuild().targetGeneration(),
+        plan.rebuild().targetClusterId(), plan.selectedLayout(), restoreRoot,
+        plan.tables().inputs().stream().map(TableInput::targetPhysical).toList(),
+        plan.rebuild().progress().table());
+  }
+
+  private static void validateArguments(Connection connection, AsyncConnection asyncConnection,
+      InitializationConfiguration initialization, HistoryLayout selectedLayout,
+      Path backupDirectory, UUID restoreOperationId, Duration timeout) {
     Objects.requireNonNull(connection, "connection");
     Objects.requireNonNull(asyncConnection, "asyncConnection");
     Objects.requireNonNull(initialization, "initialization");
@@ -109,7 +193,11 @@ public final class BackupRestoreImporter {
     Objects.requireNonNull(restoreOperationId, "restoreOperationId");
     Objects.requireNonNull(timeout, "timeout");
     if (timeout.isZero() || timeout.isNegative()) throw new IllegalArgumentException("timeout must be positive");
+  }
 
+  private static ValidatedBackup validateBackup(InitializationConfiguration initialization,
+      String tableGroupId, HistoryLayout selectedLayout, String expectedTrustDomain,
+      Path backupDirectory, UUID restoreOperationId) throws IOException {
     Path root = requireDirectory(backupDirectory);
     Path manifestPath = requireRegularFile(root.resolve("manifest.json"));
     Path artifactDirectory = requireDirectory(root.resolve("artifacts"));
@@ -128,8 +216,42 @@ public final class BackupRestoreImporter {
         initialization, tableGroupId, selectedLayout));
     requireBackupMatchesConfiguration(manifest, configuredSource, expectedTrustDomain);
     RestoreRoot.SourceCut sourceCut = verified.restoreSourceCut(artifacts, configuredSource.system());
-    long sourceClusterId = sourceCut.clusterId();
+    return new ValidatedBackup(manifest, artifacts, configuredSource, sourceCut);
+  }
 
+  private static RestorePlan planRestore(Connection connection,
+      InitializationConfiguration initialization, HistoryLayout selectedLayout,
+      String targetSaltProfileId, UUID restoreOperationId, Duration timeout,
+      ValidatedBackup backup) throws IOException {
+    RestoreTablePlans tables = planRestoreTables(connection, initialization,
+        targetSaltProfileId, restoreOperationId, backup);
+    RebuildExecutionPlan rebuild = planRebuild(restoreOperationId, timeout, backup, tables);
+    return new RestorePlan(restoreOperationId, selectedLayout, backup, tables, rebuild);
+  }
+
+  private static RestoreTablePlans planRestoreTables(Connection connection,
+      InitializationConfiguration initialization, String targetSaltProfileId,
+      UUID restoreOperationId, ValidatedBackup backup) throws IOException {
+    RewrittenRestoreTables rewritten = rewriteRestoreTables(initialization, targetSaltProfileId,
+        restoreOperationId, backup);
+    String backendClusterId = connectedClusterId(connection);
+    Map<TableName, PlannedHBaseTable> stageDescriptors = plannedTables(rewritten.stagePlan(),
+        backendClusterId, restoreOperationId, "stage");
+    Map<TableName, PlannedHBaseTable> targetDescriptors = plannedTables(rewritten.targetPlan(),
+        backendClusterId, restoreOperationId, "target");
+    Map<String, TablePair> pairsById = resolvePairs(rewritten.inputs(), rewritten.stagePlan(),
+        rewritten.targetPlan(), stageDescriptors, targetDescriptors);
+    TableInput systemInput = rewritten.inputs().stream().filter(input -> input.sourcePhysical()
+        .equals(backup.sourcePlan().system().table())).findFirst().orElseThrow();
+    requireSystemDescriptors(rewritten, stageDescriptors, targetDescriptors);
+    return new RestoreTablePlans(rewritten.stagePlan(), rewritten.targetPlan(), rewritten.inputs(),
+        List.copyOf(pairsById.values()), stageDescriptors, targetDescriptors, systemInput);
+  }
+
+  private static RewrittenRestoreTables rewriteRestoreTables(
+      InitializationConfiguration initialization, String targetSaltProfileId,
+      UUID restoreOperationId, ValidatedBackup backup) throws IOException {
+    M3TableGroupPlan configuredSource = backup.sourcePlan();
     InitializationConfiguration.SaltProfile targetSalt = initialization.saltProfiles().stream()
         .filter(profile -> profile.id().equals(targetSaltProfileId))
         .findFirst().orElseThrow(() -> new IllegalArgumentException("target salt profile is not configured"));
@@ -137,145 +259,224 @@ public final class BackupRestoreImporter {
       throw new IllegalArgumentException("restore requires an independently selected target salt profile");
     }
 
-    List<TableInput> inputs = resolveTableInputs(manifest, configuredSource, restoreOperationId);
-    Map<String, String> stageNames = new HashMap<>();
-    Map<String, String> targetNames = new HashMap<>();
-    for (TableInput input : inputs) {
-      stageNames.put(input.sourcePhysical().getNameAsString(), input.stagePhysical().getNameAsString());
-      targetNames.put(input.sourcePhysical().getNameAsString(), input.targetPhysical().getNameAsString());
-    }
+    List<TableInput> inputs = resolveTableInputs(backup.manifest(), configuredSource,
+        restoreOperationId);
+    Map<String, String> stageNames = physicalNameMappings(inputs, true);
+    Map<String, String> targetNames = physicalNameMappings(inputs, false);
     TableGroupInitializationPlan stageConfig = rewriteSelectedTables(initialization,
         configuredSource.source(), configuredSource.source().saltProfile().id(), stageNames);
     TableGroupInitializationPlan targetConfig = rewriteSelectedTables(initialization,
         configuredSource.source(), targetSalt.id(), targetNames);
     M3TableGroupPlan stagePlan = M3TableGroupPlan.from(stageConfig);
     M3TableGroupPlan targetPlan = M3TableGroupPlan.from(targetConfig);
+    return new RewrittenRestoreTables(stagePlan, targetPlan, inputs);
+  }
 
-    String backendClusterId = connectedClusterId(connection);
-    Map<TableName, PlannedHBaseTable> stageDescriptors = plannedTables(stagePlan,
-        backendClusterId, restoreOperationId, "stage");
-    Map<TableName, PlannedHBaseTable> targetDescriptors = plannedTables(targetPlan,
-        backendClusterId, restoreOperationId, "target");
-    Map<String, TablePair> pairsById = resolvePairs(inputs, stagePlan, targetPlan,
-        stageDescriptors, targetDescriptors);
-    TableInput systemInput = inputs.stream().filter(input -> input.sourcePhysical()
-        .equals(configuredSource.system().table())).findFirst().orElseThrow();
-    PlannedHBaseTable stageSystemDescriptor = stageDescriptors.get(stagePlan.system().table());
-    PlannedHBaseTable targetSystemDescriptor = targetDescriptors.get(targetPlan.system().table());
-    if (stageSystemDescriptor == null || targetSystemDescriptor == null) {
+  private static void requireSystemDescriptors(RewrittenRestoreTables rewritten,
+      Map<TableName, PlannedHBaseTable> stageDescriptors,
+      Map<TableName, PlannedHBaseTable> targetDescriptors) throws IOException {
+    if (stageDescriptors.get(rewritten.stagePlan().system().table()) == null
+        || targetDescriptors.get(rewritten.targetPlan().system().table()) == null) {
       throw new IOException("selected backup has no system-table binding");
     }
+  }
 
-    List<GenerationRebuildPlan.TableMapping> mappings = pairsById.values().stream()
-        .sorted(Comparator.comparing(TablePair::tableId)).map(pair -> {
-          RestoreRoot.DerivedDomain guard = switch (pair.source().layout()) {
-            case CURRENT -> RestoreRoot.DerivedDomain.CURRENT_ROW_GUARD;
-            case HISTORY -> RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD;
-            case NATIVE -> RestoreRoot.DerivedDomain.NATIVE_ROW_GUARD;
-          };
-          return new GenerationRebuildPlan.TableMapping(pair.tableId(), physical(pair.source().table()),
-              physical(pair.target().table()), List.of(guard));
-        }).toList();
+  private static Map<String, String> physicalNameMappings(List<TableInput> inputs,
+      boolean staging) {
+    Map<String, String> mappings = new HashMap<>();
+    for (TableInput input : inputs) {
+      TableName physical = staging ? input.stagePhysical() : input.targetPhysical();
+      mappings.put(input.sourcePhysical().getNameAsString(), physical.getNameAsString());
+    }
+    return Map.copyOf(mappings);
+  }
+
+  private static RebuildExecutionPlan planRebuild(UUID restoreOperationId, Duration timeout,
+      ValidatedBackup backup, RestoreTablePlans tables) throws IOException {
+    List<GenerationRebuildPlan.TableMapping> mappings = tableMappings(tables.pairs());
     if (mappings.isEmpty()) throw new IOException("selected backup has no storage tables");
-
-    List<TableDescriptor> stageDescriptorList = new ArrayList<>();
-    List<TableDescriptor> targetDescriptorList = new ArrayList<>();
-    pairsById.values().forEach(pair -> {
-      stageDescriptorList.add(pair.sourceTable().descriptor());
-      targetDescriptorList.add(pair.targetTable().descriptor());
-    });
-    stageDescriptorList.add(stageSystemDescriptor.descriptor());
-    targetDescriptorList.add(targetSystemDescriptor.descriptor());
-    ByteKey stageDescriptorDigest = HBaseGenerationRebuildImporter.descriptorDigest(stageDescriptorList);
-    ByteKey targetDescriptorDigest = HBaseGenerationRebuildImporter.descriptorDigest(targetDescriptorList);
-    List<ByteKey> stagePhysicalTables = inputs.stream().map(TableInput::stagePhysical)
-        .map(BackupRestoreImporter::physical).toList();
-    List<ByteKey> targetPhysicalTables = inputs.stream().map(TableInput::targetPhysical)
-        .map(BackupRestoreImporter::physical).toList();
-    long targetGeneration = targetGeneration(restoreOperationId, manifest.generation());
-    long targetCluster = targetCluster(restoreOperationId, sourceClusterId);
-    Generation source = new Generation(manifest.generation(), sourceClusterId,
-        stagePlan.system().profileFingerprint(), stageDescriptorDigest, stagePhysicalTables);
-    Generation target = new Generation(targetGeneration, targetCluster,
-        targetPlan.system().profileFingerprint(), targetDescriptorDigest, targetPhysicalTables);
-    GenerationRebuildPlan.SystemTableMapping systemMapping =
-        new GenerationRebuildPlan.SystemTableMapping(systemInput.summary().tableId(),
-            physical(stagePlan.system().table()), physical(targetPlan.system().table()),
-            stagePlan.system().profileFingerprint(), targetPlan.system().profileFingerprint(),
-            stagePlan.system().keyCodec().formatVersion(), targetPlan.system().keyCodec().formatVersion(),
-            GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES);
+    RebuildGenerations generations = rebuildGenerations(restoreOperationId, backup, tables);
+    GenerationRebuildPlan.SystemTableMapping systemMapping = systemTableMapping(tables);
     GenerationRebuildPlan rebuildPlan = new GenerationRebuildPlan(restoreOperationId,
-        ByteKey.copyOf(stagePlan.source().tableGroupId().getBytes(StandardCharsets.UTF_8)), source,
-        target, mappings, systemMapping);
+        ByteKey.copyOf(tables.stagePlan().source().tableGroupId().getBytes(StandardCharsets.UTF_8)),
+        generations.source(), generations.target(), mappings, systemMapping);
     HBaseStorageTableImporter.Limits limits = new HBaseStorageTableImporter.Limits(
         256, 8L << 20, 100_000, 4L << 20, 100_000_000, 1L << 40, timeout);
 
-    for (TablePair pair : pairsById.values()) {
-      GenerationRebuildPlan.TableMapping mapping = mappings.stream()
-          .filter(item -> item.tableId().equals(pair.tableId())).findFirst().orElseThrow();
-      HBaseStorageTableImporter.validateMapping(mapping, pair.source(), pair.target(),
+    validateMappings(mappings, tables, systemMapping);
+    ProgressTablePlan progress = progressTablePlan(tables, restoreOperationId, rebuildPlan);
+    return new RebuildExecutionPlan(rebuildPlan, storagePairs(tables.pairs()), progress, limits,
+        generations.target().generationId(), generations.target().clusterId());
+  }
+
+  private static RebuildGenerations rebuildGenerations(UUID restoreOperationId,
+      ValidatedBackup backup, RestoreTablePlans tables) {
+    List<TableDescriptor> stageDescriptors = plannedDescriptors(tables.pairs(), true,
+        tables.stageDescriptors().get(tables.stagePlan().system().table()));
+    List<TableDescriptor> targetDescriptors = plannedDescriptors(tables.pairs(), false,
+        tables.targetDescriptors().get(tables.targetPlan().system().table()));
+    ByteKey sourceDigest = HBaseGenerationRebuildImporter.descriptorDigest(stageDescriptors);
+    ByteKey targetDigest = HBaseGenerationRebuildImporter.descriptorDigest(targetDescriptors);
+    List<ByteKey> sourceTables = physicalTables(tables.inputs(), true);
+    List<ByteKey> targetTables = physicalTables(tables.inputs(), false);
+    long generationId = targetGeneration(restoreOperationId, backup.manifest().generation());
+    long clusterId = targetCluster(restoreOperationId, backup.sourceCut().clusterId());
+    Generation source = new Generation(backup.manifest().generation(),
+        backup.sourceCut().clusterId(), tables.stagePlan().system().profileFingerprint(),
+        sourceDigest, sourceTables);
+    Generation target = new Generation(generationId, clusterId,
+        tables.targetPlan().system().profileFingerprint(), targetDigest, targetTables);
+    return new RebuildGenerations(source, target);
+  }
+
+  private static List<ByteKey> physicalTables(List<TableInput> inputs, boolean staging) {
+    return inputs.stream()
+        .map(input -> staging ? input.stagePhysical() : input.targetPhysical())
+        .map(BackupRestoreImporter::physical).toList();
+  }
+
+  private static GenerationRebuildPlan.SystemTableMapping systemTableMapping(
+      RestoreTablePlans tables) {
+    SystemTableBinding source = tables.stagePlan().system();
+    SystemTableBinding target = tables.targetPlan().system();
+    return new GenerationRebuildPlan.SystemTableMapping(tables.systemInput().summary().tableId(),
+        physical(source.table()), physical(target.table()), source.profileFingerprint(),
+        target.profileFingerprint(), source.keyCodec().formatVersion(),
+        target.keyCodec().formatVersion(),
+        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES);
+  }
+
+  private static List<HBaseGenerationRebuildImporter.StorageTablePair> storagePairs(
+      List<TablePair> pairs) {
+    return pairs.stream().sorted(Comparator.comparing(TablePair::tableId)).map(pair ->
+        new HBaseGenerationRebuildImporter.StorageTablePair(pair.tableId(), pair.source(),
+            pair.target())).toList();
+  }
+
+  private static List<GenerationRebuildPlan.TableMapping> tableMappings(List<TablePair> pairs) {
+    return pairs.stream().sorted(Comparator.comparing(TablePair::tableId)).map(pair -> {
+      RestoreRoot.DerivedDomain guard = switch (pair.source().layout()) {
+        case CURRENT -> RestoreRoot.DerivedDomain.CURRENT_ROW_GUARD;
+        case HISTORY -> RestoreRoot.DerivedDomain.HISTORY_ROW_GUARD;
+        case NATIVE -> RestoreRoot.DerivedDomain.NATIVE_ROW_GUARD;
+      };
+      return new GenerationRebuildPlan.TableMapping(pair.tableId(),
+          physical(pair.source().table()), physical(pair.target().table()), List.of(guard));
+    }).toList();
+  }
+
+  private static List<TableDescriptor> plannedDescriptors(List<TablePair> pairs,
+      boolean staging, PlannedHBaseTable systemTable) {
+    List<TableDescriptor> descriptors = pairs.stream()
+        .sorted(Comparator.comparing(TablePair::tableId))
+        .map(pair -> staging ? pair.sourceTable().descriptor() : pair.targetTable().descriptor())
+        .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    descriptors.add(systemTable.descriptor());
+    return List.copyOf(descriptors);
+  }
+
+  private static void validateMappings(List<GenerationRebuildPlan.TableMapping> mappings,
+      RestoreTablePlans tables, GenerationRebuildPlan.SystemTableMapping systemMapping) {
+    List<TablePair> pairs = tables.pairs().stream()
+        .sorted(Comparator.comparing(TablePair::tableId)).toList();
+    for (int index = 0; index < pairs.size(); index++) {
+      TablePair pair = pairs.get(index);
+      HBaseStorageTableImporter.validateMapping(mappings.get(index), pair.source(), pair.target(),
           pair.sourceTable().descriptor(), pair.targetTable().descriptor());
     }
-    HBaseSystemTableImporter.validateMapping(systemMapping, stagePlan.system(), targetPlan.system(),
-        stageSystemDescriptor.descriptor(), targetSystemDescriptor.descriptor());
+    HBaseSystemTableImporter.validateMapping(systemMapping, tables.stagePlan().system(),
+        tables.targetPlan().system(),
+        tables.stageDescriptors().get(tables.stagePlan().system().table()).descriptor(),
+        tables.targetDescriptors().get(tables.targetPlan().system().table()).descriptor());
+  }
 
-    TableName progressTable = restorePhysicalName(stagePlan.source().namespace(),
+  private static ProgressTablePlan progressTablePlan(RestoreTablePlans tables,
+      UUID restoreOperationId, GenerationRebuildPlan rebuildPlan) {
+    TableName progressTable = restorePhysicalName(tables.stagePlan().source().namespace(),
         restoreOperationId, "p", "progress");
-    TableDescriptor progressDescriptor = TableDescriptorBuilder.newBuilder(
+    TableDescriptor descriptor = TableDescriptorBuilder.newBuilder(
         HBaseGenerationRebuildProgressStore.descriptor(progressTable))
         .setValue(OPERATION_ATTRIBUTE, restoreOperationId.toString())
         .setValue(PLAN_ATTRIBUTE, rebuildPlan.digest().toString()).build();
-    PlannedHBaseTable plannedProgress = new PlannedHBaseTable(progressDescriptor, new byte[0][]);
+    return new ProgressTablePlan(progressTable,
+        new PlannedHBaseTable(descriptor, new byte[0][]));
+  }
 
+  private static void createOrResumeRestoreTables(Connection connection, RestorePlan plan)
+      throws Exception {
     try (Admin admin = connection.getAdmin()) {
-      preflightOrReject(admin, progressTable, progressDescriptor, plannedProgress);
-      for (TableInput input : inputs) {
-        PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
-        PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
-        preflightOrReject(admin, input.stagePhysical(), stage.descriptor(), stage);
-        preflightOrReject(admin, input.targetPhysical(), targetTable.descriptor(), targetTable);
-      }
-      createOrResume(admin, progressTable, progressDescriptor, plannedProgress, restoreOperationId,
-          rebuildPlan.digest().toString());
-      for (TableInput input : inputs) {
-        PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
-        PlannedHBaseTable targetTable = targetDescriptors.get(input.targetPhysical());
-        createOrResume(admin, input.stagePhysical(), stage.descriptor(), stage,
-            restoreOperationId, null);
-        createOrResume(admin, input.targetPhysical(), targetTable.descriptor(), targetTable,
-            restoreOperationId, null);
-      }
+      preflightRestoreTables(admin, plan);
+      createRestoreTables(admin, plan);
     }
+  }
 
-    for (TableInput input : inputs) {
-      PlannedHBaseTable stage = stageDescriptors.get(input.stagePhysical());
+  private static void preflightRestoreTables(Admin admin, RestorePlan plan) throws IOException {
+    ProgressTablePlan progress = plan.rebuild().progress();
+    preflightOrReject(admin, progress.table(), progress.planned().descriptor(), progress.planned());
+    for (TableInput input : plan.tables().inputs()) {
+      PlannedHBaseTable stage = plan.tables().stageDescriptors().get(input.stagePhysical());
+      PlannedHBaseTable target = plan.tables().targetDescriptors().get(input.targetPhysical());
+      preflightOrReject(admin, input.stagePhysical(), stage.descriptor(), stage);
+      preflightOrReject(admin, input.targetPhysical(), target.descriptor(), target);
+    }
+  }
+
+  private static void createRestoreTables(Admin admin, RestorePlan plan) throws Exception {
+    ProgressTablePlan progress = plan.rebuild().progress();
+    createOrResume(admin, progress.table(), progress.planned().descriptor(), progress.planned(),
+        plan.operationId(), plan.rebuild().plan().digest().toString());
+    for (TableInput input : plan.tables().inputs()) {
+      PlannedHBaseTable stage = plan.tables().stageDescriptors().get(input.stagePhysical());
+      PlannedHBaseTable target = plan.tables().targetDescriptors().get(input.targetPhysical());
+      createOrResume(admin, input.stagePhysical(), stage.descriptor(), stage,
+          plan.operationId(), null);
+      createOrResume(admin, input.targetPhysical(), target.descriptor(), target,
+          plan.operationId(), null);
+    }
+  }
+
+  private static void materializeStagingTables(Connection connection, RestorePlan plan)
+      throws IOException {
+    ValidatedBackup backup = plan.backup();
+    for (TableInput input : plan.tables().inputs()) {
+      PlannedHBaseTable stage = plan.tables().stageDescriptors().get(input.stagePhysical());
       byte[] family = onlyFamily(stage.descriptor());
-      // Keep the artifact-to-HBase path streaming; the single strong table scan below verifies
-      // every row and rejects both missing and unplanned cells after acknowledged writes.
-      SnapshotRecordArtifactRestorer.streamTable(manifest, input.artifactProof(),
-          requireArtifact(artifacts, input.artifactProof().tableArtifactId()), stagePlan.system(),
-          (row, cells) -> materializeRow(connection, input.stagePhysical(), family, row, cells, timeout));
-      verifyMaterializedTable(connection, input.stagePhysical(), family, manifest, artifacts,
-          input.artifactProof(), stagePlan.system());
+      // Keep artifacts streaming; a strong scan below verifies every row and rejects extras.
+      SnapshotRecordArtifactRestorer.streamTable(backup.manifest(), input.artifactProof(),
+          requireArtifact(backup.artifacts(), input.artifactProof().tableArtifactId()),
+          plan.tables().stagePlan().system(), (row, cells) -> materializeRow(connection,
+              input.stagePhysical(), family, row, cells,
+              plan.rebuild().limits().operationTimeout()));
+      verifyMaterializedTable(connection, input.stagePhysical(), family, backup.manifest(),
+          backup.artifacts(), input.artifactProof(), plan.tables().stagePlan().system());
     }
+  }
 
+  private static RestoreRoot importAndVerifyTarget(AsyncConnection asyncConnection,
+      RestorePlan plan) throws IOException {
+    ProgressTablePlan progress = plan.rebuild().progress();
     HBaseGenerationRebuildProgressStore progressStore =
-        new HBaseGenerationRebuildProgressStore(asyncConnection, progressTable, timeout);
-    List<HBaseGenerationRebuildImporter.StorageTablePair> storagePairs = pairsById.values().stream()
-        .sorted(Comparator.comparing(TablePair::tableId)).map(pair ->
-            new HBaseGenerationRebuildImporter.StorageTablePair(pair.tableId(), pair.source(),
-                pair.target())).toList();
-    RestoreRoot rootProof = new HBaseGenerationRebuildImporter(asyncConnection, progressStore, limits)
-        .importAndVerifyPlanned(rebuildPlan, sourceCut, storagePairs, stagePlan.system(),
-            targetPlan.system(), stageDescriptors, targetDescriptors);
-    rootProof.verify(rebuildPlan, sourceCut);
-    if (!progressStore.load(rebuildPlan, sourceCut).orElseThrow()
-        .completedStage().filter(stage -> stage == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
-        .isPresent()) {
+        new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(),
+            plan.rebuild().limits().operationTimeout());
+    RestoreRoot root = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
+        plan.rebuild().limits()).importAndVerifyPlanned(plan.rebuild().plan(),
+            plan.backup().sourceCut(), plan.rebuild().storagePairs(),
+            plan.tables().stagePlan().system(), plan.tables().targetPlan().system(),
+            plan.tables().stageDescriptors(), plan.tables().targetDescriptors());
+    root.verify(plan.rebuild().plan(), plan.backup().sourceCut());
+    requireSelectedTargetVerified(progressStore, plan);
+    return root;
+  }
+
+  private static void requireSelectedTargetVerified(HBaseGenerationRebuildProgressStore progressStore,
+      RestorePlan plan) throws IOException {
+    var progress = progressStore.load(plan.rebuild().plan(), plan.backup().sourceCut())
+        .orElseThrow();
+    if (progress.completedStage().filter(stage -> stage
+        == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
+        .isEmpty()) {
       throw new IOException("restore target has not reached the selected verified stage");
     }
-    return new RestoreResult(restoreOperationId, targetGeneration, targetCluster, selectedLayout,
-        rootProof, inputs.stream().map(TableInput::targetPhysical).toList(), progressTable);
   }
 
   static TableName restorePhysicalName(String namespace, UUID operationId, String role,
