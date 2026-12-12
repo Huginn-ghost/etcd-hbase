@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Arrays;
+import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Result;
 import io.etcdhbase.spi.salt.SaltProfile;
@@ -170,9 +171,13 @@ class HBaseSystemRecordStoreScanTest {
       rows.set(backupInventoryRows(binding, new SystemRecordGcFence(1, 2).encode(), retired));
       assertThrows(CompletionException.class,
           () -> completeInventoryScan(store, scope, consumer, rows.get()));
+
+      rows.set(backupInventoryRows(binding, new SystemRecordGcFence(1, 2).encode(), null, true));
+      assertThrows(CompletionException.class,
+          () -> completeInventoryScan(store, scope, consumer, rows.get()));
     }
 
-    verify(table, times(4)).scan(any(Scan.class), any(AdvancedScanResultConsumer.class));
+    verify(table, times(5)).scan(any(Scan.class), any(AdvancedScanResultConsumer.class));
     assertTrue(scans.stream().allMatch(scan ->
         scan.getFamilyMap().keySet().stream().anyMatch(family ->
             Arrays.equals(family, SystemTableBinding.GC_FENCE_FAMILY))));
@@ -190,15 +195,26 @@ class HBaseSystemRecordStoreScanTest {
   }
 
   private static List<Result> backupInventoryRows(SystemTableBinding binding, byte[] gcFence) {
-    return backupInventoryRows(binding, gcFence, null);
+    return backupInventoryRows(binding, gcFence, null, false);
   }
 
   private static List<Result> backupInventoryRows(SystemTableBinding binding, byte[] gcFence,
       RetirementTombstone retired) {
+    return backupInventoryRows(binding, gcFence, retired, false);
+  }
+
+  private static List<Result> backupInventoryRows(SystemTableBinding binding, byte[] gcFence,
+      RetirementTombstone retired, boolean extraControlColumn) {
     List<Result> rows = new ArrayList<>();
     byte[] control = binding.controlRow();
-    rows.add(Result.create(List.of(new KeyValue(control, binding.family(), HBaseSystemRecordStore.VALUE,
-        new byte[] {1}))));
+    var controlCells = new ArrayList<Cell>();
+    controlCells.add(new KeyValue(control, binding.family(), HBaseCommitControlStore.STATE,
+        new byte[] {1}));
+    if (extraControlColumn) {
+      controlCells.add(new KeyValue(control, binding.family(), HBaseSystemRecordStore.VALUE,
+          new byte[] {1}));
+    }
+    rows.add(Result.create(controlCells));
     if (retired == null) {
       byte[] invocation = binding.row(SystemRecordType.INVOCATION, ByteKey.copyOf(new byte[] {7}));
       rows.add(Result.create(List.of(

@@ -128,6 +128,12 @@
       "sha256": "3558022661e66eddf741316994da9b4188ab012626da7114dc4ade8dd996460d",
       "reason": "Public Hadoop 3 compile candidate only; Java 21 runtime support is not established by the HBase support matrix."
     },
+    "hbaseMapReduce": {
+      "coordinate": "org.apache.hbase:hbase-mapreduce:2.6.6-hadoop3",
+      "repository": "https://repo.maven.apache.org/maven2",
+      "sha256": "3c604e0a8e23b245a609a4f7b3fed12854131b5c3c3e1428277b022c7a0a05f8",
+      "reason": "Pinned HBase ExportSnapshot and TableSnapshotScanner runtime adapter at the project's HBase version."
+    },
     "hadoop": {
       "coordinate": "org.apache.hadoop:hadoop-common:3.4.3",
       "repository": "https://repo.maven.apache.org/maven2",
@@ -172,6 +178,16 @@
     "convergenceOverrides": {
       "repository": "https://repo.maven.apache.org/maven2",
       "resolvedVersions": {
+        "commons-cli:commons-cli:1.9.0": "d3d530d0f28fd0fbbffe2b0b338f70e8cb96f1605579e2e3abd4db29cac24e69",
+        "javax.xml.bind:jaxb-api:2.3.1": "88b955a0df57880a26a74708bc34f74dcaf8ebf4e78843a28b50eae945732b06",
+        "com.google.inject.extensions:guice-servlet:4.2.3": "57f16a367c5cd200c427591cce5de86146369fcdd90ea72e8296793927a4324d",
+        "io.dropwizard.metrics:metrics-core:3.2.6": "891174c5230476e1950a286169672002978562ebdf5c85f0199ecae1bd030f9f",
+        "com.fasterxml.jackson.core:jackson-annotations:2.22": "21ddb598807d3a51a876704eb979d9296e1c6a6f47ab1826ff88c6d6a127a2d0",
+        "com.google.inject:guice:4.2.3": "a21e50ffbb67e7adc5b46cf7b9e1a480f1e0f04fd4201ddb1c65da91290601af",
+        "commons-io:commons-io:2.18.0": "f3ca0f8d63c40e23a56d54101c60d5edee136b42d84bfb85bc7963093109cf8b",
+        "org.apache.zookeeper:zookeeper:3.8.6": "a00943a87b9c83379267ebda487be1ddb83e9997a03e59f9199338a033b71ed7",
+        "io.netty:netty-handler:4.1.127.Final": "88b6892bc1321d32409392e5b9f94e59d8e800678c029c71e7c0d76daf6050d0",
+        "io.netty:netty-transport-native-epoll:4.1.127.Final": "96002a230b45c7fab3fa20c4b09161e6c81cad0b34afdb07af4477e02b072f0e",
         "ch.qos.reload4j:reload4j:1.2.22": "222f90d3e69541218ef6e70547749d693bd4c1846817e5bd7949b3e28950f99f",
         "org.codehaus.woodstox:stax2-api:4.2.1": "678567e48b51a42c65c699f266539ad3d676d4b1a5b0ad7d89ece8b9d5772579",
         "commons-codec:commons-codec:1.15": "b3e9f6d63a790109bf0d056611fbed1cf69055826defeb9894a71369d246ed63",
@@ -184,7 +200,7 @@
         "com.google.code.gson:gson:2.14.0": "2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f",
         "com.google.errorprone:error_prone_annotations:2.50.0": "4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a"
       },
-      "reason": "These exact versions resolve upstream Hadoop 3.4.3 and gRPC dependency-tree disagreements; Maven Enforcer verifies convergence."
+      "reason": "These exact versions resolve the project's Hadoop, gRPC, and HBase MapReduce dependency-tree disagreements; Maven Enforcer verifies convergence."
     },
     "jackson": {
       "version": "2.22.3",
@@ -383,6 +399,7 @@
     "https://hbase.apache.org/docs/configuration/basic-prerequisites/",
     "https://hbase.apache.org/downloads/",
     "https://repo.maven.apache.org/maven2/org/apache/hbase/hbase-shaded-client-byo-hadoop/2.6.6-hadoop3/hbase-shaded-client-byo-hadoop-2.6.6-hadoop3.pom",
+    "https://repo.maven.apache.org/maven2/org/apache/hbase/hbase-mapreduce/2.6.6-hadoop3/hbase-mapreduce-2.6.6-hadoop3.pom",
     "https://repo.maven.apache.org/maven2/org/apache/hadoop/hadoop-common/3.4.3/hadoop-common-3.4.3.pom",
     "https://go.dev/doc/devel/release",
     "https://go.dev/dl/"

@@ -692,6 +692,31 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void closureAcceptsSealedInvocationWhenDurableDecisionBindsItsTransactionAndRoot() {
+    var transaction = TransactionId.create();
+    var invocationId = InvocationId.create();
+    var root = ByteKey.copyOf(new byte[] {11});
+    var decision = new CommitDecision(transaction, invocationId, 1, 1, 2,
+        root, PROFILE, true);
+    var preparing = InvocationBinding.begin(invocationId, PROFILE, PROFILE,
+        transaction, 1, 0, 1);
+    var sealed = preparing.seal(root);
+    var selected = sealed.selected(ByteKey.copyOf(new byte[] {12}));
+
+    assertTrue(TableGroupBackupClosureVerifier.matchesDecisionBinding(decision, sealed));
+    assertTrue(TableGroupBackupClosureVerifier.matchesDecisionBinding(decision, selected));
+    assertTrue(TableGroupBackupClosureVerifier.matchesDecisionBinding(
+        decision, selected.closeQueryWindow()));
+    assertFalse(TableGroupBackupClosureVerifier.matchesDecisionBinding(decision, preparing));
+    assertFalse(TableGroupBackupClosureVerifier.matchesDecisionBinding(new CommitDecision(
+        TransactionId.create(), invocationId, 1, 1, 2, root, PROFILE, true), sealed));
+    assertFalse(TableGroupBackupClosureVerifier.matchesDecisionBinding(new CommitDecision(
+        transaction, invocationId, 1, 1, 2, ByteKey.copyOf(new byte[] {13}), PROFILE, true), sealed));
+    assertFalse(TableGroupBackupClosureVerifier.matchesDecisionBinding(new CommitDecision(
+        transaction, InvocationId.create(), 1, 1, 2, root, PROFILE, true), sealed));
+  }
+
+  @Test
   void closureRejectsARequestOutsideTheBoundPhysicalTableGroupBeforeScanning() {
     ByteKey profile = ByteKey.copyOf(new byte[32]);
     var request = new io.etcdhbase.admin.backup.BackupClosureVerifier.Request(
