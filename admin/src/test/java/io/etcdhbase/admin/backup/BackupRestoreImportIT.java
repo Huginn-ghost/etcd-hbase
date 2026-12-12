@@ -110,130 +110,170 @@ final class BackupRestoreImportIT {
 
   @Test
   @Timeout(value = 900, unit = TimeUnit.SECONDS)
-  void importsPublishedBackupIntoFreshSaltedGenerationAndResumesRealHBaseBoundaries()
-      throws Exception {
+  void importsPublishedBackupIntoSeparateHistoryTableAndResumes() throws Exception {
+    runHistoryLayout(HistoryLayout.SEPARATE_HISTORY_TABLE);
+  }
+
+  @Test
+  @Timeout(value = 900, unit = TimeUnit.SECONDS)
+  void importsPublishedBackupWithNativeCellVersionHistoryLayout() throws Exception {
+    runHistoryLayout(HistoryLayout.NATIVE_CELL_VERSIONS);
+  }
+
+  private void runHistoryLayout(HistoryLayout layout) throws Exception {
     String superuser = UserGroupInformation.getCurrentUser().getShortUserName();
     try (TemporaryExportHBaseClusterProcess cluster =
         TemporaryExportHBaseClusterProcess.start(superuser)) {
-      Configuration configuration = cluster.clientConfiguration();
-      User administrator = User.create(UserGroupInformation.getCurrentUser());
-      try (Connection connection = ConnectionFactory.createConnection(configuration, administrator);
-           Admin admin = connection.getAdmin()) {
-        InitializationConfiguration initialization = initialization(configuration);
-        M3TableGroupPlan sourcePlan = M3TableGroupPlan.from(TableGroupPlanFactory.create(
-            initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE));
-        AuthenticationScope authScope = new AuthenticationScope(
-            sourcePlan.source().tableGroupId(), sourcePlan.source().hbaseProfile().id());
-        try (HBaseBackendIdentityProvider provider = new HBaseBackendIdentityProvider(
-            sourcePlan.source().identityProviderId(), authScope, configuration,
-            localAclSuperuserAuthenticator(superuser), (candidate, ignored) ->
-                candidate.getAdmin().listNamespaces().thenApply(namespaces -> null),
-            1, 1, Duration.ofSeconds(45));
-            BackendCredentials credentials = new BackendCredentials(superuser, new char[0])) {
-          AuthorizedBackendIdentity identity = provider.authenticate(credentials, authScope)
-              .toCompletableFuture().get(60, TimeUnit.SECONDS);
-          M3TableGroupInitializer.initializeFresh(sourcePlan,
-              "sha256:" + sourcePlan.source().fingerprint(), identity, provider,
-              new io.etcdhbase.core.commit.SnapshotPinConfiguration(2, 16,
-                  Duration.ofSeconds(60)));
+      runBackupRestoreScenario(cluster, superuser, layout);
+    }
+  }
 
-          HBaseCommitControlStore control;
-          HBaseSystemRecordStore records;
-          HBaseMaterializationStore materialization;
-          UUID backupOperation = UUID.randomUUID();
-          long generation;
-          try (RequestScope scope = RequestScope.withTimeout(OPERATION_TIMEOUT)) {
-            BackupFormatStores backupStores = enableBackupFormat(admin, provider, identity,
-                sourcePlan, scope);
-            control = backupStores.control();
-            records = backupStores.records();
-            materialization = await(HBaseMaterializationStore.open(provider, identity,
-                sourcePlan.primary(), sourcePlan.current(), scope));
-            seedSelectedSource(control, records, materialization, sourcePlan, scope);
-            var status = await(new BackupConsistentCutCoordinator(
-                new BackupMaintenanceOperationStore(control),
-                (request, closureScope) -> materialization.verifyBackupPhysicalClosure(closureScope))
-                .establish(backupOperation, scope));
-            assertEquals(BackupMaintenanceFence.Phase.CUT_ESTABLISHED, status.phase());
-            generation = status.generation();
-          }
-
-          String physicalClusterId = admin.getClusterMetrics().getClusterId();
-          assertNotNull(physicalClusterId);
-          BackupManifest planned = backupPlan(admin, sourcePlan, physicalClusterId,
-              backupOperation, generation);
-          Path operationDirectory = directory.resolve("j57.3-operation");
-          Files.createDirectories(operationDirectory);
-          Path manifestPath = operationDirectory.resolve("manifest.json");
-          BackupSnapshotExportRun.start(planned, connection, administrator, configuration,
-              sourcePlan, operationDirectory, manifestPath).run();
-          BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
-              .read(manifestPath);
-          assertEquals(Completion.COMPLETE, complete.completion());
-          assertEquals(2, complete.snapshotProof().proofVersion());
-          assertTrue(complete.snapshotProof().ownerEpoch() > 0);
-          assertTrue(complete.snapshotProof().stateVersion() > 0);
-
-          HBaseBackupCutReader.PersistedCut persistedCut = new HBaseBackupCutReader().read(
-              connection, sourcePlan.system(), backupOperation, generation);
-          assertEquals(complete.snapshotProof().ownerEpoch(), persistedCut.ownerEpoch());
-          assertEquals(complete.snapshotProof().stateVersion(), persistedCut.stateVersion());
-          List<TableName> sourceTables = sourcePlan.source().tables().stream()
-              .map(table -> TableName.valueOf(sourcePlan.source().namespace(), table.tableName()))
-              .toList();
-          ByteKey sourceBefore = digestTables(connection, sourceTables);
-
-          UUID crashOperation = UUID.randomUUID();
-          assertNoOperationTables(admin, crashOperation);
-          try (Connection crashBase = ConnectionFactory.createConnection(configuration, administrator);
-               AsyncConnection crashAsync = async(configuration, administrator)) {
-            Connection crashAtDurableCreate = failBeforeFirstStagingWrite(crashBase);
-            assertThrows(IOException.class, () -> BackupRestoreImporter.restore(
-                crashAtDurableCreate, crashAsync, initialization, "local",
-                HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt", TRUST_DOMAIN,
-                operationDirectory, crashOperation, OPERATION_TIMEOUT));
-          }
-          try (AsyncConnection async = async(configuration, administrator)) {
-            RestoreResult resumed = BackupRestoreImporter.restore(connection, async,
-                initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
-                TRUST_DOMAIN, operationDirectory, crashOperation, OPERATION_TIMEOUT);
-            assertVerifiedRestore(resumed, complete, sourceTables, admin);
-          }
-
-          UUID unknownAckOperation = UUID.randomUUID();
-          assertNoOperationTables(admin, unknownAckOperation);
-          AtomicBoolean ackLost = new AtomicBoolean();
-          try (Connection ackBase = ConnectionFactory.createConnection(configuration, administrator);
-               AsyncConnection async = async(configuration, administrator)) {
-            Connection afterWriteLostAck = loseAckAfterFirstRealWrite(ackBase, ackLost);
-            RestoreResult restored = BackupRestoreImporter.restore(afterWriteLostAck, async,
-                initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
-                TRUST_DOMAIN, operationDirectory, unknownAckOperation, OPERATION_TIMEOUT);
-            assertTrue(ackLost.get(), "the fault was injected after a successful real HBase mutation");
-            assertVerifiedRestore(restored, complete, sourceTables, admin);
-          }
-
-          verifyCorruptAndMissingArtifactsFailBeforeDdl(connection, administrator,
-              initialization, operationDirectory, admin);
-          verifyLegacyAndUnsupportedBackupsFailBeforeDdl(connection, administrator,
-              initialization, operationDirectory, admin);
-          verifySameNameConflictIsPreserved(connection, initialization, operationDirectory, admin,
-              complete);
-          verifyAclDenial(configuration, initialization, operationDirectory,
-              sourceTables, admin);
-
-          assertEquals(sourceBefore, digestTables(connection, sourceTables),
-              "snapshot export and isolated restore must not mutate source tables");
-          assertEquals(persistedCut, new HBaseBackupCutReader().read(connection,
-              sourcePlan.system(), backupOperation, generation));
-        }
+  private void runBackupRestoreScenario(TemporaryExportHBaseClusterProcess cluster,
+      String superuser, HistoryLayout layout) throws Exception {
+    Configuration configuration = cluster.clientConfiguration();
+    User administrator = User.create(UserGroupInformation.getCurrentUser());
+    try (Connection connection = ConnectionFactory.createConnection(configuration, administrator);
+         Admin admin = connection.getAdmin()) {
+      InitializationConfiguration initialization = initialization(configuration, layout);
+      M3TableGroupPlan sourcePlan = M3TableGroupPlan.from(TableGroupPlanFactory.create(
+          initialization, "local", layout));
+      AuthenticationScope authScope = new AuthenticationScope(
+          sourcePlan.source().tableGroupId(), sourcePlan.source().hbaseProfile().id());
+      try (HBaseBackendIdentityProvider provider = new HBaseBackendIdentityProvider(
+          sourcePlan.source().identityProviderId(), authScope, configuration,
+          localAclSuperuserAuthenticator(superuser), (candidate, ignored) ->
+              candidate.getAdmin().listNamespaces().thenApply(namespaces -> null),
+          1, 1, Duration.ofSeconds(45));
+          BackendCredentials credentials = new BackendCredentials(superuser, new char[0])) {
+        AuthorizedBackendIdentity identity = provider.authenticate(credentials, authScope)
+            .toCompletableFuture().get(60, TimeUnit.SECONDS);
+        M3TableGroupInitializer.initializeFresh(sourcePlan,
+            "sha256:" + sourcePlan.source().fingerprint(), identity, provider,
+            new io.etcdhbase.core.commit.SnapshotPinConfiguration(2, 16,
+                Duration.ofSeconds(60)));
+        BackupCut backupCut = establishBackupCut(admin, provider, identity, sourcePlan);
+        exportAndRestore(connection, admin, administrator, configuration, initialization,
+            sourcePlan, backupCut, layout);
       }
     }
   }
 
-  private InitializationConfiguration initialization(Configuration configuration) throws Exception {
+  private static BackupCut establishBackupCut(Admin admin,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
+      M3TableGroupPlan sourcePlan) throws Exception {
+    UUID backupOperation = UUID.randomUUID();
+    long generation;
+    try (RequestScope scope = RequestScope.withTimeout(OPERATION_TIMEOUT)) {
+      BackupFormatStores backupStores = enableBackupFormat(admin, provider, identity,
+          sourcePlan, scope);
+      HBaseMaterializationStore materialization = await(HBaseMaterializationStore.open(provider,
+          identity, sourcePlan.primary(), sourcePlan.current(), scope));
+      seedSelectedSource(backupStores.control(), backupStores.records(), materialization,
+          sourcePlan, scope);
+      var status = await(new BackupConsistentCutCoordinator(
+          new BackupMaintenanceOperationStore(backupStores.control()),
+          (request, closureScope) -> materialization.verifyBackupPhysicalClosure(closureScope))
+          .establish(backupOperation, scope));
+      assertEquals(BackupMaintenanceFence.Phase.CUT_ESTABLISHED, status.phase());
+      generation = status.generation();
+    }
+    return new BackupCut(backupOperation, generation);
+  }
+
+  private void exportAndRestore(Connection connection, Admin admin, User administrator,
+      Configuration configuration, InitializationConfiguration initialization,
+      M3TableGroupPlan sourcePlan, BackupCut backupCut, HistoryLayout layout) throws Exception {
+    String physicalClusterId = admin.getClusterMetrics().getClusterId();
+    assertNotNull(physicalClusterId);
+    BackupManifest planned = backupPlan(admin, sourcePlan, physicalClusterId,
+        backupCut.operationId(), backupCut.generation());
+    Path operationDirectory = directory.resolve("j57.3-operation-" + layout.name());
+    Files.createDirectories(operationDirectory);
+    Path manifestPath = operationDirectory.resolve("manifest.json");
+    BackupSnapshotExportRun.start(planned, connection, administrator, configuration,
+        sourcePlan, operationDirectory, manifestPath).run();
+    BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
+        .read(manifestPath);
+    assertEquals(Completion.COMPLETE, complete.completion());
+    assertEquals(2, complete.snapshotProof().proofVersion());
+    assertTrue(complete.snapshotProof().ownerEpoch() > 0);
+    assertTrue(complete.snapshotProof().stateVersion() > 0);
+
+    HBaseBackupCutReader.PersistedCut persistedCut = new HBaseBackupCutReader().read(
+        connection, sourcePlan.system(), backupCut.operationId(), backupCut.generation());
+    assertEquals(complete.snapshotProof().ownerEpoch(), persistedCut.ownerEpoch());
+    assertEquals(complete.snapshotProof().stateVersion(), persistedCut.stateVersion());
+    List<TableName> sourceTables = sourcePlan.source().tables().stream()
+        .map(table -> TableName.valueOf(sourcePlan.source().namespace(), table.tableName()))
+        .toList();
+    ByteKey sourceBefore = digestTables(connection, sourceTables);
+
+    verifyCrashResume(connection, configuration, administrator, initialization, operationDirectory,
+        complete, sourceTables, admin, layout);
+    verifyUnknownAckRecovery(connection, configuration, administrator, initialization,
+        operationDirectory, complete, sourceTables, admin, layout);
+    verifyCorruptAndMissingArtifactsFailBeforeDdl(connection, administrator, initialization,
+        operationDirectory, admin, layout);
+    verifyLegacyAndUnsupportedBackupsFailBeforeDdl(connection, administrator, initialization,
+        operationDirectory, admin, layout);
+    verifySameNameConflictIsPreserved(connection, initialization, operationDirectory, admin,
+        complete, layout);
+    verifyAclDenial(configuration, initialization, operationDirectory, sourceTables, admin, layout);
+
+    assertEquals(sourceBefore, digestTables(connection, sourceTables),
+        "snapshot export and isolated restore must not mutate source tables");
+    assertEquals(persistedCut, new HBaseBackupCutReader().read(connection,
+        sourcePlan.system(), backupCut.operationId(), backupCut.generation()));
+  }
+
+  private static void verifyCrashResume(Connection connection, Configuration configuration,
+      User administrator, InitializationConfiguration initialization, Path operationDirectory,
+      BackupManifest complete, List<TableName> sourceTables, Admin admin, HistoryLayout layout)
+      throws Exception {
+    UUID operation = UUID.randomUUID();
+    assertNoOperationTables(admin, operation);
+    try (Connection crashBase = ConnectionFactory.createConnection(configuration, administrator);
+         AsyncConnection crashAsync = async(configuration, administrator)) {
+      Connection crashAtDurableCreate = failBeforeFirstStagingWrite(crashBase);
+      assertThrows(IOException.class, () -> BackupRestoreImporter.restore(crashAtDurableCreate,
+          crashAsync, initialization, "local", layout, "target-salt", TRUST_DOMAIN,
+          operationDirectory, operation, OPERATION_TIMEOUT));
+    }
+    try (AsyncConnection async = async(configuration, administrator)) {
+      RestoreResult resumed = BackupRestoreImporter.restore(connection, async, initialization,
+          "local", layout, "target-salt", TRUST_DOMAIN, operationDirectory, operation,
+          OPERATION_TIMEOUT);
+      assertVerifiedRestore(resumed, complete, sourceTables, admin, layout);
+    }
+  }
+
+  private static void verifyUnknownAckRecovery(Connection connection, Configuration configuration,
+      User administrator, InitializationConfiguration initialization, Path operationDirectory,
+      BackupManifest complete, List<TableName> sourceTables, Admin admin, HistoryLayout layout)
+      throws Exception {
+    UUID operation = UUID.randomUUID();
+    assertNoOperationTables(admin, operation);
+    AtomicBoolean ackLost = new AtomicBoolean();
+    try (Connection ackBase = ConnectionFactory.createConnection(configuration, administrator);
+         AsyncConnection async = async(configuration, administrator)) {
+      Connection afterWriteLostAck = loseAckAfterFirstRealWrite(ackBase, ackLost);
+      RestoreResult restored = BackupRestoreImporter.restore(afterWriteLostAck, async,
+          initialization, "local", layout, "target-salt", TRUST_DOMAIN, operationDirectory,
+          operation, OPERATION_TIMEOUT);
+      assertTrue(ackLost.get(), "the fault was injected after a successful real HBase mutation");
+      assertVerifiedRestore(restored, complete, sourceTables, admin, layout);
+    }
+  }
+
+  private InitializationConfiguration initialization(Configuration configuration,
+      HistoryLayout layout) throws Exception {
+    String fileName = switch (layout) {
+      case SEPARATE_HISTORY_TABLE -> "history-table.json";
+      case NATIVE_CELL_VERSIONS -> "native-cell-versions.json";
+      case UNDECIDED -> throw new IllegalArgumentException("history layout is undecided");
+    };
     ObjectNode tree = (ObjectNode) JSON.readTree(Files.readAllBytes(
-        Path.of("..", "config", "examples", "j05", "history-table.json")));
+        Path.of("..", "config", "examples", "j05", fileName)));
     String namespace = "j57it_" + UUID.randomUUID().toString().replace("-", "");
     ObjectNode profile = (ObjectNode) tree.withArray("hbase_profiles").get(0);
     profile.put("namespace", namespace);
@@ -391,9 +431,9 @@ final class BackupRestoreImportIT {
   }
 
   private static void assertVerifiedRestore(RestoreResult restored, BackupManifest backup,
-      List<TableName> sourceTables, Admin admin) throws Exception {
+      List<TableName> sourceTables, Admin admin, HistoryLayout layout) throws Exception {
     assertNotEquals(backup.generation(), restored.targetGeneration());
-    assertEquals(HistoryLayout.SEPARATE_HISTORY_TABLE, restored.selectedLayout());
+    assertEquals(layout, restored.selectedLayout());
     assertEquals(restored.restoreRoot().targetGenerationId(), restored.targetGeneration());
     assertTrue(restored.targetGeneration() > 0);
     assertNotEquals(restored.restoreRoot().sourceCut().clusterId(), restored.targetClusterId());
@@ -418,8 +458,9 @@ final class BackupRestoreImportIT {
 
   private void verifyCorruptAndMissingArtifactsFailBeforeDdl(Connection connection,
       User administrator, InitializationConfiguration initialization, Path backupDirectory,
-      Admin admin) throws Exception {
-    Path corrupt = copyBackup(backupDirectory, directory.resolve("corrupt-backup"));
+      Admin admin, HistoryLayout layout) throws Exception {
+    Path corrupt = copyBackup(backupDirectory,
+        directory.resolve("corrupt-backup-" + layout.name()));
     Path first;
     try (var artifacts = Files.list(corrupt.resolve("artifacts"))) {
       first = artifacts.findFirst().orElseThrow();
@@ -432,13 +473,14 @@ final class BackupRestoreImportIT {
       BackupManifestValidationException corruptFailure = assertThrows(
           BackupManifestValidationException.class,
           () -> BackupRestoreImporter.restore(connection, async, initialization, "local",
-              HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt", TRUST_DOMAIN, corrupt,
+              layout, "target-salt", TRUST_DOMAIN, corrupt,
               corruptOperation, OPERATION_TIMEOUT));
       assertTrue(corruptFailure.violations().contains("artifacts:digest-mismatch"));
     }
     assertNoOperationTables(admin, corruptOperation);
 
-    Path missing = copyBackup(backupDirectory, directory.resolve("missing-backup"));
+    Path missing = copyBackup(backupDirectory,
+        directory.resolve("missing-backup-" + layout.name()));
     try (var entries = Files.list(missing.resolve("artifacts"))) {
       Files.delete(entries.findFirst().orElseThrow());
     }
@@ -446,7 +488,7 @@ final class BackupRestoreImportIT {
     try (AsyncConnection async = async(connection.getConfiguration(), administrator)) {
       IOException missingFailure = assertThrows(IOException.class,
           () -> BackupRestoreImporter.restore(connection, async, initialization, "local",
-              HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt", TRUST_DOMAIN, missing,
+              layout, "target-salt", TRUST_DOMAIN, missing,
               missingOperation, OPERATION_TIMEOUT));
       assertEquals("backup artifact is unavailable", missingFailure.getMessage());
     }
@@ -455,8 +497,9 @@ final class BackupRestoreImportIT {
 
   private void verifyLegacyAndUnsupportedBackupsFailBeforeDdl(Connection connection,
       User administrator, InitializationConfiguration initialization, Path backupDirectory,
-      Admin admin) throws Exception {
-    Path legacy = copyBackup(backupDirectory, directory.resolve("legacy-backup"));
+      Admin admin, HistoryLayout layout) throws Exception {
+    Path legacy = copyBackup(backupDirectory,
+        directory.resolve("legacy-backup-" + layout.name()));
     Path manifestPath = legacy.resolve("manifest.json");
     ObjectNode legacyManifest = (ObjectNode) JSON.readTree(Files.readAllBytes(manifestPath));
     ObjectNode proof = (ObjectNode) legacyManifest.get("snapshot_proof");
@@ -467,12 +510,13 @@ final class BackupRestoreImportIT {
     UUID legacyOperation = UUID.randomUUID();
     try (AsyncConnection async = async(connection.getConfiguration(), administrator)) {
       assertThrows(Exception.class, () -> BackupRestoreImporter.restore(connection, async,
-          initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
+          initialization, "local", layout, "target-salt",
           TRUST_DOMAIN, legacy, legacyOperation, OPERATION_TIMEOUT));
     }
     assertNoOperationTables(admin, legacyOperation);
 
-    Path unsupported = copyBackup(backupDirectory, directory.resolve("unsupported-backup"));
+    Path unsupported = copyBackup(backupDirectory,
+        directory.resolve("unsupported-backup-" + layout.name()));
     Path unsupportedManifestPath = unsupported.resolve("manifest.json");
     ObjectNode unsupportedManifest = (ObjectNode) JSON.readTree(
         Files.readAllBytes(unsupportedManifestPath));
@@ -481,7 +525,7 @@ final class BackupRestoreImportIT {
     UUID unsupportedOperation = UUID.randomUUID();
     try (AsyncConnection async = async(connection.getConfiguration(), administrator)) {
       assertThrows(Exception.class, () -> BackupRestoreImporter.restore(connection, async,
-          initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
+          initialization, "local", layout, "target-salt",
           TRUST_DOMAIN, unsupported, unsupportedOperation, OPERATION_TIMEOUT));
     }
     assertNoOperationTables(admin, unsupportedOperation);
@@ -489,7 +533,7 @@ final class BackupRestoreImportIT {
 
   private void verifySameNameConflictIsPreserved(Connection connection,
       InitializationConfiguration initialization, Path backupDirectory, Admin admin,
-      BackupManifest backup) throws Exception {
+      BackupManifest backup, HistoryLayout layout) throws Exception {
     UUID operation = UUID.randomUUID();
     UUID otherOperation = UUID.randomUUID();
     TableName conflict = restoreTableName(initialization.hbaseProfiles().getFirst().namespace(),
@@ -512,7 +556,7 @@ final class BackupRestoreImportIT {
     try (AsyncConnection async = async(connection.getConfiguration(),
         User.create(UserGroupInformation.getCurrentUser()))) {
       assertThrows(IOException.class, () -> BackupRestoreImporter.restore(connection, async,
-          initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
+          initialization, "local", layout, "target-salt",
           TRUST_DOMAIN, backupDirectory, operation, OPERATION_TIMEOUT));
     }
     TableDescriptor descriptorAfter = admin.getDescriptor(conflict);
@@ -532,14 +576,14 @@ final class BackupRestoreImportIT {
 
   private void verifyAclDenial(Configuration configuration,
       InitializationConfiguration initialization, Path backupDirectory,
-      List<TableName> sourceTables, Admin admin) throws Exception {
+      List<TableName> sourceTables, Admin admin, HistoryLayout layout) throws Exception {
     User reader = User.create(UserGroupInformation.createRemoteUser("j57-import-reader"));
     UUID operation = UUID.randomUUID();
     try (Connection denied = ConnectionFactory.createConnection(configuration, reader);
          AsyncConnection deniedAsync = async(configuration, reader)) {
       IOException rejection = assertThrows(IOException.class,
           () -> BackupRestoreImporter.restore(denied, deniedAsync,
-          initialization, "local", HistoryLayout.SEPARATE_HISTORY_TABLE, "target-salt",
+          initialization, "local", layout, "target-salt",
           TRUST_DOMAIN, backupDirectory, operation, OPERATION_TIMEOUT));
       assertEquals(io.etcdhbase.core.error.BackendFailure.Category.PERMISSION,
           HBaseFailures.classify(rejection).category());
@@ -653,6 +697,8 @@ final class BackupRestoreImportIT {
 
   private record BackupFormatStores(HBaseCommitControlStore control,
       HBaseSystemRecordStore records) {}
+
+  private record BackupCut(UUID operationId, long generation) {}
 
   private static HBaseCredentialAuthenticator localAclSuperuserAuthenticator(
       String expectedPrincipal) {
