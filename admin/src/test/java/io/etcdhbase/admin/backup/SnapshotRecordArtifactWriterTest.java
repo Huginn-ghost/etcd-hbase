@@ -97,7 +97,7 @@ final class SnapshotRecordArtifactWriterTest {
   private static HBaseBackupCutReader.PersistedCut cut(long revision, long compactRevision) {
     ByteKey digest = ByteKey.copyOf(new byte[32]);
     UUID operation = UUID.fromString("00000000-0000-0000-0000-000000000001");
-    return new HBaseBackupCutReader.PersistedCut(operation, 1, "table-group", digest, 0,
-        revision, compactRevision, digest, digest);
+    return new HBaseBackupCutReader.PersistedCut(operation, 1, "table-group", digest, 0, 1,
+        0, revision, compactRevision, digest, digest);
   }
 }

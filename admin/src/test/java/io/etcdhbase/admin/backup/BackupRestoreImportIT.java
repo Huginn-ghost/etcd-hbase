@@ -165,8 +165,8 @@ final class BackupRestoreImportIT {
           Path operationDirectory = directory.resolve("j57.3-operation");
           Files.createDirectories(operationDirectory);
           Path manifestPath = operationDirectory.resolve("manifest.json");
-          BackupSnapshotExportCommand.execute(planned, connection, administrator,
-              configuration, sourcePlan, operationDirectory, manifestPath);
+          BackupSnapshotExportRun.start(planned, connection, administrator, configuration,
+              sourcePlan, operationDirectory, manifestPath).run();
           BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
               .read(manifestPath);
           assertEquals(Completion.COMPLETE, complete.completion());

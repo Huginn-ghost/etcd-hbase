@@ -214,9 +214,9 @@ final class BackupSnapshotExportRun {
         domainArtifactIds.get(ArtifactKind.EVENT_DATA),
         domainArtifactIds.get(ArtifactKind.REFERENCE_CLOSURE));
     long closureCount = requiredDomainRecordCount(ArtifactKind.REFERENCE_CLOSURE);
-    SnapshotProof proof = new SnapshotProof(1, SnapshotRecordArtifactWriter.FORMAT_VERSION,
-        plan.operationId(), plan.generation(), cut.sequence(), cut.revision(), cut.compactRevision(),
-        closureCount,
+    SnapshotProof proof = new SnapshotProof(2, SnapshotRecordArtifactWriter.FORMAT_VERSION,
+        plan.operationId(), plan.generation(), cut.ownerEpoch(), cut.stateVersion(), cut.sequence(),
+        cut.revision(), cut.compactRevision(), closureCount,
         HEX.formatHex(cut.closureDigest().bytes()),
         HEX.formatHex(cut.sanitizedControlStateDigest().bytes()),
         references.auxiliaryId(), requiredDomainRecordCount(ArtifactKind.AUXILIARY_DATA),
