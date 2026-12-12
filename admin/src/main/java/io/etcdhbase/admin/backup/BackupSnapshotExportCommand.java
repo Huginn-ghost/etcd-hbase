@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
@@ -44,6 +45,16 @@ import org.apache.hadoop.hbase.client.TableDescriptor;
 /** Produces one complete backup from a persisted J57.2 cut and deterministic HBase snapshots. */
 public final class BackupSnapshotExportCommand {
   private static final HexFormat HEX = HexFormat.of();
+  private static final ManagementIdentityScope CONFIGURED_IDENTITY_SCOPE =
+      new ManagementIdentityScope() {
+        @Override
+        public <T> T withManagementIdentity(InitializationConfiguration initialization,
+            BootstrapOperatorConfiguration operator, M3TableGroupPlan plan,
+            BackupSnapshotExportConnections.Action<T> action) throws Exception {
+          return BackupSnapshotExportConnections.withManagementIdentity(
+              initialization, operator, plan, action);
+        }
+      };
 
   private BackupSnapshotExportCommand() {}
 
@@ -53,6 +64,26 @@ public final class BackupSnapshotExportCommand {
   }
 
   static int run(String[] args, java.io.PrintStream output, java.io.PrintStream error) {
+    return run(args, output, error, CONFIGURED_IDENTITY_SCOPE);
+  }
+
+  @FunctionalInterface
+  interface ManagementIdentityScope {
+    <T> T withManagementIdentity(InitializationConfiguration initialization,
+        BootstrapOperatorConfiguration operator, M3TableGroupPlan plan,
+        BackupSnapshotExportConnections.Action<T> action) throws Exception;
+  }
+
+  static int run(String[] args, java.io.PrintStream output, java.io.PrintStream error,
+      ManagementIdentityScope identityScope) {
+    return run(args, output, error, identityScope, ignored -> {});
+  }
+
+  // Keep internal causes available to tests without changing the operator-facing error.
+  static int run(String[] args, java.io.PrintStream output, java.io.PrintStream error,
+      ManagementIdentityScope identityScope, Consumer<Throwable> failureObserver) {
+    Objects.requireNonNull(identityScope, "identityScope");
+    Objects.requireNonNull(failureObserver, "failureObserver");
     Options options;
     try {
       options = parse(args);
@@ -62,12 +93,14 @@ public final class BackupSnapshotExportCommand {
     }
 
     try {
-      return executePrepared(prepareCommand(options), output);
+      return executePrepared(prepareCommand(options), output, identityScope);
     } catch (InterruptedException interrupted) {
+      failureObserver.accept(interrupted);
       Thread.currentThread().interrupt();
       error.println("backup snapshot-export: interrupted; operation remains incomplete; retry the same operation and generation");
       return 4;
     } catch (Exception failure) {
+      failureObserver.accept(failure);
       error.println("backup snapshot-export: validation or backend operation failed; operation remains incomplete; retry the same operation and generation after correction");
       return 4;
     }
@@ -102,13 +135,13 @@ public final class BackupSnapshotExportCommand {
         manifestPath, existing);
   }
 
-  private static int executePrepared(PreparedCommand command, java.io.PrintStream output)
-      throws Exception {
+  private static int executePrepared(PreparedCommand command, java.io.PrintStream output,
+      ManagementIdentityScope identityScope) throws Exception {
     if (command.completedManifest() != null) {
       printComplete(command.completedManifest(), output, false);
       return 0;
     }
-    BackupSnapshotExportConnections.withManagementIdentity(command.initialization(),
+    identityScope.withManagementIdentity(command.initialization(),
         command.operator(), command.tablePlan(), (connection, user, configuration) -> {
           BackupSnapshotExportRun.start(command.plan(), connection, user, configuration,
               command.tablePlan(), command.operationDirectory(), command.manifestPath()).run();

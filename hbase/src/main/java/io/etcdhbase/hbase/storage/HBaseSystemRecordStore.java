@@ -332,6 +332,10 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
       if (payloadCells.length == 0) {
         throw new IllegalStateException("system table contains an unowned GC-family-only row");
       }
+      if (type == SystemRecordType.CONTROL) {
+        validateControlPayload(payloadCells, rowFence);
+        return;
+      }
       Cell tombstoneCell = retirementMarker(Result.create(payloadCells), binding.family());
       if (tombstoneCell == null) return;
       var tombstone = SystemRecordRetirementMessages.decode(CellUtil.cloneValue(tombstoneCell));
@@ -342,6 +346,16 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
           "J52 retirement marker has no durable same-row GC fence"));
       if (fence.compactGeneration() != tombstone.maintenanceGeneration()) {
         throw new IllegalStateException("J52 retirement marker generation differs from its row fence");
+      }
+    }
+
+    private void validateControlPayload(Cell[] payloadCells,
+        Optional<SystemRecordGcFence> rowFence) {
+      if (payloadCells.length != 1
+          || !CellUtil.matchingQualifier(payloadCells[0], HBaseCommitControlStore.STATE)
+          || payloadCells[0].getValueLength() == 0
+          || rowFence.isPresent()) {
+        throw new IllegalStateException("authoritative control row has an invalid inventory layout");
       }
     }
 

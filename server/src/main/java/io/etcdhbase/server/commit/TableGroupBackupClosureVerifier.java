@@ -875,10 +875,7 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
         return invocations.read(decision.invocationId(), scope).thenCompose(binding -> {
           if (binding.isPresent()) {
             InvocationBinding actual = binding.orElseThrow();
-            if (!actual.transactionId().equals(decision.transactionId())
-                || actual.manifestRoot().filter(decision.manifestRoot()::equals).isEmpty()
-                || actual.state() != InvocationBinding.State.SELECTED
-                    && actual.state() != InvocationBinding.State.WINDOW_CLOSED) {
+            if (!matchesDecisionBinding(decision, actual)) {
               return failed("commit decision differs from its live invocation binding");
             }
           }
@@ -972,6 +969,18 @@ final class TableGroupBackupClosureVerifier implements BackupClosureVerifier {
   static boolean requiresRetainedEventIndex(CommitState state, CommitDecision decision) {
     return state.supportsEventRevisionIndex() && decision.containsKeyChanges()
         && decision.revision() >= state.compactRevision();
+  }
+
+  static boolean matchesDecisionBinding(CommitDecision decision, InvocationBinding binding) {
+    if (!binding.invocationId().equals(decision.invocationId())
+        || !binding.transactionId().equals(decision.transactionId())
+        || binding.manifestRoot().filter(decision.manifestRoot()::equals).isEmpty()) {
+      return false;
+    }
+    return switch (binding.state()) {
+      case SEALED, SELECTED, WINDOW_CLOSED -> true;
+      default -> false;
+    };
   }
 
   static boolean leaseStateMatchesIdentity(ByteKey identity, LeaseState state) {
