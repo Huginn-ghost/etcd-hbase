@@ -49,6 +49,24 @@ public final class HBaseBackupCutReader {
         throw new IllegalArgumentException("invalid persisted backup cut");
       }
     }
+
+    /**
+     * Compares the frozen cut while allowing the live control row's heartbeat version to advance.
+     * The record's stateVersion remains the exact version captured for the source proof.
+     */
+    public boolean hasSameStableIdentity(PersistedCut other) {
+      return other != null
+          && operationId.equals(other.operationId)
+          && generation == other.generation
+          && tableGroupId.equals(other.tableGroupId)
+          && profileFingerprint.equals(other.profileFingerprint)
+          && ownerEpoch == other.ownerEpoch
+          && sequence == other.sequence
+          && revision == other.revision
+          && compactRevision == other.compactRevision
+          && closureDigest.equals(other.closureDigest)
+          && sanitizedControlStateDigest.equals(other.sanitizedControlStateDigest);
+    }
   }
 
   /** Requires the exact published J57.2 operation and a drained CUT_ESTABLISHED state. */

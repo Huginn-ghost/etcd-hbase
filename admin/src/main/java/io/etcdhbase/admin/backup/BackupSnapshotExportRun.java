@@ -248,7 +248,7 @@ final class BackupSnapshotExportRun {
   private void publishComplete(BackupManifest complete) throws IOException {
     HBaseBackupCutReader.PersistedCut currentCut = cutReader.read(connection, tablePlan.system(),
         plan.operationId(), plan.generation());
-    if (!cut.equals(currentCut)) {
+    if (!cut.hasSameStableIdentity(currentCut)) {
       throw new IOException("persisted cut changed while exporting snapshots");
     }
     BackupSnapshotExportCommand.persistManifest(manifestPath, complete);

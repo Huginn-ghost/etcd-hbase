@@ -240,6 +240,16 @@ public final class HBaseCommitControlStore implements CommitControlStore {
           == observed.backupWriterTickets().size() - 1) {
         return sameControlState(replacement, observed.releaseBackupWriter(removed.getFirst().ticketId()));
       }
+      List<BackupWriterTicket> rebound = replacement.backupWriterTickets().stream()
+          .filter(candidate -> observed.backupWriterTickets().stream()
+              .anyMatch(existing -> existing.ticketId().equals(candidate.ticketId())
+                  && !existing.equals(candidate)))
+          .toList();
+      if (rebound.size() == 1
+          && replacement.backupWriterTickets().size() == observed.backupWriterTickets().size()) {
+        return sameControlState(replacement,
+            observed.rebindSelectedPublicationWriter(rebound.getFirst()));
+      }
       if (replacement.backupMaintenanceFence().isEmpty()) return false;
       BackupMaintenanceFence fence = replacement.backupMaintenanceFence().orElseThrow();
       UUID operationId = fence.operationId();

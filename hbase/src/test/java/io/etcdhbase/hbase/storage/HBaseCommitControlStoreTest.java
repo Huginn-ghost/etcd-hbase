@@ -207,6 +207,20 @@ class HBaseCommitControlStoreTest {
     assertEquals(1, recovered.backupWriterTickets().size());
     assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected,
         recovered.releaseBackupWriter(ticketId)));
+
+    var forgedTicket = new BackupWriterTicket(ticketId, "group-a", FINGERPRINT,
+        selected.backupFenceGeneration(), "unrelated-owner", selected.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var forgedRebind = CommitState.restore(selected.formatVersion(), selected.profileFingerprint(),
+        selected.ownerInstance(), selected.ownerEpoch(), selected.ownerLeaseDeadlineEpochMillis(),
+        selected.stateVersion() + 1, selected.publishedSequence(), selected.publishedRevision(),
+        selected.finalizedSequence(), selected.finalizedRevision(), selected.publication(),
+        selected.compactRevision(), selected.eventRegistryNamespace(),
+        selected.pendingEventRegistryNamespace(), selected.eventRegistryAttempts(),
+        selected.supportsAuthorizationBarrier(), selected.authorizationBarrierGeneration(),
+        selected.compactOperationId(), selected.physicalCompactionSummary(),
+        selected.backupMaintenanceFence(), List.of(forgedTicket), selected.backupFenceGeneration());
+    assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected, forgedRebind));
   }
 
   private static CommitState backupReadyState() {

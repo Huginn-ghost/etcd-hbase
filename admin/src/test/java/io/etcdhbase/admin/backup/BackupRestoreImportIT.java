@@ -55,6 +55,7 @@ import io.etcdhbase.hbase.storage.HBaseEventRevisionIndexRepository;
 import io.etcdhbase.hbase.storage.HBaseManifestRepository;
 import io.etcdhbase.hbase.storage.HBaseMaterializationStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
+import io.etcdhbase.hbase.storage.SystemTableBinding;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendCredentials;
@@ -153,7 +154,7 @@ final class BackupRestoreImportIT {
                 Duration.ofSeconds(60)));
         BackupCut backupCut = establishBackupCut(admin, provider, identity, sourcePlan);
         exportAndRestore(connection, admin, administrator, configuration, initialization,
-            sourcePlan, backupCut, layout);
+            provider, identity, sourcePlan, backupCut, layout);
       }
     }
   }
@@ -182,6 +183,7 @@ final class BackupRestoreImportIT {
 
   private void exportAndRestore(Connection connection, Admin admin, User administrator,
       Configuration configuration, InitializationConfiguration initialization,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
       M3TableGroupPlan sourcePlan, BackupCut backupCut, HistoryLayout layout) throws Exception {
     String physicalClusterId = admin.getClusterMetrics().getClusterId();
     assertNotNull(physicalClusterId);
@@ -190,8 +192,14 @@ final class BackupRestoreImportIT {
     Path operationDirectory = directory.resolve("j57.3-operation-" + layout.name());
     Files.createDirectories(operationDirectory);
     Path manifestPath = operationDirectory.resolve("manifest.json");
-    BackupSnapshotExportRun.start(planned, connection, administrator, configuration,
-        sourcePlan, operationDirectory, manifestPath).run();
+    HBaseBackupCutReader cutReader = new HBaseBackupCutReader();
+    HBaseBackupCutReader.PersistedCut exportCut = cutReader.read(connection, sourcePlan.system(),
+        backupCut.operationId(), backupCut.generation());
+    BackupSnapshotExportRun exportRun = BackupSnapshotExportRun.start(planned, connection,
+        administrator, configuration, sourcePlan, operationDirectory, manifestPath);
+    // Advance only liveness after the source proof version has been captured.
+    advanceOwnerHeartbeat(provider, identity, sourcePlan.system());
+    exportRun.run();
     BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
         .read(manifestPath);
     assertEquals(Completion.COMPLETE, complete.completion());
@@ -199,10 +207,12 @@ final class BackupRestoreImportIT {
     assertTrue(complete.snapshotProof().ownerEpoch() > 0);
     assertTrue(complete.snapshotProof().stateVersion() > 0);
 
-    HBaseBackupCutReader.PersistedCut persistedCut = new HBaseBackupCutReader().read(
-        connection, sourcePlan.system(), backupCut.operationId(), backupCut.generation());
+    HBaseBackupCutReader.PersistedCut persistedCut = cutReader.read(connection,
+        sourcePlan.system(), backupCut.operationId(), backupCut.generation());
     assertEquals(complete.snapshotProof().ownerEpoch(), persistedCut.ownerEpoch());
-    assertEquals(complete.snapshotProof().stateVersion(), persistedCut.stateVersion());
+    assertEquals(exportCut.stateVersion(), complete.snapshotProof().stateVersion());
+    assertNotEquals(complete.snapshotProof().stateVersion(), persistedCut.stateVersion());
+    assertTrue(exportCut.hasSameStableIdentity(persistedCut));
     List<TableName> sourceTables = sourcePlan.source().tables().stream()
         .map(table -> TableName.valueOf(sourcePlan.source().namespace(), table.tableName()))
         .toList();
@@ -397,6 +407,20 @@ final class BackupRestoreImportIT {
       java.util.function.UnaryOperator<CommitState> change) throws Exception {
     var observed = await(control.read(scope)).orElseThrow();
     assertTrue(await(control.compareAndSet(observed, change.apply(observed.state()), scope)));
+  }
+
+  private static void advanceOwnerHeartbeat(HBaseBackendIdentityProvider provider,
+      AuthorizedBackendIdentity identity, SystemTableBinding binding) throws Exception {
+    try (RequestScope scope = RequestScope.withTimeout(OPERATION_TIMEOUT)) {
+      HBaseCommitControlStore control = await(HBaseCommitControlStore.open(
+          provider, identity, binding, scope));
+      var observed = await(control.read(scope)).orElseThrow();
+      CommitState state = observed.state();
+      String owner = state.ownerInstance().orElseThrow();
+      CommitState renewed = state.heartbeat(owner, state.ownerEpoch(),
+          Math.addExact(state.ownerLeaseDeadlineEpochMillis(), 1_000));
+      assertTrue(await(control.compareAndSet(observed, renewed, scope)));
+    }
   }
 
   private static BackupManifest backupPlan(Admin admin, M3TableGroupPlan plan,
