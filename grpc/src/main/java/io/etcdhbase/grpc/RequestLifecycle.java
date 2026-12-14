@@ -237,6 +237,11 @@ final class RequestLifecycle<RequestT, ResponseT> {
         if (finished.get()) return;
         deadline = scheduler.schedule(() -> launch(this::expire),
             timeout.toNanos(), TimeUnit.NANOSECONDS);
+        // Cancellation can finish the lifecycle before schedule() publishes the future.
+        if (finished.get()) {
+          deadline.cancel(false);
+          return;
+        }
         observedCall.request(1);
       }
 
@@ -282,6 +287,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
           }
           try {
             retry = scheduler.schedule(() -> launch(this::poll), 100, TimeUnit.MILLISECONDS);
+            if (finished.get()) retry.cancel(false);
           }
           catch (RuntimeException failure) { fail(failure); }
           return;

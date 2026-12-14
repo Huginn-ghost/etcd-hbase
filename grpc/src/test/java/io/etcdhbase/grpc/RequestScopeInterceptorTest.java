@@ -397,6 +397,96 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void cancellationDuringRecoveryDeadlineRegistrationDoesNotLeaveTimerQueued() throws Exception {
+    var scheduling = new CountDownLatch(1);
+    var continueScheduling = new CountDownLatch(1);
+    var scheduler = new ScheduledThreadPoolExecutor(1) {
+      @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+          Runnable task, long delay, TimeUnit unit) {
+        scheduling.countDown();
+        try { continueScheduling.await(); }
+        catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new java.util.concurrent.RejectedExecutionException(interrupted);
+        }
+        return super.schedule(task, delay, unit);
+      }
+    };
+    scheduler.setRemoveOnCancelPolicy(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(30), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    var caller = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      var call = newKeepAliveCall();
+      var closed = new CountDownLatch(1);
+      observeClose(call, new AtomicReference<>(), closed);
+      var admitted = caller.submit(() -> interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("cancelled request entered the service");
+      }));
+      assertTrue(scheduling.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      continueScheduling.countDown();
+      admitted.get(2, TimeUnit.SECONDS);
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertTrue(scheduler.getQueue().isEmpty(), "cancelled request must not retain a deadline task");
+    } finally {
+      continueScheduling.countDown();
+      caller.shutdownNow();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void cancellationDuringRecoveryRetryRegistrationDoesNotLeaveTimerQueued() throws Exception {
+    var schedulingRetry = new CountDownLatch(1);
+    var continueScheduling = new CountDownLatch(1);
+    var scheduler = new ScheduledThreadPoolExecutor(1) {
+      @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+          Runnable task, long delay, TimeUnit unit) {
+        if (unit == TimeUnit.MILLISECONDS && delay == 100) {
+          schedulingRetry.countDown();
+          try { continueScheduling.await(); }
+          catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.util.concurrent.RejectedExecutionException(interrupted);
+          }
+        }
+        return super.schedule(task, delay, unit);
+      }
+    };
+    scheduler.setRemoveOnCancelPolicy(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(30), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new CountDownLatch(1);
+      observeClose(call, new AtomicReference<>(), closed);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("cancelled request entered the service");
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertTrue(schedulingRetry.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      continueScheduling.countDown();
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertTrue(scheduler.getQueue().isEmpty(), "cancelled request must not retain a retry task");
+    } finally {
+      continueScheduling.countDown();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void cancellingRecoveryKeepAliveReleasesAdmissionAndCannotEnterService() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     scheduler.setRemoveOnCancelPolicy(true);
