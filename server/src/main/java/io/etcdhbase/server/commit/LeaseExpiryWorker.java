@@ -210,33 +210,54 @@ public final class LeaseExpiryWorker {
   }
 
   private void runCycle() {
+    Optional<LeaseTimeObservation> observed = observeHealthyClockForCycle();
+    if (observed.isEmpty()) return;
+    LeaseTimeObservation observation = observed.orElseThrow();
+    Optional<CommitOwnerService.OwnerToken> currentOwner = owner.currentToken();
+    recordCurrentOwner(currentOwner);
+    if (finishReadyStandbyCycle(currentOwner)) return;
+    startAdmittedCycle(currentOwner, observation);
+  }
+
+  private Optional<LeaseTimeObservation> observeHealthyClockForCycle() {
     readinessProgress.set("observing-clock");
     LeaseTimeObservation observation;
     try {
       observation = observeClock();
     } catch (RuntimeException failure) {
-      clockHealthy.set(false);
-      // The last checkpoint proof remains valid for the same owner epoch; only time is unavailable.
-      metrics.recordLeaseExpiryRetry();
-      finishCycle(IDLE_POLL_MILLIS, null, null);
-      return;
+      finishForUnavailableClock();
+      return Optional.empty();
     }
     if (!observation.healthy()) {
-      clockHealthy.set(false);
-      // The last checkpoint proof remains valid for the same owner epoch; only time is unavailable.
-      metrics.recordLeaseExpiryRetry();
-      finishCycle(IDLE_POLL_MILLIS, null, null);
-      return;
+      finishForUnavailableClock();
+      return Optional.empty();
     }
-    Optional<CommitOwnerService.OwnerToken> currentOwner = owner.currentToken();
+    return Optional.of(observation);
+  }
+
+  private void finishForUnavailableClock() {
+    clockHealthy.set(false);
+    // The last checkpoint proof remains valid for the same owner epoch; only time is unavailable.
+    metrics.recordLeaseExpiryRetry();
+    finishCycle(IDLE_POLL_MILLIS, null, null);
+  }
+
+  private void recordCurrentOwner(Optional<CommitOwnerService.OwnerToken> currentOwner) {
     readinessProgress.set(currentOwner.map(token -> "owner-active-epoch=" + token.epoch())
         .orElse("owner-standby"));
-    if (currentOwner.isEmpty() && initialExpiryClosureComplete()) {
-      clockHealthy.set(true);
-      completeInitialReadinessIfReady();
-      finishCycle(IDLE_POLL_MILLIS, null, null);
-      return;
-    }
+  }
+
+  private boolean finishReadyStandbyCycle(
+      Optional<CommitOwnerService.OwnerToken> currentOwner) {
+    if (currentOwner.isPresent() || !initialExpiryClosureComplete()) return false;
+    clockHealthy.set(true);
+    completeInitialReadinessIfReady();
+    finishCycle(IDLE_POLL_MILLIS, null, null);
+    return true;
+  }
+
+  private void startAdmittedCycle(Optional<CommitOwnerService.OwnerToken> currentOwner,
+      LeaseTimeObservation observation) {
     RequestScope scope = RequestScope.withTimeout(Duration.ofMillis(timeoutMillis));
     final BudgetManager.Account account;
     try {
@@ -248,17 +269,12 @@ public final class LeaseExpiryWorker {
       return;
     }
     var cycleDone = new CompletableFuture<Void>();
-    if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(cycleDone))) {
+    if (!registerCycleProducer(scope, cycleDone)) {
       account.close();
       finishAfterDrain(scope, RETRY_DELAY_MILLIS);
       return;
     }
-    boolean stopped;
-    synchronized (lock) {
-      stopped = !running;
-      if (!stopped) activeScope = scope;
-    }
-    if (stopped) {
+    if (!markCycleActive(scope)) {
       account.close();
       scope.cancelAsync(CLEANUP);
       cycleDone.complete(null);
@@ -266,36 +282,72 @@ public final class LeaseExpiryWorker {
       return;
     }
 
-    CompletableFuture<StepOutcome> operation;
-    try {
-      if (currentOwner.isPresent()) {
-        CommitOwnerService.OwnerToken token = currentOwner.orElseThrow();
-        readinessProgress.set("checkpoint-inspection-owner-epoch=" + token.epoch());
-        operation = inspectCheckpoint(token, observation, scope, account)
-            .thenCompose(status -> dispatchStep(token, status, scope, account));
-      } else {
-        readinessProgress.set("standby-checkpoint-inspection");
-        operation = inspectStandbyClosure(observation, scope, account)
-            .thenApply(ignored -> StepOutcome.IDLE);
-      }
-    } catch (RuntimeException | Error failure) {
-      operation = CompletableFuture.failedFuture(failure);
+    CompletableFuture<StepOutcome> operation = runOwnerOrStandbyCycle(
+        currentOwner, observation, scope, account);
+    operation.whenComplete((outcome, failure) -> settleCycleOperation(
+        outcome, failure, scope, account, cycleDone));
+  }
+
+  private boolean registerCycleProducer(RequestScope scope, CompletableFuture<Void> cycleDone) {
+    return scope.startIfOpen(() -> scope.trackPhysicalProducer(cycleDone));
+  }
+
+  private boolean markCycleActive(RequestScope scope) {
+    synchronized (lock) {
+      if (!running) return false;
+      activeScope = scope;
+      return true;
     }
-    operation.whenComplete((outcome, failure) -> {
-      if (failure != null) {
-        readinessProgress.set("retry=" + failureOrigin(failure));
-      } else if (outcome == StepOutcome.RETRY) {
-        readinessProgress.set("step-retry");
-      } else if (initialReadinessSucceeded()) {
-        readinessProgress.set("ready");
-      }
-      long delay = failure != null ? RETRY_DELAY_MILLIS
-          : outcome == StepOutcome.PROGRESSED ? PROGRESS_DELAY_MILLIS : IDLE_POLL_MILLIS;
-      if (failure != null || outcome == StepOutcome.RETRY) metrics.recordLeaseExpiryRetry();
-      account.close();
-      cycleDone.complete(null);
-      finishAfterDrain(scope, delay);
-    });
+  }
+
+  private CompletableFuture<StepOutcome> runOwnerOrStandbyCycle(
+      Optional<CommitOwnerService.OwnerToken> currentOwner, LeaseTimeObservation observation,
+      RequestScope scope, BudgetManager.Account account) {
+    try {
+      if (currentOwner.isEmpty()) return runStandbyCycle(observation, scope, account);
+      return runOwnerCycle(currentOwner.orElseThrow(), observation, scope, account);
+    } catch (RuntimeException | Error failure) {
+      return CompletableFuture.failedFuture(failure);
+    }
+  }
+
+  private CompletableFuture<StepOutcome> runOwnerCycle(CommitOwnerService.OwnerToken token,
+      LeaseTimeObservation observation, RequestScope scope, BudgetManager.Account account) {
+    readinessProgress.set("checkpoint-inspection-owner-epoch=" + token.epoch());
+    return inspectCheckpoint(token, observation, scope, account)
+        .thenCompose(status -> dispatchStep(token, status, scope, account));
+  }
+
+  private CompletableFuture<StepOutcome> runStandbyCycle(LeaseTimeObservation observation,
+      RequestScope scope, BudgetManager.Account account) {
+    readinessProgress.set("standby-checkpoint-inspection");
+    return inspectStandbyClosure(observation, scope, account)
+        .thenApply(ignored -> StepOutcome.IDLE);
+  }
+
+  private void settleCycleOperation(StepOutcome outcome, Throwable failure, RequestScope scope,
+      BudgetManager.Account account, CompletableFuture<Void> cycleDone) {
+    updateCycleReadiness(outcome, failure);
+    long delay = cycleDelay(outcome, failure);
+    if (failure != null || outcome == StepOutcome.RETRY) metrics.recordLeaseExpiryRetry();
+    account.close();
+    cycleDone.complete(null);
+    finishAfterDrain(scope, delay);
+  }
+
+  private void updateCycleReadiness(StepOutcome outcome, Throwable failure) {
+    if (failure != null) {
+      readinessProgress.set("retry=" + failureOrigin(failure));
+    } else if (outcome == StepOutcome.RETRY) {
+      readinessProgress.set("step-retry");
+    } else if (initialReadinessSucceeded()) {
+      readinessProgress.set("ready");
+    }
+  }
+
+  private static long cycleDelay(StepOutcome outcome, Throwable failure) {
+    if (failure != null) return RETRY_DELAY_MILLIS;
+    return outcome == StepOutcome.PROGRESSED ? PROGRESS_DELAY_MILLIS : IDLE_POLL_MILLIS;
   }
 
   private CompletableFuture<StepOutcome> dispatchStep(CommitOwnerService.OwnerToken token,
