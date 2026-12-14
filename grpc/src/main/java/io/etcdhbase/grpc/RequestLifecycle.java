@@ -14,6 +14,8 @@ import io.grpc.Status;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -215,6 +217,116 @@ final class RequestLifecycle<RequestT, ResponseT> {
       @Override public void onCancel() { finish(cancelledStatus()); }
       @Override public void onComplete() { finish(Status.OK); }
     };
+  }
+
+  /** Holds one bounded KeepAlive request until recovery permits the ordinary handler to start. */
+  ServerCall.Listener<RequestT> awaitRecovery(Metadata headers,
+      ServerCallHandler<RequestT, ResponseT> next, ScheduledExecutorService scheduler,
+      Duration timeout) {
+    context.addListener(cancellation, Runnable::run);
+    if (finished.get()) return new ServerCall.Listener<>() {};
+    class Pending extends ServerCall.Listener<RequestT> {
+      private ServerCall.Listener<RequestT> delegate;
+      private RequestT first;
+      private boolean halfClosed;
+      private boolean ready;
+      private volatile ScheduledFuture<?> retry;
+      private volatile ScheduledFuture<?> deadline;
+
+      synchronized void begin() {
+        if (finished.get()) return;
+        deadline = scheduler.schedule(() -> launch(this::expire),
+            timeout.toNanos(), TimeUnit.NANOSECONDS);
+        observedCall.request(1);
+      }
+
+      private synchronized void expire() {
+        if (delegate == null && !finished.get()) reject(Status.DEADLINE_EXCEEDED);
+      }
+
+      @Override public synchronized void onMessage(RequestT message) {
+        if (finished.get()) return;
+        if (delegate != null) { delegate.onMessage(message); return; }
+        if (message instanceof MessageLite wire && wire.getSerializedSize() > maxRequestBytes) {
+          reject(Status.RESOURCE_EXHAUSTED.withDescription("request byte budget exceeded"));
+          return;
+        }
+        first = message;
+        launch(this::poll);
+      }
+
+      private void launch(Runnable action) {
+        var settled = new CompletableFuture<Void>();
+        if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(settled))) return;
+        try {
+          Thread.ofVirtual().name("grpc-recovery-admission").start(() -> {
+            try { action.run(); }
+            finally { settled.complete(null); }
+          });
+        } catch (RuntimeException | Error failure) {
+          settled.complete(null);
+          throw failure;
+        }
+      }
+
+      private synchronized void poll() {
+        retry = null;
+        if (finished.get() || delegate != null || first == null) return;
+        var rejected = owner.recoveryAdmission(fullMethodName);
+        if (rejected.isPresent()) {
+          var status = rejected.orElseThrow();
+          if (status.getCode() != Status.Code.UNAVAILABLE
+              || "runtime is draining".equals(status.getDescription())) {
+            reject(status);
+            return;
+          }
+          try {
+            retry = scheduler.schedule(() -> launch(this::poll), 100, TimeUnit.MILLISECONDS);
+          }
+          catch (RuntimeException failure) { fail(failure); }
+          return;
+        }
+        deadline.cancel(false);
+        context.removeListener(cancellation);
+        try {
+          delegate = start(headers, next);
+          delegate.onMessage(first);
+          first = null;
+          if (halfClosed) delegate.onHalfClose();
+          if (ready) delegate.onReady();
+        } catch (RuntimeException failure) { fail(failure); }
+      }
+
+      @Override public synchronized void onHalfClose() {
+        if (delegate != null) delegate.onHalfClose();
+        else if (first == null) reject(Status.UNAVAILABLE.withDescription("recovery unavailable"));
+        else halfClosed = true;
+      }
+      @Override public synchronized void onReady() {
+        if (delegate != null) delegate.onReady();
+        else ready = true;
+      }
+      @Override public synchronized void onCancel() {
+        cancelTimers();
+        if (delegate != null) delegate.onCancel();
+        else finish(cancelledStatus());
+      }
+      @Override public synchronized void onComplete() {
+        cancelTimers();
+        if (delegate != null) delegate.onComplete();
+        else finish(Status.OK);
+      }
+      private void cancelTimers() {
+        var pendingDeadline = deadline;
+        var pendingRetry = retry;
+        if (pendingDeadline != null) pendingDeadline.cancel(false);
+        if (pendingRetry != null) pendingRetry.cancel(false);
+      }
+    }
+    var pending = new Pending();
+    context.addListener(ignored -> pending.cancelTimers(), Runnable::run);
+    pending.begin();
+    return pending;
   }
 
   void cancelForDrain() {

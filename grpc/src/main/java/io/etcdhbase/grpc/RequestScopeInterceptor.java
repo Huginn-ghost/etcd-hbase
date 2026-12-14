@@ -127,6 +127,9 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
           && fullMethodName.equals("etcdserverpb.Lease/LeaseKeepAlive")
           && call.getMethodDescriptor().getType() == io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING
           && reserveDeferredRejection()) {
+        if ("table-group data path is not ready (RECOVERY_UNAVAILABLE)".equals(rejected.getDescription())) {
+          return awaitKeepAliveRecovery(call, headers, next, fullMethodName, methodClass);
+        }
         return rejectAfterFirstMessage(call, fullMethodName, methodClass, rejected);
       }
       if (attempt.capacityExhausted()) {
@@ -172,6 +175,50 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         release(null);
       } else lifecycle.finish(Status.INTERNAL);
       throw failure;
+    }
+  }
+
+  private <RequestT, ResponseT> ServerCall.Listener<RequestT> awaitKeepAliveRecovery(
+      ServerCall<RequestT, ResponseT> call, Metadata headers,
+      ServerCallHandler<RequestT, ResponseT> next, String method,
+      RequestCompletionRecorder.MethodClass methodClass) {
+    Context.CancellableContext context = null;
+    RequestLifecycle<RequestT, ResponseT> lifecycle = null;
+    try {
+      context = Context.current().withCancellation();
+      lifecycle = new RequestLifecycle<>(call, context, method, methodClass, maxRequestBytes, this);
+      if (!register(lifecycle)) {
+        lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
+        return new ServerCall.Listener<>() {};
+      }
+      return lifecycle.awaitRecovery(headers, next, scheduler, timeout);
+    } catch (RuntimeException failure) {
+      if (lifecycle != null) lifecycle.fail(failure);
+      else {
+        if (context != null) context.close();
+        release(null);
+        call.close(Status.INTERNAL.withDescription("request initialization failed"), new Metadata());
+      }
+      return new ServerCall.Listener<>() {};
+    } catch (Error failure) {
+      if (lifecycle != null) lifecycle.finish(Status.INTERNAL);
+      else {
+        if (context != null) context.close();
+        release(null);
+      }
+      throw failure;
+    }
+  }
+
+  Optional<Status> recoveryAdmission(String method) {
+    synchronized (gate) {
+      if (closing) return Optional.of(Status.UNAVAILABLE.withDescription("runtime is draining"));
+      try {
+        return Objects.requireNonNull(runtimeAdmission.apply(method), "admission result");
+      } catch (RuntimeException failure) {
+        observationFailures.incrementAndGet();
+        return Optional.of(Status.UNAVAILABLE.withDescription("runtime admission is unavailable"));
+      }
     }
   }
 
