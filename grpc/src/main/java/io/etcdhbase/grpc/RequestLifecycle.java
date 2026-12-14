@@ -204,6 +204,19 @@ final class RequestLifecycle<RequestT, ResponseT> {
     observedCall.close(status, new Metadata());
   }
 
+  /** Rejects a bounded stream after the peer has sent a request, without invoking the service. */
+  ServerCall.Listener<RequestT> rejectAfterFirstMessage(Status status) {
+    context.addListener(cancellation, Runnable::run);
+    if (finished.get()) return new ServerCall.Listener<>() {};
+    observedCall.request(1);
+    return new ServerCall.Listener<>() {
+      @Override public void onMessage(RequestT ignored) { reject(status); }
+      @Override public void onHalfClose() { reject(status); }
+      @Override public void onCancel() { finish(cancelledStatus()); }
+      @Override public void onComplete() { finish(Status.OK); }
+    };
+  }
+
   void cancelForDrain() {
     context.cancel(null);
   }

@@ -123,6 +123,12 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
     var methodClass =
         RequestLifecycle.classifyMethod(fullMethodName);
     if (rejected != null) {
+      if (rejected.getCode() == Status.Code.UNAVAILABLE
+          && fullMethodName.equals("etcdserverpb.Lease/LeaseKeepAlive")
+          && call.getMethodDescriptor().getType() == io.grpc.MethodDescriptor.MethodType.BIDI_STREAMING
+          && reserveDeferredRejection()) {
+        return rejectAfterFirstMessage(call, fullMethodName, methodClass, rejected);
+      }
       if (attempt.capacityExhausted()) {
         try (var scope = RequestScope.withTimeout(timeout)) {
           scope.close();
@@ -166,6 +172,39 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         release(null);
       } else lifecycle.finish(Status.INTERNAL);
       throw failure;
+    }
+  }
+
+  private boolean reserveDeferredRejection() {
+    synchronized (gate) {
+      return !closing && admission.tryAcquire();
+    }
+  }
+
+  private <RequestT, ResponseT> ServerCall.Listener<RequestT> rejectAfterFirstMessage(
+      ServerCall<RequestT, ResponseT> call, String method,
+      RequestCompletionRecorder.MethodClass methodClass, Status rejected) {
+    Context.CancellableContext context = null;
+    RequestLifecycle<RequestT, ResponseT> lifecycle = null;
+    try {
+      // Rejected streams are bounded by the normal request timeout and admission capacity.
+      context = Context.current().withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS, scheduler);
+      lifecycle = new RequestLifecycle<>(call, context, method, methodClass, maxRequestBytes, this);
+      if (!register(lifecycle)) {
+        lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
+        return new ServerCall.Listener<>() {};
+      }
+      return lifecycle.rejectAfterFirstMessage(rejected);
+    } catch (RuntimeException | Error failure) {
+      if (lifecycle != null) lifecycle.fail(failure instanceof RuntimeException runtime
+          ? runtime : new IllegalStateException("request initialization failed"));
+      else {
+        if (context != null) context.close();
+        release(null);
+        call.close(Status.INTERNAL.withDescription("request initialization failed"), new Metadata());
+      }
+      if (failure instanceof Error fatal) throw fatal;
+      return new ServerCall.Listener<>() {};
     }
   }
 

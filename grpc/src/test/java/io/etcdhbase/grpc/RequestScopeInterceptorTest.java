@@ -357,6 +357,97 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void unavailableKeepAliveRejectsAfterFirstMessageWithoutEnteringService() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(2), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription("recovery unavailable")));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      var entered = new AtomicInteger();
+      var listener = interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        entered.incrementAndGet();
+        return new ServerCall.Listener<>() {};
+      });
+      assertEquals(1, interceptor.activeRequests());
+      assertFalse(terminated.await(100, TimeUnit.MILLISECONDS));
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertTrue(terminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, closed.get().getCode());
+      assertEquals("recovery unavailable", closed.get().getDescription());
+      assertEquals(0, entered.get());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void unavailableKeepAliveWithoutMessageReleasesItsBoundedAdmission() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofMillis(100), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+      assertTrue(terminated.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, closed.get().getCode());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void pendingUnavailableKeepAliveIsBoundedAndCancelledDuringDrain() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(10), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE));
+    try {
+      var first = newKeepAliveCall();
+      var firstStatus = new AtomicReference<Status>();
+      var firstClosed = new CountDownLatch(1);
+      observeClose(first, firstStatus, firstClosed);
+      interceptor.interceptCall(first, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+
+      var second = newKeepAliveCall();
+      var secondStatus = new AtomicReference<Status>();
+      var secondClosed = new CountDownLatch(1);
+      observeClose(second, secondStatus, secondClosed);
+      interceptor.interceptCall(second, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+      assertTrue(secondClosed.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, secondStatus.get().getCode());
+      assertEquals(1, interceptor.activeRequests());
+
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(firstClosed.await(1, TimeUnit.SECONDS));
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void runtimeAdmissionObservationFailureFailsClosed() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var interceptor = new RequestScopeInterceptor(scheduler, 1,
