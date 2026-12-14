@@ -34,6 +34,7 @@ import io.etcdhbase.core.commit.UnchangedRangeProof;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.membership.DeploymentBindingStore;
+import io.etcdhbase.core.membership.DeploymentBinding;
 import io.etcdhbase.core.lease.LeaseIdAllocator;
 import io.etcdhbase.core.lease.LeaseCostAdmission;
 import io.etcdhbase.core.lease.LeaseTimeRules;
@@ -365,13 +366,14 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
       long memberClusterId = stores.clusterId();
       MemberDirectoryComponents memberComponents = memberDirectoryComponents(stores);
-      MemberDirectoryService memberAdvertisement = memberConfiguration.map(configFactory -> {
+      Optional<DeploymentMemberConfiguration> configuredMember =
+          memberConfiguration.map(configFactory -> configFactory.apply(memberClusterId));
+      MemberDirectoryService memberAdvertisement = configuredMember.map(configuration -> {
         MemberDirectoryLifecycle directory = memberComponents.directory().orElseThrow(() ->
             new IllegalStateException("member directory storage capabilities are not available"));
         if (memberAuthorizer == null) {
           throw new IllegalStateException("member advertisement identity provider is not configured");
         }
-        DeploymentMemberConfiguration configuration = configFactory.apply(memberClusterId);
         var bindingLifecycle = new DeploymentBindingLifecycle(memberComponents.bindings().orElseThrow(),
             new J50DeploymentBindingAuthorizer(memberAuthorizer), configuration);
         return new MemberDirectoryService(configuration, bindingLifecycle, directory);
@@ -386,8 +388,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       var owners = new CommitOwnerService(stores.control());
       var recovery = new RecoveryManager(plan.system().profileFingerprint(), stores.control(), owners,
           stores.invocations(), stores.outcomes(), stores.finalizer());
-      String instance = activation.ownerInstanceId() == null
-          ? CommitOwnerService.newInstanceId() : OwnerIncarnation.newId(activation.ownerInstanceId());
+      String instance = configuredOwnerInstance(activation, configuredMember);
       Runnable ownerLost = activation.ownerForwarding() == null ? pending::ownerLost : () -> {};
       var ownerFuture = activation.ownerForwarding() == null
           ? M3OwnerLease.acquire(recovery, owners, instance,
@@ -434,7 +435,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           budgets, pending, stores, owner, business.metrics(), startup);
       ServiceComponents services = assembleService(plan, activation, limits, identity, authorization, budgets,
           pending, stores, invocations, owner, business, ownerForwarding, authSessions, connections,
-          physicalHistory, memberComponents.directory());
+          physicalHistory, memberAdvertisement, memberComponents.directory());
       var runtime = new M3TableGroupRuntime(pending, services.kvService(), services.leaseService(),
           services.watchService(), services.authService(), services.clusterService(),
           services.maintenanceService(), leaseTime, stores.clusterId(), activation.memberIdBits(),
@@ -956,6 +957,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       BusinessComponents business, OwnerForwardingRuntime ownerForwarding,
       AuthSessionService authSessions, HBaseConnectionFactory connections,
       java.util.Optional<CompactGateway.PhysicalCompletion> physicalHistory,
+      MemberDirectoryService memberAdvertisement,
       Optional<MemberDirectoryLifecycle> memberDirectory) {
     java.util.function.Predicate<String> trustedPeer = peer -> ownerForwarding == null
         ? owner.currentToken().map(token -> token.instance().equals(peer)).orElse(false)
@@ -1012,7 +1014,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         } catch (IllegalArgumentException malformed) {
           return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
         }
-      });
+      }, memberAdvertisement);
       relay = new MutationRelay(stores.control(), ownerForwarding, ownerForwarding);
     } else {
       relay = localOwnerRelay(plan.source().tableGroupId(), stores.control(), owner, lane);
@@ -1472,6 +1474,20 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     public void stopOwnerRenewalsAfterShutdownDeadline() {
       if (pending != null) pending.stopOwnerRenewalsAfterShutdownDeadline();
     }
+  }
+
+  private static String configuredOwnerInstance(M3RuntimeConfiguration activation,
+      Optional<DeploymentMemberConfiguration> configuredMember) {
+    Optional<DeploymentMemberConfiguration> dynamicMember = configuredMember
+        .filter(configuration -> configuration.ownerRoute().isPresent());
+    if (dynamicMember.isPresent()) {
+      DeploymentMemberConfiguration configuration = dynamicMember.orElseThrow();
+      return OwnerIncarnation.newIdForRouteKey(
+          configuration.ownerRoute().orElseThrow().ownerRouteKey(), configuration.memberId(),
+          configuration.incarnation());
+    }
+    return activation.ownerInstanceId() == null ? CommitOwnerService.newInstanceId()
+        : OwnerIncarnation.newId(activation.ownerInstanceId());
   }
 
   private static ByteKey authorizationDigest(AuthorizedBackendIdentity identity) {

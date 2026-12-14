@@ -2,6 +2,7 @@ package io.etcdhbase.server.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,6 +92,37 @@ class M3RuntimeConfigurationTest {
     assertEquals(2, configuration.pinConfiguration().shardCount());
     assertEquals(16, configuration.pinConfiguration().slotsPerShard());
     assertEquals(60_000, configuration.pinConfiguration().leaseMillis());
+  }
+
+  @Test
+  void acceptsAssertionBackedAdvertisementWithoutSelfReportedIdentity() {
+    String advertisement = "{\"table_group_id\":\"group-a\",\"client_urls\":[\"https://127.0.0.1:2379\"],"
+        + "\"permissions\":[\"read\",\"write\"],\"binding_ttl_millis\":60000,"
+        + "\"identity_from_assertion\":true}";
+    var configured = load(dynamicOwnerConfiguration(advertisement));
+    var parsed = configured.memberAdvertisements().getFirst();
+    assertTrue(parsed.identityFromAssertion());
+    assertNull(parsed.memberId());
+    assertEquals(0L, parsed.incarnation());
+    assertNull(parsed.instanceId());
+    assertThrows(IllegalArgumentException.class, () -> load(dynamicOwnerConfiguration(
+        advertisement.replace("\"identity_from_assertion\":true}",
+            "\"identity_from_assertion\":true,\"member_id\":\"7\"}"))));
+    assertThrows(IllegalArgumentException.class, () -> load(dynamicOwnerConfiguration(
+        advertisement.replace(",\"identity_from_assertion\":true", ""))));
+  }
+
+  @Test
+  void keepsLegacyStaticAdvertisementFieldsAndDefaultsNewIdentityFlagToFalse() {
+    String advertisement = "{\"table_group_id\":\"group-a\",\"member_id\":\"7\","
+        + "\"incarnation\":1,\"instance_id\":\"member-7\","
+        + "\"client_urls\":[\"https://127.0.0.1:2379\"],"
+        + "\"permissions\":[\"read\",\"write\"],\"binding_ttl_millis\":60000}";
+    var parsed = load(withAdvertisements(advertisement)).memberAdvertisements().getFirst();
+    assertFalse(parsed.identityFromAssertion());
+    assertEquals("7", parsed.memberId());
+    assertEquals(1L, parsed.incarnation());
+    assertEquals("member-7", parsed.instanceId());
   }
 
   @Test
@@ -191,4 +223,21 @@ class M3RuntimeConfigurationTest {
         + "\"memory_bytes\":536870912,\"max_etcd_request_bytes\":1572864,"
         + "\"pin_shards\":2,\"pin_slots_per_shard\":16,\"pin_lease_ms\":60000}";
   }
+
+  private static String withAdvertisements(String advertisement) {
+    return valid().replace("}", ",\"member_advertisements\":[" + advertisement + "]}");
+  }
+
+  private static String dynamicOwnerConfiguration(String advertisement) {
+    String ownerForwarding = "\"owner_forwarding\":{\"bind_host\":\"0.0.0.0\",\"port\":2380,"
+        + "\"certificate_file\":\"/owner/tls.crt\",\"private_key_file\":\"/owner/tls.key\","
+        + "\"trusted_ca_file\":\"/owner/ca.crt\",\"peers\":[],\"identity\":{"
+        + "\"assertion_directory\":\"/owner/assertions\","
+        + "\"issuer_public_key_file\":\"/issuer/issuer.pub\","
+        + "\"pod_uid_environment_variable\":\"POD_UID\","
+        + "\"pod_address_environment_variable\":\"POD_IP\"}}";
+    return valid().replace("}", "," + ownerForwarding
+        + ",\"member_advertisements\":[" + advertisement + "]}");
+  }
+
 }

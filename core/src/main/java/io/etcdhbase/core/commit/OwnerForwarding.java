@@ -3,8 +3,11 @@ package io.etcdhbase.core.commit;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.kv.KvFailure;
 import io.etcdhbase.core.lease.LeaseFailure;
+import io.etcdhbase.core.membership.DeploymentBinding;
+import io.etcdhbase.core.membership.DeploymentBindingFence;
 import io.etcdhbase.core.request.RequestScope;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /** Transport-neutral boundary; the concrete channel must enforce trusted discovery and peer auth. */
@@ -13,14 +16,25 @@ public interface OwnerForwarding {
 
   sealed interface Reply permits Completed, Rejected, SemanticRejected, LeaseRejected, Unknown {}
 
-  record Route(String ownerInstance, long ownerEpoch, String endpointId, String peerIdentity) {
+  record Route(String ownerInstance, long ownerEpoch, String endpointId, String peerIdentity,
+      Optional<DeploymentBinding.OwnerRoute> ownerRoute,
+      Optional<DeploymentBindingFence> bindingFence) {
     public Route {
       Objects.requireNonNull(ownerInstance, "ownerInstance");
       Objects.requireNonNull(endpointId, "endpointId");
       Objects.requireNonNull(peerIdentity, "peerIdentity");
+      ownerRoute = Objects.requireNonNull(ownerRoute, "ownerRoute");
+      bindingFence = Objects.requireNonNull(bindingFence, "bindingFence");
       if (ownerInstance.isBlank() || endpointId.isBlank() || peerIdentity.isBlank() || ownerEpoch <= 0) {
         throw new IllegalArgumentException("invalid trusted owner route");
       }
+      if (ownerRoute.isPresent() != bindingFence.isPresent()) {
+        throw new IllegalArgumentException("dynamic owner route requires its exact binding fence");
+      }
+    }
+
+    public Route(String ownerInstance, long ownerEpoch, String endpointId, String peerIdentity) {
+      this(ownerInstance, ownerEpoch, endpointId, peerIdentity, Optional.empty(), Optional.empty());
     }
   }
 
@@ -68,6 +82,13 @@ public interface OwnerForwarding {
   interface Directory {
     /** Resolves only an owner identity obtained from the authoritative control state. */
     CompletableFuture<Route> resolve(String tableGroupId, String ownerInstance, long ownerEpoch);
+
+    /** Dynamic implementations use the caller scope for bounded, cancellable strong reads. */
+    default CompletableFuture<Route> resolve(String tableGroupId, String ownerInstance,
+        long ownerEpoch, RequestScope scope) {
+      Objects.requireNonNull(scope, "scope");
+      return resolve(tableGroupId, ownerInstance, ownerEpoch);
+    }
   }
 
   interface AuthenticatedChannel {

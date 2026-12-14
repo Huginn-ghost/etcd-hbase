@@ -79,13 +79,15 @@ public record M3RuntimeConfiguration(
   }
 
   public record OwnerForwardingSettings(String bindHost, int port, String certificateFile,
-      String privateKeyFile, String trustedCaFile, List<OwnerPeer> peers) {
+      String privateKeyFile, String trustedCaFile, List<OwnerPeer> peers,
+      OwnerIdentitySettings identity) {
     public OwnerForwardingSettings {
       Objects.requireNonNull(peers, "peers");
       if (bindHost == null || bindHost.isBlank() || bindHost.length() > 253
           || port < 1 || port > 65_535 || certificateFile == null || certificateFile.isBlank()
           || privateKeyFile == null || privateKeyFile.isBlank()
-          || trustedCaFile == null || trustedCaFile.isBlank() || peers.isEmpty() || peers.size() > 64) {
+          || trustedCaFile == null || trustedCaFile.isBlank() || peers.size() > 64
+          || peers.isEmpty() == (identity == null)) {
         throw new IllegalArgumentException("invalid internal owner forwarding settings");
       }
       peers = List.copyOf(peers);
@@ -99,22 +101,50 @@ public record M3RuntimeConfiguration(
         }
       }
     }
+
+    public OwnerForwardingSettings(String bindHost, int port, String certificateFile,
+        String privateKeyFile, String trustedCaFile, List<OwnerPeer> peers) {
+      this(bindHost, port, certificateFile, privateKeyFile, trustedCaFile, peers, null);
+    }
+  }
+
+  /** Paths to externally issued, signed Pod assertions and their administrator public key. */
+  public record OwnerIdentitySettings(String assertionDirectory, String issuerPublicKeyFile,
+      String podUidEnvironmentVariable, String podAddressEnvironmentVariable) {
+    public OwnerIdentitySettings {
+      if (assertionDirectory == null || !assertionDirectory.startsWith("/")
+          || issuerPublicKeyFile == null || !issuerPublicKeyFile.startsWith("/")
+          || podUidEnvironmentVariable == null
+          || !podUidEnvironmentVariable.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")
+          || podAddressEnvironmentVariable == null
+          || !podAddressEnvironmentVariable.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")) {
+        throw new IllegalArgumentException("invalid signed owner identity settings");
+      }
+    }
+
+    public OwnerIdentitySettings(String assertionDirectory, String issuerPublicKeyFile,
+        String podUidEnvironmentVariable) {
+      this(assertionDirectory, issuerPublicKeyFile, podUidEnvironmentVariable, "POD_IP");
+    }
   }
 
   /** Explicit per-process advertisement identity, separate from the etcd member ID. */
-  public record MemberAdvertisement(String tableGroupId, String memberId, long incarnation,
-      String instanceId, List<String> clientUrls, List<String> permissions, long bindingTtlMillis) {
+  public record MemberAdvertisement(String tableGroupId,
+      @JsonProperty(required = false) String memberId,
+      long incarnation,
+      @JsonProperty(required = false) String instanceId,
+      List<String> clientUrls, List<String> permissions, long bindingTtlMillis,
+      @JsonProperty(value = "identity_from_assertion", required = false)
+      boolean identityFromAssertion) {
     public MemberAdvertisement {
-      if (tableGroupId == null || !tableGroupId.matches("[A-Za-z][A-Za-z0-9._-]{0,63}")
-          || memberId == null || !memberId.matches("[1-9][0-9]{0,19}")
-          || incarnation < 1 || instanceId == null
-          || !instanceId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+      if (tableGroupId == null || !tableGroupId.matches("[A-Za-z][A-Za-z0-9._-]{0,63}")) {
         throw new IllegalArgumentException("invalid trusted member advertisement identity");
       }
-      try {
-        if (Long.parseUnsignedLong(memberId) == 0) throw new NumberFormatException();
-      } catch (NumberFormatException invalidMemberId) {
-        throw new IllegalArgumentException("invalid trusted member advertisement identity");
+      if (!identityFromAssertion) {
+        requireStaticMemberIdentity(memberId, incarnation, instanceId);
+      } else if (memberId != null || incarnation != 0 || instanceId != null) {
+        throw new IllegalArgumentException(
+            "assertion-backed advertisements cannot contain self-reported member identity");
       }
       clientUrls = List.copyOf(Objects.requireNonNull(clientUrls, "clientUrls"));
       DeploymentBinding.immutableClientUrls(clientUrls.stream().map(URI::create).toList());
@@ -129,7 +159,34 @@ public record M3RuntimeConfiguration(
       }
     }
 
-    public long memberIdBits() { return Long.parseUnsignedLong(memberId); }
+    public MemberAdvertisement(String tableGroupId, String memberId, long incarnation,
+        String instanceId, List<String> clientUrls, List<String> permissions,
+        long bindingTtlMillis) {
+      this(tableGroupId, memberId, incarnation, instanceId, clientUrls, permissions,
+          bindingTtlMillis, false);
+    }
+
+    public long memberIdBits() {
+      if (identityFromAssertion) {
+        throw new IllegalStateException("member ID is supplied by the signed Pod assertion");
+      }
+      return Long.parseUnsignedLong(memberId);
+    }
+
+    private static void requireStaticMemberIdentity(String memberId, long incarnation,
+        String instanceId) {
+      if (memberId == null || !memberId.matches("[1-9][0-9]{0,19}")
+          || incarnation < 1
+          || instanceId == null || !instanceId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
+        throw new IllegalArgumentException("invalid trusted member advertisement identity");
+      }
+      try {
+        if (Long.parseUnsignedLong(memberId) != 0) return;
+      } catch (NumberFormatException invalidMemberId) {
+        throw new IllegalArgumentException("invalid trusted member advertisement identity");
+      }
+      throw new IllegalArgumentException("invalid trusted member advertisement identity");
+    }
   }
 
   /** Explicit clock-rate bound required for Lease activation. */
@@ -262,9 +319,20 @@ public record M3RuntimeConfiguration(
     new LeaseCostAdmission.Limits(leaseMaximumBindings, leaseMaximumKeyBytes,
         leaseMaximumRevokeCostBytes);
     new SnapshotPinConfiguration(pinShards, pinSlotsPerShard, Duration.ofMillis(pinLeaseMs));
+    boolean assertionAdvertisements = memberAdvertisements.stream()
+        .anyMatch(MemberAdvertisement::identityFromAssertion);
+    boolean signedOwnerIdentity = ownerForwarding != null && ownerForwarding.identity() != null;
+    if (assertionAdvertisements != signedOwnerIdentity) {
+      throw new IllegalArgumentException("signed member advertisements require a trusted owner issuer");
+    }
     if (ownerForwarding == null) {
       if (ownerInstanceId != null) {
         throw new IllegalArgumentException("owner_instance_id requires owner_forwarding settings");
+      }
+    } else if (ownerForwarding.identity() != null) {
+      if (ownerInstanceId != null || memberAdvertisements.isEmpty()
+          || memberAdvertisements.stream().anyMatch(advertisement -> !advertisement.identityFromAssertion())) {
+        throw new IllegalArgumentException("signed owner identity requires assertion-backed advertisements");
       }
     } else {
       OwnerPeer localPeer = ownerForwarding.peers().stream()

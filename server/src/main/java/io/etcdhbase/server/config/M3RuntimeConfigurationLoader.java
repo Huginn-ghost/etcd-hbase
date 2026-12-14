@@ -79,6 +79,33 @@ public final class M3RuntimeConfigurationLoader {
             LeaseCostAdmission.DEFAULT_LIMITS.maximumRevokeCostBytes());
       }
     }
+    normalizeMemberAdvertisements(tree);
     return json.bind(tree, M3RuntimeConfiguration.class);
+  }
+
+  private static void normalizeMemberAdvertisements(com.fasterxml.jackson.databind.JsonNode tree) {
+    if (!(tree instanceof ObjectNode object)) return;
+    var advertisements = object.get("member_advertisements");
+    if (advertisements == null || !advertisements.isArray()) return;
+    for (var value : advertisements) {
+      if (!(value instanceof ObjectNode advertisement)) continue;
+      if (!advertisement.has("identity_from_assertion")) {
+        advertisement.put("identity_from_assertion", false);
+        continue;
+      }
+      normalizeAssertionBackedAdvertisement(advertisement);
+    }
+  }
+
+  private static void normalizeAssertionBackedAdvertisement(ObjectNode advertisement) {
+    var identity = advertisement.get("identity_from_assertion");
+    if (identity == null || !identity.isBoolean() || !identity.booleanValue()) return;
+    if (advertisement.has("member_id") || advertisement.has("incarnation")
+        || advertisement.has("instance_id")) {
+      throw new IllegalArgumentException(
+          "assertion-backed advertisements cannot contain self-reported member identity");
+    }
+    // The strict record binder requires the primitive JSON integer; zero is only an absence sentinel.
+    advertisement.put("incarnation", 0);
   }
 }

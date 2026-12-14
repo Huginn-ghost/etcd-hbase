@@ -59,6 +59,32 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if not $tlsSecretHasKeyPair -}}
 {{- fail "runtimeValidation TLS Secret name and keys must match a single secretVolumes entry" -}}
 {{- end -}}
+{{- $ownerIdentityEnabled := false -}}
+{{- with .Values.ownerIdentity -}}
+  {{- $ownerIdentityEnabled = .enabled -}}
+  {{- if .enabled -}}
+    {{- if or (eq .csi.driver "") (eq (len .csi.volumeAttributes) 0) -}}
+      {{- fail "ownerIdentity requires a configured per-Pod CSI driver and volume attributes" -}}
+    {{- end -}}
+    {{- if or (not (hasPrefix "/" .mountPath)) (not (hasPrefix "/" .issuer.mountPath))
+        (hasPrefix .mountPath .issuer.mountPath) (hasPrefix .issuer.mountPath .mountPath) -}}
+      {{- fail "ownerIdentity mount paths must be distinct absolute paths" -}}
+    {{- end -}}
+    {{- if or (eq .issuer.configMapName "") (eq .issuer.publicKeyKey "") -}}
+      {{- fail "ownerIdentity requires an administrator-managed issuer public-key ConfigMap" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $ownerIdentityEnabled -}}
+  {{- range .Values.secretVolumes -}}
+    {{- if or (eq .name "owner-credentials") (eq .name "owner-issuer") -}}
+      {{- fail "ownerIdentity volume names are reserved" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $ownerIdentityEnabled (eq .Values.runtimeValidation.ownerIdentityMode "dynamic") -}}
+{{- fail "runtimeValidation.ownerIdentityMode must match ownerIdentity.enabled" -}}
+{{- end -}}
 {{- $maxSurge := trimSuffix "%" (printf "%v" .Values.rollout.maxSurge) -}}
 {{- $maxUnavailable := trimSuffix "%" (printf "%v" .Values.rollout.maxUnavailable) -}}
 {{- if and (eq (int $maxSurge) 0) (eq (int $maxUnavailable) 0) -}}

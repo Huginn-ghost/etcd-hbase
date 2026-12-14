@@ -94,7 +94,8 @@
         "tlsServerName",
         "tlsSecretName",
         "tlsCertificateKey",
-        "tlsPrivateKeyKey"
+        "tlsPrivateKeyKey",
+        "ownerIdentityMode"
       ],
       "properties": {
         "listenerPort": {
@@ -133,6 +134,10 @@
         "tlsPrivateKeyKey": {
           "type": "string",
           "minLength": 1
+        },
+        "ownerIdentityMode": {
+          "type": "string",
+          "enum": ["static", "dynamic"]
         }
       }
     },
@@ -278,6 +283,47 @@
       "items": {
         "$ref": "#/definitions/secretVolume"
       }
+    },
+    "ownerIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "mountPath": {"type": "string", "minLength": 2, "pattern": "^/[^:]+$"},
+        "csi": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver", "volumeAttributes"],
+          "properties": {
+            "driver": {"type": "string", "minLength": 1, "maxLength": 253},
+            "volumeAttributes": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {"type": "string", "minLength": 1}
+            }
+          }
+        },
+        "issuer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["configMapName", "publicKeyKey", "mountPath"],
+          "properties": {
+            "configMapName": {
+              "type": "string", "minLength": 1, "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+            },
+            "publicKeyKey": {"type": "string", "minLength": 1, "maxLength": 253},
+            "mountPath": {"type": "string", "minLength": 2, "pattern": "^/[^:]+$"}
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+          "then": {"required": ["mountPath", "csi", "issuer"]}
+        }
+      ]
     },
     "termination": {
       "type": "object",

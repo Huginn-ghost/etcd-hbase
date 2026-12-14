@@ -36,6 +36,11 @@ public final class AuthRegistryAdminCommand {
     return run(args, output, error, AuthRegistryAdminCommand::open);
   }
 
+  static int run(String[] args, PrintStream output, PrintStream error,
+      Map<String, String> environment) {
+    return run(args, output, error, AuthRegistryAdminCommand::open, environment);
+  }
+
   @FunctionalInterface
   interface Connector {
     Handle open(RuntimeConfiguration config, M3RuntimeConfiguration activation, RequestScope scope)
@@ -48,13 +53,19 @@ public final class AuthRegistryAdminCommand {
   }
 
   static int run(String[] args, PrintStream output, PrintStream error, Connector connector) {
+    return run(args, output, error, connector, System.getenv());
+  }
+
+  static int run(String[] args, PrintStream output, PrintStream error, Connector connector,
+      Map<String, String> environment) {
+    java.util.Objects.requireNonNull(environment, "environment");
     boolean writeAttempted = false;
     try {
       Options options = Options.parse(args);
       RuntimeConfiguration config;
       M3RuntimeConfiguration activation;
       try (var input = Files.newInputStream(options.config())) {
-        config = new RuntimeConfigurationLoader().load(input);
+        config = new RuntimeConfigurationLoader().load(input, environment);
       }
       try (var input = Files.newInputStream(options.activation())) {
         activation = new M3RuntimeConfigurationLoader().load(input);
@@ -63,7 +74,7 @@ public final class AuthRegistryAdminCommand {
       List<AuthDeploymentRegistry.Group> inventory = null;
       if (options.inventory() != null) {
         try (var input = Files.newInputStream(options.inventory())) {
-          inventory = AuthRegistryInventory.load(input, config);
+          inventory = AuthRegistryInventory.load(input, config, environment);
         }
       }
       if (options.action().equals("plan")) {

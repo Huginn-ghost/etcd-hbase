@@ -30,6 +30,7 @@ import io.etcdhbase.admin.config.BootstrapPlanInput;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.server.membership.OwnerIdentityAssertion;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
@@ -71,11 +72,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.SecureRandom;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -120,6 +126,116 @@ class M5AuthenticateGatewayProcessIT {
       new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x01});
 
   @TempDir Path temporary;
+
+  void dynamicOldReplicaForwardsToNewOwner(Path temporaryDirectory) throws Exception {
+    temporary = temporaryDirectory;
+    Path repositoryRoot = WireProcesses.repositoryRoot();
+    try (var cluster = TemporaryHBaseClusterProcess.startSecure();
+         var apiCertificate = TestTlsCertificate.createWithDnsSans(
+             temporary, API_ID, List.of(API_ID));
+         var oldReplicaCertificate = TestTlsCertificate.createWithDnsSans(temporary, "old-replica",
+             List.of("m52.old-replica.owner.ns.svc.cluster.local"));
+         var newOwnerCertificate = TestTlsCertificate.createWithDnsSans(temporary, "new-owner",
+             List.of("m53.new-owner.owner.ns.svc.cluster.local"))) {
+      Configuration hbase = cluster.clientConfiguration();
+      String realm = required(hbase, "etcdhbase.test.security.realm");
+      String adminPrincipal = "admin@" + realm;
+      Path adminKeytab = Path.of(required(hbase, "etcdhbase.test.security.admin.keytab"));
+      Path krb5Configuration = Path.of(required(hbase, "etcdhbase.test.security.krb5"));
+      Path hbaseSite = writeHBaseSite(hbase);
+      SecretFiles secrets = writeSecrets(adminKeytab, realm);
+      String namespace = "j213" + UUID.randomUUID().toString().replace("-", "");
+      InitializationConfiguration initialization = initialization(repositoryRoot, namespace,
+          hbase.getInt("hbase.zookeeper.property.clientPort", -1));
+      M3TableGroupPlan plan = M3TableGroupPlan.from(
+          TableGroupPlanFactory.create(initialization, TABLE_GROUP, null));
+      M3RuntimeConfiguration bootstrap = activation("53");
+      var clusters = initializeTableGroup(hbase, plan, adminPrincipal, adminKeytab, bootstrap);
+      enableMemberCapabilities(hbase, plan, adminPrincipal, adminKeytab);
+      grantUserDataAccess(hbase, plan, adminPrincipal, adminKeytab);
+      initializeAuthControl(hbase, plan, adminPrincipal, adminKeytab);
+
+      int oldApiPort = freePort();
+      int newApiPort = freePort();
+      Path oldRuntime = writeRuntimeConfiguration(initialization, clusters.hbaseClusterId(),
+          adminPrincipal, secrets.directory(), hbaseSite, apiCertificate, oldApiPort);
+      Path newRuntime = writeRuntimeConfiguration(initialization, clusters.hbaseClusterId(),
+          adminPrincipal, secrets.directory(), hbaseSite, apiCertificate, newApiPort);
+      initializeRegistry(oldRuntime, repositoryRoot, clusters.tableGroupClusterId());
+      int oldOwnerPort = freePort();
+      int newOwnerPort = freePort();
+      KeyPair issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+      Path issuerPublicKey = writeIssuerPublicKey(issuer);
+      PodIdentity oldIdentity = writePodIdentity(issuer, issuerPublicKey, "old-replica",
+          "old-pod-uid", "52", oldOwnerPort, oldReplicaCertificate);
+      PodIdentity newIdentity = writePodIdentity(issuer, issuerPublicKey, "new-owner",
+          "new-pod-uid", "53", newOwnerPort, newOwnerCertificate);
+      Path oldActivation = writeDynamicActivation("old-replica", "52", oldOwnerPort,
+          oldReplicaCertificate, newOwnerCertificate, oldApiPort, oldIdentity);
+      Path newActivation = writeDynamicActivation("new-owner", "53", newOwnerPort,
+          newOwnerCertificate, oldReplicaCertificate, newApiPort, newIdentity);
+
+      try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab);
+           var runtimes = new RuntimeProcesses()) {
+        ProcessNode oldReplica = runtimes.start(oldRuntime, oldActivation, hbaseSite,
+            krb5Configuration,
+            "dynamic-old-replica.log", oldApiPort, false,
+            Map.of("POD_UID", "old-pod-uid", "POD_IP", "127.0.0.1"));
+        CommitState oldOwner = ownerControl.read();
+        assertTrue(oldOwner.ownerInstance().isPresent(), "the original replica must acquire first");
+        oldReplica.pause();
+        runtimes.start(newRuntime, newActivation, hbaseSite, krb5Configuration,
+            "dynamic-new-owner.log", newApiPort, false,
+            Map.of("POD_UID", "new-pod-uid", "POD_IP", "127.0.0.1"));
+        CommitState expandedOwner = awaitOwnerDifferent(ownerControl,
+            oldOwner.ownerInstance().orElseThrow(), Duration.ofSeconds(30));
+        oldReplica.resume();
+        assertEquals(Set.of(52L, 53L), Set.copyOf(ownerControl.memberIds(TABLE_GROUP)));
+
+        ManagedChannel channel = tlsChannel(oldApiPort, apiCertificate.certificate());
+        try {
+          String token = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+              .authenticate(Rpc.AuthenticateRequest.newBuilder()
+                  .setName("alice@" + realm).setPassword(fixturePassword()).build())
+              .getToken();
+          CommitState before = ownerControl.read();
+          assertEquals(expandedOwner.ownerInstance(), before.ownerInstance(),
+              "the expanded Pod must keep the owner lease while the old replica writes");
+          Rpc.PutResponse put = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
+              .put(Rpc.PutRequest.newBuilder()
+                  .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put"))
+                  .setValue(ByteString.copyFromUtf8("forwarded-to-expanded-owner")).build());
+          CommitState after = ownerControl.read();
+          assertEquals(52, put.getHeader().getMemberId(),
+              "the public response must retain the old replica's member identity");
+          assertEquals(expandedOwner.ownerInstance(), after.ownerInstance());
+          assertEquals(before.publishedRevision() + 1, after.publishedRevision());
+          assertEquals(after.publishedRevision(), put.getHeader().getRevision());
+          Rpc.RangeResponse readback = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
+              .range(Rpc.RangeRequest.newBuilder()
+                  .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put")).build());
+          assertEquals("forwarded-to-expanded-owner", readback.getKvs(0).getValue().toStringUtf8());
+        } finally {
+          closeChannel(channel);
+        }
+      }
+    }
+  }
+
+  private static CommitState awaitOwnerDifferent(OwnerControlReader control,
+      String originalOwner, Duration timeout) throws Exception {
+    long deadline = System.nanoTime() + timeout.toNanos();
+    CommitState observed = control.read();
+    while (System.nanoTime() < deadline) {
+      if (observed.ownerInstance().filter(instance -> !instance.equals(originalOwner)).isPresent()
+          && observed.ownerLeaseDeadlineEpochMillis() > System.currentTimeMillis()) {
+        return observed;
+      }
+      Thread.sleep(100);
+      observed = control.read();
+    }
+    throw new AssertionError("expanded replica did not acquire the expired owner lease");
+  }
 
   @Test
   void activeRuntimeRequiresItsActualAuthControlBindingBeforeRecovery() throws Exception {
@@ -1028,9 +1144,11 @@ class M5AuthenticateGatewayProcessIT {
     Files.writeString(path, inventory.toString());
     var output = new java.io.ByteArrayOutputStream();
     var error = new java.io.ByteArrayOutputStream();
+    // These generated runtime files own their listener values; ambient overrides are unrelated.
     int result = AuthRegistryAdminCommand.run(new String[] {"initialize", "--config", runtime.toString(),
         "--m3-config", repositoryRoot.resolve("config/examples/m3/activation.json").toString(),
-        "--inventory", path.toString()}, new java.io.PrintStream(output), new java.io.PrintStream(error));
+        "--inventory", path.toString()}, new java.io.PrintStream(output),
+        new java.io.PrintStream(error), Map.of());
     assertEquals(0, result, "auth registry initialization failed: " + error);
   }
 
@@ -1273,6 +1391,78 @@ class M5AuthenticateGatewayProcessIT {
     return output;
   }
 
+  private Path writeIssuerPublicKey(KeyPair issuer) throws Exception {
+    Path file = temporary.resolve("owner-issuer-public.pem");
+    String encoded = Base64.getMimeEncoder(64, new byte[] {'\n'})
+        .encodeToString(issuer.getPublic().getEncoded());
+    Files.writeString(file, "-----BEGIN PUBLIC KEY-----\n" + encoded
+        + "\n-----END PUBLIC KEY-----\n", StandardCharsets.US_ASCII);
+    return file;
+  }
+
+  private PodIdentity writePodIdentity(KeyPair issuer, Path issuerPublicKey, String node,
+      String podUid, String memberId, int ownerPort, TestTlsCertificate certificate) throws Exception {
+    int member = Integer.parseUnsignedInt(memberId);
+    String instanceId = "pod-instance-" + podUid;
+    byte[] instanceDigest = MessageDigest.getInstance("SHA-256")
+        .digest(instanceId.getBytes(StandardCharsets.UTF_8));
+    String routeKey = "~" + Base64.getUrlEncoder().withoutPadding().encodeToString(instanceDigest);
+    String tlsSan = "m" + memberId + "." + node + ".owner.ns.svc.cluster.local";
+    long now = System.currentTimeMillis();
+    java.security.cert.X509Certificate leaf;
+    try (var input = Files.newInputStream(certificate.certificate())) {
+      leaf = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory
+          .getInstance("X.509").generateCertificate(input);
+    }
+    byte[] certificateDigest = MessageDigest.getInstance("SHA-256").digest(leaf.getEncoded());
+    var claims = new OwnerIdentityAssertion.Claims(TRUST_DOMAIN, TABLE_GROUP, member, 1,
+        instanceId, routeKey, java.net.URI.create("grpc://127.0.0.1:" + ownerPort), tlsSan,
+        podUid, now - 1_000, now + 120_000, ByteKey.copyOf(certificateDigest));
+    Path root = temporary.resolve("owner-identity-" + node);
+    Path assertions = Files.createDirectories(root.resolve("assertions"));
+    Files.write(assertions.resolve(TABLE_GROUP + ".assertion"),
+        OwnerIdentityAssertion.issue(claims, issuer.getPrivate()));
+    return new PodIdentity(root, assertions, issuerPublicKey);
+  }
+
+  private Path writeDynamicActivation(String instanceId, String memberId, int ownerPort,
+      TestTlsCertificate localCertificate, TestTlsCertificate peerCertificate, int apiPort,
+      PodIdentity identity) throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
+        WireProcesses.repositoryRoot().resolve("config/examples/m3/activation.json")));
+    tree.put("member_id", memberId)
+        .put("owner_lease_ms", OWNER_LEASE_MS)
+        .put("heartbeat_ms", HEARTBEAT_MS)
+        .put("startup_timeout_ms", 90_000)
+        .put("shutdown_timeout_ms", 30_000);
+    tree.remove("owner_instance_id");
+    ObjectNode forwarding = tree.putObject("owner_forwarding")
+        .put("bind_host", "0.0.0.0")
+        .put("port", ownerPort)
+        .put("certificate_file", localCertificate.certificate().toString())
+        .put("private_key_file", localCertificate.privateKey().toString())
+        .put("trusted_ca_file", peerCertificate.certificate().toString());
+    forwarding.putArray("peers");
+    forwarding.putObject("identity")
+        .put("assertion_directory", identity.assertionDirectory().toString())
+        .put("issuer_public_key_file", identity.issuerPublicKey().toString())
+        .put("pod_uid_environment_variable", "POD_UID")
+        .put("pod_address_environment_variable", "POD_IP");
+    ObjectNode advertisement = tree.putArray("member_advertisements").addObject();
+    advertisement.put("table_group_id", TABLE_GROUP)
+        .put("binding_ttl_millis", 60_000)
+        .put("identity_from_assertion", true);
+    advertisement.putArray("client_urls").add("https://" + API_ID + ":" + apiPort);
+    advertisement.putArray("permissions").add("read").add("write");
+    Path output = temporary.resolve("dynamic-activation-" + instanceId + ".json");
+    Files.write(output, mapper.writeValueAsBytes(tree));
+    try (var input = Files.newInputStream(output)) {
+      new io.etcdhbase.server.config.M3RuntimeConfigurationLoader().load(input);
+    }
+    return output;
+  }
+
   private Path enableMemberAdvertisement(Path activationFile, String instanceId, int clientPort)
       throws Exception {
     ObjectMapper mapper = new ObjectMapper();
@@ -1301,6 +1491,31 @@ class M5AuthenticateGatewayProcessIT {
   private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
       Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
       Path packagedRuntime, boolean holdAtAuthenticationReady) throws Exception {
+    return startRuntime(runtime, activation, hbaseSite, krb5Configuration, logName,
+        expectedPort, publicTestLease, packagedRuntime, holdAtAuthenticationReady, Map.of());
+  }
+
+  private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
+      Map<String, String> environment) throws Exception {
+    return startRuntime(runtime, activation, hbaseSite, krb5Configuration, logName,
+        expectedPort, publicTestLease, null, false, environment, true);
+  }
+
+  private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
+      Path packagedRuntime, boolean holdAtAuthenticationReady,
+      Map<String, String> extraEnvironment) throws Exception {
+    return startRuntime(runtime, activation, hbaseSite, krb5Configuration, logName,
+        expectedPort, publicTestLease, packagedRuntime, holdAtAuthenticationReady,
+        extraEnvironment, false);
+  }
+
+  private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
+      Path packagedRuntime, boolean holdAtAuthenticationReady,
+      Map<String, String> extraEnvironment, boolean clearRuntimeOverrideEnvironment)
+      throws Exception {
     if (holdAtAuthenticationReady && packagedRuntime == null) {
       throw new IllegalArgumentException("J56.2 startup test requires the J56.1 runtime package");
     }
@@ -1318,7 +1533,12 @@ class M5AuthenticateGatewayProcessIT {
     var builder = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile());
+    if (clearRuntimeOverrideEnvironment) {
+      // Dynamic fixtures supply their own Pod identity and runtime configuration.
+      builder.environment().keySet().removeIf(name -> name.startsWith("ETCD_HBASE_"));
+    }
     builder.environment().remove("J56_TEST_RUNTIME_DIR");
+    builder.environment().putAll(extraEnvironment);
     var process = builder.start();
     ProcessNode node = new ProcessNode(process, log, expectedPort, holdAtAuthenticationReady, false);
     try {
@@ -1651,7 +1871,8 @@ class M5AuthenticateGatewayProcessIT {
     Path output = temporary.resolve("runtime-" + port + ".json");
     Files.write(output, mapper.writeValueAsBytes(tree));
     try (var input = Files.newInputStream(output)) {
-      new RuntimeConfigurationLoader().load(input);
+      // Validate the generated fixture independently of the test runner's ambient overrides.
+      new RuntimeConfigurationLoader().load(input, Map.of());
     }
     return output;
   }
@@ -1683,6 +1904,34 @@ class M5AuthenticateGatewayProcessIT {
     if (process != null) process.close();
   }
 
+  private final class RuntimeProcesses implements AutoCloseable {
+    private final List<ProcessNode> processes = new java.util.ArrayList<>();
+
+    private ProcessNode start(Path runtime, Path activation, Path hbaseSite,
+        Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
+        Map<String, String> environment) throws Exception {
+      ProcessNode process = startRuntime(runtime, activation, hbaseSite, krb5Configuration,
+          logName, expectedPort, publicTestLease, environment);
+      processes.add(process);
+      return process;
+    }
+
+    @Override
+    public void close() throws Exception {
+      Throwable failure = null;
+      for (int index = processes.size() - 1; index >= 0; index--) {
+        try {
+          processes.get(index).close();
+        } catch (Exception | Error cleanupFailure) {
+          if (failure == null) failure = cleanupFailure;
+          else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
+        }
+      }
+      if (failure instanceof Exception exception) throw exception;
+      if (failure instanceof Error fatal) throw fatal;
+    }
+  }
+
   private static void makePrivate(Path file) throws IOException {
     try {
       Files.setPosixFilePermissions(file, PRIVATE_FILE);
@@ -1692,6 +1941,7 @@ class M5AuthenticateGatewayProcessIT {
   }
 
   private record SecretFiles(Path directory) {}
+  private record PodIdentity(Path directory, Path assertionDirectory, Path issuerPublicKey) {}
 
   private record InitializedClusters(String hbaseClusterId, long tableGroupClusterId) {}
 
@@ -1763,6 +2013,7 @@ class M5AuthenticateGatewayProcessIT {
     private final boolean usesProductionShutdownHook;
     private boolean closed;
     private boolean startupReleased;
+    private boolean suspended;
 
     private ProcessNode(Process process, Path log, int expectedPort,
         boolean holdsAuthenticationReady, boolean usesProductionShutdownHook) {
@@ -1775,6 +2026,31 @@ class M5AuthenticateGatewayProcessIT {
 
     long pid() { return process.pid(); }
     int port() { return expectedPort; }
+
+    private void pause() throws Exception {
+      if (!process.isAlive()) throw new IllegalStateException("cannot pause an exited runtime process");
+      signal("-STOP");
+      suspended = true;
+    }
+
+    private void resume() throws Exception {
+      if (!suspended || !process.isAlive()) return;
+      signal("-CONT");
+      suspended = false;
+    }
+
+    private void signal(String signal) throws Exception {
+      Process command = new ProcessBuilder("/bin/kill", signal, Long.toString(process.pid()))
+          .redirectErrorStream(true).start();
+      if (!command.waitFor(5, TimeUnit.SECONDS)) {
+        command.destroyForcibly();
+        throw new AssertionError("could not signal the test runtime process");
+      }
+      if (command.exitValue() != 0) {
+        throw new AssertionError("could not signal the test runtime process: "
+            + new String(command.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+      }
+    }
 
     private void awaitReady() throws Exception {
       awaitMarker("M5_GATEWAY_READY\t" + expectedPort,
@@ -1843,6 +2119,18 @@ class M5AuthenticateGatewayProcessIT {
     @Override
     public void close() throws Exception {
       if (closed) return;
+      if (suspended) {
+        try {
+          resume();
+        } catch (Exception | Error resumeFailure) {
+          try {
+            forceTerminate();
+          } catch (InterruptedException terminationFailure) {
+            resumeFailure.addSuppressed(terminationFailure);
+          }
+          throw resumeFailure;
+        }
+      }
       closed = true;
       if (!process.isAlive()) {
         if (usesProductionShutdownHook) {

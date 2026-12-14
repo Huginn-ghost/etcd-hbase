@@ -42,6 +42,19 @@ spec:
             - name: internal-mtls
               containerPort: {{ .Values.networkPolicy.internalTransferPort }}
               protocol: TCP
+          {{- with .Values.ownerIdentity }}
+          {{- if .enabled }}
+          env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          {{- end }}
+          {{- end }}
           startupProbe:
             {{- toYaml .Values.probes.startup | nindent 12 }}
           readinessProbe:
@@ -71,6 +84,16 @@ spec:
               mountPath: {{ .mountPath | quote }}
               readOnly: true
             {{- end }}
+            {{- with .Values.ownerIdentity }}
+            {{- if .enabled }}
+            - name: owner-credentials
+              mountPath: {{ .mountPath | quote }}
+              readOnly: true
+            - name: owner-issuer
+              mountPath: {{ .issuer.mountPath | quote }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: runtime-config
           configMap:
@@ -91,4 +114,20 @@ spec:
             defaultMode: {{ .defaultMode }}
             items:
               {{- toYaml .items | nindent 14 }}
+        {{- end }}
+        {{- with .Values.ownerIdentity }}
+        {{- if .enabled }}
+        - name: owner-credentials
+          csi:
+            driver: {{ .csi.driver | quote }}
+            readOnly: true
+            volumeAttributes:
+              {{- toYaml .csi.volumeAttributes | nindent 14 }}
+        - name: owner-issuer
+          configMap:
+            name: {{ .issuer.configMapName | quote }}
+            items:
+              - key: {{ .issuer.publicKeyKey | quote }}
+                path: {{ .issuer.publicKeyKey | quote }}
+        {{- end }}
         {{- end }}

@@ -18,6 +18,7 @@ import java.util.TreeSet;
 public final class DeploymentBindingMessages {
   public static final int MAX_RECORD_BYTES = 16 * 1024;
   private static final int FORMAT_VERSION = 1;
+  private static final int OWNER_ROUTE_FORMAT_VERSION = 2;
   private static final int SHA256_BYTES = 32;
 
   private DeploymentBindingMessages() {}
@@ -25,7 +26,8 @@ public final class DeploymentBindingMessages {
   public static byte[] encode(DeploymentBinding binding) {
     Objects.requireNonNull(binding, "binding");
     var record = DeploymentBindingProtos.DeploymentBindingRecord.newBuilder()
-        .setFormatVersion(FORMAT_VERSION)
+        .setFormatVersion(binding.ownerRoute().isPresent()
+            ? OWNER_ROUTE_FORMAT_VERSION : FORMAT_VERSION)
         .setTrustDomain(binding.trustDomain())
         .setTableGroupId(binding.tableGroupId())
         .setMemberId(binding.memberId())
@@ -36,6 +38,14 @@ public final class DeploymentBindingMessages {
         .setExpiresAtEpochMillis(binding.expiresAtEpochMillis())
         .setVersion(binding.version())
         .setPhase(encodePhase(binding.phase()));
+
+    binding.ownerRoute().ifPresent(route -> record.setOwnerRoute(
+        DeploymentBindingProtos.DeploymentOwnerRoute.newBuilder()
+            .setEndpoint(route.endpoint().toString())
+            .setTlsSan(route.tlsSan())
+            .setOwnerRouteKey(route.ownerRouteKey())
+            .setPodUid(route.podUid())
+            .setCertificateDigest(ByteString.copyFrom(route.certificateDigest().bytes()))));
 
     long repeatedFieldBytes = 0;
     for (String permission : binding.permissions()) {
@@ -97,7 +107,7 @@ public final class DeploymentBindingMessages {
         ByteKey.copyOf(record.getDatasetDigest().toByteArray()),
         ByteKey.copyOf(record.getBackendIdentityDigest().toByteArray()),
         ByteKey.copyOf(record.getInstanceDigest().toByteArray()), fields.permissions(),
-        fields.clientUrls(), record.getExpiresAtEpochMillis(), record.getVersion(),
+        fields.clientUrls(), decodeOwnerRoute(record), record.getExpiresAtEpochMillis(), record.getVersion(),
         decodePhase(record.getPhaseValue()));
   }
 
@@ -105,13 +115,30 @@ public final class DeploymentBindingMessages {
       DeploymentBindingProtos.DeploymentBindingRecord record) {
     if (!record.getUnknownFields().asMap().isEmpty()
         || !Arrays.equals(content, record.toByteArray())
-        || !record.hasFormatVersion() || record.getFormatVersion() != FORMAT_VERSION
+        || !record.hasFormatVersion()
+        || record.getFormatVersion() != FORMAT_VERSION
+            && record.getFormatVersion() != OWNER_ROUTE_FORMAT_VERSION
         || !record.hasTrustDomain() || !record.hasTableGroupId() || !record.hasMemberId()
         || !record.hasIncarnation() || !record.hasDatasetDigest()
         || !record.hasBackendIdentityDigest() || !record.hasInstanceDigest()
-        || !record.hasExpiresAtEpochMillis() || !record.hasVersion() || !record.hasPhase()) {
+        || !record.hasExpiresAtEpochMillis() || !record.hasVersion() || !record.hasPhase()
+        || record.getFormatVersion() == FORMAT_VERSION && record.hasOwnerRoute()
+        || record.getFormatVersion() == OWNER_ROUTE_FORMAT_VERSION && !record.hasOwnerRoute()) {
       throw invalid();
     }
+  }
+
+  private static java.util.Optional<DeploymentBinding.OwnerRoute> decodeOwnerRoute(
+      DeploymentBindingProtos.DeploymentBindingRecord record) {
+    if (!record.hasOwnerRoute()) return java.util.Optional.empty();
+    var route = record.getOwnerRoute();
+    if (!route.getUnknownFields().asMap().isEmpty() || !route.hasEndpoint() || !route.hasTlsSan()
+        || !route.hasOwnerRouteKey() || !route.hasPodUid() || !route.hasCertificateDigest()) {
+      throw invalid();
+    }
+    return java.util.Optional.of(new DeploymentBinding.OwnerRoute(
+        URI.create(route.getEndpoint()), route.getTlsSan(), route.getOwnerRouteKey(),
+        route.getPodUid(), ByteKey.copyOf(route.getCertificateDigest().toByteArray())));
   }
 
   private static ClientBindingFields decodeClientBindingFields(

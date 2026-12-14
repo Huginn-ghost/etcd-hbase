@@ -105,7 +105,7 @@ public final class MutationRelay {
       CurrentOwner owner, MutationForwardRequest request, RequestScope scope,
       int ownerRelocations) {
     diagnostic.record("relay-route-resolution");
-    return directory.resolve(request.tableGroupId(), owner.instance(), owner.epoch())
+    return directory.resolve(request.tableGroupId(), owner.instance(), owner.epoch(), scope)
         .whenComplete((route, failure) -> {
           if (failure != null) recordFailure("relay-route-resolution", failure);
         })

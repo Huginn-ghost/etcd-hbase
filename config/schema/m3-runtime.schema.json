@@ -34,7 +34,70 @@
     "lease_clock_max_drift_ppm": {"type": "integer", "minimum": 1, "maximum": 100000},
     "lease_maximum_bindings": {"type": "integer", "minimum": 1, "maximum": 1024},
     "lease_maximum_key_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304},
-    "lease_maximum_revoke_cost_bytes": {"type": "integer", "minimum": 1, "maximum": 33554432}
+    "lease_maximum_revoke_cost_bytes": {"type": "integer", "minimum": 1, "maximum": 33554432},
+    "owner_instance_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "owner_forwarding": {"$ref": "#/$defs/ownerForwarding"},
+    "member_advertisements": {
+      "type": "array", "maxItems": 32,
+      "items": {"$ref": "#/$defs/memberAdvertisement"}
+    }
+  },
+  "$defs": {
+    "ownerForwarding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bind_host", "port", "certificate_file", "private_key_file", "trusted_ca_file", "peers"],
+      "properties": {
+        "bind_host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "certificate_file": {"type": "string", "minLength": 1},
+        "private_key_file": {"type": "string", "minLength": 1},
+        "trusted_ca_file": {"type": "string", "minLength": 1},
+        "peers": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/ownerPeer"}},
+        "identity": {"$ref": "#/$defs/ownerIdentity"}
+      },
+      "oneOf": [
+        {"properties": {"peers": {"minItems": 1}}, "not": {"required": ["identity"]}},
+        {"properties": {"peers": {"maxItems": 0}}, "required": ["identity"]}
+      ]
+    },
+    "ownerPeer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["instance_id", "host", "port", "peer_identity"],
+      "properties": {
+        "instance_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "peer_identity": {"type": "string", "minLength": 1, "maxLength": 253}
+      }
+    },
+    "ownerIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["assertion_directory", "issuer_public_key_file", "pod_uid_environment_variable", "pod_address_environment_variable"],
+      "properties": {
+        "assertion_directory": {"type": "string", "pattern": "^/[^\\u0000]*$"},
+        "issuer_public_key_file": {"type": "string", "pattern": "^/[^\\u0000]*$"},
+        "pod_uid_environment_variable": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"},
+        "pod_address_environment_variable": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"}
+      }
+    },
+    "memberAdvertisement": {
+      "type": "object", "additionalProperties": false,
+      "required": ["table_group_id", "client_urls", "permissions", "binding_ttl_millis"],
+      "properties": {
+        "table_group_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._-]{0,63}$"},
+        "member_id": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "incarnation": {"type": "integer", "minimum": 1},
+        "instance_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "client_urls": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "permissions": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "binding_ttl_millis": {"type": "integer", "minimum": 1000, "maximum": 2592000000},
+        "identity_from_assertion": {"type": "boolean", "default": false}
+      },
+      "oneOf": [
+        {"properties": {"identity_from_assertion": {"const": false}}, "required": ["member_id", "incarnation", "instance_id"]},
+        {"properties": {"identity_from_assertion": {"const": true}}, "required": ["identity_from_assertion"], "not": {"anyOf": [{"required": ["member_id"]}, {"required": ["incarnation"]}, {"required": ["instance_id"]}]}}
+      ]
+    }
   },
   "allOf": [
     {
