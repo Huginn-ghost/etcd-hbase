@@ -80,7 +80,7 @@ public record M3RuntimeConfiguration(
 
   public record OwnerForwardingSettings(String bindHost, int port, String certificateFile,
       String privateKeyFile, String trustedCaFile, List<OwnerPeer> peers,
-      OwnerIdentitySettings identity) {
+      @JsonProperty(required = false) OwnerIdentitySettings identity) {
     public OwnerForwardingSettings {
       Objects.requireNonNull(peers, "peers");
       if (bindHost == null || bindHost.isBlank() || bindHost.length() > 253
