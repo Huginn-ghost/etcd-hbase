@@ -1523,6 +1523,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     private volatile EventHistoryWorker eventHistoryWorker;
     private volatile boolean leaseEnabled;
     private volatile String expiryStepPipeline = "not-started";
+    private final Object expiryStepPipelineLock = new Object();
     private boolean ownerLost;
 
     Pending(RequestScope startup, ScheduledExecutorService leaseTimers) {
@@ -1773,20 +1774,22 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           + ",expiryStepPipeline=" + expiryStepPipeline;
     }
 
-    synchronized void recordExpiryStepPipeline(String stage) {
+    void recordExpiryStepPipeline(String stage) {
       Objects.requireNonNull(stage, "stage");
       String safeStage = stage.length() <= 128 ? stage : stage.substring(0, 128);
-      if (safeStage.equals("relay-control-read")) {
-        expiryStepPipeline = safeStage;
-        return;
-      }
-      String next = expiryStepPipeline.equals("not-started")
-          ? safeStage : expiryStepPipeline + ">" + safeStage;
-      if (next.length() > 768) {
-        int start = next.indexOf('>', next.length() - 512);
-        expiryStepPipeline = start >= 0 ? next.substring(start + 1) : safeStage;
-      } else {
-        expiryStepPipeline = next;
+      synchronized (expiryStepPipelineLock) {
+        if (safeStage.equals("relay-control-read")) {
+          expiryStepPipeline = safeStage;
+          return;
+        }
+        String next = expiryStepPipeline.equals("not-started")
+            ? safeStage : expiryStepPipeline + ">" + safeStage;
+        if (next.length() > 768) {
+          int start = next.indexOf('>', next.length() - 512);
+          expiryStepPipeline = start >= 0 ? next.substring(start + 1) : safeStage;
+        } else {
+          expiryStepPipeline = next;
+        }
       }
     }
 

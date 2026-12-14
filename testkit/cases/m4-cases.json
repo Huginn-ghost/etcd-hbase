@@ -838,7 +838,7 @@
           "staleExpiryWorkerDoesNotForwardAfterOwnerChangesDuringCheckpointRead",
           "cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain",
           "asynchronousCheckpointReadFailureClosesPreviouslyEstablishedOwnerReadiness",
-          "healthyStandbyWorkerSignalsInitialReadinessWithoutAnOwnerCheckpoint"
+          "standbyWaitsForTheActiveOwnersDurableExpiryClosure"
         ]},
         {"module": "server", "kind": "surefire", "class": "io.etcdhbase.server.commit.LeaseRevocationExecutorTest", "tests": [
           "unhealthyClockAtSelectionRejectsAnEarlierExpiryObservation",
