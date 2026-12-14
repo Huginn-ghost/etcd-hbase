@@ -406,7 +406,8 @@ final class BackupRestoreImportIT {
     ByteKey key = ByteKey.copyOf("j57-source-key".getBytes(StandardCharsets.UTF_8));
     byte[] value = "source-value".getBytes(StandardCharsets.UTF_8);
     StoredRecord record = StoredRecord.live(key,
-        new StorageMetadata(1, 2, 1, 0, StorageMetadata.State.LIVE, value.length), value);
+        new StorageMetadata(1, 2, 1, leaseState.identity().leaseId(),
+            StorageMetadata.State.LIVE, value.length), value);
     PreparedCandidate candidate = new PreparedCandidate(transaction, epoch, 0, 1, record);
     PreparedEvent event = new PreparedEvent(transaction, epoch, 0, 1, 0,
         PreparedEvent.Kind.PUT, record, Optional.empty());
@@ -432,6 +433,11 @@ final class BackupRestoreImportIT {
             EventRevisionIndex.fromSelected(decision, root), scope)));
     cas(control, scope, current -> current.finalizePublication(transaction));
     cas(control, scope, current -> current.advanceCompactRevision(2));
+    var binding = new io.etcdhbase.core.lease.LeaseBindingVersion(
+        leaseState.identity(), key, true, 1, 1, 2);
+    assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
+        await(records.createIfAbsent(SystemRecordType.LEASE_BINDING, binding.recordIdentity().encode(),
+            io.etcdhbase.hbase.codec.LeaseBindingMessages.encode(binding), scope)));
     ByteKey leaseStateIdentity = LeaseRecordIdentity.stateVersion(
         leaseState.identity().leaseId(), leaseState.sequence());
     assertEquals(io.etcdhbase.core.commit.SystemRecordStore.CreateResult.CREATED,
@@ -472,6 +478,10 @@ final class BackupRestoreImportIT {
           expected.identity().leaseId(), expected.sequence());
       LeaseState restoredState = LeaseStateMessages.decode(await(records.read(
           SystemRecordType.LEASE_STATE, leaseStateIdentity, scope)).orElseThrow());
+      var binding = new io.etcdhbase.core.lease.LeaseBindingVersion(expected.identity(),
+          ByteKey.copyOf("j57-source-key".getBytes(StandardCharsets.UTF_8)), true, 1, 1, 2);
+      assertEquals(binding, io.etcdhbase.hbase.codec.LeaseBindingMessages.decode(await(records.read(
+          SystemRecordType.LEASE_BINDING, binding.recordIdentity().encode(), scope)).orElseThrow()));
       assertEquals(expected.identity(), restoredState.identity());
       assertEquals(expected.grantedTtlSeconds(), restoredState.grantedTtlSeconds());
       assertEquals(expected.deadlineEpochMillis(), restoredState.deadlineEpochMillis());
