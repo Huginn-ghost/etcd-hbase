@@ -71,8 +71,9 @@ final class BackupSnapshotExportTest {
         manifest.source(), manifest.generation(), manifest.formatProfile(), manifest.boundary(),
         manifest.coverage(), manifest.referenceClosure(), manifest.tables(), manifest.artifacts(),
         manifest.completion(), new SnapshotProof(proof.proofVersion(), proof.logicalFormatVersion(),
-            proof.operationId(), proof.generation(), proof.sequence(), proof.revision(),
-            proof.compactRevision(), proof.closureRecordCount(), proof.closureDigestSha256(),
+            proof.operationId(), proof.generation(), proof.ownerEpoch(), proof.stateVersion(),
+            proof.sequence(), proof.revision(), proof.compactRevision(),
+            proof.closureRecordCount(), proof.closureDigestSha256(),
             proof.sanitizedControlStateSha256(), proof.auxiliaryArtifactId(),
             proof.auxiliaryRecordCount(), proof.eventArtifactId(), proof.eventRecordCount(),
             proof.closureArtifactId(), narrowed, proof.tables()));
@@ -92,8 +93,9 @@ final class BackupSnapshotExportTest {
         table.tableArtifactId(), table.tableArtifactSha256(), table.recordCount(), -1,
         table.exportByteCount(), table.exportFileCount());
     SnapshotProof invalidProof = new SnapshotProof(proof.proofVersion(),
-        proof.logicalFormatVersion(), proof.operationId(), proof.generation(), proof.sequence(),
-        proof.revision(), proof.compactRevision(), proof.closureRecordCount(),
+        proof.logicalFormatVersion(), proof.operationId(), proof.generation(), proof.ownerEpoch(),
+        proof.stateVersion(), proof.sequence(), proof.revision(), proof.compactRevision(),
+        proof.closureRecordCount(),
         proof.closureDigestSha256(), proof.sanitizedControlStateSha256(),
         proof.auxiliaryArtifactId(), proof.auxiliaryRecordCount(), proof.eventArtifactId(),
         proof.eventRecordCount(), proof.closureArtifactId(), proof.retainedSystemRecordTypeIds(),
@@ -106,6 +108,48 @@ final class BackupSnapshotExportTest {
     assertTrue(BackupManifestValidator.validateCommonModel(invalid,
         BackupManifestLimits.defaults()).violations()
         .contains("snapshotProof:table-record-count-invalid"));
+  }
+
+  @Test
+  void versionTwoProofRequiresTheOriginalRestoreRootCutIdentity() {
+    BackupManifest manifest = versionTwoManifest();
+    SnapshotProof proof = manifest.snapshotProof();
+    SnapshotProof missingCutIdentity = new SnapshotProof(proof.proofVersion(),
+        proof.logicalFormatVersion(), proof.operationId(), proof.generation(), proof.ownerEpoch(),
+        0L, proof.sequence(), proof.revision(), proof.compactRevision(), proof.closureRecordCount(),
+        proof.closureDigestSha256(), proof.sanitizedControlStateSha256(),
+        proof.auxiliaryArtifactId(), proof.auxiliaryRecordCount(), proof.eventArtifactId(),
+        proof.eventRecordCount(), proof.closureArtifactId(), proof.retainedSystemRecordTypeIds(),
+        proof.tables());
+    BackupManifest invalid = new BackupManifest(manifest.formatVersion(), manifest.operationId(),
+        manifest.source(), manifest.generation(), manifest.formatProfile(), manifest.boundary(),
+        manifest.coverage(), manifest.referenceClosure(), manifest.tables(), manifest.artifacts(),
+        manifest.completion(), missingCutIdentity);
+
+    assertTrue(BackupManifestValidator.validateCommonModel(invalid,
+        BackupManifestLimits.defaults()).violations().contains("snapshotProof:cut-mismatch"));
+  }
+
+  @Test
+  void legacyCompleteBackupProofRemainsReadableButHasNoRestoreRootCutIdentity() {
+    BackupManifest current = versionTwoManifest();
+    SnapshotProof proof = current.snapshotProof();
+    SnapshotProof legacy = new SnapshotProof(1,
+        SnapshotRecordArtifactWriter.LEGACY_FORMAT_VERSION, proof.operationId(),
+        proof.generation(), null, null, proof.sequence(), proof.revision(),
+        proof.compactRevision(), proof.closureRecordCount(), proof.closureDigestSha256(),
+        proof.sanitizedControlStateSha256(), proof.auxiliaryArtifactId(),
+        proof.auxiliaryRecordCount(), proof.eventArtifactId(), proof.eventRecordCount(),
+        proof.closureArtifactId(), proof.retainedSystemRecordTypeIds(), proof.tables());
+    BackupManifest legacyManifest = new BackupManifest(current.formatVersion(),
+        current.operationId(), current.source(), current.generation(), current.formatProfile(),
+        current.boundary(), current.coverage(), current.referenceClosure(), current.tables(),
+        current.artifacts(), current.completion(), legacy);
+
+    assertTrue(BackupManifestValidator.validateCommonModel(legacyManifest,
+        BackupManifestLimits.defaults()).violations().isEmpty());
+    assertNull(legacy.ownerEpoch());
+    assertNull(legacy.stateVersion());
   }
 
   @Test
@@ -127,6 +171,21 @@ final class BackupSnapshotExportTest {
     assertNull(parsed.snapshotProof());
   }
 
+  @Test
+  void versionTwoSnapshotProofRoundTripsItsPersistedSourceCutIdentity() throws IOException {
+    BackupManifest manifest = versionTwoManifest();
+    ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+    new BackupManifestJsonWriter(BackupManifestJsonReader.MAX_INPUT_BYTES,
+        BackupManifestLimits.defaults()).write(manifest, encoded);
+
+    BackupManifest parsed = new BackupManifestJsonReader(encoded.size(),
+        BackupManifestLimits.defaults()).read(new ByteArrayInputStream(encoded.toByteArray()));
+
+    assertEquals(manifest, parsed);
+    assertEquals(3L, parsed.snapshotProof().ownerEpoch());
+    assertEquals(5L, parsed.snapshotProof().stateVersion());
+  }
+
   static BackupManifest versionTwoManifest() {
     UUID operation = UUID.fromString("d1f90b14-64af-4e84-a9b8-8592fd8d3bf8");
     String digest = "a".repeat(64);
@@ -144,8 +203,8 @@ final class BackupSnapshotExportTest {
             ArtifactState.SEALED));
     var retainedTypes = GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES.stream()
         .map(io.etcdhbase.core.commit.SystemRecordType::id).toList();
-    SnapshotProof proof = new SnapshotProof(1, SnapshotRecordArtifactWriter.FORMAT_VERSION,
-        operation, 2, 4, 4, 2, 1, digest, digest, "auxiliary", 0, "events", 0, "closure",
+    SnapshotProof proof = new SnapshotProof(2, SnapshotRecordArtifactWriter.FORMAT_VERSION,
+        operation, 2, 3L, 5L, 4, 4, 2, 1, digest, digest, "auxiliary", 0, "events", 0, "closure",
         retainedTypes, List.of(tableProof));
     return new BackupManifest(BackupManifest.SNAPSHOT_FORMAT_VERSION, operation,
         new BackupManifest.SourceIdentity("trust", "cluster", "group"), 2,

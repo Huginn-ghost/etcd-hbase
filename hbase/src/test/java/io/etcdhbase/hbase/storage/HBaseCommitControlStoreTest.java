@@ -21,6 +21,30 @@ class HBaseCommitControlStoreTest {
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);
 
   @Test
+  void backupStateInvariantAllowsOrdinaryPreMaintenanceFormatUpgrades() {
+    var initial = CommitState.initial(FINGERPRINT, 7).claimOwner("owner", 10, 100);
+    var auxiliary = initial.upgradeAuxiliaryFormat("owner", 1, 11);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(initial, auxiliary));
+
+    var bindings = auxiliary.upgradeLeaseBindingFormat("owner", 2, 12);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(auxiliary, bindings));
+    var expiry = bindings.upgradeLeaseExpiryFormat("owner", 3, 13);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(bindings, expiry));
+    var index = expiry.upgradeEventIndexFormat("owner", 4, 14);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(expiry, index));
+
+    var namespace = ByteKey.copyOf(new byte[16]);
+    var pending = index.reserveEventRegistry("owner", 5, 15, namespace);
+    var registry = pending.upgradeEventRegistryFormat("owner", 6, 16, namespace);
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(pending, registry));
+
+    var fenced = registry.enableAuthorizationBarrier("owner", 7, 17);
+    var maintenance = fenced.beginBackupMaintenance(UUID.fromString(
+        "00000000-0000-0000-0000-000000000057"));
+    assertTrue(HBaseCommitControlStore.isValidBackupMaintenanceTransition(fenced, maintenance));
+  }
+
+  @Test
   void physicalSummaryCannotBeDroppedRewrittenOrPublishedTogetherWithAnOwnerChange() {
     var operation = InvocationId.create();
     var registries = new GcCheckpoint.RegistryBinding(FINGERPRINT, ByteKey.copyOf(new byte[16]),
@@ -183,6 +207,20 @@ class HBaseCommitControlStoreTest {
     assertEquals(1, recovered.backupWriterTickets().size());
     assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected,
         recovered.releaseBackupWriter(ticketId)));
+
+    var forgedTicket = new BackupWriterTicket(ticketId, "group-a", FINGERPRINT,
+        selected.backupFenceGeneration(), "unrelated-owner", selected.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    var forgedRebind = CommitState.restore(selected.formatVersion(), selected.profileFingerprint(),
+        selected.ownerInstance(), selected.ownerEpoch(), selected.ownerLeaseDeadlineEpochMillis(),
+        selected.stateVersion() + 1, selected.publishedSequence(), selected.publishedRevision(),
+        selected.finalizedSequence(), selected.finalizedRevision(), selected.publication(),
+        selected.compactRevision(), selected.eventRegistryNamespace(),
+        selected.pendingEventRegistryNamespace(), selected.eventRegistryAttempts(),
+        selected.supportsAuthorizationBarrier(), selected.authorizationBarrierGeneration(),
+        selected.compactOperationId(), selected.physicalCompactionSummary(),
+        selected.backupMaintenanceFence(), List.of(forgedTicket), selected.backupFenceGeneration());
+    assertFalse(HBaseCommitControlStore.isValidBackupMaintenanceTransition(selected, forgedRebind));
   }
 
   private static CommitState backupReadyState() {

@@ -498,7 +498,8 @@ public final class HBaseSystemTableImporter {
     }
   }
 
-  private static long decodeClusterId(ByteKey encoded) {
+  /** Decodes the retained table-group identity value embedded in a J57 logical artifact. */
+  public static long decodeClusterId(ByteKey encoded) {
     byte[] bytes = encoded.bytes();
     if (bytes.length != 1 + Long.BYTES || Byte.toUnsignedInt(bytes[0]) != 1) {
       throw new IllegalArgumentException("invalid table-group cluster identity record");

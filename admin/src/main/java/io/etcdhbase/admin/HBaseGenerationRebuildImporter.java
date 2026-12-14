@@ -18,10 +18,12 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import org.apache.hadoop.hbase.TableName;
@@ -55,10 +57,47 @@ public final class HBaseGenerationRebuildImporter {
   private record DescriptorSnapshot(List<ResolvedTable> storageTables,
       TableDescriptor sourceSystemDescriptor, TableDescriptor targetSystemDescriptor) {}
 
+  private record DescriptorPair(TableDescriptor source, TableDescriptor target,
+      PlannedHBaseTable plannedSource, PlannedHBaseTable plannedTarget) {}
+
+  private record SystemDescriptors(TableDescriptor source, TableDescriptor target) {}
+
+  private static final class DescriptorDigests {
+    private final List<DescriptorPair> pairs = new ArrayList<>();
+
+    private void add(TableDescriptor source, TableDescriptor target,
+        PlannedHBaseTable plannedSource, PlannedHBaseTable plannedTarget) {
+      pairs.add(new DescriptorPair(source, target, plannedSource, plannedTarget));
+    }
+
+    private void verify(GenerationRebuildPlan plan, boolean usePlannedDescriptors) {
+      List<TableDescriptor> source = pairs.stream().map(pair -> usePlannedDescriptors
+          ? pair.plannedSource().descriptor() : pair.source()).toList();
+      List<TableDescriptor> target = pairs.stream().map(pair -> usePlannedDescriptors
+          ? pair.plannedTarget().descriptor() : pair.target()).toList();
+      ByteKey expectedSource = plan.source().descriptorDigest();
+      ByteKey expectedTarget = plan.target().descriptorDigest();
+      if (descriptorDigest(source).equals(expectedSource)
+          && descriptorDigest(target).equals(expectedTarget)) return;
+      String message = usePlannedDescriptors
+          ? "planned HBase descriptors differ from the generation rebuild plan"
+          : "actual HBase descriptors differ from the generation rebuild plan";
+      throw new IllegalArgumentException(message);
+    }
+  }
+
+  private record DescriptorExpectations(Map<TableName, PlannedHBaseTable> sourceTables,
+      Map<TableName, PlannedHBaseTable> targetTables) {
+    private DescriptorExpectations {
+      sourceTables = Map.copyOf(sourceTables);
+      targetTables = Map.copyOf(targetTables);
+    }
+  }
+
   private record ImportContext(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<GenerationRebuildPlan.TableMapping> mappings, List<StorageTablePair> orderedPairs,
       SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
-      DescriptorSnapshot descriptors) {}
+      DescriptorExpectations descriptorExpectations, DescriptorSnapshot descriptors) {}
 
   private record ImportedStreams(GenerationRebuildProgress progress,
       List<RestoreRoot.TableProof> tableProofs, RestoreRoot.SystemTableProof systemProof) {}
@@ -81,8 +120,26 @@ public final class HBaseGenerationRebuildImporter {
   public RestoreRoot importAndVerify(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
       SystemTableBinding targetSystem) throws IOException {
+    return importAndVerify(plan, sourceCut, storagePairs, sourceSystem, targetSystem, null);
+  }
+
+  /** Applies a J57 caller's exact descriptor plan to live HBase descriptor readback. */
+  RestoreRoot importAndVerifyPlanned(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
+      List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
+      SystemTableBinding targetSystem, Map<TableName, PlannedHBaseTable> plannedSourceTables,
+      Map<TableName, PlannedHBaseTable> plannedTargetTables) throws IOException {
+    Objects.requireNonNull(plannedSourceTables, "plannedSourceTables");
+    Objects.requireNonNull(plannedTargetTables, "plannedTargetTables");
+    return importAndVerify(plan, sourceCut, storagePairs, sourceSystem, targetSystem,
+        new DescriptorExpectations(plannedSourceTables, plannedTargetTables));
+  }
+
+  private RestoreRoot importAndVerify(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
+      List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
+      SystemTableBinding targetSystem, DescriptorExpectations descriptorExpectations)
+      throws IOException {
     ImportContext context = prepareImportContext(plan, sourceCut, storagePairs,
-        sourceSystem, targetSystem);
+        sourceSystem, targetSystem, descriptorExpectations);
     GenerationRebuildProgress progress = loadOrStartImport(context);
     RestoreRoot root;
     if (progress.completedStage().orElse(null) == GenerationRebuildProgress.Stage.IMPORT_STARTED) {
@@ -92,7 +149,7 @@ public final class HBaseGenerationRebuildImporter {
         root.verify(plan, sourceCut);
         requireImportedProofsMatchRoot(context, root);
         readAndValidateDescriptors(plan, context.mappings(), context.orderedPairs(),
-            context.sourceSystem(), context.targetSystem());
+            context.sourceSystem(), context.targetSystem(), context.descriptorExpectations());
         advance(progress, progress.dataImported(root), plan, sourceCut);
       } else {
         ImportedStreams imported = importStreams(context, progress);
@@ -106,7 +163,8 @@ public final class HBaseGenerationRebuildImporter {
 
   private ImportContext prepareImportContext(GenerationRebuildPlan plan,
       RestoreRoot.SourceCut sourceCut, List<StorageTablePair> storagePairs,
-      SystemTableBinding sourceSystem, SystemTableBinding targetSystem) throws IOException {
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
+      DescriptorExpectations descriptorExpectations) throws IOException {
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(sourceCut, "sourceCut");
     Objects.requireNonNull(storagePairs, "storagePairs");
@@ -120,12 +178,12 @@ public final class HBaseGenerationRebuildImporter {
     List<StorageTablePair> orderedPairs = orderPairs(mappings, storagePairs);
 
     DescriptorSnapshot descriptors = readAndValidateDescriptors(plan, mappings, orderedPairs,
-        sourceSystem, targetSystem);
+        sourceSystem, targetSystem, descriptorExpectations);
     // This strong read happens before progress creation or any write to the target generation.
     HBaseSystemTableImporter.validateSourceIdentity(connection, sourceSystem,
         plan.source().clusterId(), limits.operationTimeout());
     return new ImportContext(plan, sourceCut, mappings, orderedPairs, sourceSystem,
-        targetSystem, descriptors);
+        targetSystem, descriptorExpectations, descriptors);
   }
 
   private GenerationRebuildProgress loadOrStartImport(ImportContext context) throws IOException {
@@ -194,7 +252,7 @@ public final class HBaseGenerationRebuildImporter {
   private RestoreRoot persistRestoreRoot(ImportContext context,
       ImportedStreams imported) throws IOException {
     readAndValidateDescriptors(context.plan(), context.mappings(), context.orderedPairs(),
-        context.sourceSystem(), context.targetSystem());
+        context.sourceSystem(), context.targetSystem(), context.descriptorExpectations());
     RestoreRoot candidate = RestoreRoot.create(context.plan(), context.sourceCut(),
         imported.tableProofs(), imported.systemProof(), imported.progress().pageCheckpoints());
     if (!progressStore.createRootIfAbsent(context.plan(), context.sourceCut(), candidate)) {
@@ -234,7 +292,7 @@ public final class HBaseGenerationRebuildImporter {
     requireImportedProofsMatchRoot(context, root);
     // Re-read descriptor state after the content scans and before publishing verification.
     readAndValidateDescriptors(context.plan(), context.mappings(), context.orderedPairs(),
-        context.sourceSystem(), context.targetSystem());
+        context.sourceSystem(), context.targetSystem(), context.descriptorExpectations());
 
     GenerationRebuildProgress progress = progressStore.load(context.plan(), context.sourceCut())
         .orElseThrow(() -> new IOException("generation rebuild progress disappeared after readback"));
@@ -330,37 +388,90 @@ public final class HBaseGenerationRebuildImporter {
 
   private DescriptorSnapshot readAndValidateDescriptors(GenerationRebuildPlan plan,
       List<GenerationRebuildPlan.TableMapping> mappings, List<StorageTablePair> pairs,
-      SystemTableBinding sourceSystem, SystemTableBinding targetSystem) throws IOException {
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
+      DescriptorExpectations expectations) throws IOException {
+    if (expectations != null) {
+      validateDescriptorExpectationCoverage(pairs, sourceSystem, targetSystem, expectations);
+    }
     List<ResolvedTable> resolved = new ArrayList<>(pairs.size());
-    List<TableDescriptor> sourceDescriptors = new ArrayList<>(pairs.size() + 1);
-    List<TableDescriptor> targetDescriptors = new ArrayList<>(pairs.size() + 1);
+    DescriptorDigests digests = new DescriptorDigests();
     for (int index = 0; index < pairs.size(); index++) {
       GenerationRebuildPlan.TableMapping mapping = mappings.get(index);
       StorageTablePair pair = pairs.get(index);
-      if (!mapping.tableId().equals(pair.tableId())) {
-        throw new IllegalArgumentException("storage table pair order differs from the plan");
-      }
-      TableDescriptor sourceDescriptor = readDescriptor(pair.source().table());
-      TableDescriptor targetDescriptor = readDescriptor(pair.target().table());
-      HBaseStorageTableImporter.validateMapping(mapping, pair.source(), pair.target(),
-          sourceDescriptor, targetDescriptor);
-      resolved.add(new ResolvedTable(mapping, pair.source(), pair.target(), sourceDescriptor,
-          targetDescriptor));
-      sourceDescriptors.add(sourceDescriptor);
-      targetDescriptors.add(targetDescriptor);
+      resolved.add(readAndValidateStorageTable(mapping, pair, expectations, digests));
     }
-    TableDescriptor sourceSystemDescriptor = readDescriptor(sourceSystem.table());
-    TableDescriptor targetSystemDescriptor = readDescriptor(targetSystem.table());
+    SystemDescriptors system = readAndValidateSystemTables(plan, sourceSystem, targetSystem,
+        expectations, digests);
+    digests.verify(plan, expectations != null);
+    return new DescriptorSnapshot(List.copyOf(resolved), system.source(), system.target());
+  }
+
+  private ResolvedTable readAndValidateStorageTable(GenerationRebuildPlan.TableMapping mapping,
+      StorageTablePair pair, DescriptorExpectations expectations, DescriptorDigests digests)
+      throws IOException {
+    if (!mapping.tableId().equals(pair.tableId())) {
+      throw new IllegalArgumentException("storage table pair order differs from the plan");
+    }
+    TableDescriptor source = readDescriptor(pair.source().table());
+    TableDescriptor target = readDescriptor(pair.target().table());
+    PlannedHBaseTable plannedSource = plannedDescriptor(expectations, pair.source().table(), true);
+    PlannedHBaseTable plannedTarget = plannedDescriptor(expectations, pair.target().table(), false);
+    validateExpectedDescriptors(plannedSource, plannedTarget, source, target);
+    HBaseStorageTableImporter.validateMapping(mapping, pair.source(), pair.target(), source, target);
+    digests.add(source, target, plannedSource, plannedTarget);
+    return new ResolvedTable(mapping, pair.source(), pair.target(), source, target);
+  }
+
+  private SystemDescriptors readAndValidateSystemTables(GenerationRebuildPlan plan,
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
+      DescriptorExpectations expectations, DescriptorDigests digests) throws IOException {
+    TableDescriptor source = readDescriptor(sourceSystem.table());
+    TableDescriptor target = readDescriptor(targetSystem.table());
+    PlannedHBaseTable plannedSource = plannedDescriptor(expectations, sourceSystem.table(), true);
+    PlannedHBaseTable plannedTarget = plannedDescriptor(expectations, targetSystem.table(), false);
+    validateExpectedDescriptors(plannedSource, plannedTarget, source, target);
     HBaseSystemTableImporter.validateMapping(plan.systemTableMapping(), sourceSystem, targetSystem,
-        sourceSystemDescriptor, targetSystemDescriptor);
-    sourceDescriptors.add(sourceSystemDescriptor);
-    targetDescriptors.add(targetSystemDescriptor);
-    if (!descriptorDigest(sourceDescriptors).equals(plan.source().descriptorDigest())
-        || !descriptorDigest(targetDescriptors).equals(plan.target().descriptorDigest())) {
-      throw new IllegalArgumentException("actual HBase descriptors differ from the generation rebuild plan");
+        source, target);
+    digests.add(source, target, plannedSource, plannedTarget);
+    return new SystemDescriptors(source, target);
+  }
+
+  private static PlannedHBaseTable plannedDescriptor(DescriptorExpectations expectations,
+      TableName table, boolean source) {
+    if (expectations == null) return null;
+    return (source ? expectations.sourceTables() : expectations.targetTables()).get(table);
+  }
+
+  private static void validateExpectedDescriptors(PlannedHBaseTable plannedSource,
+      PlannedHBaseTable plannedTarget, TableDescriptor source, TableDescriptor target) {
+    if (plannedSource == null && plannedTarget == null) return;
+    validatePlannedDescriptor(plannedSource, source);
+    validatePlannedDescriptor(plannedTarget, target);
+  }
+
+  private static void validateDescriptorExpectationCoverage(List<StorageTablePair> pairs,
+      SystemTableBinding sourceSystem, SystemTableBinding targetSystem,
+      DescriptorExpectations expectations) {
+    Set<TableName> sourceTables = new HashSet<>();
+    Set<TableName> targetTables = new HashSet<>();
+    for (StorageTablePair pair : pairs) {
+      sourceTables.add(pair.source().table());
+      targetTables.add(pair.target().table());
     }
-    return new DescriptorSnapshot(List.copyOf(resolved), sourceSystemDescriptor,
-        targetSystemDescriptor);
+    sourceTables.add(sourceSystem.table());
+    targetTables.add(targetSystem.table());
+    if (!sourceTables.equals(expectations.sourceTables().keySet())
+        || !targetTables.equals(expectations.targetTables().keySet())) {
+      throw new IllegalArgumentException(
+          "planned HBase descriptors do not cover the generation rebuild table sets");
+    }
+  }
+
+  private static void validatePlannedDescriptor(PlannedHBaseTable planned,
+      TableDescriptor actual) {
+    if (planned == null || !planned.matches(actual)) {
+      throw new IllegalArgumentException("actual HBase descriptor differs from its planned table");
+    }
   }
 
   private TableDescriptor readDescriptor(TableName table) throws IOException {

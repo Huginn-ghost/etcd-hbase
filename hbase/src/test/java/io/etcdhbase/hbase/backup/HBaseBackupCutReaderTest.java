@@ -1,8 +1,9 @@
 package io.etcdhbase.hbase.backup;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -41,7 +42,8 @@ final class HBaseBackupCutReaderTest {
       new HashSaltStrategy());
 
   @Test
-  void ownerHeartbeatsBeforeDuringAndAfterExportKeepThePersistedCutStable() throws IOException {
+  void ownerHeartbeatsBeforeDuringAndAfterExportKeepStableIdentityAndAdvanceProofVersion()
+      throws IOException {
     CommitState beforeExport = controlState(10, 4, 0, 1_000, 13, GENERATION, OPERATION);
     var initialCut = readCut(beforeExport, OPERATION, GENERATION);
 
@@ -53,8 +55,11 @@ final class HBaseBackupCutReaderTest {
     assertNotEquals(beforeExport.ownerLeaseDeadlineEpochMillis(),
         duringExport.ownerLeaseDeadlineEpochMillis());
     assertNotEquals(beforeExport.stateVersion(), duringExport.stateVersion());
-    assertEquals(initialCut, exportCut);
-    assertEquals(initialCut, resumedCut);
+    assertNotEquals(initialCut.stateVersion(), exportCut.stateVersion());
+    assertNotEquals(initialCut, exportCut,
+        "record equality must retain the exact state version used by the source proof");
+    assertTrue(initialCut.hasSameStableIdentity(exportCut));
+    assertTrue(initialCut.hasSameStableIdentity(resumedCut));
   }
 
   @Test
@@ -69,14 +74,18 @@ final class HBaseBackupCutReaderTest {
         controlState(11, 5, 2, 1_000, 13, GENERATION, OPERATION), OPERATION, GENERATION);
 
     assertNotEquals(original, sequenceChanged);
+    assertFalse(original.hasSameStableIdentity(sequenceChanged));
     assertNotEquals(original, revisionChanged);
+    assertFalse(original.hasSameStableIdentity(revisionChanged));
     assertNotEquals(revisionChanged, compactRevisionChanged);
+    assertFalse(revisionChanged.hasSameStableIdentity(compactRevisionChanged));
     assertNotEquals(original.sanitizedControlStateDigest(),
         revisionChanged.sanitizedControlStateDigest());
     var ownerEpochChanged = readCut(controlState(10, 4, 0, 1_000, 13, GENERATION, OPERATION,
         Optional.empty(), OWNER_EPOCH + 1), OPERATION, GENERATION);
     assertNotEquals(original.sanitizedControlStateDigest(),
         ownerEpochChanged.sanitizedControlStateDigest());
+    assertFalse(original.hasSameStableIdentity(ownerEpochChanged));
     assertThrows(IOException.class, () -> readCut(
         controlState(10, 4, 0, 1_000, 13, GENERATION, UUID.randomUUID()), OPERATION, GENERATION));
     assertThrows(IOException.class, () -> readCut(
@@ -88,8 +97,12 @@ final class HBaseBackupCutReaderTest {
     CommitState state = controlStateWithSummary();
     CommitState heartbeated = state.heartbeat(OWNER, OWNER_EPOCH, 2_000);
 
-    assertEquals(readCut(state, OPERATION, GENERATION),
-        readCut(heartbeated, OPERATION, GENERATION));
+    var original = readCut(state, OPERATION, GENERATION);
+    var renewed = readCut(heartbeated, OPERATION, GENERATION);
+
+    assertNotEquals(original.stateVersion(), renewed.stateVersion());
+    assertNotEquals(original, renewed);
+    assertTrue(original.hasSameStableIdentity(renewed));
   }
 
   private static HBaseBackupCutReader.PersistedCut readCut(CommitState state,

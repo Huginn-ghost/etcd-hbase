@@ -108,8 +108,7 @@ final class VerifiedBackupManifestTest {
 
   @Test
   void rejectsUnsupportedVersionBeforeReadingArtifacts() {
-    BackupManifest unsupported =
-        copy(completeManifest(), Integer.MAX_VALUE, null, null, null, null, null);
+    BackupManifest unsupported = copy(completeManifest(), 3, null, null, null, null, null);
     StreamCounters streams = new StreamCounters();
 
     BackupManifestValidationException failure =

@@ -7,6 +7,7 @@ import io.etcdhbase.admin.backup.BackupManifest.TableSnapshotProof;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
+import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.hbase.backup.HBaseBackupCutReader;
 import io.etcdhbase.hbase.codec.CommitControlMessages;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
@@ -18,12 +19,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -40,6 +43,7 @@ import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.hbase.client.Result;
@@ -49,8 +53,10 @@ import org.apache.hadoop.hbase.security.User;
 
 /** Writes recoverable, versioned logical records from the immutable HBase snapshot images. */
 final class SnapshotRecordArtifactWriter {
-  static final int FORMAT_VERSION = 2;
-  private static final byte[] MAGIC = "EHJ57A02".getBytes(StandardCharsets.US_ASCII);
+  static final int FORMAT_VERSION = 3;
+  static final int LEGACY_FORMAT_VERSION = 2;
+  private static final byte[] MAGIC = "EHJ57A03".getBytes(StandardCharsets.US_ASCII);
+  private static final byte[] LEGACY_MAGIC = "EHJ57A02".getBytes(StandardCharsets.US_ASCII);
   private static final int END_MARKER = -1;
   private static final int MAX_FIELD_BYTES = 64 * 1024 * 1024;
   private static final int MAX_EVENT_INDEXES = 2_000_000;
@@ -82,6 +88,14 @@ final class SnapshotRecordArtifactWriter {
 
   private record CellValue(byte[] family, byte[] qualifier, long timestamp, byte type,
       byte[] value, byte[] tags) {}
+
+  record RestoredCell(byte[] family, byte[] qualifier, long timestamp, byte type,
+      byte[] value, byte[] tags) {}
+
+  @FunctionalInterface
+  interface RowConsumer {
+    void accept(byte[] row, List<RestoredCell> cells) throws IOException;
+  }
 
   private SnapshotRecordArtifactWriter() {}
 
@@ -220,7 +234,7 @@ final class SnapshotRecordArtifactWriter {
       Map<String, Path> artifactPaths, SystemTableBinding binding) throws IOException {
     SnapshotProof proof = Objects.requireNonNull(manifest.snapshotProof(), "snapshot proof");
     SystemDomainPaths paths = resolveSystemDomainPaths(manifest, proof, artifactPaths, binding);
-    HBaseBackupCutReader.PersistedCut cut = cutFromManifest(manifest, proof);
+    ArtifactCut cut = cutFromManifest(manifest, proof);
     EventRevisionCoverage eventRevisions = new EventRevisionCoverage(cut);
     try (var table = openRows(paths.systemTablePath(), ArtifactKind.TABLE_DATA, manifest,
              paths.systemTableProof(), proof, binding);
@@ -270,7 +284,7 @@ final class SnapshotRecordArtifactWriter {
 
   private static DomainVerificationCounts verifySystemDomainRows(TableReader table,
       DomainReader closureReader, DomainReader auxReader, DomainReader eventReader,
-      HBaseBackupCutReader.PersistedCut cut, EventRevisionCoverage eventRevisions,
+      ArtifactCut cut, EventRevisionCoverage eventRevisions,
       SystemTableBinding binding) throws IOException {
     DomainVerificationCounts counts = new DomainVerificationCounts();
     Row physical;
@@ -285,7 +299,7 @@ final class SnapshotRecordArtifactWriter {
   }
 
   private static void verifySystemDomainRow(Row physical, DomainReader closureReader,
-      DomainReader auxReader, DomainReader eventReader, HBaseBackupCutReader.PersistedCut cut,
+      DomainReader auxReader, DomainReader eventReader, ArtifactCut cut,
       EventRevisionCoverage eventRevisions, SystemTableBinding binding,
       DomainVerificationCounts counts) throws IOException {
     SystemRecordKeyCodec.DecodedKey decoded = binding.keyCodec().decode(physical.key());
@@ -300,7 +314,10 @@ final class SnapshotRecordArtifactWriter {
       requireMatchingDomainRecord(physical, decoded, eventReader.next());
       counts.events = Math.addExact(counts.events, 1);
     }
-    verifyEventIndexIfNeeded(physical, decoded, cut, eventRevisions, binding);
+    if (decoded.type() == SystemRecordType.EVENT_REVISION_INDEX) {
+      verifyEventIndex(physical, decoded.identity().bytes(), cut.sequence(), cut.revision(),
+          cut.compactRevision(), eventRevisions, binding);
+    }
   }
 
   private static void requireMatchingDomainRecord(Row physical,
@@ -313,7 +330,54 @@ final class SnapshotRecordArtifactWriter {
       SystemRecordKeyCodec.DecodedKey decoded, HBaseBackupCutReader.PersistedCut cut,
       EventRevisionCoverage revisions, SystemTableBinding binding) throws IOException {
     if (decoded.type() == SystemRecordType.EVENT_REVISION_INDEX) {
-      verifyEventIndex(row, decoded.identity().bytes(), cut, revisions, binding);
+      verifyEventIndex(row, decoded.identity().bytes(), cut.sequence(), cut.revision(),
+          cut.compactRevision(), revisions, binding);
+    }
+  }
+
+  /** Rechecks every logical domain and extracts the original cluster identity from its row. */
+  static long verifiedSourceClusterId(BackupManifest manifest, Map<String, Path> artifactPaths,
+      SystemTableBinding binding) throws IOException {
+    verifySystemDomainBindings(manifest, artifactPaths, binding);
+    SnapshotProof proof = Objects.requireNonNull(manifest.snapshotProof(), "snapshot proof");
+    TableSnapshotProof system = proof.tables().stream()
+        .filter(item -> item.physicalName().equals(binding.table().getNameAsString()))
+        .findFirst().orElseThrow(SnapshotRecordArtifactWriter::invalidArtifact);
+    Path path = requireArtifactPath(artifactPaths, system.tableArtifactId());
+    long[] clusterId = {0};
+    readTableArtifact(manifest, system, path, binding, (rowKey, cells) -> {
+      SystemRecordKeyCodec.DecodedKey decoded = binding.keyCodec().decode(rowKey);
+      if (decoded.type() != SystemRecordType.TABLE_GROUP_IDENTITY
+          || !Arrays.equals(decoded.identity().bytes(), new byte[] {'c'})) return;
+      if (clusterId[0] != 0 || cells.size() != 1) throw invalidArtifact();
+      RestoredCell cell = cells.getFirst();
+      if (!Arrays.equals(cell.family(), binding.family())
+          || !Arrays.equals(cell.qualifier(), new byte[] {'r'})
+          || KeyValue.Type.codeToType(cell.type()) != KeyValue.Type.Put) {
+        throw invalidArtifact();
+      }
+      clusterId[0] = io.etcdhbase.hbase.storage.HBaseSystemTableImporter
+          .decodeClusterId(ByteKey.copyOf(cell.value()));
+    });
+    if (clusterId[0] == 0) throw invalidArtifact();
+    return clusterId[0];
+  }
+
+  /** Replays one verified logical table stream to an idempotent destination writer. */
+  static void readTableArtifact(BackupManifest manifest, TableSnapshotProof table, Path path,
+      SystemTableBinding binding, RowConsumer consumer) throws IOException {
+    Objects.requireNonNull(consumer, "consumer");
+    try (TableReader reader = openRows(path, ArtifactKind.TABLE_DATA, manifest, table,
+        Objects.requireNonNull(manifest.snapshotProof(), "snapshot proof"), binding)) {
+      Row row;
+      while ((row = reader.next()) != null) {
+        List<RestoredCell> cells = row.cells().stream().map(cell -> new RestoredCell(
+            cell.family().clone(), cell.qualifier().clone(), cell.timestamp(), cell.type(),
+            cell.value().clone(), cell.tags().clone())).toList();
+        consumer.accept(row.key().clone(), cells);
+      }
+    } catch (ArithmeticException | IllegalArgumentException malformed) {
+      throw invalidArtifact();
     }
   }
 
@@ -351,7 +415,8 @@ final class SnapshotRecordArtifactWriter {
 
   private static TableReader openRows(Path path, ArtifactKind kind, BackupManifest manifest,
       TableSnapshotProof table, SnapshotProof proof, SystemTableBinding binding) throws IOException {
-    DataInputStream input = input(path);
+    Artifact artifact = findArtifact(manifest, table.tableArtifactId(), kind);
+    DataInputStream input = input(path, artifact);
     try {
       readHeader(input, manifest, proof, kind, table.tableArtifactId(), List.of(table), false,
           binding);
@@ -364,12 +429,12 @@ final class SnapshotRecordArtifactWriter {
 
   private static DomainReader openDomainRows(Path path, ArtifactKind kind,
       BackupManifest manifest, SnapshotProof proof, SystemTableBinding binding) throws IOException {
-    DataInputStream input = input(path);
+    Artifact artifact = manifest.artifacts().stream()
+        .filter(item -> item.kind() == kind).findFirst()
+        .orElseThrow(SnapshotRecordArtifactWriter::invalidArtifact);
+    DataInputStream input = input(path, artifact);
     try {
-      String artifactId = manifest.artifacts().stream()
-          .filter(item -> item.kind() == kind).map(Artifact::artifactId).findFirst()
-          .orElseThrow(SnapshotRecordArtifactWriter::invalidArtifact);
-      readHeader(input, manifest, proof, kind, artifactId, proof.tables(), true, binding);
+      readHeader(input, manifest, proof, kind, artifact.artifactId(), proof.tables(), true, binding);
       return new DomainReader(input, binding.keyCodec(), expectedRecords(proof, kind));
     } catch (IOException | RuntimeException failure) {
       input.close();
@@ -377,8 +442,12 @@ final class SnapshotRecordArtifactWriter {
     }
   }
 
-  private static DataInputStream input(Path path) throws IOException {
-    return new DataInputStream(new BufferedInputStream(Files.newInputStream(path)));
+  private static DataInputStream input(Path path, Artifact artifact) throws IOException {
+    if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+      throw invalidArtifact();
+    }
+    return new DataInputStream(new BufferedInputStream(new ArtifactDigestInputStream(
+        Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), artifact)));
   }
 
   private static void readHeader(DataInputStream input, BackupManifest manifest,
@@ -386,13 +455,30 @@ final class SnapshotRecordArtifactWriter {
       List<TableSnapshotProof> tables, boolean includeTableDigests,
       SystemTableBinding binding) throws IOException {
     byte[] magic = input.readNBytes(MAGIC.length);
-    if (!Arrays.equals(magic, MAGIC) || input.readInt() != FORMAT_VERSION
+    int artifactFormat = input.readInt();
+    boolean currentFormat = artifactFormat == FORMAT_VERSION
+        && proof.logicalFormatVersion() == FORMAT_VERSION
+        && Arrays.equals(magic, MAGIC)
+        && proof.proofVersion() == 2 && proof.ownerEpoch() != null
+        && proof.stateVersion() != null;
+    boolean legacyFormat = artifactFormat == LEGACY_FORMAT_VERSION
+        && proof.logicalFormatVersion() == LEGACY_FORMAT_VERSION
+        && Arrays.equals(magic, LEGACY_MAGIC)
+        && proof.proofVersion() == 1 && proof.ownerEpoch() == null
+        && proof.stateVersion() == null;
+    if ((!currentFormat && !legacyFormat)
         || input.readInt() != kind.ordinal() || !readString(input).equals(artifactId)) {
       throw invalidArtifact();
     }
     UUID operation = new UUID(input.readLong(), input.readLong());
-    if (!operation.equals(manifest.operationId()) || input.readLong() != manifest.generation()
-        || input.readLong() != proof.sequence() || input.readLong() != proof.revision()
+    if (!operation.equals(manifest.operationId()) || input.readLong() != manifest.generation()) {
+      throw invalidArtifact();
+    }
+    if (currentFormat && (input.readLong() != proof.ownerEpoch()
+        || input.readLong() != proof.stateVersion())) {
+      throw invalidArtifact();
+    }
+    if (input.readLong() != proof.sequence() || input.readLong() != proof.revision()
         || input.readLong() != proof.compactRevision()) throw invalidArtifact();
     if (!readString(input).equals(manifest.source().trustDomainId())
         || !readString(input).equals(manifest.source().clusterId())
@@ -431,6 +517,8 @@ final class SnapshotRecordArtifactWriter {
     output.writeLong(manifest.operationId().getMostSignificantBits());
     output.writeLong(manifest.operationId().getLeastSignificantBits());
     output.writeLong(manifest.generation());
+    output.writeLong(cut.ownerEpoch());
+    output.writeLong(cut.stateVersion());
     output.writeLong(cut.sequence());
     output.writeLong(cut.revision());
     output.writeLong(cut.compactRevision());
@@ -656,11 +744,12 @@ final class SnapshotRecordArtifactWriter {
   }
 
   private static void verifyEventIndex(Row row, byte[] identity,
-      HBaseBackupCutReader.PersistedCut cut, EventRevisionCoverage revisions,
+      long sequence, long revisionBoundary, long compactRevision,
+      EventRevisionCoverage revisions,
       SystemTableBinding binding) throws IOException {
     if (identity.length != Long.BYTES) throw new IOException("event index identity is invalid");
     long revision = ByteBuffer.wrap(identity).getLong();
-    if (revision < firstRetainedEventRevision(cut) || revision > cut.revision()) return;
+    if (revision < Math.max(2L, compactRevision) || revision > revisionBoundary) return;
     if (!revisions.contains(revision)) throw new IOException("event index is outside retained coverage");
     byte[] payload = null;
     for (CellValue cell : row.cells()) {
@@ -672,16 +761,26 @@ final class SnapshotRecordArtifactWriter {
     }
     if (payload == null) throw new IOException("event index row has no payload");
     var index = EventRevisionIndexMessages.decode(payload);
-    if (index.decision().revision() != revision || index.decision().sequence() > cut.sequence()
+    if (index.decision().revision() != revision || index.decision().sequence() > sequence
         || !revisions.add(revision)) throw new IOException("event index differs from its frozen revision");
   }
 
   static void verifyRetainedEventCoverage(HBaseBackupCutReader.PersistedCut cut,
       EventRevisionCoverage revisions) throws IOException {
-    long start = firstRetainedEventRevision(cut);
+    verifyRetainedEventCoverage(cut.revision(), cut.compactRevision(), revisions);
+  }
+
+  private static void verifyRetainedEventCoverage(ArtifactCut cut,
+      EventRevisionCoverage revisions) throws IOException {
+    verifyRetainedEventCoverage(cut.revision(), cut.compactRevision(), revisions);
+  }
+
+  private static void verifyRetainedEventCoverage(long revisionBoundary, long compactRevision,
+      EventRevisionCoverage revisions) throws IOException {
+    long start = Math.max(2L, compactRevision);
     long expected;
     try {
-      expected = Math.addExact(Math.subtractExact(cut.revision(), start), 1);
+      expected = Math.addExact(Math.subtractExact(revisionBoundary, start), 1);
     } catch (ArithmeticException overflow) {
       throw new IOException("retained event coverage overflows its limit", overflow);
     }
@@ -695,14 +794,14 @@ final class SnapshotRecordArtifactWriter {
     return Math.max(2L, cut.compactRevision());
   }
 
-  private static HBaseBackupCutReader.PersistedCut cutFromManifest(BackupManifest manifest,
-      SnapshotProof proof) throws IOException {
+  private static ArtifactCut cutFromManifest(BackupManifest manifest, SnapshotProof proof)
+      throws IOException {
     try {
-      return new HBaseBackupCutReader.PersistedCut(proof.operationId(), proof.generation(),
-          manifest.source().tableGroupId(), io.etcdhbase.core.bytes.ByteKey.copyOf(new byte[32]),
-          proof.sequence(), proof.revision(), proof.compactRevision(),
-          io.etcdhbase.core.bytes.ByteKey.copyOf(HEX.parseHex(proof.closureDigestSha256())),
-          io.etcdhbase.core.bytes.ByteKey.copyOf(HEX.parseHex(proof.sanitizedControlStateSha256())));
+      if (proof.sequence() < 0 || proof.revision() <= 0 || proof.compactRevision() < 0
+          || proof.compactRevision() > proof.revision()) throw invalidArtifact();
+      HEX.parseHex(proof.closureDigestSha256());
+      HEX.parseHex(proof.sanitizedControlStateSha256());
+      return new ArtifactCut(proof.sequence(), proof.revision(), proof.compactRevision());
     } catch (RuntimeException invalid) {
       throw invalidArtifact();
     }
@@ -786,6 +885,8 @@ final class SnapshotRecordArtifactWriter {
     try { return MessageDigest.getInstance("SHA-256"); }
     catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
   }
+
+  private static MessageDigest sha256Digest() { return newDigest(); }
 
   private static byte[] sha256(byte[] content) { return newDigest().digest(content); }
 
@@ -887,8 +988,16 @@ final class SnapshotRecordArtifactWriter {
     private long count;
 
     EventRevisionCoverage(HBaseBackupCutReader.PersistedCut cut) {
-      firstRevision = firstRetainedEventRevision(cut);
-      lastRevision = cut.revision();
+      this(cut.revision(), cut.compactRevision());
+    }
+
+    EventRevisionCoverage(ArtifactCut cut) {
+      this(cut.revision(), cut.compactRevision());
+    }
+
+    private EventRevisionCoverage(long revision, long compactRevision) {
+      firstRevision = Math.max(2L, compactRevision);
+      lastRevision = revision;
       long length;
       try {
         length = lastRevision < firstRevision ? 0
@@ -928,6 +1037,55 @@ final class SnapshotRecordArtifactWriter {
   }
 
   private record DomainRecord(SystemRecordKeyCodec.DecodedKey decoded, Row row) {}
+
+  private record ArtifactCut(long sequence, long revision, long compactRevision) {}
+
+  private static final class ArtifactDigestInputStream extends FilterInputStream {
+    private final Artifact artifact;
+    private final MessageDigest digest = sha256Digest();
+    private long byteCount;
+    private boolean verified;
+
+    private ArtifactDigestInputStream(InputStream input, Artifact artifact) {
+      super(input);
+      this.artifact = Objects.requireNonNull(artifact, "artifact");
+    }
+
+    @Override
+    public int read() throws IOException {
+      int value = super.read();
+      if (value < 0) verifyEnd();
+      else {
+        digest.update((byte) value);
+        byteCount = Math.addExact(byteCount, 1);
+      }
+      return value;
+    }
+
+    @Override
+    public int read(byte[] bytes, int offset, int length) throws IOException {
+      int count = super.read(bytes, offset, length);
+      if (count < 0) verifyEnd();
+      else if (count > 0) {
+        digest.update(bytes, offset, count);
+        byteCount = Math.addExact(byteCount, count);
+      }
+      return count;
+    }
+
+    private void verifyEnd() throws IOException {
+      if (verified) return;
+      verified = true;
+      byte[] expected;
+      try {
+        expected = HEX.parseHex(artifact.sha256());
+      } catch (IllegalArgumentException malformed) {
+        throw invalidArtifact();
+      }
+      if (byteCount != artifact.byteCount()
+          || !MessageDigest.isEqual(expected, digest.digest())) throw invalidArtifact();
+    }
+  }
 
   private static final class TableReader implements AutoCloseable {
     private final DataInputStream input;

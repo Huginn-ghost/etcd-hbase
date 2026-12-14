@@ -28,7 +28,7 @@ import java.util.Set;
 final class BackupManifestJsonReader {
   static final int MAX_INPUT_BYTES = 8 * 1024 * 1024;
   private static final int MAX_NAME_LENGTH = 128;
-  private static final int MAX_OBJECT_PROPERTIES = 17;
+  private static final int MAX_OBJECT_PROPERTIES = 19;
   private static final int MAX_NUMBER_LENGTH = 20;
   private static final int MAX_FIXED_STRING_LENGTH = 64;
   private static final Set<String> IDENTIFIER_FIELDS = Set.of(

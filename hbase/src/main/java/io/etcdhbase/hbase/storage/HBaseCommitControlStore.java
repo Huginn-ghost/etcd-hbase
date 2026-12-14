@@ -195,13 +195,18 @@ public final class HBaseCommitControlStore implements CommitControlStore {
 
   /** Rejects decoded replacements unless they are exact, legal maintenance state transitions. */
   static boolean isValidBackupMaintenanceTransition(CommitState observed, CommitState replacement) {
-    boolean backupStateUnchanged = observed.backupMaintenanceFence().equals(replacement.backupMaintenanceFence())
+    boolean backupStateUnchanged = observed.backupMaintenanceFence()
+        .equals(replacement.backupMaintenanceFence())
         && observed.backupWriterTickets().equals(replacement.backupWriterTickets())
         && observed.backupFenceGeneration() == replacement.backupFenceGeneration();
-    boolean remainsBeforeBackupFormat = observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
-        && replacement.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION;
+    // Control formats 1 through 6 predate durable backup-maintenance state. Ordinary, separately
+    // validated format upgrades must be allowed while those backup-specific fields remain absent.
     if (backupStateUnchanged
-        && (observed.formatVersion() == replacement.formatVersion() || remainsBeforeBackupFormat)) return true;
+        && observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        && replacement.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {
+      return true;
+    }
+    if (observed.formatVersion() == replacement.formatVersion() && backupStateUnchanged) return true;
     try {
       if (observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
           && replacement.formatVersion() == CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {

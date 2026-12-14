@@ -2,8 +2,10 @@ package io.etcdhbase.admin.backup;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.admin.backup.BackupManifest.TableSnapshotProof;
 import io.etcdhbase.core.bytes.ByteKey;
@@ -46,8 +48,13 @@ final class BackupResumeTest {
         proof.exportByteCount(), proof.exportFileCount());
     byte[] durableRecord = Files.readAllBytes(journalPath);
 
-    // A new command process reads the existing record and keeps the same per-table proof.
-    var resumed = BackupSnapshotExportJournal.startOrRead(journalPath, plan, cut);
+    var heartbeatedCut = withStateVersion(cut, cut.stateVersion() + 1);
+    assertNotEquals(cut, heartbeatedCut,
+        "the captured proof version remains part of the exact source record");
+    assertTrue(cut.hasSameStableIdentity(heartbeatedCut));
+
+    // A new command process may resume the same frozen cut after a legal owner heartbeat.
+    var resumed = BackupSnapshotExportJournal.startOrRead(journalPath, plan, heartbeatedCut);
     assertEquals(recorded, resumed);
     assertArrayEquals(durableRecord, Files.readAllBytes(journalPath),
         "resume must read the original progress record without resetting it");
@@ -56,7 +63,8 @@ final class BackupResumeTest {
     assertThrows(IOException.class,
         () -> BackupSnapshotExportJournal.startOrRead(journalPath, plan, changedCut));
     var changedGeneration = new HBaseBackupCutReader.PersistedCut(plan.operationId(),
-        plan.generation() + 1, plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), 4, 4, 2,
+        plan.generation() + 1, plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]),
+        0, 1, 4, 4, 2,
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(DIGEST_A)),
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(DIGEST_B)));
     assertThrows(IOException.class,
@@ -130,8 +138,16 @@ final class BackupResumeTest {
   private static HBaseBackupCutReader.PersistedCut cut(BackupManifest plan, long sequence,
       String closureDigest, String controlDigest) {
     return new HBaseBackupCutReader.PersistedCut(plan.operationId(), plan.generation(),
-        plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), sequence, 4, 2,
+        plan.source().tableGroupId(), ByteKey.copyOf(new byte[32]), 0, 1, sequence, 4, 2,
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(closureDigest)),
         ByteKey.copyOf(java.util.HexFormat.of().parseHex(controlDigest)));
+  }
+
+  private static HBaseBackupCutReader.PersistedCut withStateVersion(
+      HBaseBackupCutReader.PersistedCut cut, long stateVersion) {
+    return new HBaseBackupCutReader.PersistedCut(cut.operationId(), cut.generation(),
+        cut.tableGroupId(), cut.profileFingerprint(), cut.ownerEpoch(), stateVersion,
+        cut.sequence(), cut.revision(), cut.compactRevision(), cut.closureDigest(),
+        cut.sanitizedControlStateDigest());
   }
 }

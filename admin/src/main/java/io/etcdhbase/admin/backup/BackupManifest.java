@@ -94,6 +94,10 @@ public record BackupManifest(
       int logicalFormatVersion,
       UUID operationId,
       long generation,
+      @JsonProperty(required = false) @JsonInclude(JsonInclude.Include.NON_NULL)
+          Long ownerEpoch,
+      @JsonProperty(required = false) @JsonInclude(JsonInclude.Include.NON_NULL)
+          Long stateVersion,
       long sequence,
       long revision,
       long compactRevision,
