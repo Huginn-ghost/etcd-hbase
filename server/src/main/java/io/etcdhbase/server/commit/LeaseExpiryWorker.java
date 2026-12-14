@@ -321,6 +321,7 @@ public final class LeaseExpiryWorker {
 
   private CompletableFuture<StepOutcome> runStandbyCycle(LeaseTimeObservation observation,
       RequestScope scope, BudgetManager.Account account) {
+    standbyClosureLowerBound.compareAndSet(-1, observation.nowLowerEpochMillis());
     readinessProgress.set("standby-checkpoint-inspection");
     return inspectStandbyClosure(observation, scope, account)
         .thenApply(ignored -> StepOutcome.IDLE);
@@ -528,7 +529,6 @@ public final class LeaseExpiryWorker {
     if (!checkpoint.position().idle() || observation.nowLowerEpochMillis() == Long.MAX_VALUE) {
       return false;
     }
-    standbyClosureLowerBound.compareAndSet(-1, observation.nowLowerEpochMillis());
     long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(standbyClosureLowerBound.get());
     return checkpoint.position().windowStartInclusive() >= closeStop;
   }
