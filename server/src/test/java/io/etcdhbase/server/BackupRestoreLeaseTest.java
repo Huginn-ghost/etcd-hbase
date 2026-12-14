@@ -8,6 +8,6 @@ import org.junit.jupiter.api.Timeout;
 final class BackupRestoreLeaseTest {
   @Test
   void runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted() throws Exception {
-    M4LeaseRpcIT.verifyExpiryCheckpointResumesAfterRuntimeRestart();
+    io.etcdhbase.admin.backup.BackupSnapshotExportRunIT.verifyRestoredLeaseClosure();
   }
 }

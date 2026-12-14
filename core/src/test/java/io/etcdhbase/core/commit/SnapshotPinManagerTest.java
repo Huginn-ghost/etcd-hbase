@@ -35,6 +35,28 @@ class SnapshotPinManagerTest {
   private static final ByteKey AUTHORIZATION = digest(9);
 
   @Test
+  void restoreAcceptsOnlyASealedPristinePinRegistry() {
+    var records = new MemoryRecords();
+    var configuration = new SnapshotPinConfiguration(2, 3, Duration.ofMinutes(1));
+    try (RequestScope scope = scope()) {
+      assertThrows(CompletionException.class,
+          () -> SnapshotPinManager.readSealedConfiguration(records, scope).join());
+      var registry = SnapshotPinManager.initializeFresh(records, configuration, scope).join();
+      assertEquals(configuration, SnapshotPinManager.readSealedConfiguration(records, scope).join());
+      for (var row : records.rows.entrySet()) {
+        assertTrue(registry.validatesPristineRestoreRecord(
+            row.getKey().identity(), row.getValue(), scope).join());
+      }
+      var pin = registry.register(stableView(5), scope).join();
+      assertTrue(records.rows.entrySet().stream().anyMatch(row ->
+          !registry.validatesPristineRestoreRecord(row.getKey().identity(), row.getValue(), scope).join()),
+          "a live pin must not be accepted as an unopened restored target");
+      pin.close();
+      pin.releaseCompletion().toCompletableFuture().join();
+    }
+  }
+
+  @Test
   void resultOnlyTransactionPinUsesExplicitShardFormatAndRejectsLegacyLabelling() {
     var transaction = TransactionId.create();
     var slot = SnapshotPinShard.Slot.active(1, ByteKey.copyOf(InvocationId.create().bytes()),

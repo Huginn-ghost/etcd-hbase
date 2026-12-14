@@ -64,6 +64,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -82,7 +83,7 @@ import org.junit.jupiter.api.Timeout;
 
 /** Exercises the full J57.3 run against an isolated, ACL-enabled MiniDFS/HBase cluster. */
 @Timeout(900)
-final class BackupSnapshotExportRunIT {
+public final class BackupSnapshotExportRunIT {
   private static final ObjectMapper JSON = JsonMapper.builder()
       .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
       .build();
@@ -90,6 +91,233 @@ final class BackupSnapshotExportRunIT {
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
       new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0);
+
+  private static final long EXPIRING_LEASE = 57_501;
+  private static final long LIVE_LEASE = 57_502;
+  private static final ByteString EXPIRING_KEY = ByteString.copyFromUtf8("j57-restored-expiring");
+  private static final ByteString SECOND_EXPIRING_KEY = ByteString.copyFromUtf8("j57-restored-expiring-2");
+  private static final ByteString LIVE_KEY = ByteString.copyFromUtf8("j57-restored-live");
+
+  /** Runs the actual export/import and target-runtime startup in an isolated Mini HBase. */
+  public static void verifyRestoredLeaseClosure() throws Exception {
+    String superuser = UserGroupInformation.getCurrentUser().getShortUserName();
+    try (TemporaryExportHBaseClusterProcess cluster = TemporaryExportHBaseClusterProcess.start(superuser)) {
+      verifyRestoredLeaseClosure(cluster, superuser);
+    }
+  }
+
+  private static void verifyRestoredLeaseClosure(TemporaryExportHBaseClusterProcess cluster,
+      String superuser) throws Exception {
+    Configuration configuration = cluster.clientConfiguration();
+    M3TableGroupPlan source = tablePlan(configuration);
+    AuthenticationScope authentication = new AuthenticationScope(
+        source.source().tableGroupId(), source.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(source.source().identityProviderId(),
+            authentication, configuration, aclEnabledTestAuthenticator(superuser),
+            (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(namespaces -> null),
+            1, 1, Duration.ofSeconds(30));
+         var credentials = new BackendCredentials(superuser, new char[0])) {
+      var identity = provider.authenticate(credentials, authentication).toCompletableFuture()
+          .get(30, TimeUnit.SECONDS);
+      M3TableGroupInitializer.initializeFresh(source, "sha256:" + source.source().fingerprint(),
+          identity, provider, PINS);
+      verifyRestoredLeaseClosure(source, configuration, provider, identity, superuser);
+    }
+  }
+
+  private static void verifyRestoredLeaseClosure(M3TableGroupPlan source,
+      Configuration configuration, HBaseBackendIdentityProvider provider,
+      AuthorizedBackendIdentity identity, String superuser) throws Exception {
+    var activation = activation();
+    var budgets = createRuntimeBudgets(source.source().tableGroupId(), activation);
+    Path directory = Files.createTempDirectory(Path.of("target"), "j57-restored-lease-");
+    try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30))) {
+      var runtime = openRuntime(source, activation, provider, identity, budgets, scans);
+      try {
+        createLeaseBoundKeys(runtime);
+        var before = readLeaseSnapshot(source, provider, identity, LIVE_LEASE);
+        var expires = readLeaseSnapshot(source, provider, identity, EXPIRING_LEASE);
+        var sourcePinRegistry = readPinRegistryIdentity(source, provider, identity);
+        var cut = establishCut(source, provider, identity);
+        var restored = exportAndImport(source, configuration, provider, identity, superuser,
+            cut, directory);
+        runtime.close();
+        runtime.drained().get(60, TimeUnit.SECONDS);
+        assertRestoredRuntime(restored, activation, provider, identity, before, sourcePinRegistry,
+            Math.addExact(expires.deadlineEpochMillis(), 1));
+      } finally {
+        runtime.close();
+        runtime.drained().get(60, TimeUnit.SECONDS);
+      }
+    } finally {
+      deleteRecursively(directory);
+    }
+  }
+
+  private static void createLeaseBoundKeys(M3TableGroupRuntime runtime) throws Exception {
+    try (var rpc = LocalKvRpc.start(runtime.kvService(), runtime.leaseService())) {
+      assertEquals(EXPIRING_LEASE, rpc.grant(EXPIRING_LEASE, 300).getID());
+      assertEquals(LIVE_LEASE, rpc.grant(LIVE_LEASE, 3_600).getID());
+      rpc.put(Rpc.PutRequest.newBuilder().setKey(EXPIRING_KEY)
+          .setValue(ByteString.copyFromUtf8("expires")).setLease(EXPIRING_LEASE).build());
+      rpc.put(Rpc.PutRequest.newBuilder().setKey(SECOND_EXPIRING_KEY)
+          .setValue(ByteString.copyFromUtf8("also-expires")).setLease(EXPIRING_LEASE).build());
+      rpc.put(Rpc.PutRequest.newBuilder().setKey(LIVE_KEY)
+          .setValue(ByteString.copyFromUtf8("live")).setLease(LIVE_LEASE).build());
+    }
+  }
+
+  private static io.etcdhbase.core.lease.LeaseState readLeaseSnapshot(M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity, long leaseId)
+      throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var stores = TableGroupStores.open(provider, identity, plan.system(), plan.primary(),
+          plan.current(), PINS, scope).get(30, TimeUnit.SECONDS);
+      long sequence = stores.control().read(scope).join().orElseThrow().state().finalizedSequence();
+      var entry = stores.records().latestAtOrBefore(io.etcdhbase.core.commit.SystemRecordType.LEASE_STATE,
+          io.etcdhbase.core.lease.LeaseRecordIdentity.routePrefix(leaseId), sequence, scope)
+          .join().orElseThrow();
+      return io.etcdhbase.hbase.codec.LeaseStateMessages.decode(entry.value());
+    }
+  }
+
+  private record RestoredTarget(M3TableGroupPlan plan, long sourceRevision) {}
+
+  private static io.etcdhbase.core.bytes.ByteKey readPinRegistryIdentity(M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity) throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      return TableGroupStores.open(provider, identity, plan.system(), plan.primary(), plan.current(),
+          PINS, scope).get(30, TimeUnit.SECONDS).pins().registryIdentity();
+    }
+  }
+
+  private static RestoredTarget exportAndImport(M3TableGroupPlan source,
+      Configuration configuration, HBaseBackendIdentityProvider provider,
+      AuthorizedBackendIdentity identity, String superuser,
+      BackupMaintenanceOperationStore.Status cut, Path directory) throws Exception {
+    User user = User.create(UserGroupInformation.createRemoteUser(superuser));
+    try (Connection connection = ConnectionFactory.createConnection(configuration, user);
+         var async = ConnectionFactory.createAsyncConnection(configuration, user).get(60, TimeUnit.SECONDS);
+         Admin admin = connection.getAdmin()) {
+      var persisted = new HBaseBackupCutReader().read(connection, source.system(),
+          cut.operationId(), cut.generation());
+      var plan = incompletePlan(admin, source, cut, persisted);
+      Path manifest = directory.resolve("manifest.json");
+      run(plan, connection, user, configuration, source, directory, manifest);
+      var complete = new BackupManifestFileReader(BackupManifestLimits.defaults()).read(manifest);
+      Path configPath = directory.resolve("initialization.json");
+      writeCommandInitialization(configuration, configPath, source);
+      ObjectNode tree = (ObjectNode) JSON.readTree(Files.readAllBytes(configPath));
+      ObjectNode salt = ((ObjectNode) tree.withArray("salt_profiles").get(0)).deepCopy();
+      salt.put("id", "restore-target-salt");
+      tree.withArray("salt_profiles").add(salt);
+      var initialization = new InitializationConfigurationLoader().load(
+          new ByteArrayInputStream(JSON.writeValueAsBytes(tree)));
+      UUID restoreOperation = UUID.randomUUID();
+      var restored = io.etcdhbase.admin.BackupRestoreImporter.restore(connection, async,
+          initialization, source.source().tableGroupId(), source.source().historyLayout(),
+          "restore-target-salt", complete.source().trustDomainId(), directory, restoreOperation,
+          Duration.ofMinutes(3));
+      var resumed = io.etcdhbase.admin.BackupRestoreImporter.restore(connection, async,
+          initialization, source.source().tableGroupId(), source.source().historyLayout(),
+          "restore-target-salt", complete.source().trustDomainId(), directory, restoreOperation,
+          Duration.ofMinutes(3));
+      assertEquals(restored.targetTables(), resumed.targetTables());
+      assertEquals(restored.restoreRoot().digest(), resumed.restoreRoot().digest());
+      var summaries = complete.tables().stream()
+          .sorted(java.util.Comparator.comparing(BackupManifest.TableSummary::tableId)).toList();
+      assertEquals(summaries.size(), restored.targetTables().size());
+      var targetNames = new java.util.HashMap<String, String>();
+      for (int i = 0; i < summaries.size(); i++) {
+        targetNames.put(TableName.valueOf(summaries.get(i).physicalName()).getQualifierAsString(),
+            restored.targetTables().get(i).getQualifierAsString());
+      }
+      ObjectNode group = (ObjectNode) tree.withArray("table_groups").get(0);
+      group.put("salt_profile_id", "restore-target-salt");
+      renameRestoredTable((ObjectNode) group.get("system_table"), targetNames);
+      for (var candidate : group.withArray("history_candidates")) {
+        for (var table : candidate.withArray("tables")) {
+          renameRestoredTable((ObjectNode) table, targetNames);
+        }
+      }
+      var targetInitialization = new InitializationConfigurationLoader().load(
+          new ByteArrayInputStream(JSON.writeValueAsBytes(tree)));
+      var target = M3TableGroupPlan.from(TableGroupPlanFactory.create(targetInitialization,
+          source.source().tableGroupId(), source.source().historyLayout()));
+      assertTrue(restored.targetTables().contains(target.system().table()));
+      assertTrue(restored.targetTables().contains(target.primary().table()));
+      assertTrue(target.current().isEmpty() || restored.targetTables().contains(target.current().orElseThrow().table()));
+      return new RestoredTarget(target, complete.boundary().revisionR());
+    }
+  }
+
+  private static void renameRestoredTable(ObjectNode table, Map<String, String> targetNames) {
+    String replacement = targetNames.get(table.path("table_name").asText());
+    if (replacement != null) table.put("table_name", replacement);
+  }
+
+  private static void assertRestoredRuntime(RestoredTarget restored, M3RuntimeConfiguration activation,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity,
+      io.etcdhbase.core.lease.LeaseState liveBefore,
+      io.etcdhbase.core.bytes.ByteKey sourcePinRegistry, long recoveredTime) throws Exception {
+    assertTrue(recoveredTime < liveBefore.deadlineEpochMillis(),
+        "the control Lease must still be live at the recovered clock");
+    var plan = restored.plan();
+    var budgets = createRuntimeBudgets(plan.source().tableGroupId(), activation);
+    try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30))) {
+      M3TableGroupRuntime runtime;
+      try (var startup = RequestScope.withTimeout(Duration.ofSeconds(120))) {
+        runtime = M3TableGroupRuntime.openWithLeaseTimeSource(plan, activation, RESOURCES, provider,
+            identity, budgets, scans, startup, ignored -> () ->
+                new io.etcdhbase.core.lease.LeaseTimeObservation(recoveredTime, recoveredTime, true));
+      }
+      try {
+        assertTrue(runtime.isReady());
+        try (var rpc = LocalKvRpc.start(runtime.kvService(), runtime.leaseService())) {
+          assertEquals(0, rpc.range(EXPIRING_KEY).getKvsCount());
+          assertEquals(0, rpc.range(SECOND_EXPIRING_KEY).getKvsCount());
+          assertEquals(1, rpc.range(LIVE_KEY).getKvsCount());
+        }
+        assertEquals(liveBefore.deadlineEpochMillis(),
+            readLeaseSnapshot(plan, provider, identity, LIVE_LEASE).deadlineEpochMillis());
+        assertFalse(sourcePinRegistry.equals(readPinRegistryIdentity(plan, provider, identity)),
+            "the restored target must not reuse the source pin registry incarnation");
+        assertRestoredDeleteEvent(plan, provider, identity, restored.sourceRevision() + 1);
+      } finally {
+        runtime.close();
+        runtime.drained().get(60, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  private static void assertRestoredDeleteEvent(M3TableGroupPlan plan,
+      HBaseBackendIdentityProvider provider, AuthorizedBackendIdentity identity, long revision)
+      throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+      var stores = TableGroupStores.open(provider, identity, plan.system(), plan.primary(),
+          plan.current(), PINS, scope).get(30, TimeUnit.SECONDS);
+      var state = stores.control().read(scope).join().orElseThrow().state();
+      assertEquals(revision, state.publishedRevision(), "expiry must publish one atomic KV revision");
+      var index = new io.etcdhbase.hbase.storage.HBaseEventRevisionIndexRepository(stores.records())
+          .read(revision, scope).join().orElseThrow();
+      var decision = stores.decisions().read(index.decision().sequence(), scope).join().orElseThrow();
+      assertEquals(index.decision(), decision);
+      var root = stores.manifestRepository().readRoot(decision.manifestRoot(), scope).join().orElseThrow();
+      var eventDirectory = root.eventDirectory().orElseThrow();
+      assertEquals(0, eventDirectory.level());
+      var page = stores.manifestRepository().readEventPage(eventDirectory.identity(), scope).join().orElseThrow();
+      assertEquals(2, page.events().size());
+      var deletedKeys = new java.util.HashSet<io.etcdhbase.core.bytes.ByteKey>();
+      for (var reference : page.events()) {
+        var event = stores.manifestRepository().readEvent(reference.identity(), scope).join().orElseThrow();
+        assertEquals(io.etcdhbase.core.commit.PreparedEvent.Kind.DELETE, event.kind());
+        assertEquals(revision, event.current().metadata().modificationRevision());
+        deletedKeys.add(event.current().key());
+      }
+      assertEquals(Set.of(io.etcdhbase.core.bytes.ByteKey.copyOf(EXPIRING_KEY.toByteArray()),
+          io.etcdhbase.core.bytes.ByteKey.copyOf(SECOND_EXPIRING_KEY.toByteArray())), deletedKeys);
+    }
+  }
 
   @Test
   void completeRunWritesVerifiedArtifactsAndResumesTheSameCutAfterPartialFailure()
@@ -722,6 +950,11 @@ final class BackupSnapshotExportRunIT {
 
     private static LocalKvRpc start(io.etcdhbase.grpc.service.KvService service)
         throws IOException {
+      return start(service, null);
+    }
+
+    private static LocalKvRpc start(io.etcdhbase.grpc.service.KvService service,
+        io.etcdhbase.grpc.service.LeaseService leases) throws IOException {
       ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
       RequestScopeInterceptor requests = new RequestScopeInterceptor(deadlines,
           RESOURCES.maxConcurrentRequests(), Duration.ofMillis(RESOURCES.requestDeadlineMs()),
@@ -729,8 +962,10 @@ final class BackupSnapshotExportRunIT {
       Server server = null;
       ManagedChannel channel = null;
       try {
-        server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-            .intercept(requests).addService(service).build().start();
+        var builder = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .intercept(requests).addService(service);
+        if (leases != null) builder.addService(leases);
+        server = builder.build().start();
         channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getPort())
             .usePlaintext().build();
         return new LocalKvRpc(deadlines, requests, server, channel);
@@ -742,6 +977,16 @@ final class BackupSnapshotExportRunIT {
 
     private Rpc.PutResponse put(Rpc.PutRequest request) {
       return KVGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS).put(request);
+    }
+
+    private Rpc.LeaseGrantResponse grant(long id, long ttlSeconds) {
+      return etcdserverpb.LeaseGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .leaseGrant(Rpc.LeaseGrantRequest.newBuilder().setID(id).setTTL(ttlSeconds).build());
+    }
+
+    private Rpc.RangeResponse range(ByteString key) {
+      return KVGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .range(Rpc.RangeRequest.newBuilder().setKey(key).build());
     }
 
     @Override

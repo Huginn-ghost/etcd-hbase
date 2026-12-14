@@ -92,6 +92,11 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
         SystemRecordType.LEASE_BINDING,
         SystemRecordType.EVENT_REVISION_INDEX);
 
+    /** A restored generation cannot inherit source invocations, results, or pin incarnations. */
+    public static final List<SystemRecordType> RESTORE_RETAINED_RECORD_TYPES =
+        RETAINED_RECORD_TYPES.stream().filter(type -> type != SystemRecordType.INVOCATION
+            && type != SystemRecordType.RESULT && type != SystemRecordType.SNAPSHOT_PIN).toList();
+
     public SystemTableMapping {
       Objects.requireNonNull(tableId, "tableId");
       if (!TABLE_ID.matcher(tableId).matches()) {
@@ -109,7 +114,8 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
       }
       Objects.requireNonNull(retainedRecordTypes, "retainedRecordTypes");
       retainedRecordTypes = List.copyOf(retainedRecordTypes);
-      if (!retainedRecordTypes.equals(RETAINED_RECORD_TYPES)) {
+      if (!retainedRecordTypes.equals(RETAINED_RECORD_TYPES)
+          && !retainedRecordTypes.equals(RESTORE_RETAINED_RECORD_TYPES)) {
         throw new IllegalArgumentException(
             "system import must use the versioned retained-record type policy");
       }

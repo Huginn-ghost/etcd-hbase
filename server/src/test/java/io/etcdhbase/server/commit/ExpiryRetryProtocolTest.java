@@ -79,6 +79,8 @@ class ExpiryRetryProtocolTest {
       assertTrue(fixture.worker.sendStep(fixture.owner, 0, scope).join());
       assertNotEquals(original, fixture.requests.get(3).invocationId());
       assertEquals(1, fixture.executorCalls.get());
+      assertEquals(2, fixture.checkpoint.get().sequence(),
+          "the newly dispatched real expiry executor must advance the checkpoint from the new base");
     }
   }
 
@@ -111,6 +113,7 @@ class ExpiryRetryProtocolTest {
     private final List<MutationForwardRequest> requests = new ArrayList<>();
     private final java.util.concurrent.atomic.AtomicInteger executorCalls = new java.util.concurrent.atomic.AtomicInteger();
     private final AtomicReference<CommitDecision> decision = new AtomicReference<>();
+    private final AtomicReference<io.etcdhbase.core.lease.LeaseExpiryCheckpoint> checkpoint = new AtomicReference<>();
     private final LeaseExpiryWorker worker;
 
     private Fixture() {
@@ -119,12 +122,7 @@ class ExpiryRetryProtocolTest {
       var decisions = mock(CommitDecisionRepository.class);
       when(decisions.read(anyLong(), any())).thenAnswer(call ->
           CompletableFuture.completedFuture(Optional.ofNullable(decision.get())));
-      var executor = mock(LeaseExpiryStepExecutor.class);
-      when(executor.executeNew(any(), any(), any(), any(), any(), any(), any())).thenAnswer(call -> {
-        executorCalls.incrementAndGet();
-        InvocationBinding binding = call.getArgument(1);
-        return CompletableFuture.completedFuture(binding.invocationId());
-      });
+      var executor = expiryExecutor(invocations);
       var budgets = budgets();
       var processor = new LeaseExpiryStepOwnerProcessor(GROUP, () -> Optional.of(owner), budgets,
           LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, executor,
@@ -149,6 +147,51 @@ class ExpiryRetryProtocolTest {
           () -> new LeaseTimeObservation(20, 20, true), budgets,
           LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run,
           mock(ScheduledExecutorService.class), CLOCK, new RequestMetrics());
+    }
+
+    private LeaseExpiryStepExecutor expiryExecutor(InvocationService invocations) {
+      var views = mock(io.etcdhbase.core.commit.ReadViewService.class);
+      var pin = mock(io.etcdhbase.core.commit.PinnedReadView.class);
+      var view = mock(io.etcdhbase.core.commit.ReadView.class);
+      when(pin.view()).thenReturn(view);
+      when(view.barrierSequence()).thenAnswer(call -> control.state.get().publishedSequence());
+      when(view.targetRevision()).thenAnswer(call -> control.state.get().publishedRevision());
+      when(view.selectedDecision()).thenReturn(Optional.empty());
+      when(views.openAuxiliary(any(), any())).thenReturn(CompletableFuture.completedFuture(pin));
+      var leases = mock(io.etcdhbase.core.commit.LeaseReadView.class);
+      when(leases.expiryCheckpoint(any(), any(), any())).thenReturn(
+          CompletableFuture.completedFuture(Optional.empty()));
+      when(leases.finish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+      var preparation = mock(LeaseAuxiliaryMutationPreparation.class);
+      var manifest = mock(io.etcdhbase.core.commit.ManifestRoot.class);
+      when(manifest.systemIdentity()).thenReturn(DIGEST);
+      when(preparation.prepare(any(), any(), any(), any(), any(), any())).thenAnswer(call -> {
+        executorCalls.incrementAndGet();
+        InvocationBinding binding = call.getArgument(0);
+        java.util.Iterator<io.etcdhbase.core.commit.PreparedAuxiliaryRecord> records = call.getArgument(2);
+        var record = records.next();
+        assertFalse(records.hasNext());
+        assertEquals(io.etcdhbase.core.commit.SystemRecordType.LEASE_EXPIRY_CHECKPOINT, record.targetType());
+        checkpoint.set(io.etcdhbase.core.lease.LeaseExpiryCheckpoint.decode(record.payload()));
+        var sealed = invocations.transition(binding, binding.seal(DIGEST), call.getArgument(4)).join();
+        return CompletableFuture.completedFuture(new LeaseAuxiliaryMutationPreparation.Sealed(sealed, manifest));
+      });
+      var publisher = mock(io.etcdhbase.core.commit.CommitPublisher.class);
+      when(publisher.publish(any(), any(), any(), any(), any())).thenAnswer(call -> {
+        InvocationBinding binding = call.getArgument(0);
+        var state = control.state.get();
+        var slot = new PublicationSlot(binding.transactionId(), binding.invocationId(), binding.preparedOwnerEpoch(),
+            state.publishedSequence(), state.publishedRevision(), state.publishedSequence() + 1,
+            state.publishedRevision(), false, DIGEST, DIGEST);
+        control.state.set(state.publish(slot).finalizePublication(slot.transactionId()));
+        var published = CommitDecision.from(slot);
+        decision.set(published);
+        return CompletableFuture.completedFuture(new CommitOutcomeResolver.Resolution(
+            CommitOutcomeResolver.State.SELECTED_FINALIZED, Optional.of(published), Optional.empty()));
+      });
+      return new LeaseExpiryStepExecutor(GROUP, DIGEST, 4, control, views, leases,
+          mock(SystemRecordStore.class), () -> new LeaseTimeObservation(20, 20, true), CLOCK,
+          preparation, publisher, mock(LeaseRevocationExecutor.class), new RequestMetrics());
     }
 
     private InvocationRepository invocationRepository() {

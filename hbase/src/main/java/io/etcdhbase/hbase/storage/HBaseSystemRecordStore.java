@@ -497,6 +497,23 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
                 HBaseFailures.classify(failure)));
   }
 
+  /** Opens a store on a caller-owned connection; the store does not close that connection. */
+  public static CompletableFuture<HBaseSystemRecordStore> open(
+      AsyncConnection connection, SystemTableBinding binding, RequestScope scope) {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(binding, "binding");
+    Objects.requireNonNull(scope, "scope");
+    return HBaseRequestCompletion.startRequest(scope,
+        () -> connection.getAdmin().getDescriptor(binding.table())).thenApply(descriptor ->
+            new HBaseSystemRecordStore(connection, binding, binding.supportsResults(descriptor),
+                binding.supportsAuxiliary(descriptor), binding.supportsLeaseBindings(descriptor),
+                binding.supportsLeaseExpiryCheckpoints(descriptor),
+                binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor),
+                binding.supportsGcFencing(descriptor), binding.supportsMaintenanceAlarms(descriptor),
+                binding.supportsDeploymentBindings(descriptor), binding.supportsMemberDirectory(descriptor)))
+        .exceptionallyCompose(failure -> CompletableFuture.failedFuture(HBaseFailures.classify(failure)));
+  }
+
   @Override
   public CompletableFuture<Optional<ByteKey>> read(
       SystemRecordType type, ByteKey identity, RequestScope scope) {

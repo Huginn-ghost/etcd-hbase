@@ -14,12 +14,18 @@ import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableGroup;
 import io.etcdhbase.admin.config.InitializationConfiguration.TableSchemaCandidate;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan;
 import io.etcdhbase.core.maintenance.GenerationRebuildPlan.Generation;
 import io.etcdhbase.core.maintenance.RestoreRoot;
+import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.hbase.codec.CommitControlMessages;
+import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
 import io.etcdhbase.hbase.storage.HBaseGenerationRebuildProgressStore;
 import io.etcdhbase.hbase.storage.HBaseStorageTableImporter;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.hbase.storage.HBaseSystemTableImporter;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.hbase.storage.SystemTableBinding;
@@ -348,7 +354,7 @@ public final class BackupRestoreImporter {
         physical(source.table()), physical(target.table()), source.profileFingerprint(),
         target.profileFingerprint(), source.keyCodec().formatVersion(),
         target.keyCodec().formatVersion(),
-        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES);
+        GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES);
   }
 
   private static List<HBaseGenerationRebuildImporter.StorageTablePair> storagePairs(
@@ -464,19 +470,78 @@ public final class BackupRestoreImporter {
   }
 
   private static RestoreRoot importAndVerifyTarget(AsyncConnection asyncConnection,
-      RestorePlan plan) throws IOException {
+      RestorePlan plan) throws Exception {
     ProgressTablePlan progress = plan.rebuild().progress();
     HBaseGenerationRebuildProgressStore progressStore =
         new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(),
             plan.rebuild().limits().operationTimeout());
-    RestoreRoot root = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
-        plan.rebuild().limits()).importAndVerifyPlanned(plan.rebuild().plan(),
-            plan.backup().sourceCut(), plan.rebuild().storagePairs(),
-            plan.tables().stagePlan().system(), plan.tables().targetPlan().system(),
-            plan.tables().stageDescriptors(), plan.tables().targetDescriptors());
-    root.verify(plan.rebuild().plan(), plan.backup().sourceCut());
-    requireSelectedTargetVerified(progressStore, plan);
-    return root;
+    SystemTableBinding target = plan.tables().targetPlan().system();
+    CommitState baseline = restoredControlBaseline(target, plan.backup().sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(plan.rebuild().limits().operationTimeout())) {
+      var control = HBaseOperationAwaiter.await(HBaseCommitControlStore.open(asyncConnection, target, scope),
+          plan.rebuild().limits().operationTimeout());
+      var existingProgress = progressStore.load(plan.rebuild().plan(), plan.backup().sourceCut());
+      boolean alreadyVerified = existingProgress.flatMap(
+          io.etcdhbase.core.maintenance.GenerationRebuildProgress::completedStage)
+          .filter(stage -> stage == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
+          .isPresent();
+      var current = HBaseOperationAwaiter.await(control.read(scope), plan.rebuild().limits().operationTimeout());
+      if (!alreadyVerified && current.isPresent()) {
+        throw new IOException("unverified restore target already has a control row");
+      }
+      java.util.Optional<SnapshotPinManager> restoredPins = java.util.Optional.empty();
+      if (alreadyVerified) {
+        // A live or changed target is not a resumable import, even if its root remains valid.
+        if (current.isPresent() && !Arrays.equals(CommitControlMessages.encode(baseline),
+            CommitControlMessages.encode(current.orElseThrow().state()))) {
+          throw new IOException("restore target control has advanced beyond its verified baseline");
+        }
+        progressStore.loadRoot(plan.rebuild().plan(), plan.backup().sourceCut()).orElseThrow(
+            () -> new IOException("verified restore root is missing"));
+        restoredPins = java.util.Optional.of(initializeRestoredPins(asyncConnection, plan, scope));
+      }
+      java.util.Optional<java.util.function.BiPredicate<ByteKey, ByteKey>> pinValidator =
+          restoredPins.map(manager -> (identity, value) ->
+              manager.validatesPristineRestoreRecord(identity, value, scope).join());
+      RestoreRoot root = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
+          plan.rebuild().limits()).importAndVerifyPlanned(plan.rebuild().plan(),
+              plan.backup().sourceCut(), plan.rebuild().storagePairs(),
+              plan.tables().stagePlan().system(), target,
+              plan.tables().stageDescriptors(), plan.tables().targetDescriptors(),
+              ByteKey.copyOf(CommitControlMessages.encode(baseline)), pinValidator);
+      root.verify(plan.rebuild().plan(), plan.backup().sourceCut());
+      requireSelectedTargetVerified(progressStore, plan);
+      if (restoredPins.isEmpty()) initializeRestoredPins(asyncConnection, plan, scope);
+      var verifiedTarget = progressStore.verifyTarget(plan.rebuild().plan(), root);
+      HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, verifiedTarget, scope),
+          plan.rebuild().limits().operationTimeout());
+      return root;
+    }
+  }
+
+  private static SnapshotPinManager initializeRestoredPins(AsyncConnection connection, RestorePlan plan,
+      RequestScope scope) throws Exception {
+    Duration timeout = plan.rebuild().limits().operationTimeout();
+    var source = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().stagePlan().system(), scope), timeout);
+    var configuration = HBaseOperationAwaiter.await(
+        SnapshotPinManager.readSealedConfiguration(source, scope), timeout);
+    var sourceRegistry = HBaseOperationAwaiter.await(
+        SnapshotPinManager.openSealed(source, configuration, java.time.Clock.systemUTC(), scope), timeout);
+    var target = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().targetPlan().system(), scope), timeout);
+    var targetRegistry = HBaseOperationAwaiter.await(
+        SnapshotPinManager.initializeFresh(target, configuration, scope), timeout);
+    if (sourceRegistry.registryIdentity().equals(targetRegistry.registryIdentity())) {
+      throw new IOException("restored pin registry reuses the source incarnation");
+    }
+    return targetRegistry;
+  }
+
+  private static CommitState restoredControlBaseline(SystemTableBinding target, RestoreRoot.SourceCut cut) {
+    return CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, target.profileFingerprint(),
+        java.util.Optional.empty(), 0, 0, 1, cut.publishedSequence(), cut.publishedRevision(),
+        cut.finalizedSequence(), cut.finalizedRevision(), java.util.Optional.empty(), cut.compactRevision());
   }
 
   private static void requireSelectedTargetVerified(HBaseGenerationRebuildProgressStore progressStore,
