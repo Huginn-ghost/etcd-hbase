@@ -27,6 +27,49 @@ import org.junit.jupiter.api.Test;
 
 class M3TableGroupRuntimeWorkerLifecycleTest {
   @Test
+  void expiryDiagnosticDoesNotDeadlockWithCloseCancellingRequestScope() throws Exception {
+    try (var startup = RequestScope.withoutDeadline();
+         var expiryScope = RequestScope.withoutDeadline()) {
+      var pending = new M3TableGroupRuntime.Pending(startup, null, true);
+      pending.trackOwner(CompletableFuture.completedFuture(null));
+      var expiry = mock(LeaseExpiryWorker.class);
+      when(expiry.drained()).thenReturn(CompletableFuture.completedFuture(null));
+      var scopeHeld = new CountDownLatch(1);
+      var stopEntered = new CountDownLatch(1);
+      org.mockito.Mockito.doAnswer(call -> {
+        stopEntered.countDown();
+        expiryScope.cancelAsync(Runnable::run);
+        return null;
+      }).when(expiry).stop();
+      pending.startExpiryWorker(expiry);
+      var send = new CompletableFuture<Void>();
+      Thread.ofVirtual().start(() -> {
+        try {
+          expiryScope.startIfOpen(() -> {
+            scopeHeld.countDown();
+            try {
+              if (!stopEntered.await(5, TimeUnit.SECONDS)) throw new AssertionError("stop did not start");
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(interrupted);
+            }
+            pending.recordExpiryStepPipeline("relay-control-read");
+          });
+          send.complete(null);
+        } catch (Throwable failure) {
+          send.completeExceptionally(failure);
+        }
+      });
+      assertTrue(scopeHeld.await(5, TimeUnit.SECONDS));
+      var close = CompletableFuture.runAsync(pending::close);
+      send.get(5, TimeUnit.SECONDS);
+      close.get(5, TimeUnit.SECONDS);
+      pending.drained().get(5, TimeUnit.SECONDS);
+      verify(expiry).stop();
+    }
+  }
+
+  @Test
   void shutdownDeadlineStopsResolvedAndLateOwnerLeases() {
     try (var scope = RequestScope.withoutDeadline()) {
       var activePending = new M3TableGroupRuntime.Pending(scope, null, true);
