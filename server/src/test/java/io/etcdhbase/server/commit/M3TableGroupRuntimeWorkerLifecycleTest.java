@@ -42,24 +42,7 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
         return null;
       }).when(expiry).stop();
       pending.startExpiryWorker(expiry);
-      var send = new CompletableFuture<Void>();
-      Thread.ofVirtual().start(() -> {
-        try {
-          expiryScope.startIfOpen(() -> {
-            scopeHeld.countDown();
-            try {
-              if (!stopEntered.await(5, TimeUnit.SECONDS)) throw new AssertionError("stop did not start");
-            } catch (InterruptedException interrupted) {
-              Thread.currentThread().interrupt();
-              throw new AssertionError(interrupted);
-            }
-            pending.recordExpiryStepPipeline("relay-control-read");
-          });
-          send.complete(null);
-        } catch (Throwable failure) {
-          send.completeExceptionally(failure);
-        }
-      });
+      var send = runExpiryDiagnostic(expiryScope, pending, scopeHeld, stopEntered);
       assertTrue(scopeHeld.await(5, TimeUnit.SECONDS));
       var close = CompletableFuture.runAsync(pending::close);
       send.get(5, TimeUnit.SECONDS);
@@ -67,6 +50,35 @@ class M3TableGroupRuntimeWorkerLifecycleTest {
       pending.drained().get(5, TimeUnit.SECONDS);
       verify(expiry).stop();
     }
+  }
+
+  private static CompletableFuture<Void> runExpiryDiagnostic(RequestScope scope,
+      M3TableGroupRuntime.Pending pending, CountDownLatch scopeHeld, CountDownLatch stopEntered) {
+    var result = new CompletableFuture<Void>();
+    Thread.ofVirtual().start(() -> completeDiagnostic(result, scope, pending, scopeHeld, stopEntered));
+    return result;
+  }
+
+  private static void completeDiagnostic(CompletableFuture<Void> result, RequestScope scope,
+      M3TableGroupRuntime.Pending pending, CountDownLatch scopeHeld, CountDownLatch stopEntered) {
+    try {
+      scope.startIfOpen(() -> recordDuringStop(pending, scopeHeld, stopEntered));
+      result.complete(null);
+    } catch (Throwable failure) {
+      result.completeExceptionally(failure);
+    }
+  }
+
+  private static void recordDuringStop(M3TableGroupRuntime.Pending pending,
+      CountDownLatch scopeHeld, CountDownLatch stopEntered) {
+    scopeHeld.countDown();
+    try {
+      if (!stopEntered.await(5, TimeUnit.SECONDS)) throw new AssertionError("stop did not start");
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(interrupted);
+    }
+    pending.recordExpiryStepPipeline("relay-control-read");
   }
 
   @Test
