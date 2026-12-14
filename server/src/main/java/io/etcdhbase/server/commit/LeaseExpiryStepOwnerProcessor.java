@@ -31,6 +31,7 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
   private final BudgetManager.Reservation reservation;
   private final LeaseExpiryStepExecutor executor;
   private final CommitOutcomeResolver outcomes;
+  private final InvocationService invocations;
   private final LeaseOwnerRejectionRecorder rejections;
   private final CommitDiagnostic diagnostic;
 
@@ -54,11 +55,28 @@ public final class LeaseExpiryStepOwnerProcessor implements MutationForwardRecei
     this.reservation = Objects.requireNonNull(reservation, "reservation");
     this.executor = Objects.requireNonNull(executor, "executor");
     this.outcomes = Objects.requireNonNull(outcomes, "outcomes");
+    this.invocations = Objects.requireNonNull(invocations, "invocations");
     this.rejections = new LeaseOwnerRejectionRecorder(outcomes,
-        Objects.requireNonNull(invocations, "invocations"), owner,
+        this.invocations, owner,
         Objects.requireNonNull(clock, "clock"));
     this.diagnostic = CommitDiagnostic.from(diagnostic);
     if (tableGroup.isBlank()) throw new IllegalArgumentException("table group is required");
+  }
+
+  @Override
+  public CompletableFuture<OwnerForwarding.Reply> resolveStale(MutationForwardRequest request,
+      InvocationBinding binding, MutationForwardReceiver.VerifiedAuthorization authorization,
+      RequestScope scope) {
+    return outcomes.resolve(binding, scope).thenCompose(resolution -> {
+      if (resolution.state() != CommitOutcomeResolver.State.NOT_SELECTED) {
+        return unknown("processor-stale-outcome-unresolved", BackendFailure.Category.UNAVAILABLE);
+      }
+      return invocations.transition(binding, binding.notSelected(
+          resolution.notSelectedProof().orElseThrow()), scope)
+          .<OwnerForwarding.Reply>thenApply(stored -> stored.state() == InvocationBinding.State.NOT_SELECTED
+              ? new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE)
+              : new OwnerForwarding.Unknown(BackendFailure.Category.UNAVAILABLE));
+    }).exceptionally(failure -> new OwnerForwarding.Unknown(BackendFailure.Category.UNAVAILABLE));
   }
 
   @Override

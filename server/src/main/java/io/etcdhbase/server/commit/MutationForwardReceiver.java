@@ -74,6 +74,12 @@ public final class MutationForwardReceiver {
         InvocationBinding binding,
         VerifiedAuthorization authorization,
         RequestScope scope);
+
+    default CompletableFuture<OwnerForwarding.Reply> resolveStale(
+        MutationForwardRequest request, InvocationBinding binding,
+        VerifiedAuthorization authorization, RequestScope scope) {
+      return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.UNAVAILABLE));
+    }
   }
 
   private final CommitControlStore control;
@@ -453,10 +459,6 @@ public final class MutationForwardReceiver {
           if (diagnostic.enabled()) {
             diagnostic.record("receiver-invocation-binding:" + result.binding().state());
           }
-          if (!bindingBelongsToObservedAttempt(result.binding(), observed)) {
-            diagnostic.record("receiver-binding-base-mismatch");
-            return unknown(BackendFailure.Category.UNAVAILABLE);
-          }
           return verifyOwnerBeforeDispatch(request, scope, observed, authorization, result.binding());
         });
   }
@@ -513,8 +515,10 @@ public final class MutationForwardReceiver {
           diagnostic.record("receiver-processor-dispatch");
           var processingReference = new AtomicReference<CompletableFuture<OwnerForwarding.Reply>>();
           try {
-            if (!scope.startIfOpen(() -> processingReference.set(processor.process(
-                request, binding, authorization, scope)))) {
+            if (!scope.startIfOpen(() -> processingReference.set(
+                bindingBelongsToObservedAttempt(binding, observed)
+                    ? processor.process(request, binding, authorization, scope)
+                    : processor.resolveStale(request, binding, authorization, scope)))) {
               return unknown(scopeFailureCategory(scope));
             }
           } catch (RuntimeException failure) {

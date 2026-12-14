@@ -1035,8 +1035,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           new LocalLeaseExpiryAuthorizationResolver(plan.source().tableGroupId(), identity,
               authorization, peer -> owner.currentToken()
                   .map(token -> token.instance().equals(peer)).orElse(false)),
-          (request, binding, verified, scope) ->
-              lease.expiryStepProcessor().process(request, binding, verified, scope),
+          lease.expiryStepProcessor(),
           pending::recordExpiryStepPipeline);
       var localExpiryLane = new MutationOwnerLane(plan.source().tableGroupId(), pending.queue,
           localExpiryReceiver, business.metrics(), pending::recordExpiryStepPipeline);
