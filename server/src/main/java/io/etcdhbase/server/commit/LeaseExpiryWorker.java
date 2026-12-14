@@ -65,6 +65,7 @@ public final class LeaseExpiryWorker {
   private final AtomicBoolean clockHealthy = new AtomicBoolean(true);
   private final AtomicBoolean checkpointHealthy = new AtomicBoolean(false);
   private final AtomicLong checkpointOwnerEpoch = new AtomicLong(-1);
+  private final AtomicLong standbyClosureLowerBound = new AtomicLong(-1);
   private final AtomicReference<String> readinessProgress = new AtomicReference<>("not-started");
   private final AtomicReference<String> lastStepOutcome = new AtomicReference<>("none");
   private StepAttempt stepAttempt;
@@ -366,7 +367,8 @@ public final class LeaseExpiryWorker {
           completeInitialReadinessIfReady();
           readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
         }
-        return CompletableFuture.completedFuture(StepOutcome.IDLE);
+        // Persist the empty window as well: a standby cannot observe this local probe.
+        // Continue through the normal fenced expiry step to publish the checkpoint.
       }
       if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
       readinessProgress.set("j53-step-pending-sequence=" + status.checkpointSequence());
@@ -526,7 +528,8 @@ public final class LeaseExpiryWorker {
     if (!checkpoint.position().idle() || observation.nowLowerEpochMillis() == Long.MAX_VALUE) {
       return false;
     }
-    long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(observation.nowLowerEpochMillis());
+    standbyClosureLowerBound.compareAndSet(-1, observation.nowLowerEpochMillis());
+    long closeStop = LeaseExpiryCheckpoint.closedWindowStopExclusive(standbyClosureLowerBound.get());
     return checkpoint.position().windowStartInclusive() >= closeStop;
   }
 
