@@ -15,6 +15,6 @@ final class BackupRestoreIdentityTest {
   void restoreDropsSourceInvocationAndControlWhilePreservingSourceTables() throws Exception {
     BackupRestoreImportIT scenario = new BackupRestoreImportIT();
     scenario.directory = directory;
-    scenario.importsPublishedBackupIntoFreshSaltedGenerationAndResumesRealHBaseBoundaries();
+    scenario.importsPublishedBackupIntoSeparateHistoryTableAndResumes();
   }
 }
