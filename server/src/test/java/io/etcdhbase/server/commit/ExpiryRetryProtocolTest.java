@@ -82,6 +82,27 @@ class ExpiryRetryProtocolTest {
     }
   }
 
+  @Test
+  void selectedUnknownAttemptIsResolvedWithoutExecutingANewMutation() {
+    var fixture = new Fixture();
+    try (var scope = RequestScope.withoutDeadline()) {
+      assertFalse(fixture.worker.sendStep(fixture.owner, 0, scope).join());
+      InvocationId original = fixture.requests.getFirst().invocationId();
+      var slot = fixture.publishOriginal(original);
+      assertFalse(fixture.worker.sendStep(fixture.owner, 0, scope).join());
+      assertEquals(original, fixture.requests.get(1).invocationId());
+      assertTrue(fixture.hasTicket(original));
+      assertEquals(0, fixture.executorCalls.get());
+
+      fixture.decision.set(CommitDecision.from(slot));
+      fixture.control.state.updateAndGet(state -> state.finalizePublication(slot.transactionId()));
+      assertTrue(fixture.worker.sendStep(fixture.owner, 0, scope).join());
+      assertEquals(original, fixture.requests.get(2).invocationId());
+      assertFalse(fixture.hasTicket(original));
+      assertEquals(0, fixture.executorCalls.get(), "selected work must be resolved without replay");
+    }
+  }
+
   private static final class Fixture {
     private final Control control = new Control(initialState());
     private final CommitOwnerService.OwnerToken owner =
@@ -155,6 +176,17 @@ class ExpiryRetryProtocolTest {
           state.publishedSequence(), state.publishedRevision(), state.publishedSequence() + 1,
           state.publishedRevision() + 1, true, DIGEST, DIGEST);
       control.state.set(state.publish(slot).finalizePublication(slot.transactionId()));
+      return slot;
+    }
+
+    private PublicationSlot publishOriginal(InvocationId id) {
+      var binding = bindings.get(id).seal(DIGEST);
+      bindings.put(id, binding);
+      var state = control.state.get();
+      var slot = new PublicationSlot(binding.transactionId(), id, binding.preparedOwnerEpoch(),
+          binding.baseSequence(), binding.baseRevision(), binding.baseSequence() + 1,
+          binding.baseRevision() + 1, true, DIGEST, DIGEST);
+      control.state.set(state.publish(slot));
       return slot;
     }
 
