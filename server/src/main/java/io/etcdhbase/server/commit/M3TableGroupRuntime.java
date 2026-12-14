@@ -110,7 +110,6 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   private static final BudgetManager.Reservation RECOVERY_MEMORY =
       LeaseBudgetProfile.RECOVERY_MEMORY;
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("m3-runtime-cleanup").start(task);
-  private static final Consumer<String> NO_DIAGNOSTIC = ignored -> { };
   private static final BiFunction<Long, Integer, LeaseTimeSource> SYSTEM_LEASE_TIME_SOURCE =
       (uncertaintyMillis, maximumDriftPpm) -> new BoundedSystemLeaseTimeSource(
           Clock.systemUTC(), uncertaintyMillis, maximumDriftPpm);
@@ -1322,17 +1321,18 @@ public final class M3TableGroupRuntime implements AutoCloseable {
 
   static MutationRelay localOwnerRelay(String tableGroupId, CommitControlStore control,
       M3OwnerLease owner, MutationOwnerLane lane) {
-    return localOwnerRelay(tableGroupId, control, owner, lane, NO_DIAGNOSTIC);
+    return localOwnerRelay(tableGroupId, control, owner, lane, CommitDiagnostic.disabledSink());
   }
 
   static MutationRelay localOwnerRelay(String tableGroupId, CommitControlStore control,
       M3OwnerLease owner, MutationOwnerLane lane, Consumer<String> diagnostic) {
+    CommitDiagnostic events = CommitDiagnostic.from(diagnostic);
     return new MutationRelay(control,
         (group, instanceId, epoch) -> {
           Optional<CommitOwnerService.OwnerToken> current = owner.currentToken()
               .filter(token -> group.equals(tableGroupId) && token.instance().equals(instanceId)
                   && token.epoch() == epoch);
-          recordDiagnostic(diagnostic, current.isPresent()
+          events.record(current.isPresent()
               ? "local-relay-route-owner-verified" : "local-relay-route-owner-missing");
           return current
               .<CompletableFuture<OwnerForwarding.Route>>map(token -> CompletableFuture.completedFuture(
@@ -1344,23 +1344,14 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           Optional<CommitOwnerService.OwnerToken> current = owner.currentToken()
               .filter(token -> route.ownerInstance().equals(token.instance())
                   && route.ownerEpoch() == token.epoch());
-          recordDiagnostic(diagnostic, current.isPresent()
+          events.record(current.isPresent()
               ? "local-relay-channel-owner-verified" : "local-relay-channel-owner-missing");
           return current
               .<CompletableFuture<OwnerForwarding.Reply>>map(token ->
                   lane.receive(token.instance(), request, scope))
               .orElseGet(() -> CompletableFuture.failedFuture(
                   new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
-        }, diagnostic);
-  }
-
-  private static void recordDiagnostic(Consumer<String> diagnostic, String stage) {
-    if (diagnostic == NO_DIAGNOSTIC) return;
-    try {
-      diagnostic.accept(stage);
-    } catch (RuntimeException ignored) {
-      // Diagnostics must not alter lease expiry processing.
-    }
+        }, events);
   }
 
   public KvService kvService() { return kvService; }
