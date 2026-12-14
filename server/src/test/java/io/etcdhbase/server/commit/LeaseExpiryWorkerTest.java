@@ -128,7 +128,7 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain() throws Exception {
+  void emptyWindowPublishesAnExpiryStepAfterTheIdleInterval() throws Exception {
     assertIdleWindowCadence(1_000);
     assertIdleWindowCadence(1_999);
   }
@@ -183,11 +183,6 @@ class LeaseExpiryWorkerTest {
       assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
       verify(relay, never()).forward(any(), any());
       now.set(2_999);
-      next.run();
-      next = ticks.poll(5, TimeUnit.SECONDS);
-      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
-      verify(relay, never()).forward(any(), any());
-      now.set(3_999);
       next.run();
       assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
       verify(relay).forward(any(), any());
@@ -521,6 +516,50 @@ class LeaseExpiryWorkerTest {
         worker.stop();
         worker.drained().get(5, TimeUnit.SECONDS);
       }
+    }
+  }
+
+  @Test
+  void standbyUsesFirstClockBoundWhenCheckpointArrivesAfterClockAdvances() throws Exception {
+    var owner = mock(M3OwnerLease.class);
+    when(owner.currentToken()).thenReturn(Optional.empty());
+    var control = mock(CommitControlStore.class);
+    var state = checkpointState(1);
+    when(control.read(any())).thenReturn(CompletableFuture.completedFuture(
+        Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+    var checkpoint = new AtomicReference<>(new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001)));
+    var records = mock(SystemRecordStore.class);
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT), any(), eq(1L), any()))
+        .thenAnswer(call -> CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+            LeaseExpiryCheckpoint.versionIdentity(1), checkpoint.get().encode()))));
+    var timer = mock(ScheduledExecutorService.class);
+    var ticks = new LinkedBlockingQueue<Runnable>();
+    when(timer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenAnswer(call -> {
+      ticks.add(call.getArgument(0));
+      return mock(ScheduledFuture.class);
+    });
+    var now = new AtomicLong(2_000);
+    var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
+        new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
+    var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, owner, mock(MutationRelay.class), identity,
+        () -> new LeaseTimeObservation(now.get(), now.get(), true), reservedWorkerBudgets(),
+        LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, timer,
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+    try {
+      worker.start();
+      ticks.poll(5, TimeUnit.SECONDS).run();
+      assertFalse(worker.initialReadiness().isDone());
+      now.set(2_500);
+      checkpoint.set(new LeaseExpiryCheckpoint(7, 1, 4, 0, 2_000,
+          LeaseExpiryCheckpoint.idleAt(2_001)));
+      ticks.poll(5, TimeUnit.SECONDS).run();
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+    } finally {
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
     }
   }
 

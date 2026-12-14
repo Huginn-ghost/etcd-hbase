@@ -895,7 +895,7 @@ J52_REQUIRED_TESTS = {
         'unavailableMaintenanceCapacityStartsNoStorageWork',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.LeaseExpiryWorkerTest'): {
-        'completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain',
+        'emptyWindowPublishesAnExpiryStepAfterTheIdleInterval',
         'cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain',
     },
     ('core', 'surefire', 'io.etcdhbase.core.commit.PhysicalCompactionSummaryTest'): {
