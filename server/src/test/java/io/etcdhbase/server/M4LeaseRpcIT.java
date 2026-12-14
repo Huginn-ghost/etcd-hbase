@@ -782,6 +782,12 @@ class M4LeaseRpcIT {
             ownerAStop = ownerACleanup.termination();
             OwnerProcessCleanup ownerBCleanup = stopOwnerProcessForEvidence(ownerB, false, cleanupFailures);
             ownerBStop = ownerBCleanup.termination();
+            if (primaryFailure != null) {
+              primaryFailure.addSuppressed(new IOException("owner A log:\n"
+                  + tail(beforeFailover.artifacts().resolve("owner-a.log"))));
+              primaryFailure.addSuppressed(new IOException("owner B log:\n"
+                  + tail(beforeFailover.artifacts().resolve("owner-b.log"))));
+            }
             try {
               writeOwnerProcessEvidence(beforeFailover.artifacts().resolve("dual-process.json"),
                   ownerA, ownerB, ownerAStop, ownerBStop, oldEpoch, newEpoch,
