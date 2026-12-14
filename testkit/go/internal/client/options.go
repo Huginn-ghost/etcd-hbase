@@ -12,11 +12,13 @@ import (
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 )
 
 type Options struct {
-	Endpoint string
-	Timeout  time.Duration
+	Endpoint    string
+	Timeout     time.Duration
+	DialOptions []grpc.DialOption
 }
 
 func (options Options) Validate() error {
@@ -60,6 +62,7 @@ func New(options Options) (*clientv3.Client, error) {
 		Endpoints:   []string{options.Endpoint},
 		DialTimeout: options.Timeout,
 		Logger:      zap.NewNop(),
+		DialOptions: options.DialOptions,
 	})
 }
 
