@@ -57,7 +57,8 @@ func (stream *diagnosticKeepAliveStream) SendMsg(message any) error {
 	if errors.Is(err, io.EOF) {
 		var response etcdserverpb.LeaseKeepAliveResponse
 		terminal := stream.ClientStream.RecvMsg(&response)
-		_, _ = fmt.Fprintf(stream.output, "KeepAlive stream send EOF; terminal code=%s\n", status.Code(terminal))
+		_, _ = fmt.Fprintf(stream.output, "KeepAlive stream send EOF; terminal code=%s reason=%s\n",
+			status.Code(terminal), keepAliveFailureReason(terminal))
 	} else if err != nil {
 		_, _ = fmt.Fprintf(stream.output, "KeepAlive stream send failed; code=%s\n", status.Code(err))
 	}
@@ -67,10 +68,40 @@ func (stream *diagnosticKeepAliveStream) SendMsg(message any) error {
 func (stream *diagnosticKeepAliveStream) RecvMsg(message any) error {
 	err := stream.ClientStream.RecvMsg(message)
 	if err != nil {
-		_, _ = fmt.Fprintf(stream.output, "KeepAlive stream receive failed; code=%s eof=%t\n",
-			status.Code(err), errors.Is(err, io.EOF))
+		_, _ = fmt.Fprintf(stream.output, "KeepAlive stream receive failed; code=%s eof=%t reason=%s\n",
+			status.Code(err), errors.Is(err, io.EOF), keepAliveFailureReason(err))
 	}
 	return err
+}
+
+// Only expose known fixed server descriptions; arbitrary backend messages remain private.
+func keepAliveFailureReason(err error) string {
+	switch status.Convert(err).Message() {
+	case "runtime is draining":
+		return "draining"
+	case "runtime admission is unavailable":
+		return "admission-unavailable"
+	case "backend is unavailable":
+		return "backend-unavailable"
+	case "invocation result protection is unavailable":
+		return "result-protection-unavailable"
+	case "authentication endpoint is not ready":
+		return "auth-not-ready"
+	case "table-group data path is not ready":
+		return "data-not-ready"
+	case "lease time source is unavailable":
+		return "lease-clock-unavailable"
+	case "table-group data path is not ready (RECOVERY_UNAVAILABLE)":
+		return "recovery-unavailable"
+	case "table-group data path is not ready (OWNER_UNAVAILABLE)":
+		return "owner-unavailable"
+	case "table-group data path is not ready (CAPACITY_UNAVAILABLE)":
+		return "capacity-unavailable"
+	case "table-group data path is not ready (HISTORY_UNAVAILABLE)":
+		return "history-unavailable"
+	default:
+		return "other"
+	}
 }
 
 func (stream *diagnosticKeepAliveStream) CloseSend() error {

@@ -29,3 +29,13 @@ func TestKeepAliveSendEOFReportsTerminalCodeWithoutChangingError(t *testing.T) {
 		t.Fatalf("unexpected diagnostic: %q", output.String())
 	}
 }
+
+func TestKeepAliveFailureReasonOnlyExposesKnownDescriptions(t *testing.T) {
+	if got := keepAliveFailureReason(status.Error(codes.Unavailable,
+		"table-group data path is not ready (RECOVERY_UNAVAILABLE)")); got != "recovery-unavailable" {
+		t.Fatalf("expected recovery category, got %q", got)
+	}
+	if got := keepAliveFailureReason(status.Error(codes.Unavailable, "private detail")); got != "other" {
+		t.Fatalf("unexpected arbitrary status classification: %q", got)
+	}
+}
