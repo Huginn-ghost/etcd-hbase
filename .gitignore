@@ -11,3 +11,5 @@ config/local/
 **/*.keytab
 **/*credentials.local.*
 **/*secrets.local.*
+__pycache__/
+*.py[cod]
