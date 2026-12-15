@@ -581,7 +581,7 @@ public final class HBaseGenerationRebuildImporter {
         context.descriptors().targetSystemDescriptor(), limits,
         root.systemTableProof().recordTypeProofs().stream()
             .map(RestoreRoot.SystemRecordTypeProof::type).toList(),
-        targetSystem, descriptorExpectations, descriptors, expectedRestoreControlState, restoredPinValidator);
+        context.expectedRestoreControlState(), context.restoredPinValidator());
     if (!systemProof.equals(root.systemTableProof())) {
       throw new IllegalStateException("system-table readback differs from the restore root");
     }
