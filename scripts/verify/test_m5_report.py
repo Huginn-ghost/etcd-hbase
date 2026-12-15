@@ -1350,7 +1350,7 @@ class M5J52ReportTest(unittest.TestCase):
             "CompactForwarderTest": "unknownSendOutcomeNeverAllocatesAnotherAttempt",
             "CompactOwnerLaneTest": "queuedCompactRechecksOwnerAndCancellationCannotDispatchIt",
             "PhysicalGcCompletionReaderTest": "durableOlderReceiptSurvivesANewerPendingSweepAndOwnerTakeover",
-            "LeaseExpiryWorkerTest": "completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain",
+            "LeaseExpiryWorkerTest": "emptyWindowPublishesAnExpiryStepAfterTheIdleInterval",
             "PhysicalCompactionWaiterTest": "cancellationDetachesTheRpcButRetainsAdmissionUntilTheRealReadDrains",
             "CompactGatewayTest": "physicalWaitDoesNotHoldTheOwnerLane",
             "J52PhysicalCompactIT": "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",

@@ -21,6 +21,7 @@ import (
 	"github.com/Reidddddd/etcd-hbase/testkit/go/internal/compare"
 	"github.com/Reidddddd/etcd-hbase/testkit/go/internal/scenario"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 )
 
@@ -77,7 +78,9 @@ func runLeaseKeepAliveOnce(parent context.Context, arguments []string, stdout, s
 	if flags.NArg() != 0 || endpoint == "" || leaseIDText == "" || err != nil || leaseID == 0 || timeout <= 0 || timeout > 5*time.Minute {
 		return errors.New("M4 KeepAliveOnce requires an endpoint, non-zero Lease ID, and deadline up to five minutes")
 	}
-	connection, err := client.New(client.Options{Endpoint: endpoint, Timeout: timeout})
+	var diagnostics boundedKeepAliveDiagnostics
+	connection, err := client.New(client.Options{Endpoint: endpoint, Timeout: timeout,
+		DialOptions: []grpc.DialOption{grpc.WithChainStreamInterceptor(traceKeepAliveStreamErrors(&diagnostics))}})
 	if err != nil {
 		return errors.New("M4 KeepAliveOnce client initialization failed")
 	}
@@ -86,6 +89,7 @@ func runLeaseKeepAliveOnce(parent context.Context, arguments []string, stdout, s
 	defer cancel()
 	response, err := connection.KeepAliveOnce(requestContext, clientv3.LeaseID(leaseID))
 	if err != nil {
+		_, _ = fmt.Fprint(stderr, diagnostics.String())
 		return fmt.Errorf("M4 KeepAliveOnce request failed: %s: %s",
 			status.Code(err), status.Convert(err).Message())
 	}

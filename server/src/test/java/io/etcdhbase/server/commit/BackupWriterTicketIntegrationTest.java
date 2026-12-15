@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -73,6 +74,41 @@ import org.junit.jupiter.api.Test;
 
 class BackupWriterTicketIntegrationTest {
   private static final ByteKey PROFILE = ByteKey.copyOf(new byte[32]);
+
+  @Test
+  void staleExpiryAttemptIsRejectedOnlyAfterCompetingDecisionIsDurable() {
+    var initial = readyState();
+    var control = new MemoryControl(initial);
+    var old = InvocationBinding.begin(InvocationId.create(), PROFILE, PROFILE,
+        TransactionId.create(), initial.ownerEpoch(), initial.publishedSequence(),
+        initial.publishedRevision());
+    var stored = new AtomicReference<>(old);
+    var repository = mock(InvocationRepository.class);
+    when(repository.compareAndSet(any(), any(), any())).thenAnswer(call ->
+        CompletableFuture.completedFuture(stored.compareAndSet(call.getArgument(0), call.getArgument(1))));
+    var decisions = mock(CommitDecisionRepository.class);
+    when(decisions.read(anyLong(), any())).thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    var invocations = new InvocationService(repository);
+    var owner = new CommitOwnerService.OwnerToken("owner", initial.ownerEpoch());
+    var processor = new LeaseExpiryStepOwnerProcessor("table-group", () -> Optional.of(owner),
+        mock(io.etcdhbase.core.scan.BudgetManager.class), LeaseBudgetProfile.EXPIRY_WORKER_MEMORY,
+        mock(LeaseExpiryStepExecutor.class), new CommitOutcomeResolver(control, decisions),
+        invocations, Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC));
+    try (var scope = RequestScope.withoutDeadline()) {
+      assertInstanceOf(OwnerForwarding.Unknown.class,
+          processor.resolveStale(null, old, null, scope).join());
+      assertEquals(InvocationBinding.State.PREPARING, stored.get().state());
+      var competing = new PublicationSlot(TransactionId.create(), InvocationId.create(),
+          initial.ownerEpoch(), initial.publishedSequence(), initial.publishedRevision(),
+          initial.publishedSequence() + 1, initial.publishedRevision() + 1, true, PROFILE, PROFILE);
+      control.state.set(initial.publish(competing).finalizePublication(competing.transactionId()));
+      when(decisions.read(eq(competing.sequence()), any())).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(CommitDecision.from(competing))));
+      assertInstanceOf(OwnerForwarding.Rejected.class,
+          processor.resolveStale(null, old, null, scope).join());
+      assertEquals(InvocationBinding.State.NOT_SELECTED, stored.get().state());
+    }
+  }
 
   @Test
   void serialMutationQueueCarriesTheAdmittedTicketIntoItsServiceScope()

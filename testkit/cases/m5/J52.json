@@ -708,7 +708,7 @@
       "kind": "surefire",
       "class": "io.etcdhbase.server.commit.LeaseExpiryWorkerTest",
       "methods": [
-        "completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain",
+        "emptyWindowPublishesAnExpiryStepAfterTheIdleInterval",
         "cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain"
       ]
     },

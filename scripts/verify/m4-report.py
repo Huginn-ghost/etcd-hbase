@@ -600,7 +600,7 @@ J43_CRITICAL_JAVA_TESTS = {
         "successfulCloseWaitsForBothCleanupAndPhysicalProducerCompletion",
         "staleExpiryWorkerDoesNotForwardAfterOwnerChangesDuringCheckpointRead",
         "asynchronousCheckpointReadFailureClosesPreviouslyEstablishedOwnerReadiness",
-        "healthyStandbyWorkerSignalsInitialReadinessWithoutAnOwnerCheckpoint",
+        "standbyWaitsForTheActiveOwnersDurableExpiryClosure",
     },
     "io.etcdhbase.server.commit.LeaseRenewalExecutorTest": {
         "expiredActiveLeaseUsesTheAtomicRevocationResultForKeepAlive",

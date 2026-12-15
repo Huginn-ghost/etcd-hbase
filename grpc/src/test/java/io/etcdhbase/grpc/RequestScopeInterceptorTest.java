@@ -357,6 +357,313 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void recoveryKeepAliveWaitsForAdmissionThenPreservesLongLivedStream() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var unavailable = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(2), 1024,
+        RequestCompletionRecorder.NOOP, method -> unavailable.get()
+            ? java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+                "table-group data path is not ready (RECOVERY_UNAVAILABLE)"))
+            : java.util.Optional.empty());
+    try {
+      var call = newKeepAliveCall();
+      var closed = new CountDownLatch(1);
+      observeClose(call, new AtomicReference<>(), closed);
+      var entered = new CountDownLatch(1);
+      var received = new CountDownLatch(1);
+      var delivered = new AtomicReference<Rpc.LeaseKeepAliveRequest>();
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        entered.countDown();
+        return new ServerCall.Listener<>() {
+          @Override public void onMessage(Rpc.LeaseKeepAliveRequest request) {
+            delivered.set(request);
+            received.countDown();
+          }
+        };
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertFalse(entered.await(120, TimeUnit.MILLISECONDS));
+      unavailable.set(false);
+      assertTrue(entered.await(1, TimeUnit.SECONDS));
+      assertTrue(received.await(1, TimeUnit.SECONDS));
+      assertEquals(42, delivered.get().getID());
+      assertFalse(closed.await(2100, TimeUnit.MILLISECONDS));
+      listener.onCancel();
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void cancellationDuringRecoveryDeadlineRegistrationDoesNotLeaveTimerQueued() throws Exception {
+    var scheduling = new CountDownLatch(1);
+    var continueScheduling = new CountDownLatch(1);
+    var scheduler = new ScheduledThreadPoolExecutor(1) {
+      @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+          Runnable task, long delay, TimeUnit unit) {
+        scheduling.countDown();
+        try { continueScheduling.await(); }
+        catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new java.util.concurrent.RejectedExecutionException(interrupted);
+        }
+        return super.schedule(task, delay, unit);
+      }
+    };
+    scheduler.setRemoveOnCancelPolicy(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(30), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    var caller = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      var call = newKeepAliveCall();
+      var closed = new CountDownLatch(1);
+      observeClose(call, new AtomicReference<>(), closed);
+      var admitted = caller.submit(() -> interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("cancelled request entered the service");
+      }));
+      assertTrue(scheduling.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      continueScheduling.countDown();
+      admitted.get(2, TimeUnit.SECONDS);
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertTrue(scheduler.getQueue().isEmpty(), "cancelled request must not retain a deadline task");
+    } finally {
+      continueScheduling.countDown();
+      caller.shutdownNow();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void cancellationDuringRecoveryRetryRegistrationDoesNotLeaveTimerQueued() throws Exception {
+    var schedulingRetry = new CountDownLatch(1);
+    var continueScheduling = new CountDownLatch(1);
+    var scheduler = new ScheduledThreadPoolExecutor(1) {
+      @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+          Runnable task, long delay, TimeUnit unit) {
+        if (unit == TimeUnit.MILLISECONDS && delay == 100) {
+          schedulingRetry.countDown();
+          try { continueScheduling.await(); }
+          catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.util.concurrent.RejectedExecutionException(interrupted);
+          }
+        }
+        return super.schedule(task, delay, unit);
+      }
+    };
+    scheduler.setRemoveOnCancelPolicy(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(30), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new CountDownLatch(1);
+      observeClose(call, new AtomicReference<>(), closed);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("cancelled request entered the service");
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertTrue(schedulingRetry.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      continueScheduling.countDown();
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertTrue(scheduler.getQueue().isEmpty(), "cancelled request must not retain a retry task");
+    } finally {
+      continueScheduling.countDown();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void cancellingRecoveryKeepAliveReleasesAdmissionAndCannotEnterService() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    scheduler.setRemoveOnCancelPolicy(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(10), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    try {
+      var listener = interceptor.interceptCall(newKeepAliveCall(), new Metadata(), (unused, headers) -> {
+        throw new AssertionError("cancelled request entered the service");
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      listener.onCancel();
+      interceptor.stopAcceptingRequests();
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertEquals(0, interceptor.activeRequests());
+      assertTrue(scheduler.getQueue().isEmpty());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void recoveryKeepAliveDrainWaitsForInFlightDeliveryWithoutBlockingCancellation() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var unavailable = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(5), 1024,
+        RequestCompletionRecorder.NOOP, method -> unavailable.get()
+            ? java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+                "table-group data path is not ready (RECOVERY_UNAVAILABLE)"))
+            : java.util.Optional.empty());
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var caller = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      var listener = interceptor.interceptCall(newKeepAliveCall(), new Metadata(), (unused, headers) ->
+          new ServerCall.Listener<>() {
+            @Override public void onMessage(Rpc.LeaseKeepAliveRequest request) {
+              entered.countDown();
+              try { release.await(); }
+              catch (InterruptedException failure) { Thread.currentThread().interrupt(); }
+            }
+          });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      unavailable.set(false);
+      assertTrue(entered.await(2, TimeUnit.SECONDS));
+      interceptor.stopAcceptingRequests();
+      caller.submit(interceptor::cancelInFlightRequests).get(1, TimeUnit.SECONDS);
+      assertFalse(interceptor.drained().toCompletableFuture().isDone());
+      release.countDown();
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      caller.shutdownNow();
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void recoveryKeepAliveExpiresWithoutEnteringService() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofMillis(120), 1024,
+        RequestCompletionRecorder.NOOP, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    try {
+      var call = newKeepAliveCall();
+      var status = new AtomicReference<Status>();
+      var closed = new CountDownLatch(1);
+      observeClose(call, status, closed);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("service entered while recovery is unavailable");
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertTrue(closed.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, status.get().getCode());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void unavailableKeepAliveRejectsAfterFirstMessageWithoutEnteringService() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(2), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription("recovery unavailable")));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      var entered = new AtomicInteger();
+      var listener = interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        entered.incrementAndGet();
+        return new ServerCall.Listener<>() {};
+      });
+      assertEquals(1, interceptor.activeRequests());
+      assertFalse(terminated.await(100, TimeUnit.MILLISECONDS));
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(42).build());
+      assertTrue(terminated.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, closed.get().getCode());
+      assertEquals("recovery unavailable", closed.get().getDescription());
+      assertEquals(0, entered.get());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void unavailableKeepAliveWithoutMessageReleasesItsBoundedAdmission() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofMillis(100), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE));
+    try {
+      var call = newKeepAliveCall();
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      observeClose(call, closed, terminated);
+      interceptor.interceptCall(call, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+      assertTrue(terminated.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, closed.get().getCode());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void pendingUnavailableKeepAliveIsBoundedAndCancelledDuringDrain() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(10), 1024, RequestCompletionRecorder.NOOP,
+        method -> java.util.Optional.of(Status.UNAVAILABLE));
+    try {
+      var first = newKeepAliveCall();
+      var firstStatus = new AtomicReference<Status>();
+      var firstClosed = new CountDownLatch(1);
+      observeClose(first, firstStatus, firstClosed);
+      interceptor.interceptCall(first, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+
+      var second = newKeepAliveCall();
+      var secondStatus = new AtomicReference<Status>();
+      var secondClosed = new CountDownLatch(1);
+      observeClose(second, secondStatus, secondClosed);
+      interceptor.interceptCall(second, new Metadata(), (unusedCall, ignoredHeaders) -> {
+        throw new AssertionError("rejected call entered the service");
+      });
+      assertTrue(secondClosed.await(1, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, secondStatus.get().getCode());
+      assertEquals(1, interceptor.activeRequests());
+
+      interceptor.stopAcceptingRequests();
+      interceptor.cancelInFlightRequests();
+      assertTrue(firstClosed.await(1, TimeUnit.SECONDS));
+      interceptor.drained().toCompletableFuture().get(2, TimeUnit.SECONDS);
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void runtimeAdmissionObservationFailureFailsClosed() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var interceptor = new RequestScopeInterceptor(scheduler, 1,

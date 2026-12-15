@@ -14,6 +14,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /** Reads the authoritative owner and forwards at most once; a post-send failure remains unknown. */
 public final class MutationRelay {
@@ -42,12 +43,24 @@ public final class MutationRelay {
   private final CommitControlStore control;
   private final OwnerForwarding.Directory directory;
   private final OwnerForwarding.AuthenticatedChannel channel;
+  private final CommitDiagnostic diagnostic;
 
   public MutationRelay(CommitControlStore control, OwnerForwarding.Directory directory,
       OwnerForwarding.AuthenticatedChannel channel) {
+    this(control, directory, channel, CommitDiagnostic.disabledSink());
+  }
+
+  MutationRelay(CommitControlStore control, OwnerForwarding.Directory directory,
+      OwnerForwarding.AuthenticatedChannel channel, Consumer<String> diagnostic) {
+    this(control, directory, channel, CommitDiagnostic.from(diagnostic));
+  }
+
+  MutationRelay(CommitControlStore control, OwnerForwarding.Directory directory,
+      OwnerForwarding.AuthenticatedChannel channel, CommitDiagnostic diagnostic) {
     this.control = Objects.requireNonNull(control, "control");
     this.directory = Objects.requireNonNull(directory, "directory");
     this.channel = Objects.requireNonNull(channel, "channel");
+    this.diagnostic = Objects.requireNonNull(diagnostic, "diagnostic");
   }
 
   public CompletableFuture<Result> forward(MutationForwardRequest request, RequestScope scope) {
@@ -56,22 +69,34 @@ public final class MutationRelay {
     if (request.hopCount() >= MutationForwardRequest.MAX_HOPS) {
       return CompletableFuture.failedFuture(new IllegalStateException("mutation forward hop limit exceeded"));
     }
-    return control.read(scope)
-        .thenCompose(this::requireCurrentOwner)
-        .thenCompose(owner -> resolveRouteAndSend(owner, request, scope, 0));
+    diagnostic.record("relay-control-read");
+    return control.read(scope).whenComplete((snapshot, failure) -> {
+          if (failure != null) recordFailure("relay-control-read", failure);
+        })
+        .thenCompose(snapshot -> {
+          diagnostic.record("relay-owner-selection");
+          return requireCurrentOwner(snapshot);
+        })
+        .thenCompose(owner -> resolveRouteAndSend(owner, request, scope, 0))
+        .whenComplete((result, failure) -> {
+          if (failure != null) recordFailure("relay-forward", failure);
+        });
   }
 
   private CompletableFuture<CurrentOwner> requireCurrentOwner(
       Optional<ControlSnapshot> snapshot) {
     if (snapshot.isEmpty()) {
+      diagnostic.record("relay-control-snapshot-missing");
       return CompletableFuture.failedFuture(
           new IllegalStateException("authoritative M2 control state is missing"));
     }
     CommitState state = snapshot.orElseThrow().state();
     if (state.ownerInstance().isEmpty()) {
+      diagnostic.record("relay-control-owner-missing");
       return CompletableFuture.failedFuture(
           new BackendFailure(BackendFailure.Category.UNAVAILABLE));
     }
+    diagnostic.record("relay-control-owner-present");
     return CompletableFuture.completedFuture(
         new CurrentOwner(state.ownerInstance().orElseThrow(), state.ownerEpoch()));
   }
@@ -79,8 +104,16 @@ public final class MutationRelay {
   private CompletableFuture<Result> resolveRouteAndSend(
       CurrentOwner owner, MutationForwardRequest request, RequestScope scope,
       int ownerRelocations) {
+    diagnostic.record("relay-route-resolution");
     return directory.resolve(request.tableGroupId(), owner.instance(), owner.epoch())
-        .thenCompose(route -> control.read(scope)
+        .whenComplete((route, failure) -> {
+          if (failure != null) recordFailure("relay-route-resolution", failure);
+        })
+        .thenCompose(route -> {
+          diagnostic.record("relay-owner-recheck");
+          return control.read(scope).whenComplete((snapshot, failure) -> {
+                if (failure != null) recordFailure("relay-owner-recheck", failure);
+              })
             .thenCompose(this::requireCurrentOwner)
             .thenCompose(current -> {
               if (!current.equals(owner)) {
@@ -91,7 +124,8 @@ public final class MutationRelay {
                 return resolveRouteAndSend(current, request, scope, ownerRelocations + 1);
               }
               return sendToVerifiedRoute(owner, route, request, scope);
-            }));
+            });
+        });
   }
 
   private CompletableFuture<Result> sendToVerifiedRoute(
@@ -100,6 +134,7 @@ public final class MutationRelay {
       MutationForwardRequest request,
       RequestScope scope) {
     if (!route.ownerInstance().equals(owner.instance()) || route.ownerEpoch() != owner.epoch()) {
+      diagnostic.record("relay-route-owner-mismatch");
       return CompletableFuture.failedFuture(new IllegalStateException(
           "owner directory result differs from authoritative control state"));
     }
@@ -108,6 +143,7 @@ public final class MutationRelay {
       return CompletableFuture.completedFuture(new KnownRejection(BackendFailure.Category.TIMEOUT));
     }
     MutationForwardRequest forwarded = request.forwardedOnce(owner.epoch(), remaining);
+    diagnostic.record("relay-send-once");
     return sendOnce(route, forwarded, scope);
   }
 
@@ -118,18 +154,43 @@ public final class MutationRelay {
     try {
       started = scope.startIfOpen(() -> sentReference.set(channel.sendOnce(route, request, scope)));
     } catch (RuntimeException failure) {
+      diagnostic.record("relay-send-start-failed:" + classifyUnknown(failure));
       return CompletableFuture.completedFuture(new ResultUnknown(classifyUnknown(failure)));
     }
     if (!started) {
       BackendFailure.Category category = scope.isDeadlineExceeded()
           ? BackendFailure.Category.TIMEOUT : BackendFailure.Category.CANCELLED;
+      diagnostic.record("relay-send-not-started:" + category);
       return CompletableFuture.completedFuture(new KnownRejection(category));
     }
     CompletableFuture<OwnerForwarding.Reply> sent = sentReference.get();
     if (sent == null) {
+      diagnostic.record("relay-send-missing-future");
       return CompletableFuture.completedFuture(new ResultUnknown(BackendFailure.Category.UNKNOWN));
     }
-    return sent.<Result>handle(MutationRelay::mapReply);
+    return sent.<Result>handle((reply, failure) -> {
+      if (failure != null) recordFailure("relay-send-completion", failure);
+      else if (diagnostic.enabled() && reply instanceof OwnerForwarding.Unknown unknown) {
+        diagnostic.record("relay-channel-reply-unknown:" + unknown.category());
+      }
+      Result result = mapReply(reply, failure);
+      if (diagnostic.enabled()) diagnostic.record("relay-result:" + describe(result));
+      return result;
+    });
+  }
+
+  private static String describe(Result result) {
+    if (result instanceof ResultUnknown unknown) return "unknown/" + unknown.category();
+    if (result instanceof KnownRejection rejected) return "rejected/" + rejected.category();
+    if (result instanceof KnownResult) return "completed";
+    if (result instanceof LeaseRejection rejected) return "lease-rejected/" + rejected.reason();
+    return "semantic-rejected";
+  }
+
+  private void recordFailure(String stage, Throwable failure) {
+    Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    diagnostic.record(stage + "-failure:" + classifyUnknown(cause) + ":"
+        + cause.getClass().getSimpleName());
   }
 
   private static Result mapReply(OwnerForwarding.Reply reply, Throwable failure) {

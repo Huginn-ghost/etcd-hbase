@@ -10,7 +10,24 @@ import (
 
 	"github.com/Reidddddd/etcd-hbase/testkit/go/internal/compare"
 	"github.com/Reidddddd/etcd-hbase/testkit/go/internal/trace"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+func TestManagedKeepAliveIntervalAllowsInitialClientRetries(t *testing.T) {
+	base := time.Now()
+	observations := make(chan managedKeepAliveObservation, 3)
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 4200 * time.Millisecond} {
+		observations <- managedKeepAliveObservation{at: base.Add(delay), response: &clientv3.LeaseKeepAliveResponse{
+			ID: 7, TTL: 12, ResponseHeader: &etcdserverpb.ResponseHeader{},
+		}}
+	}
+	close(observations)
+	first, second, err := receiveManagedKeepAliveInterval(context.Background(), observations, 7, 12)
+	if err != nil || second.at.Sub(first.at) != 4*time.Second {
+		t.Fatalf("expected the steady interval after retry responses, got %v and %v: %v", first.at, second.at, err)
+	}
+}
 
 func TestM4LeaseKeepAliveScenarioMatchesItsPinnedNativeOracle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

@@ -35,6 +35,52 @@ import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 
 /** HBase single-row CAS store for generation-rebuild import progress. */
 public final class HBaseGenerationRebuildProgressStore implements GenerationRebuildProgressStore {
+  /** Capability for a durable receipt; it does not revalidate mutable target contents. */
+  public static final class VerifiedTarget {
+    private final GenerationRebuildPlan plan;
+    private final RestoreRoot root;
+
+    private VerifiedTarget(GenerationRebuildPlan plan, RestoreRoot root) {
+      this.plan = plan;
+      this.root = root;
+    }
+
+    void requireMatches(SystemTableBinding binding, io.etcdhbase.core.commit.CommitState baseline) {
+      var mapping = plan.systemTableMapping();
+      var cut = root.sourceCut();
+      if (!mapping.targetPhysicalTable().equals(ByteKey.copyOf(binding.table().getName()))
+          || !mapping.targetBindingFingerprint().equals(binding.profileFingerprint())
+          || !plan.tableGroupIdentity().equals(ByteKey.copyOf(
+              binding.tableGroupId().getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+          || baseline.publishedSequence() != cut.publishedSequence()
+          || baseline.publishedRevision() != cut.publishedRevision()
+          || baseline.compactRevision() != cut.compactRevision()) {
+        throw new IllegalArgumentException("restored control baseline differs from its verified target or cut");
+      }
+    }
+  }
+
+  /**
+   * Strongly reads the exact verified root and its receipt. The caller must independently
+   * revalidate target contents and exclude concurrent direct target writers before activation.
+   */
+  public VerifiedTarget verifyTarget(GenerationRebuildPlan plan, RestoreRoot root) throws IOException {
+    Objects.requireNonNull(plan, "plan");
+    Objects.requireNonNull(root, "root");
+    root.verify(plan, root.sourceCut());
+    validateTableBindings(plan);
+    var progress = load(plan, root.sourceCut()).orElseThrow(
+        () -> new IllegalStateException("restore progress is missing"));
+    if (progress.completedStage().orElse(null) != GenerationRebuildProgress.Stage.TARGET_VERIFIED) {
+      throw new IllegalStateException("restore target is not verified");
+    }
+    var durableRoot = loadRoot(plan, root.sourceCut()).orElseThrow(
+        () -> new IllegalStateException("verified restore root is missing"));
+    if (!Arrays.equals(root.encode(), durableRoot.encode())) {
+      throw new IllegalStateException("restore root differs from durable verification");
+    }
+    return new VerifiedTarget(plan, durableRoot);
+  }
   private static final byte[] ROW_DOMAIN = {'E', 'H', 'J', '5', '3', 'R', 1};
   private static final byte[] FAMILY = {'p'};
   private static final byte[] STATE = {'s'};

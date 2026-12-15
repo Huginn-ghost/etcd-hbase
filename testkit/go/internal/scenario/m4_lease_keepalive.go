@@ -223,27 +223,13 @@ func verifyManagedKeepAlive(ctx context.Context, runner *runner, client *clientv
 	}
 	observationsA := observeManagedKeepAlive(streamContext, channelA)
 	observationsB := observeManagedKeepAlive(streamContext, channelB)
-	aFirst, err := receiveManagedKeepAlive(streamContext, observationsA)
+	aFirst, aSecond, err := receiveManagedKeepAliveInterval(streamContext, observationsA, leaseA, grantedTTL)
 	if err != nil {
 		return fmt.Errorf("receive first Go KeepAlive response for ID %d: %w", leaseA, err)
 	}
-	bFirst, err := receiveManagedKeepAlive(streamContext, observationsB)
+	bFirst, bSecond, err := receiveManagedKeepAliveInterval(streamContext, observationsB, leaseB, grantedTTL)
 	if err != nil {
 		return fmt.Errorf("receive first Go KeepAlive response for ID %d: %w", leaseB, err)
-	}
-	aSecond, err := receiveManagedKeepAlive(streamContext, observationsA)
-	if err != nil {
-		return fmt.Errorf("receive second Go KeepAlive response for ID %d: %w", leaseA, err)
-	}
-	bSecond, err := receiveManagedKeepAlive(streamContext, observationsB)
-	if err != nil {
-		return fmt.Errorf("receive second Go KeepAlive response for ID %d: %w", leaseB, err)
-	}
-	if err := validateManagedKeepAlive(leaseA, grantedTTL, aFirst, aSecond); err != nil {
-		return err
-	}
-	if err := validateManagedKeepAlive(leaseB, grantedTTL, bFirst, bSecond); err != nil {
-		return err
 	}
 	for _, item := range []struct {
 		caseID string
@@ -301,19 +287,33 @@ func receiveManagedKeepAlive(ctx context.Context,
 	}
 }
 
-func validateManagedKeepAlive(leaseID, grantedTTL int64,
-	first, second managedKeepAliveObservation) error {
-	for _, observation := range []managedKeepAliveObservation{first, second} {
+func receiveManagedKeepAliveInterval(ctx context.Context, observations <-chan managedKeepAliveObservation,
+	leaseID, grantedTTL int64) (managedKeepAliveObservation, managedKeepAliveObservation, error) {
+	var first managedKeepAliveObservation
+	for {
+		observation, err := receiveManagedKeepAlive(ctx, observations)
+		if err != nil {
+			return first, managedKeepAliveObservation{}, err
+		}
 		if observation.response.ID != clientv3.LeaseID(leaseID) ||
 			observation.response.TTL != grantedTTL || observation.response.ResponseHeader == nil {
-			return fmt.Errorf("Go KeepAlive response for ID %d changed ID, TTL, or header", leaseID)
+			return first, observation, fmt.Errorf("Go KeepAlive response for ID %d changed ID, TTL, or header", leaseID)
 		}
+		if first.response == nil {
+			first = observation
+			continue
+		}
+		interval := observation.at.Sub(first.at)
+		expected := time.Duration(grantedTTL) * time.Second / 3
+		if interval < expected/2 {
+			// The pinned client may resend while the first response is still in flight.
+			first = observation
+			continue
+		}
+		if interval > expected*2 {
+			return first, observation, fmt.Errorf("Go KeepAlive interval for ID %d was %s, outside the TTL/3 window around %s",
+				leaseID, interval, expected)
+		}
+		return first, observation, nil
 	}
-	interval := second.at.Sub(first.at)
-	expected := time.Duration(grantedTTL) * time.Second / 3
-	if interval < expected/2 || interval > expected*2 {
-		return fmt.Errorf("Go KeepAlive interval for ID %d was %s, outside the TTL/3 window around %s",
-			leaseID, interval, expected)
-	}
-	return nil
 }

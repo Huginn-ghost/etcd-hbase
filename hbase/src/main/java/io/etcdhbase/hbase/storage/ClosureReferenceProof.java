@@ -29,6 +29,7 @@ final class ClosureReferenceProof {
   private static final long MAX_SCAN_BYTES = 16L << 20;
   private final SystemRecordStore records;
   private final HBaseSystemRecordStore retirement;
+  private final java.util.function.Function<SystemRecordEntry, CompletableFuture<Boolean>> proveClosed;
   private final int buckets;
   private final SystemRecordEntry target;
   private final ByteKey digest;
@@ -41,9 +42,11 @@ final class ClosureReferenceProof {
   private long sequence;
 
   ClosureReferenceProof(SystemRecordStore records, int buckets, SystemRecordEntry target,
-      Optional<Proof> resume, Budget budget, HBaseSystemRecordStore retirement) {
+      Optional<Proof> resume, Budget budget, HBaseSystemRecordStore retirement,
+      java.util.function.Function<SystemRecordEntry, CompletableFuture<Boolean>> proveClosed) {
     this.records = records;
     this.retirement = retirement;
+    this.proveClosed = java.util.Objects.requireNonNull(proveClosed, "proveClosed");
     this.buckets = buckets;
     this.target = target;
     this.budget = budget;
@@ -150,7 +153,8 @@ final class ClosureReferenceProof {
         return inspectInvocationPage(entries, index + 1, transaction, scope);
       }
       return retirement.readInvocationClosureEvidence(entry.identity(), scope).thenCompose(receipt -> {
-        if (receipt.isEmpty()) return yes();
+        if (receipt.isEmpty()) return proveClosed.apply(entry).thenCompose(proven -> proven
+            ? inspectInvocationPage(entries, index + 1, transaction, scope) : yes());
         return requireMatchingReceipt(receipt.orElseThrow(), binding, scope)
             .thenCompose(ignored -> inspectInvocationPage(entries, index + 1, transaction, scope));
       });

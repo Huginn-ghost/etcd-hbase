@@ -1,9 +1,9 @@
 package io.etcdhbase.server.commit;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.CommitAuthorizationProof;
 import io.etcdhbase.core.commit.CommitControlStore;
 import io.etcdhbase.core.commit.CommitOutcomeResolver;
-import io.etcdhbase.core.commit.CommitAuthorizationProof;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitPublisher;
 import io.etcdhbase.core.commit.CommitState;
@@ -20,6 +20,7 @@ import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
+import io.etcdhbase.core.lease.EmptyLeaseExpiryWindowProof;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
@@ -30,8 +31,8 @@ import io.etcdhbase.core.lease.LeaseTimeRules;
 import io.etcdhbase.core.lease.LeaseTimeSource;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
-import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.server.observability.RequestMetrics;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
@@ -190,6 +191,20 @@ public final class LeaseExpiryStepExecutor {
       if (stop <= position.windowStartInclusive()) {
         return completeWithoutChanges(binding, managed, scope, account);
       }
+      if (bucketCount <= EmptyLeaseExpiryWindowProof.MAX_BUCKETS) {
+        long sequence = Math.addExact(binding.baseSequence(), 1);
+        long trustedTime = Math.max(checkpoint.trustedTimeLowerEpochMillis(), observation.nowLowerEpochMillis());
+        var replacement = new LeaseExpiryCheckpoint(owner.epoch(), sequence, bucketCount,
+            binding.baseSequence(), trustedTime, LeaseExpiryCheckpoint.idleAt(stop));
+        return EmptyLeaseExpiryWindowProof.capture(records, checkpoint, replacement, scope, account,
+            page -> metrics.recordLeaseExpiryScan(page.physicalRows(), page.encodedBytes()))
+            .thenCompose(emptyProof -> emptyProof.isPresent()
+                ? persistCheckpoint(binding, owner, previous, observation, replacement.position(), managed,
+                    publicationProof, scope, account, emptyProof)
+                : persistCheckpoint(binding, owner, previous, observation,
+                    new LeaseExpiryCheckpoint.Position(position.windowStartInclusive(), stop, 0, Optional.empty()),
+                    managed, publicationProof, scope, account));
+      }
       return persistCheckpoint(binding, owner, previous, observation,
           new LeaseExpiryCheckpoint.Position(position.windowStartInclusive(), stop, 0,
               Optional.empty()), managed, publicationProof, scope, account);
@@ -344,6 +359,15 @@ public final class LeaseExpiryStepExecutor {
       LeaseTimeObservation observation, LeaseExpiryCheckpoint.Position position,
       ManagedRead managed, CommitAuthorizationProof publicationProof,
       RequestScope scope, BudgetManager.Account account) {
+    return persistCheckpoint(binding, owner, previous, observation, position, managed,
+        publicationProof, scope, account, Optional.empty());
+  }
+
+  private CompletableFuture<InvocationId> persistCheckpoint(InvocationBinding binding,
+      CommitOwnerService.OwnerToken owner, Optional<LeaseExpiryCheckpoint> previous,
+      LeaseTimeObservation observation, LeaseExpiryCheckpoint.Position position,
+      ManagedRead managed, CommitAuthorizationProof publicationProof,
+      RequestScope scope, BudgetManager.Account account, Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     long sequence;
     LeaseExpiryCheckpoint checkpoint;
     try {
@@ -354,7 +378,14 @@ public final class LeaseExpiryStepExecutor {
       checkpoint = new LeaseExpiryCheckpoint(owner.epoch(), sequence, bucketCount,
           binding.baseSequence(), trustedTime, position);
       if (previous.isPresent()) {
-        LeaseExpiryCheckpoint.requireForwardProgress(previous.orElseThrow(), checkpoint);
+        var before = previous.orElseThrow();
+        if (expiryProof.isPresent()) {
+          if (!expiryProof.orElseThrow().proves(records, before, checkpoint, scope)) {
+            throw new IllegalArgumentException("empty-window proof differs from checkpoint");
+          }
+        } else {
+          LeaseExpiryCheckpoint.requireForwardProgress(before, checkpoint);
+        }
       } else if (position.windowStartInclusive() != 0) {
         throw new IllegalArgumentException("initial Lease expiry window must start at zero");
       }
@@ -367,7 +398,7 @@ public final class LeaseExpiryStepExecutor {
         LeaseExpiryCheckpoint.versionIdentity(sequence), checkpoint.encode());
     return preparation.prepare(binding, STEP_RESULT, List.of(record).iterator(),
         managed::finish, scope, account)
-        .thenCompose(sealed -> publish(binding, owner, sealed, publicationProof, scope));
+        .thenCompose(sealed -> publish(binding, owner, sealed, publicationProof, scope, expiryProof));
   }
 
   private void recordExpiryDelayAfterCommit(long deadlineEpochMillis) {
@@ -396,10 +427,13 @@ public final class LeaseExpiryStepExecutor {
 
   private CompletableFuture<InvocationId> publish(InvocationBinding binding,
       CommitOwnerService.OwnerToken owner, LeaseAuxiliaryMutationPreparation.Sealed sealed,
-      CommitAuthorizationProof publicationProof, RequestScope scope) {
+      CommitAuthorizationProof publicationProof, RequestScope scope,
+      Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     return currentBase(binding, owner, scope)
-        .thenCompose(ignored -> publisher.publish(
-            sealed.invocation(), owner, sealed.manifest(), scope, publicationProof))
+        .thenCompose(ignored -> expiryProof.isPresent()
+            ? publisher.publishWithExpiryWindowProof(sealed.invocation(), owner, sealed.manifest(),
+                scope, publicationProof, expiryProof.orElseThrow())
+            : publisher.publish(sealed.invocation(), owner, sealed.manifest(), scope, publicationProof))
         .thenCompose(outcome -> outcome.state() == CommitOutcomeResolver.State.SELECTED_FINALIZED
             ? CompletableFuture.completedFuture(binding.invocationId())
             : CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN)));

@@ -400,7 +400,8 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
   private CompletableFuture<Void> collectRecord(Domain domain, SystemRecordEntry entry, Progress progress,
       SystemRecordRetirement.Permit permit, RequestScope scope) {
     var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity()));
-    var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget, retirement);
+    var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget, retirement,
+        invocation -> proveSelectedClosed(invocation, progress, permit, scope));
     var decoded = SystemRecordGcTarget.decode(domain.recordType(), entry);
     return proof.bounds(decoded, scope).<Void>thenCompose(target -> {
       if (target.revision() >= permit.safeRevision() || target.sequence() >= permit.safeSequence()) {
@@ -429,6 +430,34 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
             });
           }));
     }).exceptionallyCompose(failure -> pauseProofForPublication(proof, failure));
+  }
+
+  /** Installs the same complete receipt used by online GC before releasing a selected root. */
+  private CompletableFuture<Boolean> proveSelectedClosed(SystemRecordEntry entry, Progress progress,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    var binding = InvocationMessages.decode(entry.value().bytes());
+    if (binding.state() != InvocationBinding.State.WINDOW_CLOSED || binding.manifestRoot().isEmpty()) {
+      return CompletableFuture.completedFuture(false);
+    }
+    var outcomes = new CommitOutcomeResolver(retirement.controlStore(),
+        new HBaseCommitDecisionRepository(records));
+    return outcomes.resolveForGc(binding, scope).thenCompose(resolution -> {
+      if (resolution.state() != CommitOutcomeResolver.State.SELECTED_FINALIZED) {
+        return CompletableFuture.completedFuture(false);
+      }
+      return new PreparationClosureProof(records, progress.preparationBudget)
+          .verify(entry, binding, Optional.empty(), scope).thenCompose(proof -> {
+            if (!proof.complete() || proof.continuation().isPresent()) {
+              // This physical proof has only one checkpoint slot. Keep the target protected;
+              // the independent online invocation sweep persists the preparation continuation.
+              return CompletableFuture.completedFuture(false);
+            }
+            var receipt = proof.receipt().orElseThrow();
+            return windows.closeVerified(entry.identity(), entry.value(), receipt, permit, scope)
+                .thenCompose(ignored -> retirement.readInvocationClosureEvidence(entry.identity(), scope))
+                .thenApply(stored -> stored.filter(receipt::equals).isPresent());
+          });
+    });
   }
 
   private static CompletableFuture<Void> pauseProofForPublication(ClosureReferenceProof proof, Throwable failure) {

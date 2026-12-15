@@ -10,13 +10,16 @@ import io.etcdhbase.core.lease.ExpiryCandidateRecord;
 import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseBindingVersion;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
+import io.etcdhbase.core.lease.EmptyLeaseExpiryWindowProof;
 import io.etcdhbase.core.lease.LeaseIdentity;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
 import io.etcdhbase.core.lease.LeaseState;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.scan.BudgetManager;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.Optional;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
@@ -89,6 +92,35 @@ class SystemRecordAuxiliaryMaterializationStoreTest {
 
     try (RequestScope scope = scope()) {
       assertThrows(CompletionException.class, () -> materialization.preflight(candidate, scope).join());
+    }
+  }
+
+  @Test
+  void expiryWindowJumpRequiresMatchingRequestScopedEmptyProof() throws Exception {
+    var records = new MemorySystemRecordStore();
+    var materialization = materialization(records);
+    var before = new LeaseExpiryCheckpoint(1, 1, 4, 0, 1000, LeaseExpiryCheckpoint.idleAt(1000));
+    var after = new LeaseExpiryCheckpoint(1, 2, 4, 1, 1100, LeaseExpiryCheckpoint.idleAt(1101));
+    var candidate = PreparedAuxiliaryRecord.create(TransactionId.create(), 1, 1, 0,
+        SystemRecordType.LEASE_EXPIRY_CHECKPOINT, LeaseExpiryCheckpoint.versionIdentity(2), after.encode());
+    try (var scope = scope()) {
+      records.createIfAbsent(SystemRecordType.LEASE_EXPIRY_CHECKPOINT,
+          LeaseExpiryCheckpoint.versionIdentity(1), before.encode(), scope).join();
+      assertThrows(CompletionException.class, () -> materialization.preflight(candidate, scope).join());
+      var limits = new BudgetManager.Limits(4, 4, 4, 4, 4, 1_000_000, 16L << 20);
+      var account = new BudgetManager(limits, Map.of("group", limits), limits).admit("group", scope,
+          new BudgetManager.Reservation(4096, 64L << 10, 1L << 20, 0, 0));
+      var proof = EmptyLeaseExpiryWindowProof.capture(records, before, after, scope, account, ignored -> {})
+          .join().orElseThrow();
+      materialization.preflight(candidate, scope, Optional.of(proof)).join();
+      try (var unrelated = scope()) {
+        assertThrows(CompletionException.class,
+            () -> materialization.preflight(candidate, unrelated, Optional.of(proof)).join());
+      }
+      var different = new LeaseExpiryCheckpoint(1, 2, 4, 1, 1200, LeaseExpiryCheckpoint.idleAt(1201));
+      var other = PreparedAuxiliaryRecord.create(TransactionId.create(), 1, 1, 0,
+          SystemRecordType.LEASE_EXPIRY_CHECKPOINT, LeaseExpiryCheckpoint.versionIdentity(2), different.encode());
+      assertThrows(CompletionException.class, () -> materialization.preflight(other, scope, Optional.of(proof)).join());
     }
   }
 
@@ -361,6 +393,12 @@ class SystemRecordAuxiliaryMaterializationStoreTest {
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
       }
       return CompletableFuture.completedFuture(true);
+    }
+
+    @Override
+    public CompletableFuture<SystemRecordPage> scanExpiryWindow(int bucket, long start, long stop,
+        Optional<ByteKey> afterIdentity, int maximumEntries, long maximumBytes, RequestScope scope) {
+      return CompletableFuture.completedFuture(new SystemRecordPage(List.of(), Optional.empty(), true, 0));
     }
 
     @Override

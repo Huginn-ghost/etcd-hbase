@@ -169,7 +169,47 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
             storedConfiguration.map(StoredConfiguration::encoded)));
   }
 
+  /** Accepts only the new empty registry and bounded abandoned initialization rows on restore. */
+  public CompletableFuture<Boolean> validatesPristineRestoreRecord(
+      ByteKey identity, ByteKey value, RequestScope scope) {
+    Objects.requireNonNull(identity, "identity");
+    Objects.requireNonNull(value, "value");
+    Objects.requireNonNull(scope, "scope");
+    if (!active(scope)) return failed(inactive(scope));
+    if (validatesBackupRecord(identity, value)) {
+      for (int shard = 0; shard < configuration.shardCount(); shard++) {
+        if (identity.equals(shardIdentity(shard))) {
+          return CompletableFuture.completedFuture(isEmpty(SnapshotPinRecordCodec.decodeShard(value)));
+        }
+      }
+      return CompletableFuture.completedFuture(true);
+    }
+    return validatesAbandonedBackupRecord(identity, value, scope);
+  }
+
   SnapshotPinConfiguration configuration() { return configuration; }
+
+  /** Reads the geometry of an already sealed registry without adopting its incarnation. */
+  public static CompletableFuture<SnapshotPinConfiguration> readSealedConfiguration(
+      SystemRecordStore records, RequestScope scope) {
+    Objects.requireNonNull(records, "records");
+    Objects.requireNonNull(scope, "scope");
+    if (!active(scope)) return failed(inactive(scope));
+    return records.read(SystemRecordType.SNAPSHOT_PIN, CONFIGURATION_ID, scope)
+        .thenCombine(records.read(SystemRecordType.SNAPSHOT_PIN, INITIALIZATION_ID, scope),
+            (configurationValue, initializationValue) -> {
+              if (!active(scope)) throw new CompletionException(inactive(scope));
+              var configuration = SnapshotPinRecordCodec.decodeConfiguration(configurationValue.orElseThrow(
+                  () -> new IllegalStateException("snapshot pin configuration is missing")));
+              var initialization = SnapshotPinRecordCodec.decodeInitialization(initializationValue.orElseThrow(
+                  () -> new IllegalStateException("snapshot pin initialization witness is missing")));
+              if (initialization.attempts() > MAX_INITIALIZATION_ATTEMPTS
+                  || initialization.sealedRegistryId().filter(configuration.registryId()::equals).isEmpty()) {
+                throw new IllegalStateException("snapshot pin registry is not sealed");
+              }
+              return configuration.configuration();
+            });
+  }
 
   /** Opens an established registry or resumes an initialization with a durable witness. */
   public static CompletableFuture<SnapshotPinManager> open(SystemRecordStore records,

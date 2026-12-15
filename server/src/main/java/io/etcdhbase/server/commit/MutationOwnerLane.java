@@ -12,8 +12,10 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.server.observability.RequestMetrics;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Serializes forwarded mutations before the receiver captures and binds their logical base. */
@@ -25,29 +27,40 @@ public final class MutationOwnerLane {
   private final MutationForwardReceiver receiver;
   private final LongSupplier nanoTime;
   private final RequestMetrics metrics;
+  private final CommitDiagnostic diagnostic;
 
   public MutationOwnerLane(String tableGroup, SerialMutationQueue queue,
       MutationForwardReceiver receiver) {
-    this(tableGroup, queue, receiver, System::nanoTime, new RequestMetrics());
+    this(tableGroup, queue, receiver, System::nanoTime, new RequestMetrics(),
+        CommitDiagnostic.disabledSink());
   }
 
   public MutationOwnerLane(String tableGroup, SerialMutationQueue queue,
       MutationForwardReceiver receiver, RequestMetrics metrics) {
-    this(tableGroup, queue, receiver, System::nanoTime, metrics);
+    this(tableGroup, queue, receiver, System::nanoTime, metrics,
+        CommitDiagnostic.disabledSink());
+  }
+
+  MutationOwnerLane(String tableGroup, SerialMutationQueue queue,
+      MutationForwardReceiver receiver, RequestMetrics metrics, Consumer<String> diagnostic) {
+    this(tableGroup, queue, receiver, System::nanoTime, metrics, diagnostic);
   }
 
   MutationOwnerLane(String tableGroup, SerialMutationQueue queue,
       MutationForwardReceiver receiver, LongSupplier nanoTime) {
-    this(tableGroup, queue, receiver, nanoTime, new RequestMetrics());
+    this(tableGroup, queue, receiver, nanoTime, new RequestMetrics(),
+        CommitDiagnostic.disabledSink());
   }
 
   private MutationOwnerLane(String tableGroup, SerialMutationQueue queue,
-      MutationForwardReceiver receiver, LongSupplier nanoTime, RequestMetrics metrics) {
+      MutationForwardReceiver receiver, LongSupplier nanoTime, RequestMetrics metrics,
+      Consumer<String> diagnostic) {
     this.tableGroup = Objects.requireNonNull(tableGroup, "tableGroup");
     this.queue = Objects.requireNonNull(queue, "queue");
     this.receiver = Objects.requireNonNull(receiver, "receiver");
     this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     this.metrics = Objects.requireNonNull(metrics, "metrics");
+    this.diagnostic = CommitDiagnostic.from(diagnostic);
     if (tableGroup.isBlank()) throw new IllegalArgumentException("table group is required");
   }
 
@@ -60,16 +73,20 @@ public final class MutationOwnerLane {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(scope, "scope");
     if (!tableGroup.equals(request.tableGroupId())) {
+      diagnostic.record("lane-rejected-table-group");
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
     }
     final MutationOperationEnvelope.Kind operationKind;
     try { operationKind = MutationOperationEnvelope.kind(request.operationBytes()); }
     catch (IllegalArgumentException malformed) {
+      diagnostic.record("lane-rejected-operation-envelope");
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
     }
     if (operationKind == MutationOperationEnvelope.Kind.COMPACT) {
+      diagnostic.record("lane-rejected-compaction");
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.PERMISSION));
     }
+    if (diagnostic.enabled()) diagnostic.record("lane-received:" + operationKind);
     long entered = nanoTime.getAsLong();
     long bytes = ENVELOPE_ALLOWANCE + 8L * request.operationBytes().length()
         + 2L * request.authorizationContextReference().length() + 2L * tableGroup.length();
@@ -78,44 +95,20 @@ public final class MutationOwnerLane {
     BackupWriterTicket.Kind ticketKind = writerKind(operationKind);
     var ticketId = BackupWriterTicketWork.ticketIdForInvocation(request.invocationId());
     try {
-      java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> work = serviceScope -> {
-        long elapsed = nanoTime.getAsLong() - entered;
-        if (operationKind == MutationOperationEnvelope.Kind.PUT) {
-          metrics.recordPutStage(RequestMetrics.PutStage.QUEUE, Math.max(0, elapsed));
-        } else if (operationKind == MutationOperationEnvelope.Kind.LEASE_KEEP_ALIVE) {
-          metrics.recordLeaseRenewalStage(
-              RequestMetrics.LeaseRenewalStage.QUEUE, Math.max(0, elapsed));
-        } else if (operationKind == MutationOperationEnvelope.Kind.LEASE_REVOKE
-            || operationKind == MutationOperationEnvelope.Kind.LEASE_EXPIRY_STEP) {
-          metrics.recordLeaseRevocationStage(
-              RequestMetrics.LeaseRevocationStage.QUEUE, Math.max(0, elapsed));
-        } else if (operationKind != MutationOperationEnvelope.Kind.LEASE_GRANT) {
-          metrics.recordTxnStage(RequestMetrics.TxnStage.QUEUE, Math.max(0, elapsed));
-        }
-        long remaining = elapsed < 0 || elapsed >= request.remainingTimeoutNanos()
-            ? 0 : Math.min(request.remainingTimeoutNanos() - elapsed, serviceScope.remainingDeadlineNanos());
-        if (remaining <= 0) {
-          return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.TIMEOUT));
-        }
-        MutationForwardRequest delivered = new MutationForwardRequest(request.tableGroupId(),
-            request.invocationId(), request.requestDigest(), request.authorizationScopeDigest(),
-            request.authorizationContextReference(), request.expectedOwnerEpoch(), remaining,
-            request.hopCount(), request.operationBytes());
-        return BackupWriterTicketWork.runForCurrentOwner(receiver.controlStore(), tableGroup,
-            ticketKind, ticketId,
-            serviceScope,
-            admitted -> receiver.receive(peerIdentity, delivered, admitted)
-                .thenApply(reply -> validateReceipt(request, reply)),
-            reply -> !(reply instanceof OwnerForwarding.Unknown unknown
-                && uncertain(unknown.category())));
-      };
+      java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> work =
+          serviceScope -> processQueued(peerIdentity, request, operationKind, ticketKind,
+              ticketId, entered, serviceScope);
       java.util.function.Function<RequestScope, CompletableFuture<OwnerForwarding.Reply>> enqueue =
           admitted -> {
             CompletableFuture<OwnerForwarding.Reply> submitted = reserved
                 ? queue.submitReserved(bytes, admitted, work)
                 : queue.submit(bytes, admitted, work);
             return submitted.handle((reply, failure) -> {
-              if (failure == null) return reply;
+              if (failure == null) {
+                if (diagnostic.enabled()) diagnostic.record("lane-receiver-reply:" + describe(reply));
+                return reply;
+              }
+              diagnostic.record("lane-queue-failure:" + category(failure));
               if (Boolean.getBoolean("etcdhbase.m4.debug.failures")) {
                 Throwable cause = CompletionFailures.unwrapCompletion(failure);
                 System.err.println("[M4 diagnostic] Mutation owner lane failure: " + cause.getClass().getName());
@@ -124,17 +117,82 @@ public final class MutationOwnerLane {
               return new OwnerForwarding.Unknown(category(failure));
             });
           };
+      diagnostic.record("lane-writer-ticket-admission");
       return new BackupWriterTicketManager(receiver.controlStore())
-          .mayEnterLocalQueue(ticketId, tableGroup, ticketKind,
-              request.expectedOwnerEpoch(), scope)
+          .mayEnterLocalQueue(ticketId, tableGroup, ticketKind, request.expectedOwnerEpoch(), scope)
           .thenCompose(admitted -> admitted
               ? enqueue.apply(scope)
               : CompletableFuture.completedFuture(
                   new OwnerForwarding.Unknown(BackendFailure.Category.UNAVAILABLE)))
-          .exceptionally(failure -> new OwnerForwarding.Unknown(category(failure)));
+          .exceptionally(failure -> {
+            Throwable cause = CompletionFailures.unwrapCompletion(failure);
+            diagnostic.record("lane-ticket-or-dispatch-failure:" + category(cause) + ":"
+                + cause.getClass().getSimpleName());
+            return new OwnerForwarding.Unknown(category(failure));
+          });
     } catch (RuntimeException failure) {
+      diagnostic.record("lane-setup-failure:" + category(failure) + ":"
+          + CompletionFailures.unwrapCompletion(failure).getClass().getSimpleName());
       return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(category(failure)));
     }
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> processQueued(String peerIdentity,
+      MutationForwardRequest request, MutationOperationEnvelope.Kind operationKind,
+      BackupWriterTicket.Kind ticketKind, UUID ticketId, long entered,
+      RequestScope serviceScope) {
+    long elapsed = nanoTime.getAsLong() - entered;
+    recordQueueTime(operationKind, elapsed);
+    long remaining = elapsed < 0 || elapsed >= request.remainingTimeoutNanos()
+        ? 0 : Math.min(request.remainingTimeoutNanos() - elapsed, serviceScope.remainingDeadlineNanos());
+    if (remaining <= 0) {
+      diagnostic.record("lane-queue-timeout");
+      return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(BackendFailure.Category.TIMEOUT));
+    }
+    diagnostic.record("lane-receiver-dispatch");
+    MutationForwardRequest delivered = new MutationForwardRequest(request.tableGroupId(),
+        request.invocationId(), request.requestDigest(), request.authorizationScopeDigest(),
+        request.authorizationContextReference(), request.expectedOwnerEpoch(), remaining,
+        request.hopCount(), request.operationBytes());
+    return BackupWriterTicketWork.runForCurrentOwner(receiver.controlStore(), tableGroup,
+        ticketKind, ticketId, serviceScope,
+        admitted -> receiveAndValidate(peerIdentity, request, delivered, admitted),
+        reply -> !(reply instanceof OwnerForwarding.Unknown unknown
+            && uncertain(unknown.category())));
+  }
+
+  private void recordQueueTime(MutationOperationEnvelope.Kind operationKind, long elapsed) {
+    long nonNegativeElapsed = Math.max(0, elapsed);
+    if (operationKind == MutationOperationEnvelope.Kind.PUT) {
+      metrics.recordPutStage(RequestMetrics.PutStage.QUEUE, nonNegativeElapsed);
+      return;
+    }
+    if (operationKind == MutationOperationEnvelope.Kind.LEASE_KEEP_ALIVE) {
+      metrics.recordLeaseRenewalStage(RequestMetrics.LeaseRenewalStage.QUEUE, nonNegativeElapsed);
+      return;
+    }
+    if (operationKind == MutationOperationEnvelope.Kind.LEASE_REVOKE
+        || operationKind == MutationOperationEnvelope.Kind.LEASE_EXPIRY_STEP) {
+      metrics.recordLeaseRevocationStage(RequestMetrics.LeaseRevocationStage.QUEUE,
+          nonNegativeElapsed);
+      return;
+    }
+    if (operationKind != MutationOperationEnvelope.Kind.LEASE_GRANT) {
+      metrics.recordTxnStage(RequestMetrics.TxnStage.QUEUE, nonNegativeElapsed);
+    }
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> receiveAndValidate(String peerIdentity,
+      MutationForwardRequest original, MutationForwardRequest delivered, RequestScope admitted) {
+    return receiver.receive(peerIdentity, delivered, admitted)
+        .thenApply(reply -> validateReceipt(original, reply));
+  }
+
+  private static String describe(OwnerForwarding.Reply reply) {
+    if (reply instanceof OwnerForwarding.Unknown unknown) return "unknown/" + unknown.category();
+    if (reply instanceof OwnerForwarding.Rejected rejected) return "rejected/" + rejected.category();
+    if (reply instanceof OwnerForwarding.Completed) return "completed";
+    return reply.getClass().getSimpleName();
   }
 
   private static OwnerForwarding.Reply validateReceipt(

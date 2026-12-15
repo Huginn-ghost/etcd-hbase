@@ -1,8 +1,10 @@
 package io.etcdhbase.core.maintenance;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.SystemRecordType;
@@ -20,6 +22,22 @@ class GenerationRebuildPlanTest {
   private static final ByteKey SOURCE_PROFILE = digest(1);
   private static final ByteKey TARGET_PROFILE = digest(2);
   private static final ByteKey DESCRIPTOR = digest(3);
+
+  @Test
+  void restorePolicyExcludesSourceInvocationResultsAndPinIncarnations() {
+    var mapping = new GenerationRebuildPlan.SystemTableMapping("system", name("ns:system"),
+        name("ns:new-system"), digest(4), digest(6), 2, 2,
+        GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES);
+    assertFalse(mapping.retainedRecordTypes().contains(SystemRecordType.INVOCATION));
+    assertFalse(mapping.retainedRecordTypes().contains(SystemRecordType.RESULT));
+    assertFalse(mapping.retainedRecordTypes().contains(SystemRecordType.SNAPSHOT_PIN));
+    assertTrue(mapping.retainedRecordTypes().contains(SystemRecordType.LEASE_BINDING));
+    assertTrue(mapping.retainedRecordTypes().contains(SystemRecordType.EVENT_REVISION_INDEX));
+    var unrecognized = new ArrayList<>(mapping.retainedRecordTypes());
+    unrecognized.remove(SystemRecordType.LEASE_BINDING);
+    assertThrows(IllegalArgumentException.class, () -> new GenerationRebuildPlan.SystemTableMapping(
+        "system", name("ns:system"), name("ns:new-system"), digest(4), digest(6), 2, 2, unrecognized));
+  }
 
   @Test
   void canonicalizesTableOrderAndCopiesCallerLists() {

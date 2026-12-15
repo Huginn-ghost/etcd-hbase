@@ -3,11 +3,12 @@ package io.etcdhbase.core.commit;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
+import io.etcdhbase.core.lease.EmptyLeaseExpiryWindowProof;
 import io.etcdhbase.core.lease.ExpiryCandidateIdentity;
 import io.etcdhbase.core.lease.ExpiryCandidateRecord;
-import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseBindingIdentity;
 import io.etcdhbase.core.lease.LeaseBindingVersion;
+import io.etcdhbase.core.lease.LeaseEnumerationPointer;
 import io.etcdhbase.core.lease.LeaseExpiryCheckpoint;
 import io.etcdhbase.core.lease.LeaseRecordIdentity;
 import io.etcdhbase.core.lease.LeaseState;
@@ -51,8 +52,15 @@ public final class SystemRecordAuxiliaryMaterializationStore
 
   @Override
   public CompletableFuture<Void> preflight(PreparedAuxiliaryRecord record, RequestScope scope) {
+    return preflight(record, scope, Optional.empty());
+  }
+
+  @Override
+  public CompletableFuture<Void> preflight(PreparedAuxiliaryRecord record, RequestScope scope,
+      Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     Objects.requireNonNull(record, "record");
     Objects.requireNonNull(scope, "scope");
+    Objects.requireNonNull(expiryProof, "expiryProof");
     try {
       validateRecord(record, targetSequence(record));
     } catch (RuntimeException failure) {
@@ -62,7 +70,7 @@ public final class SystemRecordAuxiliaryMaterializationStore
       if (record.targetType() == SystemRecordType.LEASE_ENUMERATION) {
         validatePointerBeforeSelection(record, existing);
       } else if (record.targetType() == SystemRecordType.LEASE_EXPIRY_CHECKPOINT) {
-        return validateCheckpointBeforeSelection(record, existing, scope);
+        return validateCheckpointBeforeSelection(record, existing, scope, expiryProof);
       } else if (record.targetType() == SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT) {
         return validateEventCheckpointBeforeSelection(record, existing, scope);
       } else if (existing.isPresent() && !existing.orElseThrow().equals(record.payload())) {
@@ -282,7 +290,7 @@ public final class SystemRecordAuxiliaryMaterializationStore
   }
 
   private CompletableFuture<Void> validateCheckpointBeforeSelection(PreparedAuxiliaryRecord record,
-      Optional<ByteKey> existing, RequestScope scope) {
+      Optional<ByteKey> existing, RequestScope scope, Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     LeaseExpiryCheckpoint replacement = LeaseExpiryCheckpoint.decode(record.payload());
     if (!record.targetIdentity().equals(LeaseExpiryCheckpoint.versionIdentity(replacement.sequence()))
         || replacement.sequence() != targetSequence(record)
@@ -306,7 +314,9 @@ public final class SystemRecordAuxiliaryMaterializationStore
       try {
         LeaseExpiryCheckpoint.requireForwardProgress(current, replacement);
       } catch (IllegalArgumentException stale) {
-        throw conflict("Lease expiry checkpoint does not advance protected durable progress");
+        if (expiryProof.filter(proof -> proof.proves(records, current, replacement, scope)).isEmpty()) {
+          throw conflict("Lease expiry checkpoint does not advance protected durable progress");
+        }
       }
     });
   }
