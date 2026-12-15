@@ -38,6 +38,13 @@ image = load("runtime_image", "runtime-image.py")
 packaged = load("packaged_runtime", "packaged-runtime.py")
 
 
+def successful_build_record(run, tested):
+    record = {"run": run, "jars": {"server.jar": "a" * 64}}
+    if tested:
+        return dict(record, test_execution="passed", tests=3, failures=0, errors=0, skipped=0)
+    return dict(record, test_execution="not-run", test_report_files=[], test_summary_lines=0)
+
+
 @contextmanager
 def _controlled_process_group():
     program = "import os,signal,sys; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); sys.stdin.readline(); os._exit(0)"
@@ -94,6 +101,50 @@ class DeliveryTest(unittest.TestCase):
         for second in ({}, {"spi.jar": "same"}, dict(first, **{"server.jar": "changed"})):
             with self.assertRaises(ValueError):
                 repro.compare_jars(first, second)
+
+    def test_public_build_pair_tests_once_and_compares_a_second_clean_build(self):
+        source = {"checkout": "fixture"}
+        records = [successful_build_record(1, True), successful_build_record(2, False)]
+        with mock.patch.object(repro, "build_once", side_effect=records) as build:
+            result = repro.build_pair(self.root, ["m0-public"], "install", source)
+        build.assert_has_calls([
+            mock.call(self.root, 1, repro.maven_command(["m0-public"], "install"),
+                      source, artifact_only=False),
+            mock.call(self.root, 2, repro.maven_command(["m0-public"], "install", True),
+                      source, artifact_only=True),
+        ])
+        self.assertEqual(2, build.call_count)
+        self.assertEqual("J09-tested-build-pair", result["phase"])
+        self.assertTrue(result["identical_jars"])
+        self.assertEqual(["passed", "not-run"], [r["test_execution"] for r in result["builds"]])
+        self.assertEqual(3, result["builds"][0]["tests"])
+        self.assertNotIn("tests", result["builds"][1])
+
+    def test_artifact_only_build_pair_remains_untested_in_both_builds(self):
+        records = [successful_build_record(run, False) for run in (1, 2)]
+        with mock.patch.object(repro, "build_once", side_effect=records) as build:
+            result = repro.build_pair(self.root, ["m0-public"], "install", {}, artifact_only=True)
+        self.assertTrue(all(call.kwargs["artifact_only"] for call in build.call_args_list))
+        self.assertEqual(2, build.call_count)
+        self.assertEqual("J09-artifact-only", result["phase"])
+        self.assertTrue(result["artifact_only"])
+        self.assertEqual("not-run", result["test_execution"])
+        self.assertNotIn("comparison_command", result)
+
+    def test_failed_tested_build_stops_before_the_comparison_build(self):
+        with mock.patch.object(repro, "build_once", side_effect=ValueError("test failure")) as build:
+            with self.assertRaisesRegex(ValueError, "test failure"):
+                repro.build_pair(self.root, ["m0-public"], "install", {})
+        self.assertEqual(1, build.call_count)
+        self.assertFalse((self.root / "summary.json").exists())
+
+    def test_build_pair_rejects_a_changed_comparison_jar(self):
+        records = [successful_build_record(1, True), successful_build_record(2, False)]
+        records[1]["jars"] = {"server.jar": "b" * 64}
+        with mock.patch.object(repro, "build_once", side_effect=records):
+            with self.assertRaisesRegex(ValueError, "JAR inventories or SHA-256 values differ"):
+                repro.build_pair(self.root, ["m0-public"], "install", {})
+        self.assertFalse((self.root / "summary.json").exists())
 
     def test_artifact_only_build_skips_test_collection_and_records_that_status(self):
         command = repro.maven_command(["m0-public"], "install", artifact_only=True)
@@ -161,7 +212,8 @@ class DeliveryTest(unittest.TestCase):
                         mock.patch.object(repro, "run_logged", side_effect=build_with_test_evidence), \
                         mock.patch.object(repro, "require_unchanged_source"), \
                         mock.patch.object(repro, "packaged_jars", return_value={"server.jar": "a" * 64}), \
-                        self.assertRaisesRegex(ValueError, "executed tests or produced test reports"):
+                        self.assertRaisesRegex(
+                            ValueError, "artifact-only Maven build (executed tests|produced test reports)"):
                     repro.build_once(artifact_root, 1, command, {"checkout": "fixture"}, artifact_only=True)
 
     def jar(self, directory, name):

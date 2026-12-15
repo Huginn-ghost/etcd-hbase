@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify two frozen clean builds, actual tests, and every packaged module JAR."""
+"""Test one clean build and compare every JAR against a second clean build."""
 from __future__ import annotations
 import argparse
 import datetime
@@ -13,23 +13,18 @@ import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from evidence import M0_JAVA_MODULES as MODULES, M0_REQUIRED_SUITES as REQUIRED, java_reports, require_unchanged_source
+from evidence import (
+    ARTIFACT_ONLY_SKIP_ARGUMENTS,
+    M0_JAVA_MODULES as MODULES,
+    M0_REQUIRED_SUITES as REQUIRED,
+    java_reports,
+    require_no_java_test_execution,
+    require_unchanged_source,
+)
 from build_process import run_logged
 
 ROOT = Path(__file__).resolve().parents[2]
 MAVEN_WRAPPER_STARTUP_ATTEMPTS = 4
-# m0-public sets j03.skipWire=false; the server Failsafe configuration binds
-# skipITs to that property, so artifact-only builds must override it explicitly.
-ARTIFACT_ONLY_SKIP_ARGUMENTS = (
-    "-DskipTests=true",
-    "-DskipITs=true",
-    "-Dj03.skipWire=true",
-)
-TEST_REPORT_DIRECTORIES = ("surefire-reports", "failsafe-reports")
-TEST_RUN_SUMMARY = re.compile(
-    r"\bTests run:\s*\d+\s*,\s*Failures:\s*\d+\s*,\s*Errors:\s*\d+\s*,\s*Skipped:\s*\d+\b",
-    re.IGNORECASE,
-)
 TRANSIENT_WRAPPER_HTTP_FAILURE = re.compile(
     r"Server returned HTTP response code: (?:408|425|429|500|502|503|504)\b"
 )
@@ -71,23 +66,6 @@ def _is_artifact_only_command(command):
                for argument in ARTIFACT_ONLY_SKIP_ARGUMENTS)
 
 
-def _artifact_only_test_evidence(root, log):
-    report_files = []
-    for module in MODULES:
-        for report_name in TEST_REPORT_DIRECTORIES:
-            directory = root / module / "target" / report_name
-            if directory.is_symlink():
-                report_files.append(str(directory.relative_to(root)))
-            elif directory.is_dir():
-                report_files.extend(str(path.relative_to(root)) for path in directory.iterdir())
-    report_files.sort()
-    with log.open(errors="replace") as stream:
-        summary_lines = sum(1 for line in stream if TEST_RUN_SUMMARY.search(line))
-    if report_files or summary_lines:
-        raise ValueError("artifact-only Maven build executed tests or produced test reports")
-    return report_files, summary_lines
-
-
 def prepare_maven_wrapper(output):
     """Warm the pinned Maven distribution, retrying only transient wrapper downloads."""
     command = [str(ROOT / "scripts/dev/mvn21.sh"), "--version"]
@@ -122,20 +100,20 @@ def build_once(output, run, command, source, artifact_only=False):
         print("\n".join((directory / "maven.log").read_text().splitlines()[-70:]), file=sys.stderr)
         raise ValueError(f"clean Maven build {run} failed")
     require_unchanged_source(ROOT, source)
-    test_report_files, test_summary_lines = ([], 0)
     if artifact_only:
-        test_report_files, test_summary_lines = _artifact_only_test_evidence(ROOT, directory / "maven.log")
+        require_no_java_test_execution(ROOT, directory / "maven.log", MODULES)
     jars = packaged_jars()
     if artifact_only:
         summary = {"run": run, "jars": jars, "test_execution": "not-run",
-                   "test_report_files": test_report_files, "test_summary_lines": test_summary_lines}
+                   "test_report_files": [], "test_summary_lines": 0}
     else:
         paths, suites = java_reports(ROOT, REQUIRED, MODULES)
         for path in paths:
             destination = directory / "reports" / path.relative_to(ROOT)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, destination)
-        summary = {"run": run, "jars": jars, "tests": sum(suite["tests"] for suite in suites.values()),
+        summary = {"run": run, "jars": jars, "test_execution": "passed",
+                   "tests": sum(suite["tests"] for suite in suites.values()),
                    "failures": 0, "errors": 0, "skipped": 0, "suites": suites}
     (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if artifact_only:
@@ -143,6 +121,27 @@ def build_once(output, run, command, source, artifact_only=False):
     else:
         print(f"clean build {run}/2 passed: {summary['tests']} Java tests, {len(jars)} JARs", flush=True)
     return summary
+
+
+def build_pair(output, profiles, phase, source, artifact_only=False):
+    command = maven_command(profiles, phase, artifact_only=artifact_only)
+    first = build_once(output, 1, command, source, artifact_only=artifact_only)
+    comparison = maven_command(profiles, phase, artifact_only=True)
+    second = build_once(output, 2, comparison, source, artifact_only=True)
+    compare_jars(first["jars"], second["jars"])
+    if artifact_only:
+        return dict(source, phase="J09-artifact-only", command=command[1:], jars=second["jars"],
+                    builds=[{key: item[key] for key in (
+                        "run", "test_execution", "test_report_files", "test_summary_lines")}
+                        for item in (first, second)],
+                    artifact_only=True, test_execution="not-run", identical_jars=True)
+    tested = {key: first[key] for key in (
+        "run", "test_execution", "tests", "failures", "errors", "skipped")}
+    untested = {key: second[key] for key in (
+        "run", "test_execution", "test_report_files", "test_summary_lines")}
+    return dict(source, phase="J09-tested-build-pair", command=command[1:],
+                comparison_command=comparison[1:], jars=second["jars"],
+                builds=[tested, untested], identical_jars=True)
 
 
 def main():
@@ -162,26 +161,13 @@ def main():
     source = json.loads((output / "source.json").read_text())
     require_unchanged_source(ROOT, source)
     source["source_tree"] = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
-    # m0-public explicitly includes J03 and J07 ITs. No skip flag is used.
+    # The tested build includes the complete m0-public unit and integration suites.
     profiles = args.profile or ["m0-public"]
-    command = maven_command(profiles, args.phase, artifact_only=args.artifact_only)
     prepare_maven_wrapper(output)
-    first, second = [build_once(output, run, command, source, artifact_only=args.artifact_only)
-                     for run in (1, 2)]
-    compare_jars(first["jars"], second["jars"])
-    if args.artifact_only:
-        source.update(phase="J09-artifact-only", command=command[1:], jars=second["jars"],
-                      builds=[{"run": item["run"], "test_execution": "not-run",
-                               "test_report_files": item["test_report_files"],
-                               "test_summary_lines": item["test_summary_lines"]} for item in (first, second)],
-                      artifact_only=True, test_execution="not-run", identical_jars=True,
-                      ended_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
-    else:
-        source.update(phase="J09-reproducible", command=command[1:], jars=second["jars"],
-                      builds=[{"run": item["run"], "tests": item["tests"], "failures": 0, "errors": 0, "skipped": 0} for item in (first, second)],
-                      identical_jars=True, ended_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
-    (output / "summary.json").write_text(json.dumps(source, indent=2) + "\n")
-    print(f"reproducibility passed: {len(second['jars'])} JARs have identical SHA-256; {output}")
+    summary = build_pair(output, profiles, args.phase, source, artifact_only=args.artifact_only)
+    summary["ended_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"reproducibility passed: {len(summary['jars'])} JARs have identical SHA-256; {output}")
 
 
 if __name__ == "__main__":

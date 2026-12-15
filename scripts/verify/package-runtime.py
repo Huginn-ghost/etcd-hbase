@@ -66,8 +66,8 @@ def stage(output, verification):
     require_unchanged_source(ROOT, verification)
     if verification.get("identical_jars") is not True or not verification.get("jars"):
         raise ValueError("runtime staging requires successful reproducible-build evidence")
-    # install ran after verify in both builds; the isolated local repository now
-    # holds these exact project JARs. Never accept target/classes as a substitute.
+    # Both clean builds installed these identical JARs into the isolated repository.
+    # Test execution belongs to the tested build, never to target/classes or staging.
     project_outputs = {Path(path).name: digest for path, digest in verification["jars"].items()
                        if any(path.startswith(module + "/target/") for module in PROJECT_MODULES) and not path.endswith("-tests.jar")}
     if len(project_outputs) != len(PROJECT_MODULES):

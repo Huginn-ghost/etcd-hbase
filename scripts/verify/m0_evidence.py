@@ -2,7 +2,14 @@
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-from evidence import M0_JAVA_MODULES, M0_REQUIRED_SUITES, go_report, java_reports
+from evidence import (
+    ARTIFACT_ONLY_SKIP_ARGUMENTS,
+    M0_JAVA_MODULES,
+    M0_REQUIRED_SUITES,
+    go_report,
+    java_reports,
+    require_no_java_test_execution,
+)
 from runtime_probe import check_observation
 
 STEPS = ("guards", "public-policy", "module-lock", "module-verify", "go-test", "go-race", "go-vet",
@@ -33,21 +40,51 @@ def validate_steps(steps):
 def validate_reproducible(output, source):
     directory = output / "reproducible"
     summary = read_json(directory / "summary.json")
-    if summary["checkout"] != source["checkout"] or summary["tracked_dirty"] or summary["identical_jars"] is not True or summary["command"] != ["-B", "-ntp", "-Pm0-public", "clean", "install"]:
+    command = ["-B", "-ntp", "-Pm0-public", "clean", "install"]
+    comparison = command[:3] + list(ARTIFACT_ONLY_SKIP_ARGUMENTS) + command[3:]
+    if (summary.get("phase") != "J09-tested-build-pair"
+            or summary["checkout"] != source["checkout"] or summary["tracked_dirty"]
+            or summary["identical_jars"] is not True or summary["command"] != command
+            or summary.get("comparison_command") != comparison):
         raise ValueError("build evidence is not a frozen full public build")
     builds = []
     for run in (1, 2):
         record = read_json(directory / f"run-{run}/summary.json")
-        _, suites = java_reports(directory / f"run-{run}/reports", M0_REQUIRED_SUITES, M0_JAVA_MODULES)
-        count = sum(suite["tests"] for suite in suites.values())
-        if record["run"] != run or record["suites"] != suites or record["tests"] != count or any(record[key] for key in ("failures", "errors", "skipped")):
-            raise ValueError("reproducible build counters contradict actual XML reports")
-        if record["jars"] != summary["jars"] or len(record["jars"]) != 9 or {Path(path).parts[0] for path in record["jars"]} != set(M0_JAVA_MODULES):
+        if (record["run"] != run or record["jars"] != summary["jars"]
+                or len(record["jars"]) != 9
+                or {Path(path).parts[0] for path in record["jars"]} != set(M0_JAVA_MODULES)):
             raise ValueError("reproducible JAR inventory differs between builds")
-        builds.append({"run": run, "tests": count, "failures": 0, "errors": 0, "skipped": 0})
+        if run == 1:
+            builds.append(_tested_build(directory / "run-1", record))
+        else:
+            builds.append(_comparison_build(directory / "run-2", record))
     if summary["builds"] != builds:
         raise ValueError("aggregate build counters contradict the two builds")
     return summary
+
+
+def _tested_build(directory, record):
+    _, suites = java_reports(directory / "reports", M0_REQUIRED_SUITES, M0_JAVA_MODULES)
+    count = sum(suite["tests"] for suite in suites.values())
+    if (record.get("test_execution") != "passed" or record["suites"] != suites
+            or record["tests"] != count
+            or any(record[key] for key in ("failures", "errors", "skipped"))):
+        raise ValueError("tested build counters contradict actual XML reports")
+    return {"run": 1, "test_execution": "passed", "tests": count,
+            "failures": 0, "errors": 0, "skipped": 0}
+
+
+def _comparison_build(directory, record):
+    if (record.get("test_execution") != "not-run"
+            or record.get("test_report_files") != [] or record.get("test_summary_lines") != 0
+            or {"tests", "failures", "errors", "skipped", "suites"}.intersection(record)):
+        raise ValueError("comparison build must not claim test execution")
+    reports = directory / "reports"
+    if reports.exists() or reports.is_symlink():
+        raise ValueError("comparison build must not contain copied test reports")
+    require_no_java_test_execution(directory, directory / "maven.log", M0_JAVA_MODULES)
+    return {"run": 2, "test_execution": "not-run",
+            "test_report_files": [], "test_summary_lines": 0}
 
 
 def validate_native(directory):

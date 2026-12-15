@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from m0_evidence import STEPS, index_files, validate_reproducible, validate_steps, verify_index, write_index
-from evidence import M0_JAVA_MODULES, M0_REQUIRED_SUITES
+from evidence import ARTIFACT_ONLY_SKIP_ARGUMENTS, M0_JAVA_MODULES, M0_REQUIRED_SUITES
 
 
 class AggregateEvidenceTest(unittest.TestCase):
@@ -32,6 +32,14 @@ class AggregateEvidenceTest(unittest.TestCase):
         jars["hbase/target/hbase-fixture-tests.jar"] = "b" * 64
         for run in (1, 2):
             directory = self.root / f"reproducible/run-{run}"
+            directory.mkdir(parents=True)
+            if run == 2:
+                summary = {"run": run, "test_execution": "not-run", "test_report_files": [],
+                           "test_summary_lines": 0, "jars": jars}
+                (directory / "summary.json").write_text(json.dumps(summary))
+                (directory / "maven.log").write_text("[INFO] BUILD SUCCESS\n")
+                builds.append({key: value for key, value in summary.items() if key != "jars"})
+                continue
             suites = {}
             for name in M0_REQUIRED_SUITES:
                 module = name.split(".")[2]
@@ -42,18 +50,23 @@ class AggregateEvidenceTest(unittest.TestCase):
                 ET.SubElement(suite, "testcase", name="contract")
                 ET.ElementTree(suite).write(path)
                 suites[name] = counts
-            summary = {"run": run, "tests": len(suites), "failures": 0, "errors": 0, "skipped": 0, "suites": suites, "jars": jars}
+            summary = {"run": run, "test_execution": "passed", "tests": len(suites),
+                       "failures": 0, "errors": 0, "skipped": 0, "suites": suites, "jars": jars}
             (directory / "summary.json").write_text(json.dumps(summary))
-            builds.append({key: summary[key] for key in ("run", "tests", "failures", "errors", "skipped")})
-        summary = {"checkout": "fixture", "tracked_dirty": False, "identical_jars": True,
+            builds.append({key: summary[key] for key in (
+                "run", "test_execution", "tests", "failures", "errors", "skipped")})
+        summary = {"phase": "J09-tested-build-pair", "checkout": "fixture",
+                   "tracked_dirty": False, "identical_jars": True,
                    "command": ["-B", "-ntp", "-Pm0-public", "clean", "install"], "builds": builds, "jars": jars}
+        summary["comparison_command"] = (summary["command"][:3]
+                                         + list(ARTIFACT_ONLY_SKIP_ARGUMENTS) + ["clean", "install"])
         (self.root / "reproducible/summary.json").write_text(json.dumps(summary))
 
     def test_build_summary_needs_actual_xml_and_identical_artifact_inventories(self):
         self.build_reports()
         source = {"checkout": "fixture"}
         validate_reproducible(self.root, source)
-        report = next((self.root / "reproducible/run-2/reports").rglob("TEST-*.xml"))
+        report = next((self.root / "reproducible/run-1/reports").rglob("TEST-*.xml"))
         original = report.read_bytes()
         suite = ET.fromstring(original)
         ET.SubElement(suite.find("testcase"), "skipped")
@@ -62,14 +75,53 @@ class AggregateEvidenceTest(unittest.TestCase):
             validate_reproducible(self.root, source)
         report.write_bytes(original)
         summary_path = self.root / "reproducible/run-2/summary.json"
-        summary = json.loads(summary_path.read_text())
+        original_summary = summary_path.read_text()
+        summary = json.loads(original_summary)
         summary["jars"][next(iter(summary["jars"]))] = "changed"
         summary_path.write_text(json.dumps(summary))
         with self.assertRaises(ValueError):
             validate_reproducible(self.root, source)
+        summary_path.write_text(original_summary)
         report.unlink()
         with self.assertRaises(ValueError):
             validate_reproducible(self.root, source)
+
+    def test_comparison_cannot_claim_tests_or_contain_copied_reports(self):
+        self.build_reports()
+        path = self.root / "reproducible/run-2/summary.json"
+        original = path.read_text()
+        record = json.loads(original)
+        record.update(test_execution="passed", tests=1)
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "must not claim test execution"):
+            validate_reproducible(self.root, {"checkout": "fixture"})
+        path.write_text(original)
+        reports = self.root / "reproducible/run-2/reports"
+        reports.mkdir()
+        (reports / "TEST-copied.xml").write_text("<testsuite/>")
+        with self.assertRaisesRegex(ValueError, "must not contain copied test reports"):
+            validate_reproducible(self.root, {"checkout": "fixture"})
+
+    def test_comparison_execution_log_cannot_be_relabelled_as_untested(self):
+        self.build_reports()
+        log = self.root / "reproducible/run-2/maven.log"
+        log.write_text("[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n")
+        with self.assertRaisesRegex(ValueError, "executed tests"):
+            validate_reproducible(self.root, {"checkout": "fixture"})
+
+    def test_missing_comparison_skip_controls_and_changed_source_are_rejected(self):
+        self.build_reports()
+        path = self.root / "reproducible/summary.json"
+        original = json.loads(path.read_text())
+        for missing in ARTIFACT_ONLY_SKIP_ARGUMENTS:
+            summary = dict(original, comparison_command=[
+                value for value in original["comparison_command"] if value != missing])
+            path.write_text(json.dumps(summary))
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                validate_reproducible(self.root, {"checkout": "fixture"})
+        path.write_text(json.dumps(original))
+        with self.assertRaises(ValueError):
+            validate_reproducible(self.root, {"checkout": "another-candidate"})
 
     def test_index_rejects_tampered_unindexed_and_symlinked_files(self):
         (self.root / "summary.json").write_text('{"status":"failed"}')

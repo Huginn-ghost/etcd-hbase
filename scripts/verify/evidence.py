@@ -1,5 +1,6 @@
 """Read actual test evidence; missing, skipped and contradictory results fail closed."""
 import json
+import re
 import subprocess
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -21,6 +22,26 @@ GO_PACKAGES = {
     "internal/wire",
 }
 GO_MODULE = "github.com/Reidddddd/etcd-hbase/testkit/go/"
+# m0-public enables server Failsafe through j03.skipWire; artifact builds must override it too.
+ARTIFACT_ONLY_SKIP_ARGUMENTS = (
+    "-DskipTests=true", "-DskipITs=true", "-Dj03.skipWire=true",
+)
+TEST_REPORT_DIRECTORIES = ("surefire-reports", "failsafe-reports")
+TEST_RUN_SUMMARY = re.compile(
+    r"\bTests run:\s*\d+\s*,\s*Failures:\s*\d+\s*,\s*Errors:\s*\d+\s*,\s*Skipped:\s*\d+\b",
+    re.IGNORECASE,
+)
+
+
+def require_no_java_test_execution(root, log, modules=JAVA_MODULES):
+    for module in modules:
+        for name in TEST_REPORT_DIRECTORIES:
+            directory = root / module / "target" / name
+            if directory.is_symlink() or directory.exists() and any(directory.iterdir()):
+                raise ValueError("artifact-only Maven build produced test reports")
+    with log.open(errors="replace") as stream:
+        if any(TEST_RUN_SUMMARY.search(line) for line in stream):
+            raise ValueError("artifact-only Maven build executed tests")
 
 
 def java_reports(root, required, modules=JAVA_MODULES, required_cases=None,

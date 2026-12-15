@@ -16,7 +16,7 @@ scripts/verify/m0.sh --scope public
 
 1. 验证工具的负例、公开依赖配置、Go 实际隔离环境、模块锁、API 清单和 proto 原始摘要。
 2. 执行全部 Go 单测、race、vet；运行两次原生 embed etcd 场景并拒绝十种损坏 trace。
-3. 使用 `m0-public` profile 执行两次 `clean install`。这包含完整 `verify` 生命周期和 J03/J07 三个互通 IT，没有跳过测试参数。核对每次实际测试报告，要求零失败、错误或跳过，并比较八个模块及 HBase test JAR 共九个 JAR 的 SHA-256。
+3. 使用 `m0-public` profile 执行两次 `clean install`。首轮包含完整 `verify` 生命周期和 J03/J07 三个互通 IT，没有跳过测试参数；第二轮只做干净制品重建，不重复运行测试。首轮真实 XML 必须零失败、错误或跳过，两轮八个模块及 HBase test JAR 共九个 JAR 的 SHA-256 必须完全一致。
 4. 对编译后的 SPI 执行 JDK-only 边界检查；从已验证 JAR 构造运行包，启动真实 Java 进程，以固定 Go client 验证 bytes、int64、`UNIMPLEMENTED` 和有界退出。
 5. 构建并运行固定镜像，核对实际 Java vendor/patch、非 root 用户、错误互通、SIGTERM 退出与资源删除；记录 I07/I08 决策状态和最终索引。
 
@@ -24,7 +24,22 @@ Maven SNAPSHOT 依赖安装到本工作树专用的 `.artifacts/m0/j09/maven-rep
 
 完整公开验证退出 `0`。本机 Docker CLI 或默认本地 daemon 不可用时，其他检查仍执行并记录镜像 `unavailable`，最终退出 `2`、状态 `partial`；失败检查退出非零。镜像配置文件存在或其他检查成功都不能代替实际镜像验证。J09 公开 CI 在 Ubuntu 上要求完整入口及索引复核均成功，不跳过镜像测试。
 
-### 1.1 Maven 缓存与下载限流
+### 1.1 测试与重建证据
+
+普通公开验证记录为 `J09-tested-build-pair`。测试只执行一次，两轮干净编译、打包和安装均保留；第二轮不复用首轮的 `target` 目录。两轮均绑定同一个已提交、无修改的候选，期间源码变化会使验证失败。
+
+**表 1 两轮构建的测试归属**
+
+| 构建 | Maven 测试执行 | 证据要求 |
+| --- | --- | --- |
+| `run-1` | 完整执行，记录 `test_execution=passed` | 保存真实 Surefire/Failsafe XML，重新核对必选套件、实际 testcase 与计数，要求零失败、错误、跳过 |
+| `run-2` | 不执行，记录 `test_execution=not-run` | 命令显式设置 `-DskipTests=true`、`-DskipITs=true`、`-Dj03.skipWire=true`；报告目录无文件、日志无测试执行汇总，不记录通过测试数 |
+
+首轮命令记录在 `command`，比较轮命令记录在 `comparison_command`。索引复核要求两者符合上述口径，并读取两轮实际构建记录和首轮归档 XML；第二轮缺少任一跳过控制、夹带复制的测试报告或 Maven 测试执行汇总，均拒绝通过。两轮任意 JAR 缺失或摘要不同也会失败。首轮失败时不继续比较构建，失败不会转换成“只验证制品”的成功结果。
+
+该模式减少重复的 Java 测试执行，不改变公开验证中的 Go、race、原生 etcd、打包进程、镜像或源码冻结检查。完整测试的提供者仍是同一候选的 J09，不使用其他 head 的结果。独立的 J56 包专用入口仍为两轮均不执行 Maven 测试，见第 2.1 节；两种证据不能互相替代。耗时收益由新的 CI 执行测量，不将旧运行数据写成新流程实测。
+
+### 1.2 Maven 缓存与下载限流
 
 使用 Maven 共享缓存的 CI 工作流先调用同一提交中的 `maven-dependencies.yml`，依赖准备成功后才启动原有测试任务。准备失败会使原有检查明确失败，不会把依赖失败变成成功的跳过状态。J09 完整交付继续使用上述专用仓库，保持 SNAPSHOT 隔离。
 
