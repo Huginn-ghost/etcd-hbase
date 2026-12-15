@@ -1,5 +1,6 @@
 package io.etcdhbase.admin.backup;
 
+import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,6 @@ final class BackupRestoreActivationTest {
   void opensRestoredTargetAtVerifiedWatermarksAndClaimsANewOwner() throws Exception {
     BackupRestoreImportIT scenario = new BackupRestoreImportIT();
     scenario.directory = directory;
-    scenario.importsPublishedBackupIntoFreshSaltedGenerationAndResumesRealHBaseBoundaries();
+    scenario.runScenario(HistoryLayout.SEPARATE_HISTORY_TABLE);
   }
 }

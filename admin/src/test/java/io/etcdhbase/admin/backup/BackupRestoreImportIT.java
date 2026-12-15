@@ -337,7 +337,7 @@ final class BackupRestoreImportIT {
         verifyLegacyAndUnsupportedBackupsFailBeforeDdl(connection, administrator,
             initialization, operationDirectory, admin, layout);
         verifySchemaDowngradeFailsBeforeDdl(connection, administrator, initialization,
-            operationDirectory, admin);
+            layout, operationDirectory, admin);
         verifySameNameConflictIsPreserved(connection, initialization, operationDirectory, admin,
             complete, layout);
         verifyAclDenial(configuration, initialization, operationDirectory,
@@ -387,7 +387,7 @@ final class BackupRestoreImportIT {
 
     ObjectNode group = (ObjectNode) tree.withArray("table_groups").get(0);
     group.put("salt_profile_id", "source-salt");
-    group.put("history_layout", selectedLayout.name());
+    group.put("history_layout", layout.name());
     ((ObjectNode) group.get("system_table")).set("split_keys_hex", hexKeys("0001"));
     ((ArrayNode) group.get("system_table").get("record_categories")).add("RESULT");
     for (var candidate : group.withArray("history_candidates")) {
@@ -737,7 +737,7 @@ final class BackupRestoreImportIT {
       assertEquals(proof.logical().sourceDigest(), proof.logical().targetDigest(),
           "each selected KV/history table must match its strong target readback");
     }
-    if (selectedLayout == HistoryLayout.SEPARATE_HISTORY_TABLE) {
+    if (layout == HistoryLayout.SEPARATE_HISTORY_TABLE) {
       var historyProof = restored.restoreRoot().tableProofs().stream()
           .filter(proof -> proof.tableId().equals("history")).findFirst().orElseThrow();
       assertTrue(historyProof.logical().sourceRecordCount() > 0,
