@@ -67,6 +67,7 @@ def completed_group_statuses(groups, shared_units):
             "success" if any(group in CI_IMPACT.MAVEN_GROUPS for group in groups) else "skipped"
         ),
         "shared-unit-tests": shared_units,
+        "focused-java-tests": "skipped",
         "docs-validation": "skipped",
         **{group: "success" if group in groups else "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS},
     }
@@ -372,6 +373,153 @@ class M5TestImpactSelectionTest(unittest.TestCase):
         ))
         self.assertEqual(["m5"], selection["groups"])
         self.assertEqual(CI_IMPACT.STAGE_TASKS["m5"], selection["tasks"]["m5"])
+
+class FocusedSelectionTest(unittest.TestCase):
+    SERVER_TESTS = "server/src/test/java/io/etcdhbase/server"
+    OWNER_IMPLEMENTATION = "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java"
+    OWNER_CONTRACT = "core/src/main/java/io/etcdhbase/core/commit/OwnerForwarding.java"
+
+    def candidate(self, paths):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
+            return CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+
+    def test_implementation_finds_unmodified_cross_module_contract_suite(self):
+        selection = self.candidate([self.OWNER_IMPLEMENTATION])
+        self.assertEqual([], selection["groups"])
+        self.assertTrue(selection["maven"])
+        tests = selection["focused_tests"]
+        self.assertIn({
+            "module": "server", "runner": "failsafe",
+            "classname": "io.etcdhbase.server.DynamicOwnerForwardingIT",
+            "reason": "owner-forwarding-component",
+        }, tests)
+        self.assertEqual({"core", "server"}, {test["module"] for test in tests})
+        self.assertNotIn("MutationOwnerLaneTest", {test["classname"].split(".")[-1] for test in tests})
+
+    def test_core_contract_selects_direct_consumer_tests(self):
+        selection = self.candidate([self.OWNER_CONTRACT])
+        self.assertFalse(selection["full"])
+        self.assertEqual([], selection["groups"])
+        consumer_classes = {
+            test["classname"].split(".")[-1] for test in selection["focused_tests"]
+            if test["reason"] == "owner-forwarding-contract-change"
+        }
+        self.assertEqual({"MutationForwardReceiverTest", "MutationOwnerLaneTest"}, consumer_classes)
+
+    def test_only_changed_test_is_planned(self):
+        selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
+        self.assertEqual([], selection["groups"])
+        self.assertEqual(1, len(selection["focused_tests"]))
+        self.assertEqual("changed-test", selection["focused_tests"][0]["reason"])
+
+    def test_shared_and_specialized_changes_keep_legacy_coverage(self):
+        shared = self.candidate([self.OWNER_IMPLEMENTATION, "pom.xml"])
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), shared["groups"])
+        self.assertTrue(shared["focused_tests"])
+        specialized = self.candidate([f"{self.SERVER_TESTS}/J52PhysicalCompactIT.java"])
+        self.assertTrue(specialized["full"])
+        self.assertNotIn("focused_tests", specialized)
+
+    def test_rename_and_addition_use_candidate_suite_name_without_pom_includes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "--quiet")
+            self.git(root, "config", "user.name", "CI tests")
+            self.git(root, "config", "user.email", "ci@example.invalid")
+            namespace = "http://maven.apache.org/POM/4.0.0"
+            (root / "server").mkdir()
+            (root / "pom.xml").write_text(
+                f'<project xmlns="{namespace}"><modules><module>server</module></modules></project>'
+            )
+            (root / "server/pom.xml").write_text(f'<project xmlns="{namespace}"/>')
+            previous = root / self.SERVER_TESTS / "PreviousTest.java"
+            previous.parent.mkdir(parents=True)
+            self.write_test(previous)
+            base = self.commit(root, "base")
+
+            changed = previous.with_name("ForwardingTest.java")
+            previous.unlink()
+            self.write_test(changed)
+            self.write_test(changed.with_name("UnregisteredForwardingIT.java"))
+            head = self.commit(root, "rename and add")
+            selection = CI_IMPACT.classify_event("pull_request", base, head, root=root)
+            self.assertEqual([], selection["groups"])
+            self.assertEqual(head, selection["focused_checkout"])
+            expected = {
+                ("surefire", "io.etcdhbase.server.ForwardingTest"),
+                ("failsafe", "io.etcdhbase.server.UnregisteredForwardingIT"),
+            }
+            self.assertEqual(expected, {
+                (test["runner"], test["classname"]) for test in selection["focused_tests"]
+            })
+
+            changed.unlink()
+            deleted = self.commit(root, "delete without replacement")
+            selection = CI_IMPACT.classify_event("pull_request", head, deleted, root=root)
+            self.assertTrue(selection["full"])
+
+    def test_summary_requires_success_and_verified_checkout_even_without_legacy_groups(self):
+        selection = self.candidate([self.OWNER_IMPLEMENTATION])
+        selection["workflow_task_inputs"] = selection["tasks"]
+        statuses = {group: "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS}
+        statuses.update({"maven-dependencies": "success", "shared-unit-tests": "success",
+                         "docs-validation": "skipped"})
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+        selection["workflow_checkout"] = selection["focused_checkout"]
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+        selection["focused_verified_checkout"] = "0" * 40
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+        selection["focused_verified_checkout"] = selection["focused_checkout"]
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+        statuses["shared-unit-tests"] = "skipped"
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+        statuses["shared-unit-tests"] = "success"
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_each_planned_report_must_have_executed_and_passed(self):
+        selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
+        classname = selection["focused_tests"][0]["classname"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "server/target/failsafe-reports" / f"TEST-{classname}.xml"
+            report.parent.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                CI_IMPACT.require_reports(root, selection["focused_tests"])
+            for result in ("skipped", "failure", "error", ""):
+                with self.subTest(result=result):
+                    counts = {"failures": int(result == "failure"), "errors": int(result == "error"),
+                              "skipped": int(result == "skipped")}
+                    attributes = " ".join(f'{name}="{count}"' for name, count in counts.items())
+                    child = f"<{result}/>" if result else ""
+                    report.write_text(f'<testsuite name="{classname}" tests="1" {attributes}>'
+                                      f'<testcase name="contract">{child}</testcase></testsuite>')
+                    if result:
+                        with self.assertRaises(ValueError):
+                            CI_IMPACT.require_reports(root, selection["focused_tests"])
+                    else:
+                        CI_IMPACT.require_reports(root, selection["focused_tests"])
+
+    @staticmethod
+    def write_test(path):
+        path.write_text(
+            f"package io.etcdhbase.server;\n"
+            f"class {path.stem} {{\n"
+            "  @Test\n"
+            "  void verifiesForwardedOperationThroughPublishedOwner() {\n"
+            "    assertEquals(expectedOperation, actualOperation);\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def git(root, *args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    def commit(self, root, message):
+        self.git(root, "add", "--all")
+        self.git(root, "commit", "--quiet", "-m", message)
+        return self.git(root, "rev-parse", "HEAD")
 
 
 class FullFallbackTest(unittest.TestCase):
@@ -1006,6 +1154,24 @@ class UnitTestProviderTest(unittest.TestCase):
         self.assertIn("maven-reproducible-build.py", arguments)
         self.assertNotIn("--artifact-only", arguments)
         self.assertNotIn("--profile", arguments)
+
+    def test_focused_suite_runs_alongside_j09_without_changing_complete_unit_provider(self):
+        paths = (
+            "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java",
+            "scripts/verify/m0.py",
+        )
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=list(paths)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertIn("j09", selection["groups"])
+        self.assertTrue(selection["focused_tests"])
+        selection.update({"reason": "fixture", "stage": "", "final_task": "", "candidate_sha": ""})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}):
+                CI_IMPACT.write_github_outputs(selection, output)
+            content = output.read_text()
+            self.assertRegex(content, r"(?m)^unit_test_provider<<[^\n]+\nj09\n")
+            self.assertRegex(content, r"(?m)^expected_shared_unit_result<<[^\n]+\nsuccess\n")
 
     def test_provider_is_recorded_in_plan_outputs_and_stage_evidence(self):
         cases = (

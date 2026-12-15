@@ -54,6 +54,8 @@ jobs:
       groups: ${{ steps.selection.outputs.groups }}
       tasks: ${{ steps.selection.outputs.tasks }}
       modules: ${{ steps.selection.outputs.modules }}
+      focused_tests: ${{ steps.selection.outputs.focused_tests }}
+      focused_checkout: ${{ steps.selection.outputs.focused_checkout }}
       full: ${{ steps.selection.outputs.full }}
       maven: ${{ steps.selection.outputs.maven }}
       unit_test_provider: ${{ steps.selection.outputs.unit_test_provider }}
@@ -104,7 +106,13 @@ jobs:
   shared-unit-tests:
     name: CI · 受影响模块共享单元测试
     needs: [plan, maven-dependencies]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.unit_test_provider == 'shared-unit-tests' && needs.maven-dependencies.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          (needs.plan.outputs.unit_test_provider == 'shared-unit-tests' ||
+           needs.plan.outputs.focused_tests != '[]') &&
+          needs.maven-dependencies.result == 'success' }}
+    outputs:
+      focused_checkout: ${{ steps.focused.outputs.verified_checkout }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -140,19 +148,42 @@ jobs:
             scripts/dev/maven-repository.sh
             scripts/dev/prepare-maven-dependencies.py
             .github/workflows/maven-dependencies.yml
+      - name: 执行并核对定向 Maven 测试
+        id: focused
+        if: needs.plan.outputs.focused_tests != '[]'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          FOCUSED_TESTS: ${{ needs.plan.outputs.focused_tests }}
+          FOCUSED_CHECKOUT: ${{ needs.plan.outputs.focused_checkout }}
+        run: >-
+          python3 scripts/verify/ci_impact.py
+          --base "$BASE_SHA"
+          --head "$HEAD_SHA"
+          --output "$GITHUB_OUTPUT"
+          --run-focused-tests
       - name: 执行与任务门禁共用映射的单元测试
+        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           MAVEN_MODULES: ${{ needs.plan.outputs.modules }}
+          STAGE: ${{ inputs.stage || '' }}
+          FINAL_TASK: ${{ inputs.final_task || '' }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || '' }}
         run: >-
           python3 scripts/verify/ci_impact.py
           --event "$EVENT_NAME"
           --base "$BASE_SHA"
           --head "$HEAD_SHA"
           --modules-json "$MAVEN_MODULES"
+          --stage "$STAGE"
+          --final-task "$FINAL_TASK"
+          --candidate-sha "$CANDIDATE_SHA"
           --run-shared-unit-tests
 
   j03:
@@ -385,6 +416,10 @@ jobs:
           MAVEN_MODULES: ${{ needs.plan.outputs.modules }}
           RUN_FULL: ${{ needs.plan.outputs.full }}
           RUN_MAVEN: ${{ needs.plan.outputs.maven }}
+          FOCUSED_TESTS: ${{ needs.plan.outputs.focused_tests }}
+          FOCUSED_CHECKOUT: ${{ needs.plan.outputs.focused_checkout }}
+          FOCUSED_VERIFIED_CHECKOUT: ${{ needs.shared-unit-tests.outputs.focused_checkout }}
+          WORKFLOW_CHECKOUT_SHA: ${{ github.sha }}
           RUN_DOCS: ${{ needs.plan.outputs.docs }}
           M3_TASKS: ${{ needs.plan.outputs.m3_tasks }}
           M4_TASKS: ${{ needs.plan.outputs.m4_tasks }}

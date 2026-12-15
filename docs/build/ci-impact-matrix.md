@@ -22,7 +22,8 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
-| `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
+| Owner 转发组件文件（core 请求契约、server 转发实现及 owner RPC proto） | 按下方定向 Maven 组件规则选择单测、契约集成测试与直接调用方场景 |
+| 其余 `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
 | `scripts/dev/admin-command.sh` | J09、M3 与独立 J57.1 任务组；不以缺少 J57 的 M5/J50–J56 任务清单代替 backup 检查 |
 | 已登记的 M5 runner、报告脚本和报告测试；M0 报告索引 | M5 全任务或 J09；跨任务使用的构建策略和证据读取脚本全量回退 |
@@ -63,15 +64,27 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 
 删除或移动已登记测试时，须同步修正任务清单与路径映射；Git 差异保留删除前和移动后的路径，未知新路径仍全量回退。PR 使用累计差异，因此包含生产代码或选择器自身修改的 PR 仍按完整范围验证，不因最后一次提交只改测试而复用旧版本的通过结论。CI 实际耗时在合入后观察，不预估节省比例。
 
+### 定向 Maven 测试
+
+| 变更 | 选择依据 |
+| --- | --- |
+| 新增、修改或同模块改名的普通 Java 测试 | 根据 Maven reactor 模块、src/test/java 下的包和类名识别，按 Surefire 或 Failsafe 命名约定点名执行。新增测试不需要登记到 POM include 或 CI 文件清单。 |
+| Owner 转发实现 | 扫描 core 与 server 内标记为 owner-forwarding 的测试，包括真实 Kerberos HBase 和跨进程 mTLS 契约测试。 |
+| Owner 转发接口、请求模型或 RPC proto | 同时扫描 owner-forwarding-consumer 标记的直接调用方场景。组件契约整文件发生变化时执行，以覆盖向后兼容行为。 |
+
+组件边界由 scripts/verify/ci_focused_tests.py 声明，测试归属使用 JUnit @Tag。CI 计划输出模块、测试类、执行器、选择理由和 checkout SHA。runner 清理旧的 target 后执行，并按当前 checkout 的 Surefire/Failsafe XML 核验每个计划用例。缺少测试报告、测试被跳过或失败时，汇总门禁失败。
+
+没有稳定组件边界、组件缺少单测或契约集成测试、公开契约变更却没有消费方测试、或者删除测试却没有同模块改名的情况，继续沿用保守验证映射。已登记专用 profile 的场景继续由原任务 runner 执行。
+
 ## 2. 单测执行归属与汇总门禁
 
 选择器输出 `unit_test_provider`，在执行摘要和阶段候选证据中记录当前运行由谁提供完整 Java 单测验证：
 
-- 选择了 `j09`：提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；同一运行中的额外 `shared-unit-tests` job 跳过。其他已选集成任务在 Maven 依赖准备成功后即可启动，不再等待这轮重复编译和单测，也不串行等待 J09 完成。最终是否通过仍须等 J09 和所有已选任务成功。
+- 选择了 `j09`：完整模块单测提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；额外的全模块 `shared-unit-tests` 步骤跳过。计划列出的定向 suite 仍在共享 job 内单独执行并核对报告，然后其他已选集成任务可启动。最终是否通过仍须等 J09 和所有已选任务成功。
 - 未选择 `j09`、但选择了需要 Maven 的验证组：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。没有 J09 时，跳过、失败或取消共享单测都不能通过汇总。
-- 仅文档或 Kubernetes chart：提供者为 `none`，不额外启动 Java 单测。
+- 没有 Java 验证组或定向 suite：提供者为 `none`，不启动 Java 单测。仅有定向 suite 时，Maven 依赖准备和共享 job 只运行这些 suite。
 
-这里复用的是同一候选、同一 workflow 中 J09 已承担的完整编译和单测验证，不使用旧 head、旧 base 或其他运行的结果。共享 job 的 `skipped` 不记录为测试通过；汇总仅在已选择的 J09 实际成功时接受该安排。J09 失败、取消、跳过或缺失均拒绝通过，提供者与 job 状态不一致也会失败。
+完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。
 
 已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。此次只去掉与 J09 完整验证重复的一轮前置工作，不消除所有任务间的重复测试。集成任务可能更早启动，但整轮耗时仍取决于 J09、慢任务和 runner 排队，收益以 CI 实测为准。
 
@@ -92,4 +105,4 @@ python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --he
 
 `CI · 所有验证组汇总` 可由仓库管理员设置为必需检查；workflow 代码不能替管理员修改分支保护/ruleset，也不能证明该设置已启用。特别是，当前仓库权限未提供可核实的分支保护配置，因此本变更不声称强制了阶段签收。阶段候选 artifact 只证明其 JSON 中列出的具体候选 SHA 和检查结果；它不代表维护者阶段评审、目标环境验收或发布授权。
 
-影响逻辑由 `scripts/verify/ci_impact.py` 实现并由 `scripts/verify/test_ci_impact.py` 覆盖；J52 的 M5 测试集合在 `testkit/cases/m5/J52.json` 注册，并由 `m5-report.py` 强制核对。新增或移动代码时同步更新映射、注册表和回归用例；实际 runner 时间在合并后统计，本矩阵不预估节省比例。
+影响逻辑由 `scripts/verify/ci_impact.py` 实现并由 `scripts/verify/test_ci_impact.py` 覆盖；J52 的 M5 测试集合在 `testkit/cases/m5/J52.json` 注册，并由 `m5-report.py` 强制核对。新增专用 runner 或改变组件职责时更新边界说明和回归用例。普通 Java 测试新增、改名无需增加逐文件 CI 清单。

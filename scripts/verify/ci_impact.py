@@ -13,6 +13,8 @@ import subprocess
 import sys
 import uuid
 
+from ci_focused_tests import maven_command, plan_tests, require_reports, valid_plan
+
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_GROUPS = (
@@ -261,7 +263,9 @@ def _groups_for_path(path: str) -> frozenset[str] | None:
     return None
 
 
-def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[str, object]:
+def classify_paths(
+    changed_paths: Iterable[str], complete: bool = True, *, focused: bool = False,
+) -> dict[str, object]:
     if not complete:
         return all_checks("changed-path-diff-incomplete", include_docs=True)
 
@@ -271,7 +275,7 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
         if path is None:
             return all_checks("invalid-changed-path", include_docs=True)
         paths.append(path)
-    if not paths:
+    if not paths and not focused:
         return all_checks("no-changed-paths")
 
     if any(path in {
@@ -296,15 +300,15 @@ def classify_paths(changed_paths: Iterable[str], complete: bool = True) -> dict[
             return all_checks("unrecognized-path", include_docs)
         selected_groups.update(groups)
 
-    if not selected_groups and include_docs:
+    if not selected_groups and (include_docs or focused):
         return {
             "full": False,
             "groups": [],
             "tasks": {name: [] for name in STAGE_TASKS},
             "modules": [],
             "maven": False,
-            "docs": True,
-            "reason": "documentation-only",
+            "docs": include_docs,
+            "reason": "focused-maven-tests" if focused else "documentation-only",
         }
     if not selected_groups:
         return all_checks("no-classifiable-changes", include_docs)
@@ -431,22 +435,33 @@ def classify_event(
             ),
         })
         return selection
-    if event_name == "push":
-        paths = git_changed_paths(base_sha, head_sha, root)
-        selection = (all_checks("changed-path-diff-incomplete", include_docs=True)
-                     if paths is None else classify_paths(paths))
+    if event_name in {"push", "pull_request"}:
+        selection = classify_candidate(base_sha, head_sha, root)
     elif event_name == "merge_group":
         paths = git_changed_paths(base_sha, head_sha, root)
         include_docs = any(path.lower().endswith(".md") for path in paths) if paths is not None else True
         selection = all_checks("merge-group", include_docs=include_docs)
-    elif event_name == "pull_request":
-        paths = git_changed_paths(base_sha, head_sha, root)
-        selection = (all_checks("changed-path-diff-incomplete", include_docs=True)
-                     if paths is None else classify_paths(paths))
     else:
         selection = all_checks("unsupported-event")
     selection.update({"stage": "", "final_task": "", "candidate_sha": ""})
     selection.setdefault("stage_valid", True)
+    return selection
+
+
+def git_checkout(root: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, object]:
+    paths = git_changed_paths(base_sha, head_sha, root)
+    if paths is None:
+        return all_checks("changed-path-diff-incomplete", include_docs=True)
+    tests, covered = plan_tests(root, paths, base_sha, head_sha)
+    selection = classify_paths((path for path in paths if path not in covered), focused=bool(tests))
+    if tests:
+        selection["focused_tests"] = tests
+        selection["focused_checkout"] = git_checkout(root)
+        selection["maven"] = True
     return selection
 
 
@@ -516,11 +531,23 @@ def _validate_selection_metadata(
     if selection.get("stage_valid") is not True or stage_error:
         issues.append(stage_error or "stage candidate declaration is invalid")
 
-    expected_maven = any(group in MAVEN_GROUPS for group in groups)
+    tests = selection.get("focused_tests", [])
+    expected_maven = any(group in MAVEN_GROUPS for group in groups) or bool(tests)
     if selection.get("maven") is not expected_maven:
         issues.append("selection Maven flag does not match the selected groups")
     if selection.get("modules") != _maven_modules_for_groups(groups):
         issues.append("shared unit-test module selection does not match the validation groups")
+    tests = selection.get("focused_tests", [])
+    if not valid_plan(tests) or any(test["module"] not in ALL_MAVEN_MODULES for test in tests):
+        issues.append("focused test selection is missing, invalid, or duplicated")
+    expected_checkout = selection.get("focused_checkout", "")
+    if tests and (
+        not re.fullmatch(r"[0-9a-f]{40,64}", expected_checkout)
+        or expected_checkout != selection.get("workflow_checkout", expected_checkout)
+    ):
+        issues.append("focused test checkout does not match the workflow candidate")
+    if (expected_checkout if tests else "") != selection.get("focused_verified_checkout", ""):
+        issues.append("focused Maven evidence is missing or belongs to a different checkout")
     return issues
 
 
@@ -581,11 +608,14 @@ def _validate_stage_tasks(
 def _validate_result_statuses(
     groups: list[str], selection: dict[str, object], statuses: dict[str, str]
 ) -> list[str]:
-    expected_maven = any(group in MAVEN_GROUPS for group in groups)
+    expected_maven = any(group in MAVEN_GROUPS for group in groups) or bool(selection.get("focused_tests"))
     expected_docs = selection.get("docs") is True
     required = {
         "maven-dependencies": expected_maven,
-        "shared-unit-tests": unit_test_provider(groups) == "shared-unit-tests",
+        "shared-unit-tests": (
+            unit_test_provider(groups) == "shared-unit-tests"
+            or bool(selection.get("focused_tests"))
+        ),
         "docs-validation": expected_docs,
     }
     required.update({group: group in groups for group in WORKFLOW_GROUPS})
@@ -599,7 +629,7 @@ def _validate_result_statuses(
 
 
 def unit_test_provider(groups: list[str]) -> str:
-    """Choose the current run's complete Java test producer, not a previous run's result."""
+    """Identify which current-run check supplies complete Java unit-test coverage."""
     if "j09" in groups:
         return "j09"
     if any(group in MAVEN_GROUPS for group in groups):
@@ -633,6 +663,10 @@ def _selection_from_environment() -> dict[str, object]:
             for stage in STAGE_TASKS
         },
         "maven": _read_bool_environment("RUN_MAVEN"),
+        "focused_tests": _read_json_environment("FOCUSED_TESTS"),
+        "focused_checkout": os.environ.get("FOCUSED_CHECKOUT", ""),
+        "focused_verified_checkout": os.environ.get("FOCUSED_VERIFIED_CHECKOUT", ""),
+        "workflow_checkout": os.environ.get("WORKFLOW_CHECKOUT_SHA", ""),
         "docs": _read_bool_environment("RUN_DOCS"),
         "stage": os.environ.get("STAGE", ""),
         "final_task": os.environ.get("FINAL_TASK", ""),
@@ -728,6 +762,8 @@ def write_stage_evidence(
         "tasks": selection["tasks"],
         "modules": selection["modules"],
         "unit_test_provider": unit_test_provider(selection["groups"]),
+        "focused_tests": selection.get("focused_tests", []),
+        "focused_checkout": selection.get("focused_checkout", ""),
         "statuses": statuses,
         "run_id": run_id,
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
@@ -763,10 +799,16 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         "m4_tasks": json.dumps(selection["tasks"]["m4"], separators=(",", ":")),
         "m5_tasks": json.dumps(selection["tasks"]["m5"], separators=(",", ":")),
         "modules": json.dumps(selection["modules"], separators=(",", ":")),
+        "unit_test_provider": provider,
+        "expected_shared_unit_result": (
+            "success"
+            if provider == "shared-unit-tests" or selection.get("focused_tests")
+            else "skipped"
+        ),
+        "focused_tests": json.dumps(selection.get("focused_tests", []), separators=(",", ":")),
+        "focused_checkout": str(selection.get("focused_checkout", "")),
         "full": str(selection["full"]).lower(),
         "maven": str(selection["maven"]).lower(),
-        "unit_test_provider": provider,
-        "expected_shared_unit_result": "success" if provider == "shared-unit-tests" else "skipped",
         "docs": str(selection["docs"]).lower(),
         "reason": str(selection["reason"]),
         "stage": str(selection.get("stage", "")),
@@ -795,6 +837,42 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:
             output.write(summary)
+            tests = selection.get("focused_tests", [])
+            if tests:
+                output.write(f"- 定向测试 checkout：`{selection['focused_checkout']}`\n\n")
+                for test in tests:
+                    output.write(
+                        f"- `{test['module']}` · `{test['runner']}` · "
+                        f"`{test['classname']}` · {test['reason']}\n"
+                    )
+
+
+def run_focused_tests(base: str, head: str, output_path: Path) -> int:
+    try:
+        selection = classify_candidate(base, head, ROOT)
+        tests = selection.get("focused_tests", [])
+        checkout = selection.get("focused_checkout", "")
+        if not tests or not valid_plan(tests):
+            raise ValueError("focused Maven test plan is empty or invalid")
+        if tests != json.loads(os.environ.get("FOCUSED_TESTS", "")):
+            raise ValueError("focused tests differ from the planned tests")
+        if checkout != os.environ.get("FOCUSED_CHECKOUT"):
+            raise ValueError("focused Maven checkout differs from the planned checkout")
+
+        subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
+        subprocess.run(maven_command(ROOT, tests), cwd=ROOT, check=True)
+        subprocess.run(["git", "diff", "--quiet", checkout, "--"], cwd=ROOT, check=True)
+        if git_checkout(ROOT) != checkout:
+            raise ValueError("focused Maven checkout changed during verification")
+        require_reports(ROOT, tests)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"focused Maven validation failed: {exc}", file=sys.stderr)
+        return 1
+
+    with output_path.open("a", encoding="utf-8") as output:
+        output.write(f"verified_checkout={checkout}\n")
+    print(f"verified {len(tests)} selected Maven suites at {checkout}")
+    return 0
 
 
 def main() -> int:
@@ -812,8 +890,14 @@ def main() -> int:
     parser.add_argument("--check-results", action="store_true", help="validate workflow job results")
     parser.add_argument("--run-shared-unit-tests", action="store_true",
                         help="run shared unit tests for the selected validation groups")
+    parser.add_argument("--run-focused-tests", action="store_true",
+                        help="run and verify the exact Maven suites selected for the candidate")
     arguments = parser.parse_args()
 
+    if arguments.run_focused_tests:
+        if not arguments.output:
+            parser.error("--output is required with --run-focused-tests")
+        return run_focused_tests(arguments.base, arguments.head, arguments.output)
     if arguments.check_results:
         return check_results_from_environment()
     if arguments.run_shared_unit_tests:

@@ -138,6 +138,10 @@ def require_ci_status_summary(block, job_ids):
         "PLAN_RESULT": dollar + "{{ needs.plan.result }}",
         "SELECTED_GROUPS": dollar + "{{ needs.plan.outputs.groups }}",
         "RUN_MAVEN": dollar + "{{ needs.plan.outputs.maven }}",
+        "FOCUSED_TESTS": dollar + "{{ needs.plan.outputs.focused_tests }}",
+        "FOCUSED_CHECKOUT": dollar + "{{ needs.plan.outputs.focused_checkout }}",
+        "FOCUSED_VERIFIED_CHECKOUT": dollar + "{{ needs.shared-unit-tests.outputs.focused_checkout }}",
+        "WORKFLOW_CHECKOUT_SHA": dollar + "{{ github.sha }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
         "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
@@ -393,8 +397,11 @@ def ci_orchestration_policy(root, content=None):
     if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
             or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
             or "needs.maven-dependencies.result == 'success'" not in shared_tests
+            or "needs.plan.outputs.focused_tests != '[]'" not in shared_tests
+            or "--run-focused-tests" not in shared_tests
+            or "if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
             or "--run-shared-unit-tests" not in shared_tests):
-        raise ValueError("shared unit tests must run selected modules only after successful Maven preparation")
+        raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]
         required = (
