@@ -436,7 +436,7 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
   }
 
   private ManagedChannel dynamicChannel(DeploymentBinding.OwnerRoute route) throws IOException {
-    DynamicChannelKey key = new DynamicChannelKey(route.ownerRouteKey(), route.certificateDigest());
+    DynamicChannelKey key = DynamicChannelKey.from(route);
     ManagedChannel cached = dynamicChannels.get(key);
     if (cached != null) return cached;
     var staleKeys = dynamicChannels.keySet().stream()
@@ -773,7 +773,14 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     return first;
   }
 
-  private record DynamicChannelKey(String ownerRouteKey, ByteKey certificateDigest) {}
+  // Channel target and TLS identity are immutable; binding version intentionally is not a key.
+  private record DynamicChannelKey(String ownerRouteKey, String endpoint, String tlsSan,
+      ByteKey certificateDigest) {
+    private static DynamicChannelKey from(DeploymentBinding.OwnerRoute route) {
+      return new DynamicChannelKey(route.ownerRouteKey(), route.endpoint().toASCIIString(),
+          route.tlsSan(), route.certificateDigest());
+    }
+  }
 
   private record DynamicRouteContext(MemberDirectoryService directory,
       DeploymentBinding.OwnerRoute ownerRoute, DeploymentBindingFence fence,

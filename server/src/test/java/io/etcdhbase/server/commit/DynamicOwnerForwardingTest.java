@@ -2,10 +2,15 @@ package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.ByteString;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.OwnerForwarding;
 import io.etcdhbase.core.membership.DeploymentBinding;
 import io.etcdhbase.core.membership.DeploymentBindingFence;
@@ -13,20 +18,37 @@ import io.etcdhbase.core.membership.DeploymentBindingStore;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.membership.MemberDirectoryStore;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.grpc.internal.v1.ForwardMutationRequest;
+import io.etcdhbase.grpc.internal.v1.ForwardMutationResponse;
+import io.etcdhbase.grpc.internal.v1.InternalOwnerServiceGrpc;
 import io.etcdhbase.server.TestTlsCertificate;
+import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.membership.DeploymentBindingAuthorizer;
 import io.etcdhbase.server.membership.DeploymentBindingLifecycle;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
 import io.etcdhbase.server.membership.OwnerIdentityAssertion;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.grpc.Server;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import io.grpc.stub.StreamObserver;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -35,6 +57,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -119,6 +143,157 @@ class DynamicOwnerForwardingTest {
     }
   }
 
+  @Test
+  void reconnectsWhenPublishedOwnerEndpointChangesAndCertificateRotates() throws Exception {
+    String ownerSan = "m2.new-owner.owner.ns.svc.cluster.local";
+    try (TestTlsCertificate oldReplicaCertificate = certificate("old-replica", 1);
+         TestTlsCertificate ownerCertificate = TestTlsCertificate.createWithDnsSans(
+             temporaryDirectory, "new-owner", List.of(ownerSan));
+         TestTlsCertificate rotatedOwnerCertificate = TestTlsCertificate.createWithDnsSans(
+             temporaryDirectory, "new-owner-rotated", List.of(ownerSan));
+         var endpoints = new OwnerEndpoints(oldReplicaCertificate)) {
+      KeyPair issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+      Fixture fixture = new Fixture();
+      MemberIdentity oldReplica = fixture.register(1, 1, freePort(), "old-pod-uid",
+          oldReplicaCertificate, issuer);
+      TargetEndpoint endpointA = endpoints.start(ownerCertificate, 0, "endpoint-a");
+      TargetEndpoint endpointB = endpoints.start(ownerCertificate, 0, "endpoint-b");
+      MemberIdentity ownerA = fixture.register(2, 2, endpointA.port(), "new-pod-uid",
+          ownerCertificate, issuer);
+      Path trustedCa = writeTrustedCertificate(ownerCertificate);
+
+      try (OwnerForwardingRuntime forwarding = dynamicForwardingRuntime(
+          oldReplicaCertificate, trustedCa)) {
+        forwarding.register(GROUP, (peer, request, scope) ->
+            CompletableFuture.completedFuture(new OwnerForwarding.Unknown(
+                io.etcdhbase.core.error.BackendFailure.Category.UNAVAILABLE)), oldReplica.service());
+        forwarding.start();
+        MemberIdentity ownerB = verifyEndpointChange(fixture, forwarding, ownerA,
+            ownerCertificate, issuer, endpointA, endpointB);
+        verifyCertificateChange(fixture, forwarding, ownerB, rotatedOwnerCertificate,
+            issuer, trustedCa, endpoints, endpointB);
+      }
+    }
+  }
+
+  private static MemberIdentity verifyEndpointChange(Fixture fixture,
+      OwnerForwardingRuntime forwarding, MemberIdentity ownerA,
+      TestTlsCertificate ownerCertificate, KeyPair issuer,
+      TargetEndpoint endpointA, TargetEndpoint endpointB) throws Exception {
+    OwnerForwarding.Route routeA = routeFor(ownerA, 7);
+    assertEquals("endpoint-a", send(forwarding, routeA));
+    assertEquals("endpoint-a", send(forwarding, routeA));
+    assertEquals(2, endpointA.calls().get());
+    assertEquals(0, endpointB.calls().get());
+
+    MemberIdentity ownerB = replaceOwner(fixture, ownerA, 3, endpointB.port(),
+        ownerCertificate, issuer);
+    OwnerForwarding.Route routeB = routeFor(ownerB, 7);
+    assertSameRouteIdentity(routeA, routeB);
+    assertNotEquals(routeA.ownerInstance(), routeB.ownerInstance());
+    assertNotEquals(routeA.endpointId(), routeB.endpointId());
+    assertEquals("endpoint-b", send(forwarding, routeB));
+    assertEquals(2, endpointA.calls().get(), "the stale endpoint must not receive the new route");
+    assertEquals(1, endpointB.calls().get());
+    return ownerB;
+  }
+
+  private static void verifyCertificateChange(Fixture fixture,
+      OwnerForwardingRuntime forwarding, MemberIdentity ownerB,
+      TestTlsCertificate rotatedCertificate, KeyPair issuer, Path trustedCa,
+      OwnerEndpoints endpoints, TargetEndpoint endpointB) throws Exception {
+    OwnerForwarding.Route routeB = routeFor(ownerB, 7);
+    endpointB.close();
+    TargetEndpoint endpointC = endpoints.start(rotatedCertificate, endpointB.port(),
+        "rotated-certificate");
+    MemberIdentity ownerC = replaceOwner(fixture, ownerB, 4, endpointC.port(),
+        rotatedCertificate, issuer);
+    Files.copy(rotatedCertificate.certificate(), trustedCa, StandardCopyOption.REPLACE_EXISTING);
+
+    OwnerForwarding.Route routeC = routeFor(ownerC, 7);
+    assertEquals(routeB.ownerRoute().orElseThrow().ownerRouteKey(),
+        routeC.ownerRoute().orElseThrow().ownerRouteKey());
+    assertEquals(routeB.ownerRoute().orElseThrow().endpoint(),
+        routeC.ownerRoute().orElseThrow().endpoint());
+    assertNotEquals(routeB.ownerInstance(), routeC.ownerInstance());
+    assertNotEquals(routeB.ownerRoute().orElseThrow().certificateDigest(),
+        routeC.ownerRoute().orElseThrow().certificateDigest());
+    assertEquals("rotated-certificate", send(forwarding, routeC));
+    assertEquals(1, endpointC.calls().get());
+  }
+
+  private Path writeTrustedCertificate(TestTlsCertificate certificate) throws IOException {
+    Path trustedCa = temporaryDirectory.resolve("dynamic-owner-trusted-ca.pem");
+    Files.copy(certificate.certificate(), trustedCa, StandardCopyOption.REPLACE_EXISTING);
+    return trustedCa;
+  }
+
+  private OwnerForwardingRuntime dynamicForwardingRuntime(
+      TestTlsCertificate localCertificate, Path trustedCa) throws IOException {
+    Path assertions = temporaryDirectory.resolve("assertions");
+    Path issuerKey = temporaryDirectory.resolve("issuer-public.pem");
+    var identity = new M3RuntimeConfiguration.OwnerIdentitySettings(
+        assertions.toString(), issuerKey.toString(), "POD_UID", "POD_IP");
+    var settings = new M3RuntimeConfiguration.OwnerForwardingSettings("127.0.0.1", freePort(),
+        localCertificate.certificate().toString(), localCertificate.privateKey().toString(),
+        trustedCa.toString(), List.of(), identity);
+    return new OwnerForwardingRuntime("old-replica", settings,
+        new OwnerForwardingRuntime.RequestLimits(65_536, 1, 262_144), 5_000, 5_000);
+  }
+
+  private static MemberIdentity replaceOwner(Fixture fixture, MemberIdentity current,
+      long incarnation, int port, TestTlsCertificate certificate, KeyPair issuer) throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      current.service().revokeAndWithdraw(current.authorizedIdentity(), scope)
+          .toCompletableFuture().join();
+    }
+    return fixture.register(Math.toIntExact(current.claims().memberId()), incarnation, port,
+        current.claims().podUid(), certificate, issuer);
+  }
+
+  private static OwnerForwarding.Route routeFor(MemberIdentity identity, long ownerEpoch) {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      var claims = identity.claims();
+      DeploymentBinding binding = identity.service().resolveOwnerBinding(
+          claims.memberId(), claims.ownerRouteKey(), scope).join().orElseThrow();
+      DeploymentBinding.OwnerRoute ownerRoute = binding.ownerRoute().orElseThrow();
+      String ownerInstance = OwnerIncarnation.newIdForRouteKey(
+          claims.ownerRouteKey(), claims.memberId(), claims.incarnation());
+      return new OwnerForwarding.Route(ownerInstance, ownerEpoch,
+          ownerRoute.endpoint().toASCIIString(), ownerRoute.tlsSan(), Optional.of(ownerRoute),
+          Optional.of(DeploymentBindingFence.from(binding)));
+    }
+  }
+
+  private static String send(OwnerForwardingRuntime forwarding, OwnerForwarding.Route route) {
+    ByteKey operation = ByteKey.copyOf(new byte[] {0x21, 0x03});
+    long timeoutNanos = TimeUnit.SECONDS.toNanos(10);
+    MutationForwardRequest request = new MutationForwardRequest(GROUP, InvocationId.create(),
+        MutationForwardRequest.digest(GROUP, operation), digest(4), ByteKey.copyOf(new byte[] {5}),
+        route.ownerEpoch(), timeoutNanos, 0, operation);
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      OwnerForwarding.Reply reply = forwarding.sendOnce(
+          route, request.forwardedOnce(route.ownerEpoch(), timeoutNanos), scope).join();
+      OwnerForwarding.Completed completed = assertInstanceOf(OwnerForwarding.Completed.class, reply);
+      return new String(completed.operationResult(), StandardCharsets.UTF_8);
+    }
+  }
+
+  private static void assertSameRouteIdentity(
+      OwnerForwarding.Route first, OwnerForwarding.Route second) {
+    assertEquals(first.ownerRoute().orElseThrow().ownerRouteKey(),
+        second.ownerRoute().orElseThrow().ownerRouteKey());
+    assertEquals(first.ownerRoute().orElseThrow().certificateDigest(),
+        second.ownerRoute().orElseThrow().certificateDigest());
+    assertEquals(first.peerIdentity(), second.peerIdentity());
+  }
+
+  private static int freePort() throws IOException {
+    try (var socket = new ServerSocket(0)) {
+      return socket.getLocalPort();
+    }
+  }
+
   private TestTlsCertificate certificate(String commonName, int memberId) throws Exception {
     return TestTlsCertificate.createWithDnsSans(temporaryDirectory, commonName,
         List.of("m" + memberId + "." + commonName + ".owner.ns.svc.cluster.local"));
@@ -136,6 +311,89 @@ class DynamicOwnerForwardingTest {
 
   private record MemberIdentity(OwnerIdentityAssertion.Claims claims,
       MemberDirectoryService service, AuthorizedBackendIdentity authorizedIdentity) {}
+
+  private static final class OwnerEndpoints implements AutoCloseable {
+    private final TestTlsCertificate trustedClient;
+    private final List<TargetEndpoint> endpoints = new ArrayList<>();
+
+    private OwnerEndpoints(TestTlsCertificate trustedClient) {
+      this.trustedClient = trustedClient;
+    }
+
+    private TargetEndpoint start(TestTlsCertificate certificate, int requestedPort,
+        String result) throws Exception {
+      int port = requestedPort == 0 ? freePort() : requestedPort;
+      var tls = GrpcSslContexts.configure(SslContextBuilder.forServer(
+              certificate.certificate().toFile(), certificate.privateKey().toFile())
+          .trustManager(trustedClient.certificate().toFile())
+          .clientAuth(ClientAuth.REQUIRE)).build();
+      AtomicInteger calls = new AtomicInteger();
+      var service = new InternalOwnerServiceGrpc.InternalOwnerServiceImplBase() {
+        @Override
+        public void forwardMutation(ForwardMutationRequest request,
+            StreamObserver<ForwardMutationResponse> responseObserver) {
+          calls.incrementAndGet();
+          responseObserver.onNext(ForwardMutationResponse.newBuilder()
+              .setOutcome(ForwardMutationResponse.Outcome.COMPLETED)
+              .setOperationResult(ByteString.copyFromUtf8(result)).build());
+          responseObserver.onCompleted();
+        }
+      };
+      Server server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
+          .sslContext(tls).addService(service).build().start();
+      TargetEndpoint endpoint = new TargetEndpoint(server, port, calls);
+      endpoints.add(endpoint);
+      return endpoint;
+    }
+
+    @Override
+    public void close() throws Exception {
+      Exception failure = null;
+      for (int index = endpoints.size() - 1; index >= 0; index--) {
+        try {
+          endpoints.get(index).close();
+        } catch (Exception cleanupFailure) {
+          if (failure == null) failure = cleanupFailure;
+          else failure.addSuppressed(cleanupFailure);
+        }
+      }
+      if (failure != null) throw failure;
+    }
+  }
+
+  private static final class TargetEndpoint implements AutoCloseable {
+    private final Server server;
+    private final int port;
+    private final AtomicInteger calls;
+    private boolean closed;
+
+    private TargetEndpoint(Server server, int port, AtomicInteger calls) {
+      this.server = server;
+      this.port = port;
+      this.calls = calls;
+    }
+
+    private int port() { return port; }
+    private AtomicInteger calls() { return calls; }
+
+    @Override
+    public synchronized void close() throws InterruptedException {
+      if (closed) return;
+      closed = true;
+      server.shutdown();
+      try {
+        if (server.awaitTermination(5, TimeUnit.SECONDS)) return;
+        server.shutdownNow();
+        if (!server.awaitTermination(5, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("owner target server did not stop");
+        }
+      } catch (InterruptedException interrupted) {
+        server.shutdownNow();
+        Thread.currentThread().interrupt();
+        throw interrupted;
+      }
+    }
+  }
 
   private static final class Fixture {
     private final MemoryBindings bindings = new MemoryBindings();
