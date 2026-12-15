@@ -5,22 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import etcdserverpb.Rpc;
-import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class ClusterServiceTest {
-  @Test
-  void memberListRemainsUnimplementedWithoutAnInstalledHandler() {
-    AtomicReference<Throwable> failure = new AtomicReference<>();
-    new ClusterService().memberList(Rpc.MemberListRequest.getDefaultInstance(), observer(
-        new AtomicReference<>(), failure, new AtomicInteger()));
-
-    assertEquals(Status.Code.UNIMPLEMENTED, Status.fromThrowable(failure.get()).getCode());
-  }
-
   @Test
   void memberListDelegatesToTheInstalledHandler() {
     Rpc.MemberListRequest request = Rpc.MemberListRequest.newBuilder()

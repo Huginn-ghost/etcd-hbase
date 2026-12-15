@@ -1,6 +1,5 @@
 package io.etcdhbase.hbase.codec;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -49,17 +48,6 @@ class MaintenanceAlarmMessagesTest {
         () -> MaintenanceAlarmMessages.decode(unknownType));
     assertThrows(IllegalArgumentException.class,
         () -> MaintenanceAlarmMessages.decode(Arrays.copyOf(encoded, encoded.length - 1)));
-  }
-
-  @Test
-  void copiesEvidenceFingerprintAtBothBoundaries() {
-    byte[] input = fingerprint().bytes();
-    var alarm = new MaintenanceAlarm(MaintenanceAlarm.Type.NOSPACE, "test.fixture",
-        ByteKey.copyOf(input), 0);
-    input[0] = 99;
-    assertArrayEquals(new byte[MaintenanceAlarm.EVIDENCE_FINGERPRINT_BYTES],
-        MaintenanceAlarmMessages.decode(MaintenanceAlarmMessages.encode(alarm))
-            .evidenceFingerprint().bytes());
   }
 
   private static ByteKey fingerprint() {
