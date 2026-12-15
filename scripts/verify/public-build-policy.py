@@ -36,8 +36,8 @@ CI_WORKFLOW_CALL_ORDER = (
     "j56-kubernetes", "j57-backup",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
-MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 9})
-MAVEN_VALIDATION_JOB_COUNT = 39
+MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 10})
+MAVEN_VALIDATION_JOB_COUNT = 40
 SELECTED_TASKS_BY_JOB = {
     "m3": {
         "j28-history": "J28.2", "j30": "J30", "j31": "J31", "j32": "J32",
@@ -46,7 +46,7 @@ SELECTED_TASKS_BY_JOB = {
     "m4": {f"j{task}": f"J{task}" for task in range(40, 48)},
     "m5": {
         "j50": "J50", "j51": "J51", "j52": "J52", "j53": "J53", "j54": "J54",
-        "j55": "J55", "j56": "J56", "j56_2": "J56.2", "j56_3": "J56.3",
+        "j55": "J55", "j56": "J56", "j56_2": "J56.2", "j56_3": "J56.3", "j57": "J57",
     },
 }
 
@@ -157,7 +157,7 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     required = {
         "m3.yml": ["j28-history", "j30", "j31", "j32", "j33", "j34", "j35"],
         "m4.yml": ["j40", "j41", "j42", "j43", "j44", "j45", "j46", "j47"],
-        "m5.yml": ["j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2", "j56_3"],
+        "m5.yml": ["j50", "j51", "j52", "j53", "j54", "j55", "j56", "j56_2", "j56_3", "j57"],
     }
     if workflow.name not in required:
         return

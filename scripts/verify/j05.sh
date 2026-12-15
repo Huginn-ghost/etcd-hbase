@@ -161,8 +161,9 @@ if any(marker not in output for marker in required_markers):
     raise SystemExit("J05 recovery, retained-data or secure identity evidence is missing")
 distribution = verify_salt_distribution(
     root / "admin/target/failsafe-reports/TEST-io.etcdhbase.admin.SaltDistributionIT.xml")
-if len(server_logs) != 5:
-    raise SystemExit("J04/J05 must retain all five logs, including the multi-server salt cluster")
+if (sum(log["file"].startswith("hbase/") for log in server_logs) != 1
+        or sum(log["file"].startswith("admin/") for log in server_logs) != 3):
+    raise SystemExit("J05 must retain the HBase probe and all three admin cluster logs")
 observed = re.search(r"j05-hbase server=(\S+) client.jvm=(\S+)", output)
 if observed is None or not observed[2].startswith("21."):
     raise SystemExit("missing observed HBase/Java 21 versions")

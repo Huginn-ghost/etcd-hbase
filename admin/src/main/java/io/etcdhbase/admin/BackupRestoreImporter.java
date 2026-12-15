@@ -191,6 +191,70 @@ public final class BackupRestoreImporter {
         plan.rebuild().progress().table());
   }
 
+  /** Read-only strong verification of an already restored target operation. */
+  public static RestoreResult verify(Connection connection, AsyncConnection asyncConnection,
+      InitializationConfiguration initialization, String tableGroupId,
+      HistoryLayout selectedLayout, String targetSaltProfileId, String expectedTrustDomain,
+      Path backupDirectory, UUID restoreOperationId, Duration timeout) throws Exception {
+    validateArguments(connection, asyncConnection, initialization, selectedLayout,
+        backupDirectory, restoreOperationId, timeout);
+    ValidatedBackup backup = validateBackup(initialization, tableGroupId, selectedLayout,
+        expectedTrustDomain, backupDirectory, restoreOperationId);
+    RestorePlan plan = planRestore(connection, initialization, selectedLayout,
+        targetSaltProfileId, restoreOperationId, timeout, backup);
+
+    try (Admin admin = connection.getAdmin()) {
+      ProgressTablePlan progress = plan.rebuild().progress();
+      verifyExistingRestoreTable(admin, progress.table(), progress.planned());
+      for (TableInput input : plan.tables().inputs()) {
+        verifyExistingRestoreTable(admin, input.stagePhysical(),
+            plan.tables().stageDescriptors().get(input.stagePhysical()));
+        verifyExistingRestoreTable(admin, input.targetPhysical(),
+            plan.tables().targetDescriptors().get(input.targetPhysical()));
+      }
+    }
+    for (TableInput input : plan.tables().inputs()) {
+      PlannedHBaseTable stage = plan.tables().stageDescriptors().get(input.stagePhysical());
+      boolean systemTable = input.sourcePhysical().equals(backup.sourcePlan().system().table());
+      verifyMaterializedTable(connection, input.stagePhysical(), onlyFamily(stage.descriptor()),
+          backup.manifest(), backup.artifacts(), input.artifactProof(),
+          plan.tables().stagePlan().system(), systemTable);
+    }
+
+    ProgressTablePlan progress = plan.rebuild().progress();
+    HBaseGenerationRebuildProgressStore progressStore =
+        new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(), timeout);
+    CommitState baseline = restoredControlBaselineForSourceCut(
+        plan.tables().targetPlan().system(), backup.sourceCut());
+    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      SnapshotPinManager restoredPins = openRestoredPins(asyncConnection, plan, scope);
+      var pinValidator = java.util.Optional.<java.util.function.BiPredicate<ByteKey, ByteKey>>of(
+          (identity, value) -> restoredPins.validatesPristineRestoreRecord(
+              identity, value, scope).join());
+      RestoreRoot restoreRoot = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
+          plan.rebuild().limits()).verifyImportedPlanned(plan.rebuild().plan(), backup.sourceCut(),
+              plan.rebuild().storagePairs(), plan.tables().stagePlan().system(),
+              plan.tables().targetPlan().system(), plan.tables().stageDescriptors(),
+              plan.tables().targetDescriptors(),
+              ByteKey.copyOf(CommitControlMessages.encode(baseline)), pinValidator);
+      restoreRoot.verify(plan.rebuild().plan(), backup.sourceCut());
+      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
+          HBaseCommitControlStore.open(asyncConnection, plan.tables().targetPlan().system(), scope),
+          timeout);
+      CommitState observed = HBaseOperationAwaiter.await(control.read(scope), timeout)
+          .orElseThrow(() -> new IOException("verified restore CONTROL baseline is missing"))
+          .state();
+      if (!Arrays.equals(CommitControlMessages.encode(baseline),
+          CommitControlMessages.encode(observed))) {
+        throw new IOException("verified restore CONTROL baseline differs from the source cut");
+      }
+      return new RestoreResult(plan.operationId(), plan.rebuild().targetGeneration(),
+          plan.rebuild().targetClusterId(), plan.selectedLayout(), restoreRoot,
+          plan.tables().inputs().stream().map(TableInput::targetPhysical).toList(),
+          plan.rebuild().progress().table());
+    }
+  }
+
   private static void validateArguments(Connection connection, AsyncConnection asyncConnection,
       InitializationConfiguration initialization, HistoryLayout selectedLayout,
       Path backupDirectory, UUID restoreOperationId, Duration timeout) {
@@ -476,7 +540,7 @@ public final class BackupRestoreImporter {
         new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(),
             plan.rebuild().limits().operationTimeout());
     SystemTableBinding target = plan.tables().targetPlan().system();
-    CommitState baseline = restoredControlBaseline(target, plan.backup().sourceCut());
+    CommitState baseline = restoredControlBaselineForSourceCut(target, plan.backup().sourceCut());
     try (RequestScope scope = RequestScope.withTimeout(plan.rebuild().limits().operationTimeout())) {
       var control = HBaseOperationAwaiter.await(HBaseCommitControlStore.open(asyncConnection, target, scope),
           plan.rebuild().limits().operationTimeout());
@@ -538,7 +602,32 @@ public final class BackupRestoreImporter {
     return targetRegistry;
   }
 
-  private static CommitState restoredControlBaseline(SystemTableBinding target, RestoreRoot.SourceCut cut) {
+  private static SnapshotPinManager openRestoredPins(AsyncConnection connection, RestorePlan plan,
+      RequestScope scope) throws Exception {
+    Duration timeout = plan.rebuild().limits().operationTimeout();
+    var source = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().stagePlan().system(), scope), timeout);
+    var sourceConfiguration = HBaseOperationAwaiter.await(
+        SnapshotPinManager.readSealedConfiguration(source, scope), timeout);
+    var sourceRegistry = HBaseOperationAwaiter.await(SnapshotPinManager.openSealed(source,
+        sourceConfiguration, java.time.Clock.systemUTC(), scope), timeout);
+    var target = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().targetPlan().system(), scope), timeout);
+    var targetConfiguration = HBaseOperationAwaiter.await(
+        SnapshotPinManager.readSealedConfiguration(target, scope), timeout);
+    if (!sourceConfiguration.equals(targetConfiguration)) {
+      throw new IOException("restored pin registry configuration differs from the source");
+    }
+    var targetRegistry = HBaseOperationAwaiter.await(SnapshotPinManager.openSealed(target,
+        targetConfiguration, java.time.Clock.systemUTC(), scope), timeout);
+    if (sourceRegistry.registryIdentity().equals(targetRegistry.registryIdentity())) {
+      throw new IOException("restored pin registry reuses the source incarnation");
+    }
+    return targetRegistry;
+  }
+
+  private static CommitState restoredControlBaselineForSourceCut(
+      SystemTableBinding target, RestoreRoot.SourceCut cut) {
     return CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, target.profileFingerprint(),
         java.util.Optional.empty(), 0, 0, 1, cut.publishedSequence(), cut.publishedRevision(),
         cut.finalizedSequence(), cut.finalizedRevision(), java.util.Optional.empty(), cut.compactRevision());
@@ -552,6 +641,17 @@ public final class BackupRestoreImporter {
         == io.etcdhbase.core.maintenance.GenerationRebuildProgress.Stage.TARGET_VERIFIED)
         .isEmpty()) {
       throw new IOException("restore target has not reached the selected verified stage");
+    }
+  }
+
+  private static void verifyExistingRestoreTable(Admin admin, TableName name,
+      PlannedHBaseTable planned) throws IOException {
+    if (!admin.tableExists(name)) {
+      throw new IOException("verified restore operation is missing a planned table");
+    }
+    TableDescriptor actual = admin.getDescriptor(name);
+    if (!planned.matches(actual) || !planned.matchesInitialRegions(admin.getRegions(name))) {
+      throw new IOException("verified restore table differs from its planned descriptor or regions");
     }
   }
 

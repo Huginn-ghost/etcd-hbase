@@ -651,7 +651,7 @@ class J51RegistryTest(unittest.TestCase):
 
     def test_registered_m5_storage_and_auth_tasks_validate_together(self) -> None:
         registered = m5_report._validate_registry()
-        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3"}, set(registered))
+        self.assertEqual({"J50", "J51", "J52", "J53", "J54", "J55", "J56", "J56.2", "J56.3", "J57"}, set(registered))
         surefire, failsafe = m5_report._maven_selectors(registered["J51"])
         self.assertIn("CommitPublisherTest", surefire.split(","))
         self.assertEqual("", failsafe)
@@ -677,6 +677,94 @@ class J51RegistryTest(unittest.TestCase):
                 task["tests"][0][key] = []
                 with self.assertRaisesRegex(m5_report.ReportError, "invalid module, class, kind"):
                     m5_report._validate_task(task, self.path, self.repo)
+
+
+class J57RegistryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = Path(__file__).parents[2]
+        self.path = self.repo / "scripts/verify/j57-task.json"
+        self.task = json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_registry_and_selectors_bind_real_snapshot_and_both_restore_layouts(self) -> None:
+        registered = m5_report._validate_registry()
+        self.assertIn("J57", registered)
+        surefire, failsafe = m5_report._maven_selectors(registered["J57"])
+        self.assertEqual("BackupRestoreImportTest,BackupRestoreOperationsTest", surefire)
+        self.assertEqual(
+            "BackupRestoreImportIT#importsPublishedBackupIntoSeparateHistoryTableAndResumes+"
+            "importsPublishedBackupWithNativeCellVersionHistoryLayout,"
+            "BackupSnapshotExportIT#executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission",
+            failsafe)
+        admin_test_root = self.repo / "admin/src/test/java/io/etcdhbase/admin"
+        operations_test = (admin_test_root / "BackupRestoreOperationsTest.java").read_text(
+            encoding="utf-8")
+        self.assertIn("restoreTableNamesAreDeterministicPerOperationAndDistinctByRoleAndTable",
+                      operations_test)
+        self.assertNotIn("BackupRestoreImportIT", operations_test)
+        test_directory = admin_test_root / "backup"
+        for duplicate_entry in (
+                "BackupRestoreActivationTest.java", "BackupRestoreIdentityTest.java",
+                "BackupRestoreLeaseTest.java"):
+            with self.subTest(duplicate_entry=duplicate_entry):
+                self.assertFalse((test_directory / duplicate_entry).exists())
+
+    def test_j57_contract_rejects_missing_fault_scenario_or_real_test(self) -> None:
+        m5_report._validate_task(self.task, self.path, self.repo)
+        altered = json.loads(json.dumps(self.task))
+        altered["scenarios"].remove("recovery-after-real-hbase-write-with-lost-acknowledgement")
+        with self.assertRaisesRegex(m5_report.ReportError, "J57 restore, failure"):
+            m5_report._validate_task(altered, self.path, self.repo)
+        altered = json.loads(json.dumps(self.task))
+        suite = next(item for item in altered["tests"]
+                     if item["class"].endswith("BackupRestoreImportIT"))
+        suite["methods"].pop()
+        with self.assertRaisesRegex(m5_report.ReportError, "J57 required test methods"):
+            m5_report._validate_task(altered, self.path, self.repo)
+
+    def test_j57_measurements_require_both_layouts_and_bind_the_same_candidate(self) -> None:
+        head = "a" * 40
+        tree = "b" * 40
+        source = {"head": head, "tree": tree, "working_tree_clean": True, "changed_files": []}
+        duration_fields = (
+            "cut_establishment_nanos", "snapshot_export_nanos",
+            "connection_failure_injection_nanos", "same_operation_resume_to_verified_nanos",
+            "read_only_verify_nanos", "connection_failure_to_owner_takeover_nanos",
+            "lost_ack_to_owner_takeover_nanos",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory)
+            measurements = artifact / "measurements"
+            measurements.mkdir()
+            for layout, filename in (
+                    ("SEPARATE_HISTORY_TABLE", "separate_history_table.json"),
+                    ("NATIVE_CELL_VERSIONS", "native_cell_versions.json")):
+                row = {
+                    "schema": "etcd-hbase-j57-measurement/v2",
+                    "candidate_head": head,
+                    "candidate_tree": tree,
+                    "history_layout": layout,
+                    "backup_operation_id": "d1f90b14-64af-4e84-a9b8-8592fd8d3bf8",
+                    "source_cut_sequence": 2,
+                    "source_finalized_revision": 2,
+                    "restored_finalized_revision": 2,
+                    "rpo_lost_finalized_revisions": 0,
+                    "wall_clock_rpo_measured": False,
+                    **{key: 1_000_000 for key in duration_fields},
+                }
+                (measurements / filename).write_text(
+                    json.dumps(row), encoding="utf-8")
+            run = {"source": source}
+            with mock.patch.object(m5_report, "_source_snapshot", return_value=source):
+                result = m5_report._verify_j57_measurements(self.repo, run, artifact)
+            self.assertEqual(2, len(result))
+            self.assertTrue(all(row["rpo_lost_finalized_revisions"] == 0 for row in result))
+
+            changed = json.loads((measurements / "native_cell_versions.json").read_text())
+            changed["candidate_head"] = "c" * 40
+            (measurements / "native_cell_versions.json").write_text(json.dumps(changed))
+            with mock.patch.object(m5_report, "_source_snapshot", return_value=source):
+                with self.assertRaisesRegex(m5_report.ReportError, "not bound to this candidate"):
+                    m5_report._verify_j57_measurements(self.repo, run, artifact)
 
 
 class J56_2RegistryTest(unittest.TestCase):

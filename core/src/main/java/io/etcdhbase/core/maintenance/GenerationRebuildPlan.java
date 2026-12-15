@@ -91,7 +91,6 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
         SystemRecordType.LEASE_RESULT,
         SystemRecordType.LEASE_BINDING,
         SystemRecordType.EVENT_REVISION_INDEX);
-
     /** A restored generation cannot inherit source invocations, results, or pin incarnations. */
     public static final List<SystemRecordType> RESTORE_RETAINED_RECORD_TYPES =
         RETAINED_RECORD_TYPES.stream().filter(type -> type != SystemRecordType.INVOCATION
@@ -114,11 +113,14 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
       }
       Objects.requireNonNull(retainedRecordTypes, "retainedRecordTypes");
       retainedRecordTypes = List.copyOf(retainedRecordTypes);
-      if (!retainedRecordTypes.equals(RETAINED_RECORD_TYPES)
-          && !retainedRecordTypes.equals(RESTORE_RETAINED_RECORD_TYPES)) {
+      if (!isSupportedRetainedRecordPolicy(retainedRecordTypes)) {
         throw new IllegalArgumentException(
             "system import must use the versioned retained-record type policy");
       }
+    }
+
+    public static boolean isSupportedRetainedRecordPolicy(List<SystemRecordType> types) {
+      return RETAINED_RECORD_TYPES.equals(types) || RESTORE_RETAINED_RECORD_TYPES.equals(types);
     }
   }
 
