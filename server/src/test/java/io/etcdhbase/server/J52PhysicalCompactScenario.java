@@ -284,10 +284,8 @@ final class J52PhysicalCompactScenario {
       System.out.printf("j52-zero-rpc layout=%s physical=%s durable=true businessScans=0%n",
           plan.primary().layout(), physical);
       try {
-        // Physical collection may use the fixture's full request budget on a loaded CI runner.
-        fixture.client(Duration.ofMillis(RESOURCES.requestDeadlineMs()).plusSeconds(5))
-            .compact(Rpc.CompactionRequest.newBuilder()
-                .setRevision(revision).setPhysical(true).build());
+        fixture.client().compact(Rpc.CompactionRequest.newBuilder()
+            .setRevision(revision).setPhysical(true).build());
       } catch (StatusRuntimeException failure) {
         fixture.recordCompletionProgress(failure);
         throw failure;
@@ -834,11 +832,7 @@ final class J52PhysicalCompactScenario {
     }
 
     private KVGrpc.KVBlockingStub client() {
-      return client(Duration.ofSeconds(30));
-    }
-
-    private KVGrpc.KVBlockingStub client(Duration deadline) {
-      return KVGrpc.newBlockingStub(channel).withDeadlineAfter(deadline.toNanos(), TimeUnit.NANOSECONDS);
+      return KVGrpc.newBlockingStub(channel).withDeadlineAfter(30, TimeUnit.SECONDS);
     }
 
     private long put(ByteString key, String value) {
