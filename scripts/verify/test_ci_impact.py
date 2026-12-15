@@ -72,6 +72,18 @@ def completed_group_statuses(groups, shared_units):
     }
 
 
+def registered_m5_integration_consumers():
+    consumers = {}
+    for path in (ROOT / "testkit/cases/m5").glob("*.json"):
+        task = json.loads(path.read_text(encoding="utf-8"))
+        for entry in task.get("tests", []):
+            if entry["kind"] != "failsafe":
+                continue
+            source = f"{entry['module']}/src/test/java/{entry['class'].replace('.', '/')}.java"
+            consumers.setdefault(source, set()).add(task["task"])
+    return consumers
+
+
 R4_DEPENDENCY_PATHS = (
     "grpc/src/main/java/io/etcdhbase/grpc/RequestCompletionRecorder.java",
     "core/src/main/java/io/etcdhbase/core/scan/PointResult.java",
@@ -259,6 +271,107 @@ class ImpactSelectionTest(unittest.TestCase):
         ))
         self.assertEqual(["m4"], selection["groups"])
         self.assertTrue(selection["docs"])
+
+
+class M5TestImpactSelectionTest(unittest.TestCase):
+    def test_documented_test_tasks_match_the_selector_mapping(self):
+        document = (ROOT / "docs/build/ci-impact-matrix.md").read_text(encoding="utf-8")
+        header = "| Java 测试路径 | M5 任务 |"
+        expected = "\n".join([
+            header,
+            "| --- | --- |",
+            *(f"| `{path}` | {'、'.join(tasks)} |"
+              for path, tasks in CI_IMPACT.M5_TEST_TASKS.items()),
+        ])
+        tables = [block for block in document.split("\n\n") if block.startswith(header)]
+        self.assertEqual([expected], tables, "sync the M5 test table with M5_TEST_TASKS")
+
+    def test_reviewed_test_paths_select_every_registered_consumer(self):
+        consumers = registered_m5_integration_consumers()
+        for path, tasks in CI_IMPACT.M5_TEST_TASKS.items():
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), "remove stale path mappings on deletion")
+                self.assertEqual(consumers[path], set(tasks))
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertFalse(selection["full"])
+                self.assertEqual(["m5"], selection["groups"])
+                self.assertEqual(list(tasks), selection["tasks"]["m5"])
+                self.assertEqual([], selection["tasks"]["m3"])
+                self.assertEqual([], selection["tasks"]["m4"])
+                self.assertTrue(selection["maven"])
+                self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, selection["modules"])
+
+    def test_reviewed_tests_are_in_their_consuming_maven_profiles(self):
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        includes_path = (
+            "m:build/m:plugins/m:plugin[m:artifactId='maven-failsafe-plugin']/"
+            "m:configuration/m:includes/m:include"
+        )
+        for path, tasks in CI_IMPACT.M5_TEST_TASKS.items():
+            module = Path(path).parts[0]
+            pom = ET.parse(ROOT / module / "pom.xml").getroot()
+            expected_profiles = {f"m5-{task.lower()}-public" for task in tasks}
+            consuming_profiles = set()
+            for profile in pom.findall("m:profiles/m:profile", namespace):
+                includes = {element.text for element in profile.findall(includes_path, namespace)}
+                if f"**/{Path(path).name}" in includes:
+                    consuming_profiles.add(profile.findtext("m:id", namespaces=namespace))
+            with self.subTest(path=path):
+                self.assertEqual(expected_profiles, consuming_profiles)
+
+    def test_mapped_tests_have_no_direct_verification_script_consumers(self):
+        for script in (ROOT / "scripts/verify").glob("*.sh"):
+            content = script.read_text(encoding="utf-8")
+            for path in CI_IMPACT.M5_TEST_TASKS:
+                with self.subTest(script=script.name, path=path):
+                    self.assertNotRegex(content, rf"\b{re.escape(Path(path).stem)}\b")
+
+    def test_multiple_test_changes_union_tasks_and_keep_document_validation(self):
+        selection = CI_IMPACT.classify_paths((
+            "server/src/test/java/io/etcdhbase/server/J54MemberDirectorySyncIT.java",
+            "hbase/src/test/java/io/etcdhbase/hbase/storage/J52HistoryCollectionIT.java",
+            "docs/build/ci-impact-matrix.md",
+        ))
+        self.assertEqual(["m5"], selection["groups"])
+        self.assertEqual(["J52", "J54"], selection["tasks"]["m5"])
+        self.assertTrue(selection["docs"])
+        self.assertFalse(selection["full"])
+
+    def test_shared_binding_test_selects_both_authentication_and_directory_tasks(self):
+        selection = CI_IMPACT.classify_paths((
+            "server/src/test/java/io/etcdhbase/server/membership/DeploymentBindingLifecycleIT.java",
+        ))
+        self.assertEqual(["m5"], selection["groups"])
+        self.assertEqual(["J50", "J54"], selection["tasks"]["m5"])
+
+    def test_shared_helpers_cross_stage_tests_and_unknown_paths_keep_full_fallback(self):
+        broader_paths = (
+            "server/src/test/java/io/etcdhbase/server/M5AuthenticateGatewayProcessIT.java",
+            "server/src/test/java/io/etcdhbase/server/J52PhysicalRuntimeProcess.java",
+            "hbase/src/test/java/io/etcdhbase/hbase/storage/M1TestEnvironment.java",
+            "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseMaintenanceAlarmStoreIT.java",
+            "server/src/test/java/io/etcdhbase/server/M5MaintenanceAlarmSourceIT.java",
+            "server/src/test/java/io/etcdhbase/server/commit/EventBackfillPublicationIT.java",
+            "hbase/src/main/java/io/etcdhbase/hbase/storage/HBaseCommitControlStore.java",
+            "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java",
+            "server/src/test/java/io/etcdhbase/server/RenamedDirectorySyncIT.java",
+            "pom.xml",
+        )
+        for path in broader_paths:
+            with self.subTest(path=path):
+                selection = CI_IMPACT.classify_paths((
+                    "server/src/test/java/io/etcdhbase/server/J54MemberDirectorySyncIT.java", path,
+                ))
+                self.assertTrue(selection["full"])
+                self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+
+    def test_shared_m5_runner_change_keeps_every_m5_task(self):
+        selection = CI_IMPACT.classify_paths((
+            "server/src/test/java/io/etcdhbase/server/J54MemberDirectorySyncIT.java",
+            "scripts/verify/m5.sh",
+        ))
+        self.assertEqual(["m5"], selection["groups"])
+        self.assertEqual(CI_IMPACT.STAGE_TASKS["m5"], selection["tasks"]["m5"])
 
 
 class FullFallbackTest(unittest.TestCase):

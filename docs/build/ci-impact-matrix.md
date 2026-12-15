@@ -1,6 +1,6 @@
 # CI 影响范围矩阵
 
-CI 对 PR 的完整 base/head 差异运行影响选择器；main push 使用 `before…head` 差异。未知路径、空或不完整差异、工具链/构建/通用 workflow/选择器自身改动，以及高风险提交、协议、持久格式和 SPI 路径均全量回退。已登记的任务专用 runner、脚本和资源目录映射到其直接检查；差异内路径的检查集合取并集；Markdown 与代码同时变化时，另运行文档差异校验。
+CI 对 PR 的完整 base/head 差异运行影响选择器；main push 使用 `before…head` 差异。未知路径、空或不完整差异、工具链/构建/通用 workflow/选择器自身改动，以及高风险提交、协议、持久格式和 SPI 路径均全量回退。已核对消费者的专用集成测试、任务专用 runner、脚本和资源目录映射到其直接检查；差异内路径的检查集合取并集；Markdown 与代码同时变化时，另运行文档差异校验。
 
 merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运行所有已登记验证组。普通 main push 不再无条件全量；缺少有效 push 基线时回退全量。CI 不使用 workflow 级 `paths` 过滤，也不在 `codex/**` 分支 push 上重复触发。
 
@@ -21,6 +21,7 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | `testkit/go/internal/scenario/m3_range.go` | M3 J34、J35；`m3Range` 由排序场景调用 |
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
+| 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
 | `scripts/dev/admin-command.sh` | J09、M3 与独立 J57.1 任务组；不以缺少 J57 的 M5/J50–J56 任务清单代替 backup 检查 |
@@ -31,10 +32,36 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | `protocol/src/**`、`grpc/src/**` 协议或服务源码（内部 proto 规则除外） | J03、J04、J06、J07、J23、J24、M3、M4、M5 |
 | Java SPI/盐策略契约测试源码（`testkit/src/**`） | J08 |
 | Go 客户端、RPC 类型或 wire 源码（`testkit/go/internal/{client,rpctypes,wire}/**`） | J03、J06、J07、M3、M4、M5 |
-| `spi/**`、`hbase/**`、核心 bytes/KV/storage 路径、内部 proto、Maven/Go 锁、构建脚本、通用 Actions 配置 | 全部 19 个验证组 |
+| `spi/**`、未列入表 2 的 `hbase/**`、核心 bytes/KV/storage 路径、内部 proto、Maven/Go 锁、构建脚本、通用 Actions 配置 | 全部 19 个验证组 |
 | 未列出的路径 | 全部验证组 |
 
 完整组共 19 个：J03、J04、J05、J06、J07、J08、J09、J10、J11、J23、J24、J36-proof、M1、M3、M4、M5、J53-1、J56 Kubernetes、J57.1 backup。组内任务由同一选择器输出给 reusable workflow；已选任务必须成功，未选任务必须跳过。J57.1 独立验证受限于清单 plan/status；M5 的 J50–J56 注册表不代表 J57 完整备份验收。不能通过改少断言或跳过真实后端来缩小覆盖。
+
+### 1.1. 专用 M5 集成测试
+
+以下路径由 `ci_impact.py` 的 `M5_TEST_TASKS` 精确登记，不能按类名前缀扩大匹配。选择器回归核对文件存在性、M5 登记表中的全部消费者、Maven profile 的实际 include，以及直接使用类名的其他验证脚本；新增消费者时须同步更新映射。表 2 的完整表格由同一映射生成期望值并作一致性检查，修改映射时须同步更新表格。
+
+**表 2 专用集成测试与任务**
+
+| Java 测试路径 | M5 任务 |
+| --- | --- |
+| `server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/M5AuthProcessIT.java` | J50 |
+| `server/src/test/java/io/etcdhbase/server/membership/DeploymentBindingLifecycleIT.java` | J50、J54 |
+| `hbase/src/test/java/io/etcdhbase/hbase/storage/J52HistoryCollectionIT.java` | J52 |
+| `server/src/test/java/io/etcdhbase/server/J52PhysicalCompactIT.java` | J52 |
+| `hbase/src/test/java/io/etcdhbase/hbase/storage/J54MemberDirectoryStoreIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/commit/J54MemberListAuthorizationIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/J54MemberDirectorySyncIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/membership/J54MemberDirectoryRevocationIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/M5MaintenanceAlarmGetIT.java` | J54 |
+| `server/src/test/java/io/etcdhbase/server/commit/M3MaintenanceNoOwnerStatusIT.java` | J54 |
+
+例如，仅修改目录同步测试时选择 J54；同时修改 J52 物理压缩测试时选择 J52、J54；再修改共享 M5 runner 时恢复 M5 全任务。若差异包含生产存储实现、共享 fixture 或未知路径，继续使用原有的更广回归规则。M5 的共享单测模块集合不变，本次选择优化不等于跳过单测或缩小已选任务内部的方法集合。
+
+`M5AuthenticateGatewayProcessIT` 等可被其他测试调用的 fixture，以及 `J52PhysicalRuntimeProcess` 等子进程装配继续全量回退。`M5MaintenanceAlarmSourceIT` 和 `HBaseMaintenanceAlarmStoreIT` 也被 J03 使用，`EventBackfillPublicationIT` 也被 M4 使用，均未缩成单个 M5 任务。
+
+删除或移动已登记测试时，须同步修正任务清单与路径映射；Git 差异保留删除前和移动后的路径，未知新路径仍全量回退。PR 使用累计差异，因此包含生产代码或选择器自身修改的 PR 仍按完整范围验证，不因最后一次提交只改测试而复用旧版本的通过结论。CI 实际耗时在合入后观察，不预估节省比例。
 
 ## 2. 单测执行归属与汇总门禁
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,6 @@ import re
 import subprocess
 import sys
 import uuid
-from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,8 +53,23 @@ M3_SCENARIO_TASKS = {
 M3_SHARED_HELPER_TASKS = {
     "testkit/go/internal/scenario/m3_txn.go": ("J31", "J32", "J33", "J34", "J35"),
 }
+# Only reviewed integration-test entry points qualify; shared fixtures retain their wider checks.
 M5_TEST_TASKS = {
     "server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java": ("J54",),
+    "server/src/test/java/io/etcdhbase/server/M5AuthProcessIT.java": ("J50",),
+    "server/src/test/java/io/etcdhbase/server/membership/DeploymentBindingLifecycleIT.java": (
+        "J50", "J54",
+    ),
+    "hbase/src/test/java/io/etcdhbase/hbase/storage/J52HistoryCollectionIT.java": ("J52",),
+    "server/src/test/java/io/etcdhbase/server/J52PhysicalCompactIT.java": ("J52",),
+    "hbase/src/test/java/io/etcdhbase/hbase/storage/J54MemberDirectoryStoreIT.java": ("J54",),
+    "server/src/test/java/io/etcdhbase/server/commit/J54MemberListAuthorizationIT.java": ("J54",),
+    "server/src/test/java/io/etcdhbase/server/J54MemberDirectorySyncIT.java": ("J54",),
+    "server/src/test/java/io/etcdhbase/server/membership/J54MemberDirectoryRevocationIT.java": (
+        "J54",
+    ),
+    "server/src/test/java/io/etcdhbase/server/M5MaintenanceAlarmGetIT.java": ("J54",),
+    "server/src/test/java/io/etcdhbase/server/commit/M3MaintenanceNoOwnerStatusIT.java": ("J54",),
 }
 WORKFLOW_TASK_REGISTRY = {
     "j09": ("J09",),
@@ -178,7 +193,7 @@ def _normalize_path(path: str) -> str | None:
 
 
 def _requires_full_validation(path: str) -> bool:
-    if path in TASK_WORKFLOW_GROUPS:
+    if path in TASK_WORKFLOW_GROUPS or path in M5_TEST_TASKS:
         return False
     if path.startswith(FULL_PATH_PREFIXES):
         return True
