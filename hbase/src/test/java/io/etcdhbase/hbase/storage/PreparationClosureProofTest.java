@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -15,6 +18,9 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.AuxiliaryDirectory;
 import io.etcdhbase.core.commit.AuxiliaryPage;
 import io.etcdhbase.core.commit.AuxiliaryRecordReference;
+import io.etcdhbase.core.commit.CommitDecision;
+import io.etcdhbase.core.commit.CommitState;
+import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.EventPage;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.InvocationId;
@@ -32,18 +38,23 @@ import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultPage;
 import io.etcdhbase.core.commit.ResultPageReference;
 import io.etcdhbase.core.commit.RetirementTombstone;
+import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
 import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
 import io.etcdhbase.core.commit.SystemRecordEntry;
+import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.lease.LeaseTimeObservation;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StorageMetadata;
 import io.etcdhbase.core.storage.StoredRecord;
+import io.etcdhbase.hbase.codec.CommitDecisionMessages;
 import io.etcdhbase.hbase.codec.InvocationMessages;
 import io.etcdhbase.hbase.codec.ManifestMessages;
 import io.etcdhbase.hbase.codec.ResultMessages;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +64,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class PreparationClosureProofTest {
@@ -92,75 +104,100 @@ class PreparationClosureProofTest {
   @Test
   void onlineInvocationResumesLargeSelectedClosureBeforeInstallingReceipt() {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
-      var fixture = new Fixture(scope, 20);
-      var binding = InvocationBinding.restore(fixture.binding.invocationId(), DIGEST, DIGEST,
+      var selected = new SelectedClosureFixture(scope);
+      var physical = selected.closure.collect(Domain.CANDIDATE,
+          0, Optional.empty(), 16, selected.permit, scope).join();
+      assertEquals(1, physical.pending(), "an incomplete large proof must protect the candidate");
+      assertNull(selected.receipt.get(), "physical collection cannot install a partial receipt");
+      Optional<Proof> progress = Optional.empty();
+      int pages = 0;
+      do {
+        var page = selected.closure.collectOnline(Domain.INVOCATION,
+            0, Optional.empty(), progress, 16, selected.permit, scope).join();
+        progress = page.proof();
+        if (progress.isPresent()) assertNull(selected.receipt.get(), "partial proof cannot install a receipt");
+        assertTrue(++pages < 16);
+      } while (progress.isPresent());
+      assertTrue(pages > 1, "large closure must exercise a persisted continuation");
+      assertEquals(PreparationClosureProof.receipt(selected.binding, selected.rootValue), selected.receipt.get());
+    }
+  }
+
+  private static final class SelectedClosureFixture {
+    final Fixture fixture;
+    final InvocationBinding binding;
+    final ByteKey rootValue;
+    final AtomicReference<ByteKey> receipt = new AtomicReference<>();
+    final SystemRecordRetirement.Permit permit = mock(SystemRecordRetirement.Permit.class);
+    final HBaseSystemRecordClosure closure;
+
+    SelectedClosureFixture(RequestScope scope) {
+      fixture = new Fixture(scope, 20);
+      binding = InvocationBinding.restore(fixture.binding.invocationId(), DIGEST, DIGEST,
           fixture.binding.transactionId(), 1, 0, 1, InvocationBinding.State.WINDOW_CLOSED,
           fixture.binding.manifestRoot(), Optional.empty(), Optional.empty(), false);
-      var entry = new SystemRecordEntry(fixture.entry.identity(),
-          ByteKey.copyOf(InvocationMessages.encode(binding)));
+      var entry = new SystemRecordEntry(fixture.entry.identity(), ByteKey.copyOf(InvocationMessages.encode(binding)));
       fixture.values.put(new Row(SystemRecordType.INVOCATION, entry.identity()), entry.value());
       var rootKey = binding.manifestRoot().orElseThrow();
-      var root = ManifestMessages.decodeRoot(fixture.values.get(new Row(SystemRecordType.MANIFEST, rootKey)).bytes());
-      var decision = new io.etcdhbase.core.commit.CommitDecision(binding.transactionId(),
+      rootValue = fixture.values.get(new Row(SystemRecordType.MANIFEST, rootKey));
+      var root = ManifestMessages.decodeRoot(rootValue.bytes());
+      var decision = new CommitDecision(binding.transactionId(),
           binding.invocationId(), 1, 1, 2, rootKey, root.digest(), true);
-      fixture.put(SystemRecordType.DECISION, ByteKey.copyOf(java.nio.ByteBuffer.allocate(8).putLong(1).array()),
-          io.etcdhbase.hbase.codec.CommitDecisionMessages.encode(decision));
+      fixture.put(SystemRecordType.DECISION, ByteKey.copyOf(ByteBuffer.allocate(8).putLong(1).array()),
+          CommitDecisionMessages.encode(decision));
+      var retirement = configureRetirement(scope, entry);
+      configureScans(scope, entry);
+      var authority = mock(SystemRecordGcAuthority.class);
+      when(authority.validate(any(), eq(scope))).thenReturn(CompletableFuture.completedFuture(List.of()));
+      var retention = new ResultWindowRetention(Duration.ofMillis(1),
+          () -> new LeaseTimeObservation(2, 2, true));
+      closure = new HBaseSystemRecordClosure(fixture.records, retirement, DIGEST, 1, authority, retention);
+      when(permit.safeRevision()).thenReturn(10L);
+      when(permit.safeSequence()).thenReturn(10L);
+    }
+
+    private HBaseSystemRecordStore configureRetirement(RequestScope scope, SystemRecordEntry entry) {
       var retirement = mock(HBaseSystemRecordStore.class);
       var control = mock(HBaseCommitControlStore.class);
-      var state = io.etcdhbase.core.commit.CommitState.restore(DIGEST, Optional.of("owner"), 2,
+      var state = CommitState.restore(DIGEST, Optional.of("owner"), 2,
           50_000, 10, 2, 3, 2, 3, Optional.empty(), 0);
       when(retirement.controlStore()).thenReturn(control);
       when(control.read(scope)).thenReturn(CompletableFuture.completedFuture(Optional.of(
-          new io.etcdhbase.core.commit.ControlSnapshot(state, new byte[] {1}))));
-      var receipt = new java.util.concurrent.atomic.AtomicReference<ByteKey>();
+          new ControlSnapshot(state, new byte[] {1}))));
       when(retirement.readInvocationClosureEvidence(entry.identity(), scope)).thenAnswer(call ->
           CompletableFuture.completedFuture(Optional.ofNullable(receipt.get())));
       when(retirement.readInvocationWindowEvidence(entry.identity(), scope)).thenReturn(
           CompletableFuture.completedFuture(Optional.of(new InvocationWindowEvidence(1, 1).encode())));
       when(retirement.transitionProvenInvocationWindow(any(), any(), any(), any(), any(),
-          org.mockito.ArgumentMatchers.anyBoolean(), any(), eq(scope))).thenAnswer(call -> {
+          anyBoolean(), any(), eq(scope))).thenAnswer(call -> {
             receipt.set(call.getArgument(4));
             return CompletableFuture.completedFuture(true);
           });
+      return retirement;
+    }
+
+    private void configureScans(RequestScope scope, SystemRecordEntry entry) {
       var candidateRow = fixture.requiredRows.stream()
           .filter(row -> row.type() == SystemRecordType.CANDIDATE).findFirst().orElseThrow();
       var candidate = new SystemRecordEntry(candidateRow.identity(), fixture.values.get(candidateRow));
-      when(fixture.records.scanBucket(any(), org.mockito.ArgumentMatchers.anyInt(), any(),
-          org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyLong(), eq(scope)))
+      when(fixture.records.scanBucket(any(), anyInt(), any(),
+          anyInt(), anyLong(), eq(scope)))
           .thenAnswer(call -> {
             SystemRecordType type = call.getArgument(0);
             Optional<ByteKey> after = call.getArgument(2);
-            List<SystemRecordEntry> entries = after.isPresent() ? List.of()
-                : type == SystemRecordType.INVOCATION ? List.of(entry)
-                : type == SystemRecordType.CANDIDATE ? List.of(candidate) : List.of();
-            return CompletableFuture.completedFuture(new io.etcdhbase.core.commit.SystemRecordPage(entries,
+            List<SystemRecordEntry> entries = scanEntries(type, after, entry, candidate);
+            return CompletableFuture.completedFuture(new SystemRecordPage(entries,
                 entries.isEmpty() ? Optional.empty() : Optional.of(entries.getFirst().identity()), true,
                 entries.isEmpty() ? 0 : entries.getFirst().value().length()));
           });
-      var authority = mock(SystemRecordGcAuthority.class);
-      when(authority.validate(any(), eq(scope))).thenReturn(CompletableFuture.completedFuture(List.of()));
-      var retention = new ResultWindowRetention(Duration.ofMillis(1),
-          () -> new io.etcdhbase.core.lease.LeaseTimeObservation(2, 2, true));
-      var closure = new HBaseSystemRecordClosure(fixture.records, retirement, DIGEST, 1, authority, retention);
-      var permit = mock(SystemRecordRetirement.Permit.class);
-      when(permit.safeRevision()).thenReturn(10L);
-      when(permit.safeSequence()).thenReturn(10L);
-      var physical = closure.collect(io.etcdhbase.core.commit.SystemRecordClosure.Domain.CANDIDATE,
-          0, Optional.empty(), 16, permit, scope).join();
-      assertEquals(1, physical.pending(), "an incomplete large proof must protect the candidate");
-      assertNull(receipt.get(), "physical collection cannot install a partial receipt");
-      Optional<Proof> progress = Optional.empty();
-      int pages = 0;
-      do {
-        var page = closure.collectOnline(io.etcdhbase.core.commit.SystemRecordClosure.Domain.INVOCATION,
-            0, Optional.empty(), progress, 16, permit, scope).join();
-        progress = page.proof();
-        if (progress.isPresent()) assertNull(receipt.get(), "partial proof cannot install a receipt");
-        assertTrue(++pages < 16);
-      } while (progress.isPresent());
-      assertTrue(pages > 1, "large closure must exercise a persisted continuation");
-      assertEquals(PreparationClosureProof.receipt(binding,
-          fixture.values.get(new Row(SystemRecordType.MANIFEST, rootKey))), receipt.get());
+    }
+
+    private static List<SystemRecordEntry> scanEntries(SystemRecordType type, Optional<ByteKey> after,
+        SystemRecordEntry invocation, SystemRecordEntry candidate) {
+      if (after.isPresent()) return List.of();
+      if (type == SystemRecordType.INVOCATION) return List.of(invocation);
+      if (type == SystemRecordType.CANDIDATE) return List.of(candidate);
+      return List.of();
     }
   }
 
