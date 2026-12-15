@@ -132,16 +132,16 @@ final class BackupRestoreImportIT {
   @Test
   @Timeout(value = 900, unit = TimeUnit.SECONDS)
   void importsPublishedBackupIntoSeparateHistoryTableAndResumes() throws Exception {
-    runHistoryLayout(HistoryLayout.SEPARATE_HISTORY_TABLE);
+    runScenario(HistoryLayout.SEPARATE_HISTORY_TABLE);
   }
 
   @Test
   @Timeout(value = 900, unit = TimeUnit.SECONDS)
   void importsPublishedBackupWithNativeCellVersionHistoryLayout() throws Exception {
-    runHistoryLayout(HistoryLayout.NATIVE_CELL_VERSIONS);
+    runScenario(HistoryLayout.NATIVE_CELL_VERSIONS);
   }
 
-  private void runHistoryLayout(HistoryLayout layout) throws Exception {
+  void runScenario(HistoryLayout layout) throws Exception {
     String superuser = UserGroupInformation.getCurrentUser().getShortUserName();
     try (TemporaryExportHBaseClusterProcess cluster =
         TemporaryExportHBaseClusterProcess.start(superuser)) {
