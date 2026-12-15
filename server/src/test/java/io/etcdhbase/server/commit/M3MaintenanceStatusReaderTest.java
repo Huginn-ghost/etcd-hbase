@@ -123,6 +123,24 @@ class M3MaintenanceStatusReaderTest {
   }
 
   @Test
+  void reportsAnUnmappedRemoteOwnerWithoutGuessingItsMemberId() {
+    String owner = OwnerIncarnation.newId("unmapped-remote-peer");
+    var reader = reader(state(owner, 8, NOW + 10_000, 20), alarmReader(List.of()),
+        HBaseTableGroupSizeReader.Sizes.available(0, 0), new RequestMetrics(),
+        Optional.of(new CommitOwnerService.OwnerToken(OwnerIncarnation.newId("local-peer"), 3)),
+        (instance, scope) -> CompletableFuture.completedFuture(OptionalLong.empty()),
+        "0.1.0-test");
+
+    Rpc.StatusResponse response = read(reader);
+
+    assertEquals(0, response.getLeader());
+    assertTrue(response.getErrorsList().contains(
+        "current commit owner member mapping unavailable"));
+    assertTrue(response.getErrorsList().contains(
+        "Raft metrics unavailable: this service does not use Raft"));
+  }
+
+  @Test
   void preservesUnsignedClusterAndMemberIdsWithTheHighBitSet() {
     long clusterId = Long.MIN_VALUE + 101;
     long localMemberId = Long.MIN_VALUE + 202;

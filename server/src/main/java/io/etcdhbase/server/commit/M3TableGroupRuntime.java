@@ -1140,14 +1140,10 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         plan.source().tableGroupId(), stores.clusterId(), activation.memberIdBits(),
         ApplicationBuildVersion.current(), tableGroupTables.size(), business.metrics(),
         Clock.systemUTC(), owner::currentToken,
-        (ownerInstance, scope) -> {
-          Optional<ByteKey> digest = OwnerIncarnation.digestFromInstance(ownerInstance);
-          if (memberDirectory.isEmpty() || digest.isEmpty()) {
-            return CompletableFuture.completedFuture(OptionalLong.empty());
-          }
-          return memberDirectory.orElseThrow().memberIdForInstanceDigest(
-              plan.source().tableGroupId(), digest.orElseThrow(), scope);
-        });
+        (ownerInstance, scope) -> ownerForwarding == null
+            ? CompletableFuture.completedFuture(OptionalLong.empty())
+            : ownerForwarding.resolveStatusOwnerMemberId(
+                plan.source().tableGroupId(), ownerInstance, scope));
     var statusReader = new M3MaintenanceStatusReader(stores.control(), alarmReader,
         sizeReader::read, statusConfiguration);
     MaintenanceService maintenanceService = createMaintenanceService(stores,
