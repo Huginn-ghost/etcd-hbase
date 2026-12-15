@@ -945,12 +945,14 @@ J52_REQUIRED_TESTS = {
     },
     ('server', 'failsafe', 'io.etcdhbase.server.J52PhysicalCompactIT'): {
         'pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts',
-        'standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts',
         'kvOnlyRuntimeCannotReportFullPhysicalCompletion',
         'eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts',
         'resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts',
         'zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts',
         'physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.J52PhysicalCompactRecoveryIT'): {
+        'standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts',
         'cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration',
     },
     ('server', 'failsafe', 'io.etcdhbase.server.M5AuthenticateGatewayProcessIT'): {
@@ -1561,6 +1563,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         ("m5-j51-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
         ("m5-j52-public", "server"): {
             "**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java",
+            "**/J52PhysicalCompactRecoveryIT.java",
             "**/M3RuntimeIT.java", "**/M5AuthenticateGatewayProcessIT.java",
         },
         ("m5-j56.2-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
@@ -1598,6 +1601,9 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
     if (module == "admin" and profile_id == "m5-j55-public"
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
         raise ReportError("J55 admin profile must isolate secure MiniCluster tests by JVM")
+    if (module == "server" and profile_id == "m5-j52-public"
+            and configuration.findtext("m:forkCount", namespaces=namespace) != "2"):
+        raise ReportError("J52 server profile must use exactly two isolated JVM forks")
 
 
 def _validate_all(registered: dict[str, dict[str, object]]) -> None:

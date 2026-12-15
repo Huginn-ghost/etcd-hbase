@@ -129,13 +129,19 @@ scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52
 
 该入口运行确定性逻辑、pin、许可、扫描和完成汇总单测，HISTORY/NATIVE MiniCluster，系统记录及结果窗口 MiniCluster，以及固定 v3.5.23 原生 oracle。报告要求所登记的方法实际执行，且没有失败、错误或跳过；selector、required-method 集合和防遗漏检查同步维护。门禁构建至 `server`，保留原 HBase 集成套件；Kerberos 测试按 JVM 隔离。
 
-`J52PhysicalCompactIT` 使用实际管理身份、生产 runtime、gRPC、两桶配置和真实 Lease 时钟，覆盖以下路径：
+`J52PhysicalCompactIT` 与 `J52PhysicalCompactRecoveryIT` 使用实际管理身份、生产 runtime、gRPC、两桶配置和真实 Lease 时钟，共同覆盖以下路径：
 
 - 旧 pin 阻塞期间 owner lane 仍可写入；释放后确认目标版本精确删除、基线保留和控制行汇总。
 - RPC 取消并强杀 owner JVM 后，接管者继续同一任务；逻辑 Compact 也持久登记后台工作。
 - KV 已完成时，事件 pin 仍可阻止完整物理完成；逐域逐桶核对全部系统回执。
 - 非空表上的零 revision Compact 持久完成，随后仍能执行正 revision Compact；缺少完整运行时装配返回 `UNAVAILABLE`。
 - 通过双副本 mTLS owner 通道转发 Compact；等待期间入口仍可写入，取消后接管保留原操作，后续 Compact 使用新 owner，响应 header 保留入口 member。
+
+这 8 个场景分为两个类入口：原 `J52PhysicalCompactIT` 保留 6 个协议、零 revision 和读保护边界场景；`J52PhysicalCompactRecoveryIT` 执行 2 个跨副本接管、取消与进程恢复场景。共同的真实操作与断言放在 `J52PhysicalCompactScenario`，每个入口为当前用例创建独立 scenario，不以继承共享可变状态。各用例继续覆盖原有两种 layout、独立临时目录、UUID namespace 和资源排空。
+
+J52 server 的 Failsafe profile 固定两个 worker JVM，按类分配且 `reuseForks=false`；不在同一个 JVM 内并行这些方法，避免 Kerberos/Hadoop 全局状态交叉。HBase 模块仍为一个 fork。两个 worker 的限制不包含它们各自启动并负责关闭的临时 HBase 和运行时子进程，并发后内存、端口与耗时须由当前候选 CI 核实，不承诺固定加速比例。
+
+任务登记表、精确 Maven selector、profile include 及必选报告集合同时登记两组。任一恢复场景或入口被遗漏、profile 丢失入口、fork 数偏离上述约定或 JVM 被复用，门禁均拒绝通过；最终报告必须包含全部原有 8 个方法，不能以只运行较快分片代替完整 J52 验证。运行命令和原生 oracle 不变。
 
 确定性回归还覆盖冻结任务目标与当前授权双界的区别、后续发布不扩大任务、pin 释放后的继续、已完成分片不被重开、既有较宽 sweep 的授权约束，以及旧 owner 完成事实与当前 owner 汇总发布的分工。producer 或清理失败、取消、未知 CAS、混合 operation/generation、缺失域或 bucket、两种独立桶拓扑均有反例；门禁要求这些方法不能被遗漏。
 

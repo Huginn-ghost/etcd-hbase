@@ -72,10 +72,13 @@
               <includes>
                 <include>**/GcCheckpointCycleIT.java</include>
                 <include>**/J52PhysicalCompactIT.java</include>
+                <include>**/J52PhysicalCompactRecoveryIT.java</include>
                 <include>**/M3RuntimeIT.java</include>
                 <include>**/M5AuthenticateGatewayProcessIT.java</include>
               </includes>
+              <forkCount>2</forkCount>
               <reuseForks>false</reuseForks>
+              <runOrder>alphabetical</runOrder>
             </configuration>
           </plugin>
         </plugins>

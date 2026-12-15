@@ -578,12 +578,19 @@
       "methods": [
         "pinnedGoClientVerifiesCompactRangeAndWatchOnBothLayouts",
         "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts",
-        "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
         "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts",
         "eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts",
         "resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts",
-        "kvOnlyRuntimeCannotReportFullPhysicalCompletion",
-        "standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts"
+        "kvOnlyRuntimeCannotReportFullPhysicalCompletion"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.J52PhysicalCompactRecoveryIT",
+      "methods": [
+        "standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts",
+        "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration"
       ]
     },
     {

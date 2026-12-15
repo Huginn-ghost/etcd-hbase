@@ -13,7 +13,7 @@ public final class J52PhysicalRuntimeProcess {
     if (arguments.length != 6) throw new IllegalArgumentException("invalid physical runtime fixture arguments");
     var configuration = HBaseConfiguration.create();
     configuration.addResource(new org.apache.hadoop.fs.Path(Path.of(arguments[0]).toUri()));
-    try (var fixture = J52PhysicalCompactIT.Fixture.openExisting(configuration, arguments[1],
+    try (var fixture = J52PhysicalCompactScenario.Fixture.openExisting(configuration, arguments[1],
         Integer.parseInt(arguments[2]), arguments[3], arguments[4])) {
       var ready = Path.of(arguments[5]);
       var staging = ready.resolveSibling(ready.getFileName() + ".tmp");

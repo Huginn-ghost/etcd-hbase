@@ -1414,7 +1414,7 @@ class M5J52ReportTest(unittest.TestCase):
             "LeaseExpiryWorkerTest": "emptyWindowPublishesAnExpiryStepAfterTheIdleInterval",
             "PhysicalCompactionWaiterTest": "cancellationDetachesTheRpcButRetainsAdmissionUntilTheRealReadDrains",
             "CompactGatewayTest": "physicalWaitDoesNotHoldTheOwnerLane",
-            "J52PhysicalCompactIT": "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
+            "J52PhysicalCompactRecoveryIT": "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
             "M5AuthenticateGatewayProcessIT": "ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork",
         }
         m5_report._validate_task(original, path, repo)
@@ -1577,11 +1577,52 @@ class M5J52ReportTest(unittest.TestCase):
             m5_report._validate_maven_profile(repo, "server", "m5-j52-public")
             for invalid in (
                     original.replace("**/J52PhysicalCompactIT.java", "**/MissingIT.java"),
+                    original.replace("**/J52PhysicalCompactRecoveryIT.java", "**/MissingRecoveryIT.java"),
+                    original.replace("<forkCount>2</forkCount>", "<forkCount>1</forkCount>"),
+                    original.replace("<forkCount>2</forkCount>", "<forkCount>3</forkCount>"),
                     original.replace("**/M5AuthenticateGatewayProcessIT.java", "**/MissingAuthIT.java"),
                     original.replace("<reuseForks>false</reuseForks>", "")):
                 pom.write_text(invalid, encoding="utf-8")
                 with self.subTest(profile=invalid), self.assertRaises(m5_report.ReportError):
                     m5_report._validate_maven_profile(repo, "server", "m5-j52-public")
+
+    def test_j52_selects_both_physical_shards_and_keeps_every_original_scenario(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J52.json"
+        task = json.loads(path.read_text(encoding="utf-8"))
+        suites = {entry["class"]: set(entry["methods"]) for entry in task["tests"]}
+        boundary = suites["io.etcdhbase.server.J52PhysicalCompactIT"]
+        recovery = suites["io.etcdhbase.server.J52PhysicalCompactRecoveryIT"]
+        self.assertEqual(6, len(boundary))
+        self.assertEqual({
+            "standbyForwardsCompactOverMtlsAndKeepsWaitingAcrossOwnerTakeoverInBothLayouts",
+            "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
+        }, recovery)
+        self.assertTrue(boundary.isdisjoint(recovery))
+        _, selector = m5_report._maven_selectors(task)
+        self.assertIn("J52PhysicalCompactIT#", selector)
+        self.assertIn("J52PhysicalCompactRecoveryIT#", selector)
+        for method in recovery:
+            damaged = json.loads(json.dumps(task))
+            suite = next(entry for entry in damaged["tests"]
+                         if entry["class"].endswith(".J52PhysicalCompactRecoveryIT"))
+            suite["methods"].remove(method)
+            with self.subTest(missing=method), self.assertRaisesRegex(
+                    m5_report.ReportError, "required test methods are missing"):
+                m5_report._validate_task(damaged, path, repo)
+
+    def test_j52_runner_keeps_hbase_serial_and_does_not_override_server_forks(self) -> None:
+        repo = Path(__file__).parents[2]
+        script = (repo / "scripts/verify/m5.sh").read_text(encoding="utf-8")
+        branch = script.split('elif [[ "$task" == J52 ]]; then', 1)[1].split("\nelif ", 1)[0]
+        self.assertIn("-Pm5-j52-public", branch)
+        self.assertNotIn("-DforkCount", branch)
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        root = ET.parse(repo / "hbase/pom.xml").getroot()
+        configuration = root.find(
+            "m:profiles/m:profile[m:id='m5-j52-public']/m:build/m:plugins/"
+            "m:plugin[m:artifactId='maven-failsafe-plugin']/m:configuration", namespace)
+        self.assertEqual("1", configuration.findtext("m:forkCount", namespaces=namespace))
 
     def test_zero_revision_requires_no_scan_worker_and_real_nonempty_rpc_regressions(self) -> None:
         repo = Path(__file__).parents[2]
