@@ -448,6 +448,8 @@ public final class HBaseSystemRecordClosure implements OnlineSystemRecordClosure
       return new PreparationClosureProof(records, progress.preparationBudget)
           .verify(entry, binding, Optional.empty(), scope).thenCompose(proof -> {
             if (!proof.complete() || proof.continuation().isPresent()) {
+              // This physical proof has only one checkpoint slot. Keep the target protected;
+              // the independent online invocation sweep persists the preparation continuation.
               return CompletableFuture.completedFuture(false);
             }
             var receipt = proof.receipt().orElseThrow();

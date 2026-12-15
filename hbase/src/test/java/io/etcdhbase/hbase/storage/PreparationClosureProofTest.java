@@ -3,6 +3,7 @@ package io.etcdhbase.hbase.storage;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -85,6 +86,81 @@ class PreparationClosureProofTest {
       ByteKey rootIdentity = fixture.binding.manifestRoot().orElseThrow();
       ByteKey rootValue = fixture.values.get(new Row(SystemRecordType.MANIFEST, rootIdentity));
       assertEquals(Optional.of(PreparationClosureProof.receipt(fixture.binding, rootValue)), result.receipt());
+    }
+  }
+
+  @Test
+  void onlineInvocationResumesLargeSelectedClosureBeforeInstallingReceipt() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var fixture = new Fixture(scope, 20);
+      var binding = InvocationBinding.restore(fixture.binding.invocationId(), DIGEST, DIGEST,
+          fixture.binding.transactionId(), 1, 0, 1, InvocationBinding.State.WINDOW_CLOSED,
+          fixture.binding.manifestRoot(), Optional.empty(), Optional.empty(), false);
+      var entry = new SystemRecordEntry(fixture.entry.identity(),
+          ByteKey.copyOf(InvocationMessages.encode(binding)));
+      fixture.values.put(new Row(SystemRecordType.INVOCATION, entry.identity()), entry.value());
+      var rootKey = binding.manifestRoot().orElseThrow();
+      var root = ManifestMessages.decodeRoot(fixture.values.get(new Row(SystemRecordType.MANIFEST, rootKey)).bytes());
+      var decision = new io.etcdhbase.core.commit.CommitDecision(binding.transactionId(),
+          binding.invocationId(), 1, 1, 2, rootKey, root.digest(), true);
+      fixture.put(SystemRecordType.DECISION, ByteKey.copyOf(java.nio.ByteBuffer.allocate(8).putLong(1).array()),
+          io.etcdhbase.hbase.codec.CommitDecisionMessages.encode(decision));
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var control = mock(HBaseCommitControlStore.class);
+      var state = io.etcdhbase.core.commit.CommitState.restore(DIGEST, Optional.of("owner"), 2,
+          50_000, 10, 2, 3, 2, 3, Optional.empty(), 0);
+      when(retirement.controlStore()).thenReturn(control);
+      when(control.read(scope)).thenReturn(CompletableFuture.completedFuture(Optional.of(
+          new io.etcdhbase.core.commit.ControlSnapshot(state, new byte[] {1}))));
+      var receipt = new java.util.concurrent.atomic.AtomicReference<ByteKey>();
+      when(retirement.readInvocationClosureEvidence(entry.identity(), scope)).thenAnswer(call ->
+          CompletableFuture.completedFuture(Optional.ofNullable(receipt.get())));
+      when(retirement.readInvocationWindowEvidence(entry.identity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(new InvocationWindowEvidence(1, 1).encode())));
+      when(retirement.transitionProvenInvocationWindow(any(), any(), any(), any(), any(),
+          org.mockito.ArgumentMatchers.anyBoolean(), any(), eq(scope))).thenAnswer(call -> {
+            receipt.set(call.getArgument(4));
+            return CompletableFuture.completedFuture(true);
+          });
+      var candidateRow = fixture.requiredRows.stream()
+          .filter(row -> row.type() == SystemRecordType.CANDIDATE).findFirst().orElseThrow();
+      var candidate = new SystemRecordEntry(candidateRow.identity(), fixture.values.get(candidateRow));
+      when(fixture.records.scanBucket(any(), org.mockito.ArgumentMatchers.anyInt(), any(),
+          org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyLong(), eq(scope)))
+          .thenAnswer(call -> {
+            SystemRecordType type = call.getArgument(0);
+            Optional<ByteKey> after = call.getArgument(2);
+            List<SystemRecordEntry> entries = after.isPresent() ? List.of()
+                : type == SystemRecordType.INVOCATION ? List.of(entry)
+                : type == SystemRecordType.CANDIDATE ? List.of(candidate) : List.of();
+            return CompletableFuture.completedFuture(new io.etcdhbase.core.commit.SystemRecordPage(entries,
+                entries.isEmpty() ? Optional.empty() : Optional.of(entries.getFirst().identity()), true,
+                entries.isEmpty() ? 0 : entries.getFirst().value().length()));
+          });
+      var authority = mock(SystemRecordGcAuthority.class);
+      when(authority.validate(any(), eq(scope))).thenReturn(CompletableFuture.completedFuture(List.of()));
+      var retention = new ResultWindowRetention(Duration.ofMillis(1),
+          () -> new io.etcdhbase.core.lease.LeaseTimeObservation(2, 2, true));
+      var closure = new HBaseSystemRecordClosure(fixture.records, retirement, DIGEST, 1, authority, retention);
+      var permit = mock(SystemRecordRetirement.Permit.class);
+      when(permit.safeRevision()).thenReturn(10L);
+      when(permit.safeSequence()).thenReturn(10L);
+      var physical = closure.collect(io.etcdhbase.core.commit.SystemRecordClosure.Domain.CANDIDATE,
+          0, Optional.empty(), 16, permit, scope).join();
+      assertEquals(1, physical.pending(), "an incomplete large proof must protect the candidate");
+      assertNull(receipt.get(), "physical collection cannot install a partial receipt");
+      Optional<Proof> progress = Optional.empty();
+      int pages = 0;
+      do {
+        var page = closure.collectOnline(io.etcdhbase.core.commit.SystemRecordClosure.Domain.INVOCATION,
+            0, Optional.empty(), progress, 16, permit, scope).join();
+        progress = page.proof();
+        if (progress.isPresent()) assertNull(receipt.get(), "partial proof cannot install a receipt");
+        assertTrue(++pages < 16);
+      } while (progress.isPresent());
+      assertTrue(pages > 1, "large closure must exercise a persisted continuation");
+      assertEquals(PreparationClosureProof.receipt(binding,
+          fixture.values.get(new Row(SystemRecordType.MANIFEST, rootKey))), receipt.get());
     }
   }
 

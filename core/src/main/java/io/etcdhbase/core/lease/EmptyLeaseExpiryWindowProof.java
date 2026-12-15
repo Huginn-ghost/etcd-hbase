@@ -123,13 +123,20 @@ public final class EmptyLeaseExpiryWindowProof {
   private static void retainUntilDrain(RequestScope scope, BudgetManager.Lease lease) {
     var released = new CompletableFuture<Void>();
     try {
-      scope.registerScopedCleanup(() -> scope.physicalProducersCompletion().whenComplete((ignored, failure) -> {
-        try { lease.close(); released.complete(null); }
-        catch (RuntimeException | Error cleanup) { released.completeExceptionally(cleanup); }
-      }), released);
+      scope.registerScopedCleanup(() -> scope.physicalProducersCompletion().whenComplete(
+          (ignored, failure) -> releaseLease(lease, released)), released);
     } catch (RuntimeException | Error failure) {
       lease.close();
       throw failure;
+    }
+  }
+
+  private static void releaseLease(BudgetManager.Lease lease, CompletableFuture<Void> released) {
+    try {
+      lease.close();
+      released.complete(null);
+    } catch (RuntimeException | Error cleanup) {
+      released.completeExceptionally(cleanup);
     }
   }
 }
