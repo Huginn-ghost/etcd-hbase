@@ -59,5 +59,7 @@ jobs:
             .artifacts/m0/public/ci/go-race.jsonl
             .artifacts/m0/public/ci/reproducible/maven-wrapper-startup-*.log
             .artifacts/m0/public/ci/reproducible/run-*/maven.log
+            .artifacts/m0/j03/go-interop-*/go-build.log
+            .artifacts/m0/j03/go-interop-*/go-smoke.log
           if-no-files-found: warn
           retention-days: 7

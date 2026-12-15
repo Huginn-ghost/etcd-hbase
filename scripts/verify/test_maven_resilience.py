@@ -62,6 +62,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", workflow)
         self.assertIn("if: failure()", workflow)
         self.assertIn("maven-wrapper-startup-*.log", workflow)
+        self.assertIn("go-interop-*/go-build.log", workflow)
+        self.assertIn("go-interop-*/go-smoke.log", workflow)
         self.assertIn("retention-days: 7", workflow)
         self.assertNotIn("build/ci-action-lock.json", POLICY.MAVEN_CACHE_INPUTS)
 
