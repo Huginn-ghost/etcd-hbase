@@ -178,15 +178,6 @@ def select_component_tests(
     return selected
 
 
-def component_selection_complete(
-    selected: dict[JavaTest, set[str]], component: Component, consumer_changed: bool,
-) -> bool:
-    local_runners = {test.runner for test, reasons in selected.items()
-                     if f"{component.tag}-component" in reasons}
-    has_consumers = any(f"{component.tag}-contract-change" in reasons for reasons in selected.values())
-    return local_runners == set(RUNNER_PATTERNS) and (not consumer_changed or has_consumers)
-
-
 def plan_tests(
     root: Path, paths: list[str], base: str, head: str,
 ) -> tuple[list[dict[str, str]], set[str]]:
@@ -210,9 +201,6 @@ def plan_tests(
             continue
         consumer_changed = bool(component.contracts & component_paths)
         component_tests = select_component_tests(root, modules, component, consumer_changed)
-        if not component_selection_complete(component_tests, component, consumer_changed):
-            continue
-        covered.update(component_paths)
         for test, reasons in component_tests.items():
             selected.setdefault(test, set()).update(reasons)
 

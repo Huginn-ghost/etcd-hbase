@@ -385,7 +385,8 @@ class FocusedSelectionTest(unittest.TestCase):
 
     def test_implementation_finds_unmodified_cross_module_contract_suite(self):
         selection = self.candidate([self.OWNER_IMPLEMENTATION])
-        self.assertEqual([], selection["groups"])
+        self.assertTrue(selection["full"])
+        self.assertIn("j09", selection["groups"])
         self.assertTrue(selection["maven"])
         tests = selection["focused_tests"]
         self.assertIn({
@@ -399,17 +400,32 @@ class FocusedSelectionTest(unittest.TestCase):
     def test_receiver_implementation_selects_receiver_regression(self):
         path = "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java"
         selection = self.candidate([path])
-        self.assertEqual([], selection["groups"])
+        self.assertTrue(selection["full"])
+        self.assertIn("j09", selection["groups"])
         self.assertIn({
             "module": "server", "runner": "surefire",
             "classname": "io.etcdhbase.server.commit.MutationForwardReceiverTest",
             "reason": "owner-forwarding-component",
         }, selection["focused_tests"])
 
+    def test_production_changes_preserve_full_unit_coverage_for_untagged_consumers(self):
+        paths = (
+            "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java",
+            "server/src/main/java/io/etcdhbase/server/commit/MutationRelay.java",
+            self.OWNER_IMPLEMENTATION,
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                selection = self.candidate([path])
+                self.assertTrue(selection["full"])
+                self.assertIn("j09", selection["groups"])
+                self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
+                self.assertIn("server", selection["modules"])
+
     def test_core_contract_selects_direct_consumer_tests(self):
         selection = self.candidate([self.OWNER_CONTRACT])
-        self.assertFalse(selection["full"])
-        self.assertEqual([], selection["groups"])
+        self.assertTrue(selection["full"])
+        self.assertIn("j09", selection["groups"])
         consumer_classes = {
             test["classname"].split(".")[-1] for test in selection["focused_tests"]
             if test["reason"] == "owner-forwarding-contract-change"
@@ -471,7 +487,8 @@ class FocusedSelectionTest(unittest.TestCase):
             self.assertTrue(selection["full"])
 
     def test_summary_requires_success_and_verified_checkout_even_without_legacy_groups(self):
-        selection = self.candidate([self.OWNER_IMPLEMENTATION])
+        path = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"
+        selection = self.candidate([path])
         selection["workflow_task_inputs"] = selection["tasks"]
         statuses = {group: "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS}
         statuses.update({"maven-dependencies": "success", "shared-unit-tests": "success",
