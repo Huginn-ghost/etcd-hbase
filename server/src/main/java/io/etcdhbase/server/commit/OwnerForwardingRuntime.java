@@ -60,9 +60,6 @@ import javax.net.ssl.X509TrustManager;
 /** Bounded mTLS forwarding with either static peers or strongly resolved owner bindings. */
 public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     OwnerForwarding.AuthenticatedChannel, AutoCloseable {
-  private static final java.util.regex.Pattern STATIC_PEER_DNS_NAME = java.util.regex.Pattern.compile(
-      "(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-          + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*");
   private static final int MAX_CONCURRENT_INTERNAL_REQUESTS = 1_024;
   private static final int MESSAGE_ALLOWANCE_BYTES = 16 * 1024;
   private static final int MEMORY_BUDGET_DENOMINATOR = 8;
@@ -151,7 +148,7 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
               peer.peerIdentity()) != null) {
         throw new IllegalArgumentException("owner peers must have unique instance and certificate identities");
       }
-      java.util.OptionalLong memberId = staticPeerMemberId(peer.peerIdentity());
+      java.util.OptionalLong memberId = peer.statusMemberId();
       if (memberId.isPresent()) {
         long identityMemberId = memberId.getAsLong();
         memberIds.put(peer.instanceId(), identityMemberId);
@@ -353,17 +350,6 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     String routeKey = OwnerIncarnation.routeKeyFromInstance(ownerInstance);
     // Existing unexpired control rows may contain the legacy peer ID during rolling upgrades.
     return routeKey == null ? peersByInstance.get(ownerInstance) : peersByRouteKey.get(routeKey);
-  }
-
-  private static java.util.OptionalLong staticPeerMemberId(String peerIdentity) {
-    if (!STATIC_PEER_DNS_NAME.matcher(peerIdentity).matches()) {
-      return java.util.OptionalLong.empty();
-    }
-    try {
-      return java.util.OptionalLong.of(OwnerIdentityAssertion.memberIdFromTlsSan(peerIdentity));
-    } catch (IllegalArgumentException missingMemberId) {
-      return java.util.OptionalLong.empty();
-    }
   }
 
   @Override

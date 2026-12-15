@@ -140,7 +140,7 @@ class DynamicOwnerForwardingTest {
   }
 
   @Test
-  void resolvesStaticStatusMembersOnlyForUniqueWellFormedPeerMappings() throws Exception {
+  void resolvesStaticStatusMembersFromExplicitIdsOrLegacySanMappings() throws Exception {
     try (TestTlsCertificate localCertificate = certificate("local-owner", 1)) {
       Path trustedCa = writeTrustedCertificate(localCertificate);
       var knownPeers = List.of(
@@ -148,7 +148,9 @@ class DynamicOwnerForwardingTest {
               "m1.local-owner.owner.ns.svc.cluster.local"),
           new M3RuntimeConfiguration.OwnerPeer("remote", "127.0.0.1", 23_802,
               "m2.remote-owner.owner.ns.svc.cluster.local"),
-          new M3RuntimeConfiguration.OwnerPeer("unmapped", "127.0.0.1", 23_804,
+          new M3RuntimeConfiguration.OwnerPeer("explicit", "127.0.0.1", 23_804,
+              "replica-without-member-san.example", "4"),
+          new M3RuntimeConfiguration.OwnerPeer("unmapped", "127.0.0.1", 23_807,
               "unmapped-owner.example"),
           new M3RuntimeConfiguration.OwnerPeer("malformed", "127.0.0.1", 23_806,
               "m3.bad-.example"));
@@ -159,6 +161,8 @@ class DynamicOwnerForwardingTest {
             GROUP, OwnerIncarnation.newId("local"), scope).join());
         assertEquals(OptionalLong.of(2), forwarding.resolveStatusOwnerMemberId(
             GROUP, OwnerIncarnation.newId("remote"), scope).join());
+        assertEquals(OptionalLong.of(4), forwarding.resolveStatusOwnerMemberId(
+            GROUP, OwnerIncarnation.newId("explicit"), scope).join());
         assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,
             OwnerIncarnation.newId("unmapped"), scope).join().isPresent());
         assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,

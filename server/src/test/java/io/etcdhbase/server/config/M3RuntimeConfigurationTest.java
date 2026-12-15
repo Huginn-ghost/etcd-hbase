@@ -10,7 +10,9 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import org.junit.jupiter.api.Test;
 
 class M3RuntimeConfigurationTest {
@@ -122,6 +124,58 @@ class M3RuntimeConfigurationTest {
     assertEquals("owner-one", configuration.ownerInstanceId());
     assertEquals(1, configuration.ownerForwarding().peers().size());
     assertNull(configuration.ownerForwarding().identity());
+  }
+
+  @Test
+  void acceptsExplicitStaticPeerMemberIdAndMatchingTlsSan() {
+    String explicit = staticOwnerConfiguration().replace(
+        "\"peer_identity\":\"owner-one.example\"",
+        "\"peer_identity\":\"owner-one.example\",\"member_id\":\"42\"");
+    var configuredPeer = load(explicit).ownerForwarding().peers().getFirst();
+    assertEquals("42", configuredPeer.memberId());
+    assertEquals(OptionalLong.of(42), configuredPeer.statusMemberId());
+
+    String matchingSan = explicit.replace("owner-one.example", "m42.owner-one.example");
+    assertEquals(OptionalLong.of(42), load(matchingSan)
+        .ownerForwarding().peers().getFirst().statusMemberId());
+
+    String maximumUnsignedId = explicit.replace("\"member_id\":\"42\"",
+        "\"member_id\":\"18446744073709551615\"");
+    assertEquals(OptionalLong.of(-1), load(maximumUnsignedId)
+        .ownerForwarding().peers().getFirst().statusMemberId());
+  }
+
+  @Test
+  void rejectsInvalidDuplicateAndConflictingExplicitOwnerMemberIds() {
+    String explicit = staticOwnerConfiguration().replace(
+        "\"peer_identity\":\"owner-one.example\"",
+        "\"peer_identity\":\"owner-one.example\",\"member_id\":\"42\"");
+    for (String invalidMemberId : List.of("0", "01", "18446744073709551616")) {
+      String invalid = explicit.replace("\"member_id\":\"42\"",
+          "\"member_id\":\"" + invalidMemberId + "\"");
+      assertThrows(IllegalArgumentException.class, () -> load(invalid));
+    }
+
+    String conflictingSan = explicit.replace("owner-one.example", "m41.owner-one.example");
+    assertThrows(IllegalArgumentException.class, () -> load(conflictingSan));
+
+    var duplicateIds = List.of(
+        new M3RuntimeConfiguration.OwnerPeer("owner-one", "127.0.0.1", 2380,
+            "owner-one.example", "42"),
+        new M3RuntimeConfiguration.OwnerPeer("owner-two", "127.0.0.2", 2381,
+            "owner-two.example", "42"));
+    assertThrows(IllegalArgumentException.class,
+        () -> new M3RuntimeConfiguration.OwnerForwardingSettings(
+            "127.0.0.1", 2380, "/owner/tls.crt", "/owner/tls.key", "/owner/ca.crt", duplicateIds));
+
+    var sanConflict = List.of(
+        new M3RuntimeConfiguration.OwnerPeer("explicit", "127.0.0.1", 2380,
+            "owner-explicit.example", "42"),
+        new M3RuntimeConfiguration.OwnerPeer("legacy", "127.0.0.2", 2381,
+            "m42.owner-legacy.example"));
+    assertThrows(IllegalArgumentException.class,
+        () -> new M3RuntimeConfiguration.OwnerForwardingSettings(
+            "127.0.0.1", 2380, "/owner/tls.crt", "/owner/tls.key", "/owner/ca.crt", sanConflict));
   }
 
   @Test

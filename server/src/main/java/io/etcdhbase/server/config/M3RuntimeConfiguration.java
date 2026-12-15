@@ -5,12 +5,15 @@ import io.etcdhbase.core.commit.MutationForwardRequest;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.lease.LeaseCostAdmission;
 import io.etcdhbase.core.membership.DeploymentBinding;
+import io.etcdhbase.server.membership.OwnerIdentityAssertion;
 import java.net.URI;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.OptionalLong;
+import java.util.regex.Pattern;
 
 /**
  * Explicit activation settings; member identity and budgets are never invented at startup.
@@ -67,7 +70,12 @@ public record M3RuntimeConfiguration(
     }
   }
 
-  public record OwnerPeer(String instanceId, String host, int port, String peerIdentity) {
+  public record OwnerPeer(String instanceId, String host, int port, String peerIdentity,
+      @JsonProperty(value = "member_id", required = false) String memberId) {
+    private static final Pattern DNS_NAME = Pattern.compile(
+        "(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+            + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*");
+
     public OwnerPeer {
       if (instanceId == null || !instanceId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
           || host == null || host.isBlank() || host.length() > 253
@@ -75,6 +83,57 @@ public record M3RuntimeConfiguration(
           || !peerIdentity.matches("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")) {
         throw new IllegalArgumentException("invalid authenticated owner peer");
       }
+      OptionalLong sanMemberId = parseTlsSanMemberId(peerIdentity);
+      if (memberId != null) {
+        long explicitMemberId = parseExplicitMemberId(memberId);
+        if (sanMemberId.isPresent() && sanMemberId.getAsLong() != explicitMemberId) {
+          throw new IllegalArgumentException("owner peer member ID conflicts with its TLS SAN");
+        }
+      }
+    }
+
+    public OwnerPeer(String instanceId, String host, int port, String peerIdentity) {
+      this(instanceId, host, port, peerIdentity, null);
+    }
+
+    /** Resolves the configured member ID, retaining the legacy TLS SAN fallback. */
+    public OptionalLong statusMemberId() {
+      if (memberId != null) return OptionalLong.of(parseExplicitMemberId(memberId));
+      return parseTlsSanMemberId(peerIdentity);
+    }
+
+    private static OptionalLong parseTlsSanMemberId(String peerIdentity) {
+      if (!DNS_NAME.matcher(peerIdentity).matches()) return OptionalLong.empty();
+      try {
+        return OptionalLong.of(OwnerIdentityAssertion.memberIdFromTlsSan(peerIdentity));
+      } catch (IllegalArgumentException unmappedIdentity) {
+        return OptionalLong.empty();
+      }
+    }
+
+    private static long parseExplicitMemberId(String memberId) {
+      if (!memberId.matches("[1-9][0-9]{0,19}")) {
+        throw invalidExplicitMemberId();
+      }
+      try {
+        long parsedMemberId = Long.parseUnsignedLong(memberId);
+        if (parsedMemberId != 0 && Long.toUnsignedString(parsedMemberId).equals(memberId)) {
+          return parsedMemberId;
+        }
+      } catch (NumberFormatException invalidMemberId) {
+        throw invalidExplicitMemberId(invalidMemberId);
+      }
+      throw invalidExplicitMemberId();
+    }
+
+    private static IllegalArgumentException invalidExplicitMemberId() {
+      return new IllegalArgumentException("owner peer member ID must be an explicit nonzero uint64");
+    }
+
+    private static IllegalArgumentException invalidExplicitMemberId(
+        NumberFormatException cause) {
+      return new IllegalArgumentException(
+          "owner peer member ID must be an explicit nonzero uint64", cause);
     }
   }
 
@@ -93,11 +152,25 @@ public record M3RuntimeConfiguration(
       peers = List.copyOf(peers);
       var instances = new HashSet<String>();
       var identities = new HashSet<String>();
+      var explicitMemberIds = new HashSet<Long>();
       for (OwnerPeer peer : peers) {
         Objects.requireNonNull(peer, "peer");
         if (!instances.add(peer.instanceId())
             || !identities.add(peer.peerIdentity().toLowerCase(Locale.ROOT))) {
           throw new IllegalArgumentException("owner peer identities must be unique");
+        }
+        if (peer.memberId() == null) continue;
+        long memberId = OwnerPeer.parseExplicitMemberId(peer.memberId());
+        if (!explicitMemberIds.add(memberId)) {
+          throw new IllegalArgumentException("explicit owner peer member IDs must be unique");
+        }
+        for (OwnerPeer otherPeer : peers) {
+          if (otherPeer.instanceId().equals(peer.instanceId())) continue;
+          OptionalLong sanMemberId = OwnerPeer.parseTlsSanMemberId(otherPeer.peerIdentity());
+          if (sanMemberId.isPresent() && sanMemberId.getAsLong() == memberId) {
+            throw new IllegalArgumentException(
+                "explicit owner peer member ID conflicts with another TLS SAN");
+          }
         }
       }
     }
