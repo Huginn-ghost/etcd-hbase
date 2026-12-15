@@ -23,6 +23,15 @@ message DeploymentBindingRecord {
   optional int64 expires_at_epoch_millis = 11;
   optional int64 version = 12;
   optional DeploymentBindingPhase phase = 13;
+  optional DeploymentOwnerRoute owner_route = 14;
+}
+
+message DeploymentOwnerRoute {
+  optional string endpoint = 1;
+  optional string tls_san = 2;
+  optional string owner_route_key = 3;
+  optional string pod_uid = 4;
+  optional bytes certificate_digest = 5;
 }
 
 enum DeploymentBindingPhase {

@@ -13,6 +13,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Builds a complete operator-supplied inventory using the same bindings as the runtime. */
@@ -28,6 +29,12 @@ final class AuthRegistryInventory {
 
   static List<AuthDeploymentRegistry.Group> load(InputStream input, RuntimeConfiguration control)
       throws IOException {
+    return load(input, control, System.getenv());
+  }
+
+  static List<AuthDeploymentRegistry.Group> load(InputStream input, RuntimeConfiguration control,
+      Map<String, String> environment) throws IOException {
+    Objects.requireNonNull(environment, "environment");
     var json = new StrictConfigurationJson();
     Input inventory = json.bind(json.read(input), Input.class);
     var groups = new java.util.ArrayList<AuthDeploymentRegistry.Group>();
@@ -37,7 +44,7 @@ final class AuthRegistryInventory {
       if (!path.isAbsolute()) throw new IllegalArgumentException("inventory configuration path must be absolute");
       RuntimeConfiguration config;
       try (var stream = Files.newInputStream(path)) {
-        config = new RuntimeConfigurationLoader().load(stream);
+        config = new RuntimeConfigurationLoader().load(stream, environment);
       }
       requireSameControl(control, config);
       long clusterId;

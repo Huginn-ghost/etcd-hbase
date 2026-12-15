@@ -72,6 +72,7 @@ import org.junit.jupiter.api.io.TempDir;
 /** Proves Go client discovery and endpoint removal against two real M3 listeners. */
 @Timeout(600)
 class J54MemberDirectorySyncIT {
+  private static final int MAX_OWNER_START_ATTEMPTS = 3;
   private static final Duration MEMBER_TTL = Duration.ofMinutes(8);
   private static final Duration REQUEST_TIMEOUT = Duration.ofMinutes(8);
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
@@ -131,43 +132,99 @@ class J54MemberDirectorySyncIT {
       HBaseBackendIdentityProvider identities, AuthorizedBackendIdentity identity,
       TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
       throws Exception {
-    int ownerAPort = availablePort();
-    int ownerBPort = availablePort();
+    RuntimeConfiguration runtime = runtimeConfiguration(initialization, tableGroupId);
+    M3RuntimeConfiguration activationA = activation("101");
+    M3RuntimeConfiguration activationB = activation("102");
+
+    try (OwnerServers owners = startOwnerServersWithRetry(
+            runtime, activationA, activationB, ownerACertificate, ownerBCertificate);
+        RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
+      RuntimeServer memberA = owners.memberA();
+      RuntimeServer memberB = owners.memberB();
+      assertTrue(memberA.dataReady(), "first M3 member did not become ready");
+      assertTrue(memberB.dataReady(), "second M3 member did not become ready");
+
+      DirectorySyncFixture fixture = prepareDirectorySyncFixture(
+          memberA, memberB, tableGroupId, plan, identities, identity, scope);
+      verifyPublishedDirectory(fixture, plan, identities, scope);
+      verifyInitialGoSync(fixture, root);
+      expireMemberAndVerifyDirectory(fixture, root, scope);
+      revokeMemberAndVerifyDirectory(fixture, root, scope);
+    }
+  }
+
+  private OwnerServers startOwnerServersWithRetry(RuntimeConfiguration runtime,
+      M3RuntimeConfiguration activationA, M3RuntimeConfiguration activationB,
+      TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
+      throws IOException {
+    IOException lastBindFailure = null;
+    for (int attempt = 0; attempt < MAX_OWNER_START_ATTEMPTS; attempt++) {
+      try {
+        return startOwnerServers(runtime, activationA, activationB,
+            ownerACertificate, ownerBCertificate);
+      } catch (IOException failure) {
+        if (!isAddressAlreadyInUse(failure)) throw failure;
+        lastBindFailure = failure;
+      }
+    }
+    throw new IOException("J54 owner listeners remained unavailable after bounded retries",
+        lastBindFailure);
+  }
+
+  private OwnerServers startOwnerServers(RuntimeConfiguration runtime,
+      M3RuntimeConfiguration activationA, M3RuntimeConfiguration activationB,
+      TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
+      throws IOException {
+    OwnerPorts ports = availableOwnerPorts();
     var peers = List.of(
-        new M3RuntimeConfiguration.OwnerPeer("owner-a", "127.0.0.1", ownerAPort, "owner-a"),
-        new M3RuntimeConfiguration.OwnerPeer("owner-b", "127.0.0.1", ownerBPort, "owner-b"));
+        new M3RuntimeConfiguration.OwnerPeer("owner-a", "127.0.0.1", ports.memberA(), "owner-a"),
+        new M3RuntimeConfiguration.OwnerPeer("owner-b", "127.0.0.1", ports.memberB(), "owner-b"));
     Path trustedPeers = directory.resolve("trusted-owner-peers.pem");
     Files.writeString(trustedPeers,
         Files.readString(ownerACertificate.certificate()) + System.lineSeparator()
             + Files.readString(ownerBCertificate.certificate()));
     var ownerAForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
-        "127.0.0.1", ownerAPort, ownerACertificate.certificate().toString(),
+        "127.0.0.1", ports.memberA(), ownerACertificate.certificate().toString(),
         ownerACertificate.privateKey().toString(), trustedPeers.toString(), peers);
     var ownerBForwarding = new M3RuntimeConfiguration.OwnerForwardingSettings(
-        "127.0.0.1", ownerBPort, ownerBCertificate.certificate().toString(),
+        "127.0.0.1", ports.memberB(), ownerBCertificate.certificate().toString(),
         ownerBCertificate.privateKey().toString(), trustedPeers.toString(), peers);
-    RuntimeConfiguration runtime = runtimeConfiguration(initialization, tableGroupId);
 
     RuntimeServer memberA = RuntimeServer.startM3(runtime,
-        ownerActivation("101", "owner-a", ownerAForwarding));
-    RuntimeServer memberB = null;
+        ownerActivation(activationA, "owner-a", ownerAForwarding));
     try {
-      memberB = RuntimeServer.startM3(runtime,
-          ownerActivation("102", "owner-b", ownerBForwarding));
-      assertTrue(memberA.dataReady(), "first M3 member did not become ready");
-      assertTrue(memberB.dataReady(), "second M3 member did not become ready");
+      RuntimeServer memberB = RuntimeServer.startM3(runtime,
+          ownerActivation(activationB, "owner-b", ownerBForwarding));
+      return new OwnerServers(memberA, memberB);
+    } catch (IOException | RuntimeException | Error failure) {
+      closeAfterStartupFailure(memberA, failure);
+      throw failure;
+    }
+  }
 
-      try (RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
-        DirectorySyncFixture fixture = prepareDirectorySyncFixture(
-            memberA, memberB, tableGroupId, plan, identities, identity, scope);
-        verifyPublishedDirectory(fixture, plan, identities, scope);
-        verifyInitialGoSync(fixture, root);
-        expireMemberAndVerifyDirectory(fixture, root, scope);
-        revokeMemberAndVerifyDirectory(fixture, root, scope);
+  private static OwnerPorts availableOwnerPorts() throws IOException {
+    for (int attempt = 0; attempt < MAX_OWNER_START_ATTEMPTS; attempt++) {
+      int memberA = availablePort();
+      int memberB = availablePort();
+      if (memberA != memberB) return new OwnerPorts(memberA, memberB);
+    }
+    throw new IOException("could not allocate distinct J54 owner listener ports");
+  }
+
+  private static boolean isAddressAlreadyInUse(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause.getMessage() != null && cause.getMessage().contains("Address already in use")) {
+        return true;
       }
-    } finally {
-      if (memberB != null) memberB.close();
-      memberA.close();
+    }
+    return false;
+  }
+
+  private static void closeAfterStartupFailure(RuntimeServer server, Throwable failure) {
+    try {
+      server.close();
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != failure) failure.addSuppressed(cleanup);
     }
   }
 
@@ -279,6 +336,29 @@ class J54MemberDirectorySyncIT {
       MemberDirectoryLifecycle directoryLifecycle, MemberDirectoryService memberServiceA,
       J50DeploymentBindingAuthorizer authorizer) { }
 
+  private record OwnerPorts(int memberA, int memberB) { }
+
+  private record OwnerServers(RuntimeServer memberA, RuntimeServer memberB)
+      implements AutoCloseable {
+    @Override
+    public void close() {
+      Throwable failure = null;
+      try {
+        memberB.close();
+      } catch (RuntimeException | Error cleanup) {
+        failure = cleanup;
+      }
+      try {
+        memberA.close();
+      } catch (RuntimeException | Error cleanup) {
+        if (failure == null) failure = cleanup;
+        else if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
+      if (failure instanceof RuntimeException runtimeFailure) throw runtimeFailure;
+      if (failure instanceof Error errorFailure) throw errorFailure;
+    }
+  }
+
   private static MemberDirectoryService memberService(AuthorizedBackendIdentity identity,
       String tableGroup, long memberId, long incarnation, String endpoint, String instance,
       J50DeploymentBindingAuthorizer authorizer, HBaseDeploymentBindingStore bindings,
@@ -384,9 +464,9 @@ class J54MemberDirectorySyncIT {
         .load(new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
   }
 
-  private static M3RuntimeConfiguration ownerActivation(String memberId, String instanceId,
-      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) throws Exception {
-    M3RuntimeConfiguration base = activation(memberId);
+  private static M3RuntimeConfiguration ownerActivation(
+      M3RuntimeConfiguration base, String instanceId,
+      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) {
     return new M3RuntimeConfiguration(base.memberId(), base.ownerLeaseMs(), base.heartbeatMs(),
         base.startupTimeoutMs(), base.shutdownTimeoutMs(), base.memoryBytes(),
         base.maxEtcdRequestBytes(), base.pinShards(), base.pinSlotsPerShard(), base.pinLeaseMs(),
@@ -397,7 +477,7 @@ class J54MemberDirectorySyncIT {
   }
 
   private static int availablePort() throws IOException {
-    try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+    try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
       return socket.getLocalPort();
     }
   }

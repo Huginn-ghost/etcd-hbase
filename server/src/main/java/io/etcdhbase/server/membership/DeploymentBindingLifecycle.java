@@ -294,7 +294,8 @@ public final class DeploymentBindingLifecycle {
         && binding.backendIdentityDigest().equals(backendDigest)
         && binding.instanceDigest().equals(configuration.instanceDigest())
         && binding.permissions().equals(configuration.permissions())
-        && binding.clientUrls().equals(configuration.clientUrls());
+        && binding.clientUrls().equals(configuration.clientUrls())
+        && binding.ownerRoute().equals(configuration.ownerRoute());
   }
 
   private long now() {
@@ -305,7 +306,12 @@ public final class DeploymentBindingLifecycle {
 
   private long expiryFrom(long now) {
     try {
-      return Math.addExact(now, configuration.bindingTtlMillis());
+      long requested = Math.addExact(now, configuration.bindingTtlMillis());
+      long bounded = Math.min(requested, configuration.identityExpiresAtEpochMillis());
+      if (bounded <= now) {
+        throw new IllegalStateException("deployment identity assertion has expired");
+      }
+      return bounded;
     } catch (ArithmeticException overflow) {
       throw new IllegalStateException("deployment binding expiry is outside its range");
     }

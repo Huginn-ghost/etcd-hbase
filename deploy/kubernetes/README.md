@@ -43,6 +43,32 @@ The chart does not create Secrets or ConfigMaps, choose application-specific com
 
 This is the J56.4a template slice. It does not include an HPA: metric choice and long-lived gRPC stream distribution require J56.4b evidence. Pod deletion, full-cluster rebuild, rolling-update, scale-down, TLS/advertised-address, and Go client reconnect behavior remain unverified until the temporary Kubernetes validation runs with J56.1–J56.3 and the J54 member-directory contract.
 
+## J21.3 Dynamic Owner Identity
+
+Set `runtimeValidation.ownerIdentityMode: dynamic` and enable `ownerIdentity` only when an administrator-managed CSI identity provider is installed. The provider must supply a separate certificate, private key, CA file, and signed assertion for each Pod. It must verify the Pod UID and Pod IP from Kubernetes-controlled mount context before issuing the assertion. Keep the Ed25519 issuer private key outside the workload and CSI mount; mount only its public key through the separate issuer ConfigMap.
+
+```yaml
+runtimeValidation:
+  ownerIdentityMode: dynamic
+ownerIdentity:
+  enabled: true
+  mountPath: /var/run/owner-identity
+  csi:
+    driver: identity.example.net
+    volumeAttributes:
+      profile: etcd-hbase-owner
+  issuer:
+    configMapName: owner-identity-issuer
+    publicKeyKey: issuer.pub
+    mountPath: /var/run/owner-issuer
+```
+
+Configure the runtime ConfigMap to use `bind_host=0.0.0.0`, `certificate_file=/var/run/owner-identity/tls.crt`, `private_key_file=/var/run/owner-identity/tls.key`, `trusted_ca_file=/var/run/owner-identity/ca.crt`, `identity.assertion_directory=/var/run/owner-identity/assertions`, `identity.issuer_public_key_file=/var/run/owner-issuer/issuer.pub`, and the Pod environment names `POD_UID` and `POD_IP`. Set `owner_forwarding.port` to the port in the signed Pod endpoint and to `runtimeValidation.internalTransferPort`; the runtime rejects a mismatch. The dynamic listener accepts the wildcard bind while all advertised routes remain signed Pod IP literals. The chart injects `POD_UID` and `POD_IP` from the Downward API. `owner_forwarding.peers` must be empty and every `member_advertisements` item must set `identity_from_assertion: true` without a self-reported member ID, incarnation, or instance ID.
+
+Each signed assertion binds the trust domain, table group, member ID, incarnation, instance digest, unique TLS SAN, Pod UID, Pod IP endpoint, certificate fingerprint, and validity interval. The endpoint is a Pod IP literal, never a Service address. The leaf certificate must have exactly one DNS SAN. The runtime validates the issuer signature, Pod UID/IP, certificate SAN/fingerprint and validity before publishing the binding; it caps binding renewals at assertion expiry and fails closed when the binding or directory fence expires. The provider must arrange replacement or Pod restart before expiry. Identity material is read at startup, so certificate/assertion rotation requires a controlled Pod restart. Do not substitute a shared TLS Secret, shared Service endpoint, or Pod-supplied claim for this contract.
+
+The chart only wires the CSI volume and issuer public key. It does not install or assert availability of a CSI issuer, certify a target cluster, or establish real-environment acceptance. A missing driver, key, assertion, Pod UID, or Pod IP prevents runtime startup or owner resolution.
+
 ## Rendering
 
 Supply a complete environment-specific values file and render with Helm 3:

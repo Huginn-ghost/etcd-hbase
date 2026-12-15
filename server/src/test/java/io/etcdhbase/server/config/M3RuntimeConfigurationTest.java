@@ -2,6 +2,7 @@ package io.etcdhbase.server.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -9,6 +10,7 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class M3RuntimeConfigurationTest {
@@ -31,7 +33,7 @@ class M3RuntimeConfigurationTest {
          var serverInput = Files.newInputStream(examples.resolve("server.json"));
          var initialInput = Files.newInputStream(examples.resolve("initialize.json"))) {
       var activation = new M3RuntimeConfigurationLoader().load(input);
-      var server = new RuntimeConfigurationLoader().load(serverInput);
+      var server = new RuntimeConfigurationLoader().load(serverInput, Map.of());
       var initial = new io.etcdhbase.admin.config.InitializationConfigurationLoader().load(initialInput);
       var runtimePlan = io.etcdhbase.admin.TableGroupPlanFactory.create(server.initialization(), "local", null);
       var initialPlan = io.etcdhbase.admin.TableGroupPlanFactory.create(initial, "local", null);
@@ -91,6 +93,48 @@ class M3RuntimeConfigurationTest {
     assertEquals(2, configuration.pinConfiguration().shardCount());
     assertEquals(16, configuration.pinConfiguration().slotsPerShard());
     assertEquals(60_000, configuration.pinConfiguration().leaseMillis());
+  }
+
+  @Test
+  void acceptsAssertionBackedAdvertisementWithoutSelfReportedIdentity() {
+    String advertisement = "{\"table_group_id\":\"group-a\",\"client_urls\":[\"https://127.0.0.1:2379\"],"
+        + "\"permissions\":[\"read\",\"write\"],\"binding_ttl_millis\":60000,"
+        + "\"identity_from_assertion\":true}";
+    var configured = load(dynamicOwnerConfiguration(advertisement));
+    var parsed = configured.memberAdvertisements().getFirst();
+    assertTrue(parsed.identityFromAssertion());
+    assertNull(parsed.memberId());
+    assertEquals(0L, parsed.incarnation());
+    assertNull(parsed.instanceId());
+    assertThrows(IllegalArgumentException.class, () -> load(dynamicOwnerConfiguration(
+        advertisement.replace("\"identity_from_assertion\":true}",
+            "\"identity_from_assertion\":true,\"member_id\":\"7\"}"))));
+    assertThrows(IllegalArgumentException.class, () -> load(dynamicOwnerConfiguration(
+        advertisement.replace(",\"identity_from_assertion\":true", ""))));
+    assertThrows(IllegalArgumentException.class,
+        () -> load(dynamicOwnerConfiguration(advertisement, false)));
+  }
+
+  @Test
+  void acceptsStaticOwnerPeersWithoutDynamicIdentitySettings() {
+    var configuration = load(staticOwnerConfiguration());
+
+    assertEquals("owner-one", configuration.ownerInstanceId());
+    assertEquals(1, configuration.ownerForwarding().peers().size());
+    assertNull(configuration.ownerForwarding().identity());
+  }
+
+  @Test
+  void keepsLegacyStaticAdvertisementFieldsAndDefaultsNewIdentityFlagToFalse() {
+    String advertisement = "{\"table_group_id\":\"group-a\",\"member_id\":\"7\","
+        + "\"incarnation\":1,\"instance_id\":\"member-7\","
+        + "\"client_urls\":[\"https://127.0.0.1:2379\"],"
+        + "\"permissions\":[\"read\",\"write\"],\"binding_ttl_millis\":60000}";
+    var parsed = load(withAdvertisements(advertisement)).memberAdvertisements().getFirst();
+    assertFalse(parsed.identityFromAssertion());
+    assertEquals("7", parsed.memberId());
+    assertEquals(1L, parsed.incarnation());
+    assertEquals("member-7", parsed.instanceId());
   }
 
   @Test
@@ -191,4 +235,36 @@ class M3RuntimeConfigurationTest {
         + "\"memory_bytes\":536870912,\"max_etcd_request_bytes\":1572864,"
         + "\"pin_shards\":2,\"pin_slots_per_shard\":16,\"pin_lease_ms\":60000}";
   }
+
+  private static String withAdvertisements(String advertisement) {
+    return valid().replace("}", ",\"member_advertisements\":[" + advertisement + "]}");
+  }
+
+  private static String dynamicOwnerConfiguration(String advertisement) {
+    return dynamicOwnerConfiguration(advertisement, true);
+  }
+
+  private static String dynamicOwnerConfiguration(String advertisement, boolean includeIdentity) {
+    String ownerForwarding = "\"owner_forwarding\":{\"bind_host\":\"0.0.0.0\",\"port\":2380,"
+        + "\"certificate_file\":\"/owner/tls.crt\",\"private_key_file\":\"/owner/tls.key\","
+        + "\"trusted_ca_file\":\"/owner/ca.crt\",\"peers\":[]"
+        + (includeIdentity ? ",\"identity\":{"
+            + "\"assertion_directory\":\"/owner/assertions\","
+            + "\"issuer_public_key_file\":\"/issuer/issuer.pub\","
+            + "\"pod_uid_environment_variable\":\"POD_UID\","
+            + "\"pod_address_environment_variable\":\"POD_IP\"}" : "") + "}";
+    return valid().replace("}", "," + ownerForwarding
+        + ",\"member_advertisements\":[" + advertisement + "]}");
+  }
+
+  private static String staticOwnerConfiguration() {
+    String ownerForwarding = "\"owner_instance_id\":\"owner-one\","
+        + "\"owner_forwarding\":{\"bind_host\":\"127.0.0.1\",\"port\":2380,"
+        + "\"certificate_file\":\"/owner/tls.crt\",\"private_key_file\":\"/owner/tls.key\","
+        + "\"trusted_ca_file\":\"/owner/ca.crt\",\"peers\":[{"
+        + "\"instance_id\":\"owner-one\",\"host\":\"127.0.0.1\",\"port\":2380,"
+        + "\"peer_identity\":\"owner-one.example\"}]}";
+    return valid().replace("}", "," + ownerForwarding + "}");
+  }
+
 }

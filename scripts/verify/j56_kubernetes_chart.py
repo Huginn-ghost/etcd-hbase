@@ -134,6 +134,16 @@ def assert_negative_cases(helm: str, directory: Path, base_values: dict) -> int:
         ], "listener.port and networkPolicy.internalTransferPort must be distinct"),
         ("tls-secret-key-mismatch", [("runtimeValidation", "tlsPrivateKeyKey", "other.key")],
          "TLS Secret name and keys must match a single secretVolumes entry"),
+        ("owner-identity-mode-mismatch", [("runtimeValidation", "ownerIdentityMode", "dynamic")],
+         "runtimeValidation.ownerIdentityMode must match ownerIdentity.enabled"),
+        ("owner-identity-overlapping-mounts", [
+            ("runtimeValidation", "ownerIdentityMode", "dynamic"),
+            ("ownerIdentity", "enabled", True),
+            ("ownerIdentity", "mountPath", "/var/run/owner-identity"),
+            ("ownerIdentity", "csi", {"driver": "identity.example.net", "volumeAttributes": {"profile": "test"}}),
+            ("ownerIdentity", "issuer", {"configMapName": "owner-issuer", "publicKeyKey": "issuer.pub",
+                                             "mountPath": "/var/run/owner-identity/issuer"}),
+        ], "ownerIdentity mount paths must be distinct absolute paths"),
         ("zero-rollout-budget", [
             ("rollout", "maxSurge", 0),
             ("rollout", "maxUnavailable", 0),
@@ -179,6 +189,39 @@ def assert_negative_cases(helm: str, directory: Path, base_values: dict) -> int:
     return len(cases) + 1
 
 
+def assert_dynamic_identity_contract(helm: str, directory: Path, base_values: dict) -> int:
+    values = copy.deepcopy(base_values)
+    values["runtimeValidation"]["ownerIdentityMode"] = "dynamic"
+    values["ownerIdentity"] = {
+        "enabled": True,
+        "mountPath": "/var/run/owner-identity",
+        "csi": {
+            "driver": "identity.example.net",
+            "volumeAttributes": {"profile": "etcd-hbase-owner"},
+        },
+        "issuer": {
+            "configMapName": "owner-identity-issuer",
+            "publicKeyKey": "issuer.pub",
+            "mountPath": "/var/run/owner-issuer",
+        },
+    }
+    rendered = render(helm, write_values(directory, "dynamic-owner-identity", values))
+    deployment = document_for_kind(rendered, "Deployment")
+    required = [
+        "              fieldPath: metadata.uid",
+        "              fieldPath: status.podIP",
+        '              mountPath: "/var/run/owner-identity"\n              readOnly: true',
+        '              mountPath: "/var/run/owner-issuer"\n              readOnly: true',
+        '            driver: "identity.example.net"',
+        '            name: "owner-identity-issuer"',
+        '              - key: "issuer.pub"\n                path: "issuer.pub"',
+    ]
+    missing = [snippet for snippet in required if snippet not in deployment]
+    if missing:
+        raise RuntimeError(f"dynamic owner identity wiring is incomplete: {missing}")
+    return len(required)
+
+
 def main() -> int:
     helm = shutil.which("helm")
     if helm is None:
@@ -204,10 +247,12 @@ def main() -> int:
     rendered = render(helm, FIXTURE)
     assertion_count = assert_rendered_contract(rendered)
     with tempfile.TemporaryDirectory(prefix="j56-kubernetes-chart-") as temporary:
-        negative_count = assert_negative_cases(helm, Path(temporary), base_values)
+        temporary_path = Path(temporary)
+        negative_count = assert_negative_cases(helm, temporary_path, base_values)
+        dynamic_count = assert_dynamic_identity_contract(helm, temporary_path, base_values)
     print(
         f"Helm {version}: lint and Kubernetes {KUBE_VERSION} render passed "
-        f"({assertion_count} render checks, {negative_count} rejection/branch cases)"
+        f"({assertion_count + dynamic_count} render checks, {negative_count} rejection/branch cases)"
     )
     return 0
 

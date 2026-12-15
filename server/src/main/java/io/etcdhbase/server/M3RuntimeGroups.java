@@ -56,6 +56,7 @@ import io.etcdhbase.server.config.M3RuntimeConfiguration.MemberAdvertisement;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
+import io.etcdhbase.server.membership.OwnerIdentityAssertion;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
@@ -299,6 +300,8 @@ final class M3RuntimeGroups implements AutoCloseable {
       Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener) throws IOException {
     requireProductionLeaseCapabilities(configuration, activation);
     requireMemberAdvertisementCapabilities(configuration, activation);
+    Map<String, OwnerIdentityAssertion.Claims> ownerIdentityClaims =
+        loadOwnerIdentityClaims(configuration, activation);
     OwnerForwardingRuntime.RequestLimits ownerRequestLimits = activation.ownerForwarding() == null ? null
         : OwnerForwardingRuntime.requestLimits(activation.memoryBytes(), activation.maxEtcdRequestBytes(),
             configuration.resources().maxConcurrentRequests());
@@ -314,7 +317,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     var startupRollback = new StartupRollback(startupListener, activation.shutdownTimeoutMs());
     try {
       if (activation.ownerForwarding() != null) {
-        ownerForwarding = new OwnerForwardingRuntime(activation.ownerInstanceId(),
+        ownerForwarding = new OwnerForwardingRuntime(ownerPeerId(activation, ownerIdentityClaims),
             activation.ownerForwarding(), ownerRequestLimits,
             configuration.resources().requestDeadlineMs(), activation.shutdownTimeoutMs());
       }
@@ -326,9 +329,10 @@ final class M3RuntimeGroups implements AutoCloseable {
         if (metrics == null) metrics = new RequestMetrics();
         MemberAdvertisement advertisement = activation.memberAdvertisements().stream()
             .filter(candidate -> candidate.tableGroupId().equals(group)).findFirst().orElse(null);
+        OwnerIdentityAssertion.Claims ownerIdentity = ownerIdentityClaims.get(group);
         ManagedGroup managed = openGroup(plan, configuration, activation, budgets, scans,
             leaseTimeSourceFactory, ownerForwarding, leaseTimers,
-            metrics, startupListener, startupRollback, advertisement);
+            metrics, startupListener, startupRollback, advertisement, ownerIdentity);
         try {
           opened.put(group, managed);
         } catch (RuntimeException | Error failure) {
@@ -428,6 +432,58 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
+  private static Map<String, OwnerIdentityAssertion.Claims> loadOwnerIdentityClaims(
+      RuntimeConfiguration configuration, M3RuntimeConfiguration activation) {
+    if (activation.ownerForwarding() == null || activation.ownerForwarding().identity() == null) {
+      return Map.of();
+    }
+    var settings = activation.ownerForwarding().identity();
+    String podUid = System.getenv(settings.podUidEnvironmentVariable());
+    String podAddress = System.getenv(settings.podAddressEnvironmentVariable());
+    if (podUid == null || podUid.isBlank() || podAddress == null || podAddress.isBlank()) {
+      throw new IllegalStateException("signed owner identity requires Pod UID and Pod IP environment values");
+    }
+    var claimsByGroup = new HashMap<String, OwnerIdentityAssertion.Claims>();
+    OwnerIdentityAssertion.Claims localIdentity = null;
+    for (MemberAdvertisement advertisement : activation.memberAdvertisements()) {
+      if (!advertisement.identityFromAssertion()) {
+        throw new IllegalArgumentException("signed owner identity cannot use a static member advertisement");
+      }
+      Path assertionFile = Path.of(settings.assertionDirectory())
+          .resolve(advertisement.tableGroupId() + ".assertion");
+      OwnerIdentityAssertion.Claims claims = OwnerIdentityAssertion.load(assertionFile,
+          Path.of(settings.issuerPublicKeyFile()), podUid, podAddress,
+          Path.of(activation.ownerForwarding().certificateFile()));
+      if (!claims.tableGroupId().equals(advertisement.tableGroupId())) {
+        throw new SecurityException("signed owner identity belongs to another table group");
+      }
+      if (claims.endpoint().getPort() != activation.ownerForwarding().port()) {
+        throw new SecurityException("signed owner endpoint port differs from the local mTLS listener");
+      }
+      if (localIdentity != null && (!localIdentity.instanceId().equals(claims.instanceId())
+          || !localIdentity.ownerRoute().equals(claims.ownerRoute()))) {
+        throw new SecurityException("signed owner assertions disagree on Pod identity");
+      }
+      localIdentity = claims;
+      if (claimsByGroup.putIfAbsent(advertisement.tableGroupId(), claims) != null) {
+        throw new IllegalArgumentException("signed owner identity table groups must be unique");
+      }
+    }
+    Set<String> activeGroups = configuration.listeners().stream()
+        .map(RuntimeConfiguration.Listener::tableGroupId)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    if (!claimsByGroup.keySet().equals(activeGroups)) {
+      throw new IllegalArgumentException("signed owner identity must cover every active table group");
+    }
+    return Map.copyOf(claimsByGroup);
+  }
+
+  private static String ownerPeerId(M3RuntimeConfiguration activation,
+      Map<String, OwnerIdentityAssertion.Claims> claimsByGroup) {
+    if (claimsByGroup.isEmpty()) return activation.ownerInstanceId();
+    return claimsByGroup.values().iterator().next().instanceId();
+  }
+
   /** Check static prerequisites before opening any production Lease resources. */
   static void requireProductionLeaseCapabilities(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation) {
@@ -458,7 +514,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
       RequestMetrics metrics, StartupListener startupListener, StartupRollback startupRollback,
-      MemberAdvertisement advertisement) throws Exception {
+      MemberAdvertisement advertisement, OwnerIdentityAssertion.Claims ownerIdentity) throws Exception {
     var resources = new GroupResources();
     boolean providerCloseDeferred = false;
     try {
@@ -468,7 +524,8 @@ final class M3RuntimeGroups implements AutoCloseable {
             resources);
         Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration =
             advertisement == null ? Optional.empty() : Optional.of(clusterId ->
-                deploymentMemberConfiguration(plan, configuration, advertisement, clusterId));
+                deploymentMemberConfiguration(plan, configuration, advertisement, clusterId,
+                    ownerIdentity));
         runtime = startRuntime(plan, configuration, activation, budgets, scans,
             identity.connections(), identity.identity(), identity.backendProvider(),
             memberConfiguration, startup, leaseTimeSourceFactory,
@@ -744,7 +801,8 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   private static DeploymentMemberConfiguration deploymentMemberConfiguration(
       M3TableGroupPlan plan, RuntimeConfiguration configuration,
-      MemberAdvertisement advertisement, long clusterId) {
+      MemberAdvertisement advertisement, long clusterId,
+      OwnerIdentityAssertion.Claims ownerIdentity) {
     M3AuthenticationConfiguration auth = Objects.requireNonNull(configuration.authentication(),
         "member advertisement authentication");
     BackgroundIdentity background = auth.backgroundIdentities().stream()
@@ -753,13 +811,32 @@ final class M3RuntimeGroups implements AutoCloseable {
     ClientProfile client = clientProfile(auth, background.clientProfileId());
     String identityDomain = Objects.requireNonNull(client.backendIdentityDomain(),
         "member advertisement backend identity domain");
+    long memberId;
+    long incarnation;
+    String instanceId;
+    Optional<io.etcdhbase.core.membership.DeploymentBinding.OwnerRoute> ownerRoute = Optional.empty();
+    if (advertisement.identityFromAssertion()) {
+      if (ownerIdentity == null || !ownerIdentity.tableGroupId().equals(advertisement.tableGroupId())
+          || !ownerIdentity.trustDomain().equals(auth.trustDomain())) {
+        throw new SecurityException("signed owner identity does not match the trusted table group");
+      }
+      memberId = ownerIdentity.memberId();
+      incarnation = ownerIdentity.incarnation();
+      instanceId = ownerIdentity.instanceId();
+      ownerRoute = Optional.of(ownerIdentity.ownerRoute());
+    } else {
+      memberId = advertisement.memberIdBits();
+      incarnation = advertisement.incarnation();
+      instanceId = advertisement.instanceId();
+    }
     return new DeploymentMemberConfiguration(auth.trustDomain(), advertisement.tableGroupId(),
-        advertisement.memberIdBits(), advertisement.incarnation(), background.providerId(),
+        memberId, incarnation, background.providerId(),
         identityDomain, plan.source().hbaseProfile().id(),
         datasetDigest(plan.source().fingerprint(), auth.trustDomain(), clusterId),
-        deploymentInstanceDigest(advertisement.instanceId()), Set.copyOf(advertisement.permissions()),
+        deploymentInstanceDigest(instanceId), Set.copyOf(advertisement.permissions()),
         advertisement.clientUrls().stream().map(java.net.URI::create).toList(),
-        advertisement.bindingTtlMillis());
+        ownerRoute, advertisement.bindingTtlMillis(),
+        ownerIdentity == null ? Long.MAX_VALUE : ownerIdentity.expiresAtEpochMillis());
   }
 
   private static ByteKey deploymentInstanceDigest(String instanceId) {

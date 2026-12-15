@@ -6,6 +6,7 @@ import io.etcdhbase.spi.identity.AuthenticationScope;
 import java.net.URI;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -27,7 +28,9 @@ public record DeploymentMemberConfiguration(
     ByteKey instanceDigest,
     Set<String> permissions,
     List<URI> clientUrls,
-    long bindingTtlMillis) {
+    Optional<DeploymentBinding.OwnerRoute> ownerRoute,
+    long bindingTtlMillis,
+    long identityExpiresAtEpochMillis) {
   private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z][A-Za-z0-9._-]{0,63}");
   private static final long MAX_BINDING_TTL_MILLIS = 30L * 24 * 60 * 60 * 1_000;
 
@@ -43,9 +46,33 @@ public record DeploymentMemberConfiguration(
     instanceDigest = copyDigest(instanceDigest, "instanceDigest");
     permissions = Set.copyOf(Objects.requireNonNull(permissions, "permissions"));
     clientUrls = DeploymentBinding.immutableClientUrls(clientUrls);
+    ownerRoute = Objects.requireNonNull(ownerRoute, "ownerRoute");
     if (bindingTtlMillis < 1 || bindingTtlMillis > MAX_BINDING_TTL_MILLIS) {
       throw new IllegalArgumentException("deployment binding TTL is outside its configured bounds");
     }
+    if (identityExpiresAtEpochMillis < 1) {
+      throw new IllegalArgumentException("deployment identity expiry must be positive");
+    }
+  }
+
+  public DeploymentMemberConfiguration(String trustDomain, String tableGroupId, long memberId,
+      long incarnation, String providerId, String backendIdentityDomain, String connectionProfileId,
+      ByteKey datasetDigest, ByteKey instanceDigest, Set<String> permissions,
+      List<URI> clientUrls, Optional<DeploymentBinding.OwnerRoute> ownerRoute,
+      long bindingTtlMillis) {
+    this(trustDomain, tableGroupId, memberId, incarnation, providerId, backendIdentityDomain,
+        connectionProfileId, datasetDigest, instanceDigest, permissions, clientUrls, ownerRoute,
+        bindingTtlMillis, Long.MAX_VALUE);
+  }
+
+  /** Preserves the existing static-peer member configuration. */
+  public DeploymentMemberConfiguration(String trustDomain, String tableGroupId, long memberId,
+      long incarnation, String providerId, String backendIdentityDomain, String connectionProfileId,
+      ByteKey datasetDigest, ByteKey instanceDigest, Set<String> permissions,
+      List<URI> clientUrls, long bindingTtlMillis) {
+    this(trustDomain, tableGroupId, memberId, incarnation, providerId, backendIdentityDomain,
+        connectionProfileId, datasetDigest, instanceDigest, permissions, clientUrls,
+        Optional.empty(), bindingTtlMillis, Long.MAX_VALUE);
   }
 
   public DeploymentBinding.Key key() {
@@ -59,7 +86,7 @@ public record DeploymentMemberConfiguration(
   DeploymentBinding binding(ByteKey backendIdentityDigest, long expiresAtEpochMillis,
       long version, DeploymentBinding.Phase phase) {
     return new DeploymentBinding(trustDomain, tableGroupId, memberId, incarnation,
-        datasetDigest, backendIdentityDigest, instanceDigest, permissions, clientUrls,
+        datasetDigest, backendIdentityDigest, instanceDigest, permissions, clientUrls, ownerRoute,
         expiresAtEpochMillis, version, phase);
   }
 
@@ -68,7 +95,7 @@ public record DeploymentMemberConfiguration(
     return "DeploymentMemberConfiguration[trustDomain=<redacted>, tableGroupId=<redacted>,"
         + " memberId=<redacted>, incarnation=" + incarnation + ", providerId=<redacted>,"
         + " backendIdentityDomain=<redacted>, connectionProfileId=<redacted>, digests=<redacted>,"
-        + " permissions=<redacted>, clientUrls=<redacted>, bindingTtlMillis=" + bindingTtlMillis
+        + " permissions=<redacted>, clientUrls=<redacted>, ownerRoute=<redacted>, bindingTtlMillis=" + bindingTtlMillis
         + "]";
   }
 

@@ -19,7 +19,8 @@
     "tlsServerName": "etcd-hbase-data.j56-fixture.svc.cluster.local",
     "tlsSecretName": "etcd-hbase-fixture-tls",
     "tlsCertificateKey": "tls.crt",
-    "tlsPrivateKeyKey": "tls.key"
+    "tlsPrivateKeyKey": "tls.key",
+    "ownerIdentityMode": "static"
   },
   "listener": {
     "port": 2379
@@ -99,6 +100,9 @@
       ]
     }
   ],
+  "ownerIdentity": {
+    "enabled": false
+  },
   "termination": {
     "gracePeriodSeconds": 120,
     "loadBalancerRemovalWindowSeconds": 30,

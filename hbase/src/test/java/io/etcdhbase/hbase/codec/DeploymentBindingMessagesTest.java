@@ -11,6 +11,7 @@ import io.etcdhbase.hbase.membership.proto.DeploymentBindingProtos;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +63,41 @@ class DeploymentBindingMessagesTest {
 
     assertEquals(longUrl, binding.clientUrls().getFirst());
     assertThrows(IllegalArgumentException.class, () -> DeploymentBindingMessages.encode(binding));
+  }
+
+  @Test
+  void roundTripsVersionedOwnerRouteAndPreservesItAcrossRevocation() throws Exception {
+    DeploymentBinding.OwnerRoute route = new DeploymentBinding.OwnerRoute(
+        URI.create("grpc://10.2.3.4:2380"), "pod-7.etcd-hbase-peer.ns.svc.cluster.local",
+        "~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "pod-uid-7", digest(4));
+    DeploymentBinding binding = new DeploymentBinding("trust-a", "group-a", 42, 3,
+        digest(1), digest(2), digest(3), Set.of("read", "write"),
+        List.of(URI.create("https://member.example:2379")), Optional.of(route), EXPIRES_AT,
+        1, DeploymentBinding.Phase.ACTIVE);
+
+    for (DeploymentBinding candidate : List.of(binding, binding.beginRevocation(),
+        binding.beginRevocation().completeRevocation())) {
+      byte[] encoded = DeploymentBindingMessages.encode(candidate);
+      var envelope = DeploymentBindingProtos.DeploymentBindingEnvelope.parseFrom(encoded);
+      var record = DeploymentBindingProtos.DeploymentBindingRecord.parseFrom(
+          envelope.getContent());
+
+      assertEquals(2, record.getFormatVersion());
+      assertEquals(candidate, DeploymentBindingMessages.decode(encoded));
+    }
+  }
+
+  @Test
+  void rejectsOwnerRoutesThatCannotNameOneExactPeer() {
+    assertThrows(IllegalArgumentException.class, () -> new DeploymentBinding.OwnerRoute(
+        URI.create("https://owner.example:2380"), "owner.example",
+        "~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "pod-uid-7", digest(4)));
+    assertThrows(IllegalArgumentException.class, () -> new DeploymentBinding.OwnerRoute(
+        URI.create("grpc://owner.example:2380"), "*.example",
+        "~AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "pod-uid-7", digest(4)));
+    assertThrows(IllegalArgumentException.class, () -> new DeploymentBinding.OwnerRoute(
+        URI.create("grpc://owner.example:2380"), "owner.example",
+        "legacy-peer-id", "pod-uid-7", digest(4)));
   }
 
   private static void assertInvalid(byte[] encoded) {

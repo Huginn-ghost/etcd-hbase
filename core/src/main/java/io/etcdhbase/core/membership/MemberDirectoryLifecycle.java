@@ -305,6 +305,27 @@ public final class MemberDirectoryLifecycle {
         .thenApply(bindings -> findMemberIdForInstanceDigest(bindings, checkedDigest));
   }
 
+  /** Reads one exact binding only when its current fence is present in the published root. */
+  public CompletableFuture<Optional<DeploymentBinding>> readPublishedBinding(
+      DeploymentBinding.Key key, RequestScope scope) {
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(scope, "scope");
+    return readLiveRoot(key.tableGroupId(), scope).thenCompose(root ->
+        readPages(root, scope).thenCompose(pages -> {
+          List<DeploymentBindingFence> published = verifyGeneration(root, pages);
+          DeploymentBindingFence fence = published.stream()
+              .filter(candidate -> candidate.key().equals(key)).findFirst().orElse(null);
+          if (fence == null) return CompletableFuture.completedFuture(
+              Optional.<DeploymentBinding>empty());
+          return readActiveBindings(List.of(fence), scope).thenApply(current -> {
+            if (!root.expiresAt().isAfter(Instant.ofEpochMilli(clock.millis()))) {
+              throw unavailable("member directory root has expired");
+            }
+            return current.stream().findFirst();
+          });
+        }));
+  }
+
   private static OptionalLong findMemberIdForInstanceDigest(
       List<DeploymentBinding> bindings, ByteKey instanceDigest) {
     long foundMemberId = 0;

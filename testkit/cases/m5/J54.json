@@ -31,6 +31,7 @@
     "fresh-manifest-directory-and-m4-upgrade-compatibility",
     "unsupported-rpc-rejection",
     "deployment-binding-registration-renewal-and-revocation",
+    "dynamic-owner-forwarding-to-expanded-member",
     "alarm-persistence-and-confirmed-sources",
     "alarm-get-filtering-authorization-and-etcdctl",
     "status-owner-alarm-size-and-etcdctl",
@@ -282,6 +283,14 @@
       "class": "io.etcdhbase.server.membership.DeploymentBindingLifecycleIT",
       "methods": [
         "gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.DynamicOwnerForwardingIT",
+      "methods": [
+        "oldReplicaForwardsWriteToExpandedOwnerUsingPublishedPodIdentity"
       ]
     },
     {

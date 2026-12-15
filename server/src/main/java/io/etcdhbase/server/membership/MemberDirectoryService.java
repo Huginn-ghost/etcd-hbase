@@ -1,11 +1,13 @@
 package io.etcdhbase.server.membership;
 
 import io.etcdhbase.core.membership.DeploymentBindingFence;
+import io.etcdhbase.core.membership.DeploymentBinding;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle.RevisionedSnapshot;
 import io.etcdhbase.core.membership.MemberDirectoryStore.Root;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.core.bytes.ByteKey;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -65,6 +67,29 @@ public final class MemberDirectoryService {
     Objects.requireNonNull(scope, "scope");
     Objects.requireNonNull(readPublishedRevision, "readPublishedRevision");
     return directory.readWithRevision(configuration.tableGroupId(), scope, readPublishedRevision);
+  }
+
+  /** Resolves a control-row owner by its route key and member ID from one strong binding read. */
+  public CompletableFuture<java.util.Optional<DeploymentBinding>> resolveOwnerBinding(
+      long memberId, String ownerRouteKey, RequestScope scope) {
+    Objects.requireNonNull(ownerRouteKey, "ownerRouteKey");
+    var key = new DeploymentBinding.Key(configuration.trustDomain(),
+        configuration.tableGroupId(), memberId);
+    return directory.readPublishedBinding(key, scope).thenApply(observed -> observed.filter(binding ->
+        binding.ownerRoute().map(route -> route.ownerRouteKey().equals(ownerRouteKey)).orElse(false)));
+  }
+
+  /** Resolves an authenticated TLS peer by its SAN-encoded member ID and leaf fingerprint. */
+  public CompletableFuture<java.util.Optional<DeploymentBinding>> resolvePeerBinding(
+      String tlsSan, ByteKey certificateDigest, RequestScope scope) {
+    Objects.requireNonNull(tlsSan, "tlsSan");
+    Objects.requireNonNull(certificateDigest, "certificateDigest");
+    long memberId = OwnerIdentityAssertion.memberIdFromTlsSan(tlsSan);
+    var key = new DeploymentBinding.Key(configuration.trustDomain(),
+        configuration.tableGroupId(), memberId);
+    return directory.readPublishedBinding(key, scope).thenApply(observed -> observed.filter(binding ->
+        binding.ownerRoute().map(route -> route.tlsSan().equals(tlsSan)
+            && route.certificateDigest().equals(certificateDigest)).orElse(false)));
   }
 
   public String tableGroupId() {

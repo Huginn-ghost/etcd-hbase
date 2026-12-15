@@ -1167,6 +1167,7 @@ J54_SCENARIOS = {
     'fresh-manifest-directory-and-m4-upgrade-compatibility',
     'unsupported-rpc-rejection',
     'deployment-binding-registration-renewal-and-revocation',
+    'dynamic-owner-forwarding-to-expanded-member',
     'alarm-persistence-and-confirmed-sources',
     'alarm-get-filtering-authorization-and-etcdctl',
     'status-owner-alarm-size-and-etcdctl',
@@ -1314,6 +1315,9 @@ J54_REQUIRED_TESTS = {
     },
     ('server', 'failsafe', 'io.etcdhbase.server.membership.DeploymentBindingLifecycleIT'): {
         'gatesByDescriptorAndRecoversTheWinningMutationAfterUnknownAcknowledgement',
+    },
+    ('server', 'failsafe', 'io.etcdhbase.server.DynamicOwnerForwardingIT'): {
+        'oldReplicaForwardsWriteToExpandedOwnerUsingPublishedPodIdentity',
     },
     ('server', 'failsafe', 'io.etcdhbase.server.M5MaintenanceAlarmSourceIT'): {
         'persistsOnlyConfirmedMaterializationCorruption',
@@ -1571,6 +1575,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         ("m5-j54-public", "server"): {"**/J54MemberListAuthorizationIT.java",
                                       "**/J54MemberDirectorySyncIT.java",
                                       "**/J54MemberDirectoryRevocationIT.java",
+                                      "**/DynamicOwnerForwardingIT.java",
                                       "**/DeploymentBindingLifecycleIT.java",
                                       "**/M5MaintenanceAlarmSourceIT.java",
                                       "**/M5MaintenanceAlarmGetIT.java",
