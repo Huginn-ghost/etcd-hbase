@@ -168,34 +168,15 @@ public final class MutationForwardReceiver {
         .handle((reply, failure) -> new ForwardResult(reply, failure))
         .thenApply(result -> {
           if (result.failure() != null) recordFailure("receiver-execution", result.failure());
-          Throwable cleanupFailure = null;
-          try {
-            closeScopeRegistration(parentRegistration);
-          } catch (RuntimeException | Error failure) {
-            cleanupFailure = failure;
-          }
-          Throwable operationFailure = result.failure() == null ? null
-              : CompletionFailures.unwrapCompletion(result.failure());
-          boolean retainTicket = cleanupFailure != null
+          Throwable closeFailure = closeParentScopeRegistration(parentRegistration);
+          Throwable operationFailure = unwrapOrNull(result.failure());
+          boolean retainTicket = closeFailure != null
               || operationFailure != null && !safeToRelease(operationFailure)
               || result.reply() instanceof OwnerForwarding.Unknown unknown
                   && uncertain(unknown.category());
           finishReceiverDrain(effectiveDrain, receiverDrain, ticketReference.get(), scope,
               retainTicket);
-
-          Throwable failure = combine(operationFailure, cleanupFailure);
-          if (failure != null) {
-            BackendFailure.Category failureCategory = category(failure);
-            recordDiagnostic("receiver-final-unknown:" + failureCategory);
-            return new OwnerForwarding.Unknown(failureCategory);
-          }
-          OwnerForwarding.Reply reply = Objects.requireNonNull(result.reply(), "owner returned no reply");
-          if (diagnosticEnabled && reply instanceof OwnerForwarding.Unknown unknown) {
-            recordDiagnostic("receiver-final-unknown:" + unknown.category());
-          } else if (diagnosticEnabled) {
-            recordDiagnostic("receiver-final-reply:" + reply.getClass().getSimpleName());
-          }
-          return reply;
+          return projectRequestReply(result, closeFailure);
         });
     // Keep receiver cleanup attached if the RPC cancels the response future it receives.
     return receiverResponse.thenApply(reply -> reply);
