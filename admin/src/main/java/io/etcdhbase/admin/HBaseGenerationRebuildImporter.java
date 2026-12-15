@@ -145,7 +145,8 @@ public final class HBaseGenerationRebuildImporter {
   /**
    * Verifies an already restored target without changing progress, rows, or descriptors. The
    * durable receipts must already reach TARGET_VERIFIED; this is an operator read-only check,
-   * not a way to finish or resume an incomplete restore.
+   * not a way to finish or resume an incomplete restore. Fresh target pin rows are checked by the
+   * supplied validator.
    */
   RestoreRoot verifyImportedPlanned(GenerationRebuildPlan plan, RestoreRoot.SourceCut sourceCut,
       List<StorageTablePair> storagePairs, SystemTableBinding sourceSystem,
