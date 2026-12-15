@@ -226,14 +226,18 @@ public final class BackupRestoreImporter {
         new HBaseGenerationRebuildProgressStore(asyncConnection, progress.table(), timeout);
     CommitState baseline = restoredControlBaselineForSourceCut(
         plan.tables().targetPlan().system(), backup.sourceCut());
-    RestoreRoot restoreRoot = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
-        plan.rebuild().limits()).verifyImportedPlanned(plan.rebuild().plan(), backup.sourceCut(),
-            plan.rebuild().storagePairs(), plan.tables().stagePlan().system(),
-            plan.tables().targetPlan().system(), plan.tables().stageDescriptors(),
-            plan.tables().targetDescriptors(),
-            ByteKey.copyOf(CommitControlMessages.encode(baseline)));
-    restoreRoot.verify(plan.rebuild().plan(), backup.sourceCut());
     try (RequestScope scope = RequestScope.withTimeout(timeout)) {
+      SnapshotPinManager restoredPins = openRestoredPins(asyncConnection, plan, scope);
+      var pinValidator = java.util.Optional.<java.util.function.BiPredicate<ByteKey, ByteKey>>of(
+          (identity, value) -> restoredPins.validatesPristineRestoreRecord(
+              identity, value, scope).join());
+      RestoreRoot restoreRoot = new HBaseGenerationRebuildImporter(asyncConnection, progressStore,
+          plan.rebuild().limits()).verifyImportedPlanned(plan.rebuild().plan(), backup.sourceCut(),
+              plan.rebuild().storagePairs(), plan.tables().stagePlan().system(),
+              plan.tables().targetPlan().system(), plan.tables().stageDescriptors(),
+              plan.tables().targetDescriptors(),
+              ByteKey.copyOf(CommitControlMessages.encode(baseline)), pinValidator);
+      restoreRoot.verify(plan.rebuild().plan(), backup.sourceCut());
       HBaseCommitControlStore control = HBaseOperationAwaiter.await(
           HBaseCommitControlStore.open(asyncConnection, plan.tables().targetPlan().system(), scope),
           timeout);
@@ -244,11 +248,11 @@ public final class BackupRestoreImporter {
           CommitControlMessages.encode(observed))) {
         throw new IOException("verified restore CONTROL baseline differs from the source cut");
       }
+      return new RestoreResult(plan.operationId(), plan.rebuild().targetGeneration(),
+          plan.rebuild().targetClusterId(), plan.selectedLayout(), restoreRoot,
+          plan.tables().inputs().stream().map(TableInput::targetPhysical).toList(),
+          plan.rebuild().progress().table());
     }
-    return new RestoreResult(plan.operationId(), plan.rebuild().targetGeneration(),
-        plan.rebuild().targetClusterId(), plan.selectedLayout(), restoreRoot,
-        plan.tables().inputs().stream().map(TableInput::targetPhysical).toList(),
-        plan.rebuild().progress().table());
   }
 
   private static void validateArguments(Connection connection, AsyncConnection asyncConnection,
@@ -598,6 +602,30 @@ public final class BackupRestoreImporter {
     return targetRegistry;
   }
 
+  private static SnapshotPinManager openRestoredPins(AsyncConnection connection, RestorePlan plan,
+      RequestScope scope) throws Exception {
+    Duration timeout = plan.rebuild().limits().operationTimeout();
+    var source = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().stagePlan().system(), scope), timeout);
+    var sourceConfiguration = HBaseOperationAwaiter.await(
+        SnapshotPinManager.readSealedConfiguration(source, scope), timeout);
+    var sourceRegistry = HBaseOperationAwaiter.await(SnapshotPinManager.openSealed(source,
+        sourceConfiguration, java.time.Clock.systemUTC(), scope), timeout);
+    var target = HBaseOperationAwaiter.await(HBaseSystemRecordStore.open(connection,
+        plan.tables().targetPlan().system(), scope), timeout);
+    var targetConfiguration = HBaseOperationAwaiter.await(
+        SnapshotPinManager.readSealedConfiguration(target, scope), timeout);
+    if (!sourceConfiguration.equals(targetConfiguration)) {
+      throw new IOException("restored pin registry configuration differs from the source");
+    }
+    var targetRegistry = HBaseOperationAwaiter.await(SnapshotPinManager.openSealed(target,
+        targetConfiguration, java.time.Clock.systemUTC(), scope), timeout);
+    if (sourceRegistry.registryIdentity().equals(targetRegistry.registryIdentity())) {
+      throw new IOException("restored pin registry reuses the source incarnation");
+    }
+    return targetRegistry;
+  }
+
   private static CommitState restoredControlBaselineForSourceCut(
       SystemTableBinding target, RestoreRoot.SourceCut cut) {
     return CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, target.profileFingerprint(),
@@ -625,40 +653,6 @@ public final class BackupRestoreImporter {
     if (!planned.matches(actual) || !planned.matchesInitialRegions(admin.getRegions(name))) {
       throw new IOException("verified restore table differs from its planned descriptor or regions");
     }
-  }
-
-  private static void initializeRestoredControlBaseline(AsyncConnection connection,
-      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
-    CommitState baseline = restoredControlBaseline(targetSystem, root.sourceCut());
-    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
-      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
-          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
-      HBaseOperationAwaiter.await(control.initializeRestoredIfAbsent(baseline, scope), timeout);
-    }
-  }
-
-  private static void verifyRestoredControlBaseline(AsyncConnection connection,
-      SystemTableBinding targetSystem, RestoreRoot root, Duration timeout) throws Exception {
-    CommitState expected = restoredControlBaseline(targetSystem, root.sourceCut());
-    try (RequestScope scope = RequestScope.withTimeout(timeout)) {
-      HBaseCommitControlStore control = HBaseOperationAwaiter.await(
-          HBaseCommitControlStore.open(connection, targetSystem, scope), timeout);
-      CommitState actual = HBaseOperationAwaiter.await(control.read(scope), timeout)
-          .orElseThrow(() -> new IOException("verified restore CONTROL baseline is missing"))
-          .state();
-      if (!Arrays.equals(CommitControlMessages.encode(expected),
-          CommitControlMessages.encode(actual))) {
-        throw new IOException("verified restore CONTROL baseline differs from the source cut");
-      }
-    }
-  }
-
-  private static CommitState restoredControlBaseline(SystemTableBinding targetSystem,
-      RestoreRoot.SourceCut cut) {
-    return CommitState.restore(CommitState.FORMAT_VERSION,
-        targetSystem.profileFingerprint(), java.util.Optional.empty(), 0, 0, 1,
-        cut.publishedSequence(), cut.publishedRevision(), cut.publishedSequence(),
-        cut.publishedRevision(), java.util.Optional.empty(), cut.compactRevision());
   }
 
   static TableName restorePhysicalName(String namespace, UUID operationId, String role,

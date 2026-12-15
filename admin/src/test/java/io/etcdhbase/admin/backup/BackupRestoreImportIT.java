@@ -150,8 +150,21 @@ final class BackupRestoreImportIT {
     }
   }
 
+  void runScenario(HistoryLayout layout) throws Exception {
+    runHistoryLayout(layout);
+  }
+
   private void runBackupRestoreScenario(TemporaryExportHBaseClusterProcess cluster,
       String superuser, HistoryLayout layout) throws Exception {
+    long cutEstablishmentNanos = 0;
+    long snapshotExportNanos = 0;
+    long crashInjectionNanos = 0;
+    long sameOperationResumeNanos = 0;
+    long readOnlyVerifyNanos = 0;
+    long crashToOwnerTakeoverNanos = 0;
+    long lostAckToOwnerTakeoverNanos = 0;
+    long sourceFinalizedRevision = 0;
+    long restoredFinalizedRevision = 0;
     Configuration configuration = cluster.clientConfiguration();
     User administrator = User.create(UserGroupInformation.getCurrentUser());
     try (Connection connection = ConnectionFactory.createConnection(configuration, administrator);
@@ -192,10 +205,12 @@ final class BackupRestoreImportIT {
           seededSource = seedSelectedSource(control, records, materialization, sourcePlan,
               expectedLeaseState, scope);
           expectedLeaseState = seededSource.leaseState();
+          long cutStarted = System.nanoTime();
           var status = await(new BackupConsistentCutCoordinator(
               new BackupMaintenanceOperationStore(control),
               (request, closureScope) -> materialization.verifyBackupPhysicalClosure(closureScope))
               .establish(backupOperation, scope));
+          cutEstablishmentNanos = elapsedNanos(cutStarted);
           assertEquals(BackupMaintenanceFence.Phase.CUT_ESTABLISHED, status.phase());
           generation = status.generation();
         }
@@ -210,6 +225,7 @@ final class BackupRestoreImportIT {
         HBaseBackupCutReader cutReader = new HBaseBackupCutReader();
         HBaseBackupCutReader.PersistedCut exportCut = cutReader.read(connection,
             sourcePlan.system(), backupOperation, generation);
+        long exportStarted = System.nanoTime();
         BackupSnapshotExportRun exportRun = BackupSnapshotExportRun.start(planned, connection,
             administrator, configuration, sourcePlan, operationDirectory, manifestPath);
         // Advance only liveness after the source proof version has been captured.
@@ -217,7 +233,9 @@ final class BackupRestoreImportIT {
         exportRun.run();
         BackupManifest complete = new BackupManifestFileReader(BackupManifestLimits.defaults())
             .read(manifestPath);
+        snapshotExportNanos = elapsedNanos(exportStarted);
         assertEquals(Completion.COMPLETE, complete.completion());
+        sourceFinalizedRevision = complete.boundary().revisionR();
         assertSystemArtifactContainsInvocation(complete, operationDirectory, sourcePlan,
             seededSource.invocations());
         assertEquals(2, complete.snapshotProof().proofVersion());
@@ -245,6 +263,8 @@ final class BackupRestoreImportIT {
 
         UUID crashOperation = UUID.randomUUID();
         assertNoOperationTables(admin, crashOperation);
+        long crashStarted = System.nanoTime();
+        long crashInjectionStarted = System.nanoTime();
         try (Connection crashBase = ConnectionFactory.createConnection(configuration, administrator);
              AsyncConnection crashAsync = async(configuration, administrator)) {
           Connection crashAtDurableCreate = failBeforeFirstStagingWrite(crashBase);
@@ -252,21 +272,45 @@ final class BackupRestoreImportIT {
               crashAtDurableCreate, crashAsync, initialization, "local", layout,
               "target-salt", TRUST_DOMAIN, operationDirectory, crashOperation, OPERATION_TIMEOUT));
         }
+        crashInjectionNanos = elapsedNanos(crashInjectionStarted);
         try (AsyncConnection async = async(configuration, administrator)) {
+          long resumeStarted = System.nanoTime();
           RestoreResult resumed = BackupRestoreImporter.restore(connection, async,
               initialization, "local", layout, "target-salt", TRUST_DOMAIN,
               operationDirectory, crashOperation, OPERATION_TIMEOUT);
+          sameOperationResumeNanos = elapsedNanos(resumeStarted);
           assertVerifiedRestore(resumed, complete, sourceTables, admin, layout);
           assertRestoredLeaseState(resumed, initialization, sourcePlan, provider, identity,
               expectedLeaseState);
           assertRestoredControlBaseline(resumed, initialization, sourcePlan, provider, identity);
+          ByteKey beforeVerify = digestTables(connection,
+              java.util.stream.Stream.concat(resumed.targetTables().stream(),
+                  java.util.stream.Stream.of(resumed.progressTable())).toList());
+          List<TableName> tablesBeforeVerify = Arrays.stream(admin.listTableNames())
+              .sorted().toList();
+          long verifyStarted = System.nanoTime();
+          RestoreResult verified = BackupRestoreImporter.verify(connection, async,
+              initialization, "local", layout, "target-salt", TRUST_DOMAIN,
+              operationDirectory, crashOperation, OPERATION_TIMEOUT);
+          readOnlyVerifyNanos = elapsedNanos(verifyStarted);
+          assertEquals(resumed.restoreRoot().digest(), verified.restoreRoot().digest(),
+              "read-only verification must return the same durable root");
+          assertEquals(beforeVerify, digestTables(connection,
+              java.util.stream.Stream.concat(verified.targetTables().stream(),
+                  java.util.stream.Stream.of(verified.progressTable())).toList()),
+              "verify must not mutate progress, target rows, or the restored CONTROL baseline");
+          assertEquals(tablesBeforeVerify, Arrays.stream(admin.listTableNames()).sorted().toList(),
+              "verify must not create or remove restore tables");
           RestoreResult resumedAgain = BackupRestoreImporter.restore(connection, async,
               initialization, "local", layout, "target-salt", TRUST_DOMAIN,
               operationDirectory, crashOperation, OPERATION_TIMEOUT);
           assertEquals(resumed.restoreRoot().digest(), resumedAgain.restoreRoot().digest(),
               "same-operation recovery must retain the verified restore root");
-          assertRestoredControlBaseline(resumedAgain, initialization, sourcePlan,
-              provider, identity);
+          restoredFinalizedRevision = assertRestoredControlBaseline(resumedAgain,
+              initialization, sourcePlan, provider, identity);
+          assertRestoredControlBaselineAndTakeover(resumedAgain, initialization, sourcePlan,
+              provider, identity, complete.snapshotProof().ownerEpoch());
+          crashToOwnerTakeoverNanos = elapsedNanos(crashStarted);
         }
 
         UUID unknownAckOperation = UUID.randomUUID();
@@ -275,6 +319,7 @@ final class BackupRestoreImportIT {
         try (Connection ackBase = ConnectionFactory.createConnection(configuration, administrator);
              AsyncConnection async = async(configuration, administrator)) {
           Connection afterWriteLostAck = loseAckAfterFirstRealWrite(ackBase, ackLost);
+          long lostAckStarted = System.nanoTime();
           RestoreResult restored = BackupRestoreImporter.restore(afterWriteLostAck, async,
               initialization, "local", layout, "target-salt", TRUST_DOMAIN,
               operationDirectory, unknownAckOperation, OPERATION_TIMEOUT);
@@ -284,6 +329,7 @@ final class BackupRestoreImportIT {
               expectedLeaseState);
           assertRestoredControlBaselineAndTakeover(restored, initialization, sourcePlan,
               provider, identity, complete.snapshotProof().ownerEpoch());
+          lostAckToOwnerTakeoverNanos = elapsedNanos(lostAckStarted);
         }
 
         verifyCorruptAndMissingArtifactsFailBeforeDdl(connection, administrator,
@@ -301,6 +347,14 @@ final class BackupRestoreImportIT {
             "snapshot export and isolated restore must not mutate source tables");
         assertEquals(persistedCut, cutReader.read(connection,
             sourcePlan.system(), backupOperation, generation));
+        long lostRevisions = Math.subtractExact(sourceFinalizedRevision,
+            restoredFinalizedRevision);
+        assertEquals(0, lostRevisions,
+            "the verified target baseline must include every finalized revision in the cut");
+        recordMeasurements(layout, complete, sourceFinalizedRevision, restoredFinalizedRevision,
+            lostRevisions, cutEstablishmentNanos, snapshotExportNanos, crashInjectionNanos,
+            sameOperationResumeNanos, readOnlyVerifyNanos, crashToOwnerTakeoverNanos,
+            lostAckToOwnerTakeoverNanos);
       }
     }
   }

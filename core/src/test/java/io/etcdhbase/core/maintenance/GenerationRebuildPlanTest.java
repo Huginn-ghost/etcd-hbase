@@ -131,12 +131,13 @@ class GenerationRebuildPlanTest {
   }
 
   @Test
-  void j57RestorePolicyExcludesInvocationAndResultWithoutChangingOrdinaryRebuildPolicy() {
+  void j57RestorePolicyExcludesInvocationResultAndPinWithoutChangingOrdinaryRebuildPolicy() {
     var restoreTypes = GenerationRebuildPlan.SystemTableMapping.RESTORE_RETAINED_RECORD_TYPES;
-    assertEquals(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES.size() - 2,
+    assertEquals(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES.size() - 3,
         restoreTypes.size());
     assertFalse(restoreTypes.contains(SystemRecordType.INVOCATION));
     assertFalse(restoreTypes.contains(SystemRecordType.RESULT));
+    assertFalse(restoreTypes.contains(SystemRecordType.SNAPSHOT_PIN));
     assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES
         .contains(SystemRecordType.INVOCATION));
     assertTrue(GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES

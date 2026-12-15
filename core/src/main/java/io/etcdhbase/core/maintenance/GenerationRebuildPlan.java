@@ -91,11 +91,6 @@ public record GenerationRebuildPlan(UUID operationId, ByteKey tableGroupIdentity
         SystemRecordType.LEASE_RESULT,
         SystemRecordType.LEASE_BINDING,
         SystemRecordType.EVENT_REVISION_INDEX);
-    /** J57 restore preserves data closure but deliberately does not replay old invocations/results. */
-    public static final List<SystemRecordType> RESTORE_RETAINED_RECORD_TYPES =
-        RETAINED_RECORD_TYPES.stream().filter(type -> type != SystemRecordType.INVOCATION
-            && type != SystemRecordType.RESULT).toList();
-
     /** A restored generation cannot inherit source invocations, results, or pin incarnations. */
     public static final List<SystemRecordType> RESTORE_RETAINED_RECORD_TYPES =
         RETAINED_RECORD_TYPES.stream().filter(type -> type != SystemRecordType.INVOCATION
