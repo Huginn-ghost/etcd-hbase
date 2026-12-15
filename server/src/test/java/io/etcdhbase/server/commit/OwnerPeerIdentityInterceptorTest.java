@@ -1,6 +1,7 @@
 package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.etcdhbase.server.TestTlsCertificate;
@@ -9,6 +10,7 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -37,7 +39,9 @@ class OwnerPeerIdentityInterceptorTest {
     var interceptor = new OwnerPeerIdentityInterceptor(List.of("owner-a"));
     try (TestTlsCertificate certificate = TestTlsCertificate.createWithoutDnsSan(
         temporaryDirectory, "owner-a")) {
-      assertNull(interceptor.identityFromCertificate(readCertificate(certificate.certificate())));
+      var parsed = readCertificate(certificate.certificate());
+      assertNull(parsed.getSubjectAlternativeNames(), "the fixture must omit DNS SANs");
+      assertNull(interceptor.identityFromCertificate(parsed));
     }
   }
 
@@ -46,7 +50,16 @@ class OwnerPeerIdentityInterceptorTest {
     var interceptor = new OwnerPeerIdentityInterceptor(List.of("owner-a", "owner-b"));
     try (TestTlsCertificate certificate = TestTlsCertificate.createWithDnsSans(
         temporaryDirectory, "ambiguous-owner", List.of("owner-a", "owner-b"))) {
-      assertNull(interceptor.identityFromCertificate(readCertificate(certificate.certificate())));
+      var parsed = readCertificate(certificate.certificate());
+      var names = parsed.getSubjectAlternativeNames();
+      assertNotNull(names);
+      var dnsNames = names.stream()
+          .filter(name -> Integer.valueOf(2).equals(name.getFirst()))
+          .map(name -> (String) name.get(1))
+          .toList();
+      assertEquals(2, dnsNames.size());
+      assertEquals(Set.of("owner-a", "owner-b"), Set.copyOf(dnsNames));
+      assertNull(interceptor.identityFromCertificate(parsed));
     }
   }
 

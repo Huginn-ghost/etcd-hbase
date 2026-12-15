@@ -13,7 +13,6 @@ REQUIRED = {
     "io.etcdhbase.core.request.RequestScopeTest",
     "io.etcdhbase.hbase.connection.HBaseRequestContextTest",
     "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
-    "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
     "io.etcdhbase.server.config.RuntimeConfigurationLoaderTest",
     "io.etcdhbase.server.config.RuntimeConfigurationSchemaTest",
     "io.etcdhbase.server.observability.RequestMetricsTest",

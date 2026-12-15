@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Timeout;
 
 /** Exercises startup expiry closure and the J53 atomic revoke path against real Mini HBase. */
 @Timeout(600)
-final class BackupRestoreLeaseTest {
+final class BackupRestoreLeaseIT {
   @Test
   void runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted() throws Exception {
     io.etcdhbase.admin.backup.BackupSnapshotExportRunIT.verifyRestoredLeaseClosure();

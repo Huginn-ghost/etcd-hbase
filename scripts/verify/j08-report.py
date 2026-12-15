@@ -11,7 +11,7 @@ from evidence import java_reports, require_unchanged_source
 MODULES = ("protocol", "spi", "core", "hbase", "testkit")
 REQUIRED = {"io.etcdhbase.spi.identity.BackendCredentialsTest", "io.etcdhbase.spi.identity.AuthorizedBackendIdentityTest",
             "io.etcdhbase.spi.salt.HashSaltStrategyTest", "io.etcdhbase.hbase.identity.HBaseBackendIdentityProviderTest",
-            "io.etcdhbase.hbase.connection.HBaseRequestContextTest", "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
+            "io.etcdhbase.hbase.connection.HBaseRequestContextTest",
             "io.etcdhbase.hbase.probe.LocalHBaseProbeIT", "io.etcdhbase.testkit.contract.IdentityProviderContractTest",
             "io.etcdhbase.testkit.contract.SaltStrategyContractTest"}
 

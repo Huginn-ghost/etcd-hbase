@@ -38,7 +38,7 @@ PY
 "$REPO_ROOT/scripts/dev/go-j03.sh" vet .
 python3 "$REPO_ROOT/scripts/verify/vendor-proto.py" --lock "$REPO_ROOT/protocol/upstream-lock.json" --root "$REPO_ROOT/protocol/src/main/proto"
 "$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl server -am clean verify -Pj03-wire \
-  '-Dit.test=LocalHBaseProbeIT,SecureHBaseAuthenticationIT,HBaseMaintenanceAlarmStoreIT,GoInteropIT,M5MaintenanceAlarmSourceIT' \
+  '-Dit.test=LocalHBaseProbeIT,HBaseMaintenanceAlarmStoreIT,GoInteropIT,M5MaintenanceAlarmSourceIT' \
   -Dfailsafe.failIfNoSpecifiedTests=false
 
 python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
@@ -65,7 +65,6 @@ alarm_cases = {
 required_suites = {
     "hbase": {
         "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
-        "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
         "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT",
     },
     "server": {

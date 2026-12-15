@@ -902,7 +902,7 @@ J42_CRITICAL_JAVA_TESTS = {
         "rejectsCertificatesWithMultipleDnsSansEvenWhenBothAreConfigured",
     },
     "io.etcdhbase.server.TestTlsCertificateTest": {
-        "createsCertificatesWithNoAndMultipleDnsNames",
+        "forcedTerminationReapsProcessAndPreservesInterruptStatus",
     },
     "io.etcdhbase.server.observability.RequestMetricsTest": {
         "snapshotsBoundedKeepAliveStagesAndLogicalPayloadBytes",

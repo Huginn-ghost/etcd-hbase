@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from evidence import (
     ARTIFACT_ONLY_SKIP_ARGUMENTS,
     M0_JAVA_MODULES as MODULES,
+    M0_REQUIRED_CASES,
     M0_REQUIRED_SUITES as REQUIRED,
     java_reports,
     require_no_java_test_execution,
@@ -107,7 +108,7 @@ def build_once(output, run, command, source, artifact_only=False):
         summary = {"run": run, "jars": jars, "test_execution": "not-run",
                    "test_report_files": [], "test_summary_lines": 0}
     else:
-        paths, suites = java_reports(ROOT, REQUIRED, MODULES)
+        paths, suites = java_reports(ROOT, REQUIRED, MODULES, required_cases=M0_REQUIRED_CASES)
         for path in paths:
             destination = directory / "reports" / path.relative_to(ROOT)
             destination.parent.mkdir(parents=True, exist_ok=True)

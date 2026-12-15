@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 from evidence import (
     ARTIFACT_ONLY_SKIP_ARGUMENTS,
     M0_JAVA_MODULES,
+    M0_REQUIRED_CASES,
     M0_REQUIRED_SUITES,
     go_report,
     java_reports,
@@ -64,7 +65,8 @@ def validate_reproducible(output, source):
 
 
 def _tested_build(directory, record):
-    _, suites = java_reports(directory / "reports", M0_REQUIRED_SUITES, M0_JAVA_MODULES)
+    _, suites = java_reports(directory / "reports", M0_REQUIRED_SUITES, M0_JAVA_MODULES,
+                            required_cases=M0_REQUIRED_CASES)
     count = sum(suite["tests"] for suite in suites.values())
     if (record.get("test_execution") != "passed" or record["suites"] != suites
             or record["tests"] != count

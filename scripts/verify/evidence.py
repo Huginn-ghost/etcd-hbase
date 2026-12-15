@@ -110,13 +110,19 @@ def require_unchanged_source(root, source):
 
 
 M0_JAVA_MODULES = (*JAVA_MODULES, "testkit")
+M0_REQUIRED_CASES = {
+    "io.etcdhbase.server.BackupRestoreLeaseIT": {
+        "runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted",
+    },
+}
 M0_REQUIRED_SUITES = {
     "io.etcdhbase.protocol.ProtocolSourceLockTest", "io.etcdhbase.protocol.ProtocolWireContractTest",
     "io.etcdhbase.protocol.ProtocolBinaryRoundTripTest", "io.etcdhbase.spi.salt.HashSaltStrategyTest",
     "io.etcdhbase.core.request.RequestScopeTest", "io.etcdhbase.hbase.identity.HBaseBackendIdentityProviderTest",
-    "io.etcdhbase.hbase.probe.LocalHBaseProbeIT", "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
+    "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
     "io.etcdhbase.admin.InitializeTablesIT", "io.etcdhbase.admin.SaltDistributionIT",
     "io.etcdhbase.server.GoInteropIT", "io.etcdhbase.server.GeneralGoInteropIT",
     "io.etcdhbase.server.ExternalProtocolIT", "io.etcdhbase.server.RequestLifecycleTest",
     "io.etcdhbase.testkit.contract.IdentityProviderContractTest", "io.etcdhbase.testkit.contract.SaltStrategyContractTest",
+    *M0_REQUIRED_CASES,
 }

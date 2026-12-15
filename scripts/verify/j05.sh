@@ -133,10 +133,10 @@ for module in ("spi", "core", "hbase", "admin"):
 
 required_suites = {"HashSaltStrategyTest", "InitializationConfigurationLoaderTest", "TableGroupPlanFactoryTest",
                    "TableGroupInitializerTest", "HBaseOperationAwaiterTest", "InitializeTablesCommandTest",
-                   "InitializeTablesIT", "SaltDistributionIT", "SecureHBaseAuthenticationIT", "LocalHBaseProbeIT"}
+                   "InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
 observed_suites = {Path(suite["file"]).stem.rsplit(".", 1)[-1] for suite in suites}
 if not required_suites <= observed_suites:
-    raise SystemExit("missing required salt, initialization or adjacent J04 suites")
+    raise SystemExit("missing required salt, initialization or SIMPLE HBase probe suites")
 integration = ET.parse(root / "admin/target/failsafe-reports/TEST-io.etcdhbase.admin.InitializeTablesIT.xml").getroot()
 required_cases = {
     "actualCliCreatesBothLayoutsAndRepeatsWithoutChangingPersistedData",

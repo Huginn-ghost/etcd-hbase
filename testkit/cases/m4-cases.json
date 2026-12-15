@@ -741,7 +741,7 @@
           "snapshotsBoundedKeepAliveStagesAndLogicalPayloadBytes"
         ]},
         {"module": "server", "kind": "surefire", "class": "io.etcdhbase.server.TestTlsCertificateTest", "tests": [
-          "createsCertificatesWithNoAndMultipleDnsNames"
+          "forcedTerminationReapsProcessAndPreservesInterruptStatus"
         ]},
         {"module": "server", "kind": "failsafe", "class": "io.etcdhbase.server.M4LeaseKeepAliveRpcIT", "tests": [
           "realGoKeepAliveMatchesNativeAcrossLayouts",

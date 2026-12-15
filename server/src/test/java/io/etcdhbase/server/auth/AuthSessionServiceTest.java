@@ -1648,16 +1648,15 @@ class AuthSessionServiceTest {
     assertEquals(reason, ((AuthSessionException) failure.getCause()).reason());
   }
 
-  static void verifyRestoredGenerationIdentity(Path temporary) throws Exception {
-    AuthSessionServiceTest fixture = new AuthSessionServiceTest();
-    fixture.temporary = temporary;
+  @Test
+  void oldTokenAndForwardingReferenceFailWhileTargetAuthenticationCanRetry() throws Exception {
     FakeStore store = new FakeStore();
     FakeIdentityManager identities = new FakeIdentityManager();
     ByteKey targetDataset = key(32, 42);
     String targetTrustDomain = "restore-target-trust";
     String targetIdentityDomain = "restore-target-identity";
 
-    try (var keys = fixture.keyProvider("key-1", temporary.resolve("restore-identity-key.bin"));
+    try (var keys = keyProvider("key-1", temporary.resolve("restore-identity-key.bin"));
         var request = RequestScope.withTimeout(Duration.ofSeconds(10));
         var sourceCredentials = credentials();
         var invalidCredentials = credentials();

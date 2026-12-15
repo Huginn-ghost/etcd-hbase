@@ -6,7 +6,12 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from m0_evidence import STEPS, index_files, validate_reproducible, validate_steps, verify_index, write_index
-from evidence import ARTIFACT_ONLY_SKIP_ARGUMENTS, M0_JAVA_MODULES, M0_REQUIRED_SUITES
+from evidence import (
+    ARTIFACT_ONLY_SKIP_ARGUMENTS,
+    M0_JAVA_MODULES,
+    M0_REQUIRED_CASES,
+    M0_REQUIRED_SUITES,
+)
 
 
 class AggregateEvidenceTest(unittest.TestCase):
@@ -43,11 +48,13 @@ class AggregateEvidenceTest(unittest.TestCase):
             suites = {}
             for name in M0_REQUIRED_SUITES:
                 module = name.split(".")[2]
-                path = directory / f"reports/{module}/target/surefire-reports/TEST-{name}.xml"
+                kind = "failsafe-reports" if name.endswith("IT") else "surefire-reports"
+                path = directory / f"reports/{module}/target/{kind}/TEST-{name}.xml"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 counts = {"tests": 1, "failures": 0, "errors": 0, "skipped": 0}
                 suite = ET.Element("testsuite", name=name, **{key: str(value) for key, value in counts.items()})
-                ET.SubElement(suite, "testcase", name="contract")
+                for case in M0_REQUIRED_CASES.get(name, {"contract"}):
+                    ET.SubElement(suite, "testcase", name=case)
                 ET.ElementTree(suite).write(path)
                 suites[name] = counts
             summary = {"run": run, "test_execution": "passed", "tests": len(suites),
@@ -122,6 +129,25 @@ class AggregateEvidenceTest(unittest.TestCase):
         path.write_text(json.dumps(original))
         with self.assertRaises(ValueError):
             validate_reproducible(self.root, {"checkout": "another-candidate"})
+
+    def test_restored_lease_integration_cannot_disappear_or_be_replaced_by_another_case(self):
+        self.build_reports()
+        source = {"checkout": "fixture"}
+        for name in M0_REQUIRED_CASES:
+            with self.subTest(suite=name):
+                report = (self.root / "reproducible/run-1/reports/server/target"
+                          / f"failsafe-reports/TEST-{name}.xml")
+                original = report.read_bytes()
+                suite = ET.fromstring(original)
+                suite.find("testcase").set("name", "unrelatedPassingCase")
+                ET.ElementTree(suite).write(report)
+                with self.assertRaisesRegex(ValueError, "required Java testcase"):
+                    validate_reproducible(self.root, source)
+                report.unlink()
+                with self.assertRaisesRegex(ValueError, "required Java suite"):
+                    validate_reproducible(self.root, source)
+                report.write_bytes(original)
+        validate_reproducible(self.root, source)
 
     def test_index_rejects_tampered_unindexed_and_symlinked_files(self):
         (self.root / "summary.json").write_text('{"status":"failed"}')

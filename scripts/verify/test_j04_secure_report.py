@@ -29,10 +29,8 @@ class SecureReportTest(unittest.TestCase):
         self.suite.set("tests", str(len(REQUIRED_CASES) + 1))
         self.validate()
 
-    def test_each_new_required_case_is_necessary(self):
-        for name in ("discoveredClusterIdSupportsServerIssuedDelegationToken",
-                     "discoveredClusterIdSupportsCustomPasswordDigestExtension",
-                     "missingClusterIdZnodeFailsClosedBeforeBackendAuthentication"):
+    def test_each_required_case_is_necessary(self):
+        for name in sorted(REQUIRED_CASES):
             with self.subTest(name=name):
                 case = next(case for case in self.suite.findall("testcase") if case.get("name") == name)
                 self.suite.remove(case)

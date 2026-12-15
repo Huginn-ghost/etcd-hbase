@@ -4,6 +4,8 @@ from evidence import java_reports
 SECURE_SUITE = "io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT"
 REQUIRED_CASES = {
     "kerberosPasswordPerformsRealOperationsAndRejectsWrongCredentialsAndInsufficientPermissions",
+    "adminPermissionChecksUseTheAuthenticatedUserAndObserveRevocation",
+    "revokedPermissionDeniesLiveBackendReadsAndFreshAuthentication",
     "keytabAndTicketCacheIdentitiesPerformRealOperations",
     "serverIssuedDelegationTokenPerformsRealOperationsAndTamperingIsRejected",
     "discoveredClusterIdSupportsServerIssuedDelegationToken",

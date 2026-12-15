@@ -566,6 +566,7 @@
                 <include>**/GoInteropIT.java</include>
                 <include>**/GeneralGoInteropIT.java</include>
                 <include>**/ExternalProtocolIT.java</include>
+                <include>**/BackupRestoreLeaseIT.java</include>
               </includes>
             </configuration>
           </plugin>
