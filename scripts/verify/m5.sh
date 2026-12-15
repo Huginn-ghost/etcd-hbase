@@ -229,13 +229,14 @@ elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
         "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
 
 elif [[ "$task" == J57 ]]; then
-  [[ -z "$failsafe_selector" ]] || { echo 'J57 restore gate must run its registered real HBase scenarios directly' >&2; exit 2; }
+  [[ -n "$failsafe_selector" ]] || { echo 'J57 Failsafe selector is missing' >&2; exit 2; }
   mkdir -m 700 "$artifact_root/measurements"
   candidate_head="$(git rev-parse HEAD)"
   candidate_tree="$(git rev-parse 'HEAD^{tree}')"
-  run_logged maven-test maven.log maven.stderr \
-    scripts/dev/mvn21.sh -B -ntp -pl admin -am test \
+  run_logged maven-verify maven.log maven.stderr \
+    scripts/dev/mvn21.sh -B -ntp -pl admin -am clean verify -Pm5-j57-public \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
+      "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false \
       "-Dj57.measurement-directory=$artifact_root/measurements" \
       "-Dj57.candidate-head=$candidate_head" "-Dj57.candidate-tree=$candidate_tree"
 

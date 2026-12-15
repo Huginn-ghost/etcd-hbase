@@ -116,20 +116,20 @@ scripts/dev/admin-command.sh \
 
 ### 5.3 J57 专属门禁与实测
 
-对每个候选使用新的 artifact 目录执行真实门禁；门禁会运行 MiniDFS/HBase snapshot 与 ACL 拒绝、两种 history layout 的隔离恢复、进程故障同 operation 续跑、真实 `mutateRow` 写入后的丢失 ACK、schema/损坏/缺失拒绝，以及只读 `verify` 不写入断言。它要求所有登记测试实际出现在 Surefire XML 中，且失败、error、skip 均为零。运行记录保存候选 HEAD/tree、候选变更文件 SHA-256、测试报告 SHA-256 和每布局测量，后续源码若与记录候选不一致则拒绝验证。
+对每个候选使用新的 artifact 目录执行真实门禁；M5 workflow 的 J57 job 会运行该门禁并上传完整报告。门禁会运行 MiniDFS/HBase snapshot 与 ACL 拒绝、两种 history layout 的隔离恢复、HBase 连接故障后同 operation 续跑、真实 `mutateRow` 写入后的丢失 ACK、schema/损坏/缺失拒绝，以及只读 `verify` 不写入断言。恢复场景在首次 staging 写入前关闭一个 HBase `Connection` 并抛出 I/O 错误，随后由同一测试 JVM 建立连接续跑；它没有终止恢复进程，真实进程退出和重启仍未验证。门禁要求所有登记测试实际出现在对应的 Surefire 或 Failsafe XML 中，且失败、error、skip 均为零。运行记录保存候选 HEAD/tree、候选变更文件 SHA-256、测试报告 SHA-256 和每布局测量，后续源码若与记录候选不一致则拒绝验证。
 
 ```sh
 scripts/verify/m5.sh --scope public --task J57 \
   --artifact-root .artifacts/m5/j57-<fresh-run-id>
 ```
 
-RPO 只按封闭 cut 的 finalized revision 衡量：`source_finalized_revision - restored_finalized_revision`。门禁要求差值为 0，并按 layout 记录实测值。门禁用 `System.nanoTime()` 记录 cut 建立、snapshot/export、故障注入、同 operation 恢复到已验证、只读 verify、crash 到新 owner 接管和 lost-ACK 到新 owner 接管的实际耗时；`run.json` 中单位为纳秒，来自该次真实 MiniDFS/HBase 执行。该离线 cut 场景没有测量有持续写入时的墙钟 RPO；生产数据量、HDFS/HBase 吞吐和 endpoint 切换也未测，因此这些项不作为 SLA 或估算值。门禁完成后，应在下表填入同一候选 `run.json` 的实测值并保留 artifact 目录；不得手填估计值。
+RPO 只按封闭 cut 的 finalized revision 衡量：`source_finalized_revision - restored_finalized_revision`。门禁要求差值为 0，并按 layout 记录实测值。门禁用 `System.nanoTime()` 记录 cut 建立、snapshot/export、连接故障注入、同 operation 恢复到已验证、只读 verify、连接故障到新 owner 接管和 lost-ACK 到新 owner 接管的实际耗时；`run.json` 中单位为纳秒，来自该次真实 MiniDFS/HBase 执行。该离线 cut 场景没有测量有持续写入时的墙钟 RPO；生产数据量、HDFS/HBase 吞吐和 endpoint 切换也未测，因此这些项不作为 SLA 或估算值。门禁完成后，应在下表填入同一候选 `run.json` 的实测值并保留 artifact 目录；不得手填估计值。
 
 本候选门禁尝试 `j57-6b-20261209-final` 未产生 RPO/RTO 数值：3 个真实 MiniDFS/HBase 测试在临时集群启动阶段均因 runner 报 `java.net.SocketException: Operation not permitted` 而退出，未进入 snapshot、ACL 或 restore 场景，`run.json` 的状态为 `failed` 且 `measurements` 为 `null`。这是缺少实测证据，不代表 RPO 为 0，也不构成门禁通过。必须在允许临时 HBase 本机 socket 的 runner 上重跑 J57 门禁，成功执行两个 layout 后才能填入实测数据。
 
 **表 2　J57 两种历史布局的恢复测量结果**
 
-| History layout | RPO 丢失 finalized revisions（实测） | Crash→owner 接管（实测） | Lost ACK→owner 接管（实测） | 候选证据 |
+| History layout | RPO 丢失 finalized revisions（实测） | 连接故障→owner 接管（实测） | Lost ACK→owner 接管（实测） | 候选证据 |
 |---|---:|---:|---:|---|
 | `SEPARATE_HISTORY_TABLE` | 未实测：集群未启动 | 未实测：场景未运行 | 未实测：场景未运行 | `.artifacts/m5/j57-6b-20261209-final/run.json`（failed，无测量） |
 | `NATIVE_CELL_VERSIONS` | 未实测：集群未启动 | 未实测：场景未运行 | 未实测：场景未运行 | `.artifacts/m5/j57-6b-20261209-final/run.json`（failed，无测量） |

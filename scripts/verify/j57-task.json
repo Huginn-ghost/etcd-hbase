@@ -5,7 +5,12 @@
   "scope": "public",
   "execution_profile": "m5-j57-hbase-public",
   "maven_reactor": "admin",
-  "maven_profiles": [],
+  "maven_profiles": [
+    {
+      "module": "admin",
+      "id": "m5-j57-public"
+    }
+  ],
   "backend_adapters": [
     "acl-enabled-temporary-minidfs-hbase"
   ],
@@ -17,7 +22,7 @@
     "real-hbase-snapshot-export-and-acl-denial",
     "isolated-target-import-on-separate-history-layout",
     "isolated-target-import-on-native-cell-version-layout",
-    "same-operation-recovery-after-process-loss-before-first-write",
+    "same-operation-recovery-after-connection-failure-before-first-write",
     "recovery-after-real-hbase-write-with-lost-acknowledgement",
     "read-only-verify-rechecks-artifacts-progress-root-and-control-without-writes",
     "missing-corrupt-legacy-unsupported-schema-and-name-conflict-rejections",
@@ -27,16 +32,16 @@
   "tests": [
     {
       "module": "admin",
-      "kind": "surefire",
-      "class": "io.etcdhbase.admin.backup.BackupRestoreOperationsTest",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.admin.backup.BackupRestoreImportIT",
       "methods": [
-        "rebuildsSeparateHistoryTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto",
-        "rebuildsNativeVersionsTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto"
+        "importsPublishedBackupIntoSeparateHistoryTableAndResumes",
+        "importsPublishedBackupWithNativeCellVersionHistoryLayout"
       ]
     },
     {
       "module": "admin",
-      "kind": "surefire",
+      "kind": "failsafe",
       "class": "io.etcdhbase.admin.backup.BackupSnapshotExportIT",
       "methods": [
         "executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission"

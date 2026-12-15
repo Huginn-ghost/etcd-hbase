@@ -149,10 +149,6 @@ final class BackupRestoreImportIT {
     }
   }
 
-  void runScenario(HistoryLayout layout) throws Exception {
-    runHistoryLayout(layout);
-  }
-
   private void runBackupRestoreScenario(TemporaryExportHBaseClusterProcess cluster,
       String superuser, HistoryLayout layout) throws Exception {
     Configuration configuration = cluster.clientConfiguration();
@@ -186,10 +182,11 @@ final class BackupRestoreImportIT {
             restored.backup().manifest().boundary().revisionR(),
             restored.resume().restoredFinalizedRevision(), lostRevisions,
             context.cut().establishmentNanos(), restored.backup().snapshotExportNanos(),
-            restored.resume().crashInjectionNanos(),
+            restored.resume().connectionFailureInjectionNanos(),
             restored.resume().sameOperationResumeNanos(),
             restored.resume().readOnlyVerifyNanos(),
-            restored.resume().crashToOwnerTakeoverNanos(), lostAckToOwnerTakeoverNanos);
+            restored.resume().connectionFailureToOwnerTakeoverNanos(),
+            lostAckToOwnerTakeoverNanos);
       }
     }
   }
@@ -230,7 +227,7 @@ final class BackupRestoreImportIT {
   private ExportAndRestoreResult exportAndRestore(BackupScenarioContext context)
       throws Exception {
     ExportedBackup backup = exportBackup(context);
-    ResumeMeasurements resume = verifyCrashResume(context, backup);
+    ResumeMeasurements resume = verifyConnectionFailureResume(context, backup);
     return new ExportAndRestoreResult(backup, resume);
   }
 
@@ -301,12 +298,12 @@ final class BackupRestoreImportIT {
         .toList();
   }
 
-  private ResumeMeasurements verifyCrashResume(BackupScenarioContext context,
+  private ResumeMeasurements verifyConnectionFailureResume(BackupScenarioContext context,
       ExportedBackup backup) throws Exception {
     UUID operation = UUID.randomUUID();
     assertNoOperationTables(context.admin(), operation);
-    long crashStarted = System.nanoTime();
-    long crashInjectionNanos = injectRestoreCrash(context, backup, operation);
+    long connectionFailureStarted = System.nanoTime();
+    long connectionFailureInjectionNanos = injectConnectionFailure(context, backup, operation);
     try (AsyncConnection async = async(context.configuration(), context.administrator())) {
       long resumeStarted = System.nanoTime();
       RestoreResult resumed = restore(context, async, backup, operation);
@@ -320,20 +317,21 @@ final class BackupRestoreImportIT {
       long readOnlyVerifyNanos = verifyReadOnlyRestore(context, async, backup, operation, resumed);
       long restoredFinalizedRevision = resumeSameOperationAndTakeOver(
           context, async, backup, operation, resumed);
-      return new ResumeMeasurements(crashInjectionNanos, sameOperationResumeNanos,
-          readOnlyVerifyNanos, elapsedNanos(crashStarted), restoredFinalizedRevision);
+      return new ResumeMeasurements(connectionFailureInjectionNanos,
+          sameOperationResumeNanos, readOnlyVerifyNanos,
+          elapsedNanos(connectionFailureStarted), restoredFinalizedRevision);
     }
   }
 
-  private long injectRestoreCrash(BackupScenarioContext context, ExportedBackup backup,
+  private long injectConnectionFailure(BackupScenarioContext context, ExportedBackup backup,
       UUID operation) throws Exception {
     long startedAt = System.nanoTime();
-    try (Connection crashBase = ConnectionFactory.createConnection(context.configuration(),
+    try (Connection baseConnection = ConnectionFactory.createConnection(context.configuration(),
              context.administrator());
-         AsyncConnection crashAsync = async(context.configuration(), context.administrator())) {
-      Connection crashAtDurableCreate = failBeforeFirstStagingWrite(crashBase);
+         AsyncConnection asyncConnection = async(context.configuration(), context.administrator())) {
+      Connection failedConnection = failBeforeFirstStagingWrite(baseConnection);
       assertThrows(IOException.class, () -> restore(
-          crashAtDurableCreate, crashAsync, context, backup, operation));
+          failedConnection, asyncConnection, context, backup, operation));
     }
     return elapsedNanos(startedAt);
   }
@@ -1075,9 +1073,11 @@ final class BackupRestoreImportIT {
 
   private static void recordMeasurements(HistoryLayout layout, BackupManifest backup,
       long sourceFinalizedRevision, long restoredFinalizedRevision, long lostRevisions,
-      long cutEstablishmentNanos, long snapshotExportNanos, long crashInjectionNanos,
+      long cutEstablishmentNanos, long snapshotExportNanos,
+      long connectionFailureInjectionNanos,
       long sameOperationResumeNanos, long readOnlyVerifyNanos,
-      long crashToOwnerTakeoverNanos, long lostAckToOwnerTakeoverNanos) throws IOException {
+      long connectionFailureToOwnerTakeoverNanos,
+      long lostAckToOwnerTakeoverNanos) throws IOException {
     String measurementDirectory = System.getProperty("j57.measurement-directory");
     if (measurementDirectory == null || measurementDirectory.isBlank()) return;
     String candidateHead = System.getProperty("j57.candidate-head", "");
@@ -1089,7 +1089,7 @@ final class BackupRestoreImportIT {
       throw new IOException("restored CONTROL does not match the measured source cut");
     }
     ObjectNode result = JSON.createObjectNode();
-    result.put("schema", "etcd-hbase-j57-measurement/v1");
+    result.put("schema", "etcd-hbase-j57-measurement/v2");
     result.put("candidate_head", candidateHead);
     result.put("candidate_tree", candidateTree);
     result.put("history_layout", layout.name());
@@ -1101,10 +1101,11 @@ final class BackupRestoreImportIT {
     result.put("wall_clock_rpo_measured", false);
     result.put("cut_establishment_nanos", cutEstablishmentNanos);
     result.put("snapshot_export_nanos", snapshotExportNanos);
-    result.put("crash_injection_attempt_nanos", crashInjectionNanos);
+    result.put("connection_failure_injection_nanos", connectionFailureInjectionNanos);
     result.put("same_operation_resume_to_verified_nanos", sameOperationResumeNanos);
     result.put("read_only_verify_nanos", readOnlyVerifyNanos);
-    result.put("crash_to_owner_takeover_nanos", crashToOwnerTakeoverNanos);
+    result.put("connection_failure_to_owner_takeover_nanos",
+        connectionFailureToOwnerTakeoverNanos);
     result.put("lost_ack_to_owner_takeover_nanos", lostAckToOwnerTakeoverNanos);
     Path directory = Path.of(measurementDirectory);
     if (!directory.isAbsolute()) throw new IOException("J57 measurement directory must be absolute");
@@ -1172,7 +1173,7 @@ final class BackupRestoreImportIT {
     return wrapConnection(delegate, (table, method, args) -> {
       if (method.getName().equals("mutateRow") && failed.compareAndSet(false, true)) {
         delegate.close();
-        throw new IOException("simulated process loss after durable table creation");
+        throw new IOException("simulated connection failure after durable table creation");
       }
       return invoke(table, method, args);
     });
@@ -1229,8 +1230,9 @@ final class BackupRestoreImportIT {
       List<TableName> sourceTables, ByteKey sourceDigest, long snapshotExportNanos,
       HBaseBackupCutReader.PersistedCut persistedCut) {}
 
-  private record ResumeMeasurements(long crashInjectionNanos, long sameOperationResumeNanos,
-      long readOnlyVerifyNanos, long crashToOwnerTakeoverNanos,
+  private record ResumeMeasurements(long connectionFailureInjectionNanos,
+      long sameOperationResumeNanos, long readOnlyVerifyNanos,
+      long connectionFailureToOwnerTakeoverNanos,
       long restoredFinalizedRevision) {}
 
   private record ExportAndRestoreResult(ExportedBackup backup, ResumeMeasurements resume) {}

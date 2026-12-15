@@ -34,7 +34,7 @@ J56_TASK_KEYS = {"schema", "task", "status", "scope", "execution_profile", "mave
 TEST_KEYS = {"module", "kind", "class", "methods"}
 COMMANDS = {"registry-check", "report-tests", "maven-verify", "report-verify"}
 J57_TASK_PATH = Path(__file__).resolve().with_name("j57-task.json")
-J57_COMMANDS = {"registry-check", "report-tests", "maven-test", "report-verify"}
+J57_COMMANDS = {"registry-check", "report-tests", "maven-verify", "report-verify"}
 J56_PACKAGE_COMMANDS = {
     "registry-check", "report-tests", "package-build", "package-stage",
     "packaged-runtime", "runtime-image", "report-verify",
@@ -470,7 +470,7 @@ J57_SCENARIOS = {
     "real-hbase-snapshot-export-and-acl-denial",
     "isolated-target-import-on-separate-history-layout",
     "isolated-target-import-on-native-cell-version-layout",
-    "same-operation-recovery-after-process-loss-before-first-write",
+    "same-operation-recovery-after-connection-failure-before-first-write",
     "recovery-after-real-hbase-write-with-lost-acknowledgement",
     "read-only-verify-rechecks-artifacts-progress-root-and-control-without-writes",
     "missing-corrupt-legacy-unsupported-schema-and-name-conflict-rejections",
@@ -478,10 +478,10 @@ J57_SCENARIOS = {
     "candidate-bound-measured-rpo-and-rto-by-layout",
 }
 J57_REQUIRED_TESTS = {
-    ("admin", "surefire", "io.etcdhbase.admin.backup.BackupRestoreOperationsTest"):
-        {"rebuildsSeparateHistoryTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto",
-         "rebuildsNativeVersionsTargetAfterCrashAndLostAckWithReadOnlyVerifyAndMeasuresCutRto"},
-    ("admin", "surefire", "io.etcdhbase.admin.backup.BackupSnapshotExportIT"):
+    ("admin", "failsafe", "io.etcdhbase.admin.backup.BackupRestoreImportIT"):
+        {"importsPublishedBackupIntoSeparateHistoryTableAndResumes",
+         "importsPublishedBackupWithNativeCellVersionHistoryLayout"},
+    ("admin", "failsafe", "io.etcdhbase.admin.backup.BackupSnapshotExportIT"):
         {"executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission"},
     ("admin", "surefire", "io.etcdhbase.admin.BackupRestoreImportTest"):
         {"parserRequiresExplicitNewOperationAndSelectedJ55Layout",
@@ -490,19 +490,20 @@ J57_REQUIRED_TESTS = {
 
 
 def _validate_j57(task: dict[str, object], repo: Path) -> None:
+    profiles = [{"module": "admin", "id": "m5-j57-public"}]
     if (task.get("execution_profile") != "m5-j57-hbase-public"
             or task.get("maven_reactor") != "admin"
             or task.get("backend_adapters") != ["acl-enabled-temporary-minidfs-hbase"]
             or task.get("layouts") != ["SEPARATE_HISTORY_TABLE", "NATIVE_CELL_VERSIONS"]
-            or task.get("maven_profiles") != []):
+            or task.get("maven_profiles") != profiles):
         raise ReportError("J57 must use the admin reactor, actual ACL-enabled MiniDFS/HBase, and both layouts")
+    _validate_maven_profile(repo, "admin", "m5-j57-public")
     scenarios = task.get("scenarios")
     if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
             or len(scenarios) != len(set(scenarios)) or set(scenarios) != J57_SCENARIOS):
         raise ReportError("J57 restore, failure, and measurement scenarios are incomplete")
     found = _validate_suites(task, repo, "J57", J57_REQUIRED_TESTS, {"admin"})
-    required = set(J57_REQUIRED_TESTS)
-    if found.keys() != required or any(kind != "surefire" for _module, kind, _class in found):
+    if found.keys() != set(J57_REQUIRED_TESTS):
         raise ReportError("J57 must run exactly the registered admin restore and real snapshot suites")
 
 
@@ -1642,6 +1643,9 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
         ("m5-j55-public", "server"): {
             "**/EventBackfillPublicationIT.java", "**/M3TableGroupRuntimeIT.java",
         },
+        ("m5-j57-public", "admin"): {
+            "**/BackupRestoreImportIT.java", "**/BackupSnapshotExportIT.java",
+        },
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
@@ -1649,9 +1653,9 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
             "m5-j50-public", "m5-j51-public", "m5-j52-public", "m5-j56.2-public"}
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
         raise ReportError(f"{profile_id[3:6].upper()} server profile must isolate Kerberos MiniKDC tests by JVM")
-    if (module == "admin" and profile_id == "m5-j55-public"
+    if (module == "admin" and profile_id in {"m5-j55-public", "m5-j57-public"}
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
-        raise ReportError("J55 admin profile must isolate secure MiniCluster tests by JVM")
+        raise ReportError("admin profiles must isolate secure MiniCluster tests by JVM")
     if (module == "server" and profile_id == "m5-j52-public"
             and configuration.findtext("m:forkCount", namespaces=namespace) != "2"):
         raise ReportError("J52 server profile must use exactly two isolated JVM forks")
@@ -2207,8 +2211,8 @@ def _verify_j57_measurements(repo: Path, run: dict[str, object],
         raise ReportError("J57 must produce exactly one safe measurement for each history layout")
     duration_fields = (
         "cut_establishment_nanos", "snapshot_export_nanos",
-        "crash_injection_attempt_nanos", "same_operation_resume_to_verified_nanos",
-        "read_only_verify_nanos", "crash_to_owner_takeover_nanos",
+        "connection_failure_injection_nanos", "same_operation_resume_to_verified_nanos",
+        "read_only_verify_nanos", "connection_failure_to_owner_takeover_nanos",
         "lost_ack_to_owner_takeover_nanos",
     )
     records: list[dict[str, object]] = []
@@ -2223,7 +2227,7 @@ def _verify_j57_measurements(repo: Path, run: dict[str, object],
         }
         if set(measurement) != required_keys:
             raise ReportError(f"J57 measurement fields are incomplete or unknown: {filename}")
-        if (measurement.get("schema") != "etcd-hbase-j57-measurement/v1"
+        if (measurement.get("schema") != "etcd-hbase-j57-measurement/v2"
                 or measurement.get("candidate_head") != source.get("head")
                 or measurement.get("candidate_tree") != source.get("tree")
                 or measurement.get("history_layout") != layout
@@ -2269,7 +2273,7 @@ def verify_reports(repo: Path, task_id: str, artifact_root: Path,
     commands = run.get("commands")
     if not isinstance(commands, list):
         raise ReportError("M5 run has no verification command records")
-    maven_command_name = "maven-test" if task_id == "J57" else "maven-verify"
+    maven_command_name = "maven-verify"
     maven_commands = [entry for entry in commands if entry.get("name") == maven_command_name]
     if len(maven_commands) != 1 or maven_commands[0].get("exit_code") != 0:
         raise ReportError("M5 test reports cannot be accepted without a successful Maven command")

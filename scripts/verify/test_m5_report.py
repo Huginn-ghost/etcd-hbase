@@ -689,10 +689,18 @@ class J57RegistryTest(unittest.TestCase):
         registered = m5_report._validate_registry()
         self.assertIn("J57", registered)
         surefire, failsafe = m5_report._maven_selectors(registered["J57"])
+        self.assertEqual("BackupRestoreImportTest", surefire)
         self.assertEqual(
-            "BackupRestoreImportTest,BackupRestoreOperationsTest,BackupSnapshotExportIT",
-            surefire)
-        self.assertEqual("", failsafe)
+            "BackupRestoreImportIT#importsPublishedBackupIntoSeparateHistoryTableAndResumes+"
+            "importsPublishedBackupWithNativeCellVersionHistoryLayout,"
+            "BackupSnapshotExportIT#executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission",
+            failsafe)
+        test_directory = self.repo / "admin/src/test/java/io/etcdhbase/admin/backup"
+        for duplicate_entry in (
+                "BackupRestoreOperationsTest.java", "BackupRestoreActivationTest.java",
+                "BackupRestoreIdentityTest.java", "BackupRestoreLeaseTest.java"):
+            with self.subTest(duplicate_entry=duplicate_entry):
+                self.assertFalse((test_directory / duplicate_entry).exists())
 
     def test_j57_contract_rejects_missing_fault_scenario_or_real_test(self) -> None:
         m5_report._validate_task(self.task, self.path, self.repo)
@@ -702,7 +710,7 @@ class J57RegistryTest(unittest.TestCase):
             m5_report._validate_task(altered, self.path, self.repo)
         altered = json.loads(json.dumps(self.task))
         suite = next(item for item in altered["tests"]
-                     if item["class"].endswith("BackupRestoreOperationsTest"))
+                     if item["class"].endswith("BackupRestoreImportIT"))
         suite["methods"].pop()
         with self.assertRaisesRegex(m5_report.ReportError, "J57 required test methods"):
             m5_report._validate_task(altered, self.path, self.repo)
@@ -713,8 +721,8 @@ class J57RegistryTest(unittest.TestCase):
         source = {"head": head, "tree": tree, "working_tree_clean": True, "changed_files": []}
         duration_fields = (
             "cut_establishment_nanos", "snapshot_export_nanos",
-            "crash_injection_attempt_nanos", "same_operation_resume_to_verified_nanos",
-            "read_only_verify_nanos", "crash_to_owner_takeover_nanos",
+            "connection_failure_injection_nanos", "same_operation_resume_to_verified_nanos",
+            "read_only_verify_nanos", "connection_failure_to_owner_takeover_nanos",
             "lost_ack_to_owner_takeover_nanos",
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -725,7 +733,7 @@ class J57RegistryTest(unittest.TestCase):
                     ("SEPARATE_HISTORY_TABLE", "separate_history_table.json"),
                     ("NATIVE_CELL_VERSIONS", "native_cell_versions.json")):
                 row = {
-                    "schema": "etcd-hbase-j57-measurement/v1",
+                    "schema": "etcd-hbase-j57-measurement/v2",
                     "candidate_head": head,
                     "candidate_tree": tree,
                     "history_layout": layout,

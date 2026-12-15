@@ -685,7 +685,7 @@ class StableSummaryGateTest(unittest.TestCase):
         )
         self.assertTrue(unavailable["full"])
         self.assertFalse(unavailable["stage_valid"])
-        self.assertIn("M5 required tasks have no registered CI check: J57, J59.4, J59.5",
+        self.assertIn("M5 required tasks have no registered CI check: J59.4, J59.5",
                       CI_IMPACT.stage_declaration_error(
                           "workflow_dispatch", "M5", "J59.5", candidate_sha, candidate_sha
                       ))
@@ -855,7 +855,7 @@ class StableSummaryGateTest(unittest.TestCase):
         self.assertIn("- J59.5", workflow)
         self.assertEqual("J59.5", CI_IMPACT.STAGE_FINAL_TASKS["M5"])
         self.assertEqual("m5", CI_IMPACT.STAGE_FINAL_CHECKS["M5"])
-        self.assertEqual(("J57", "J59.4", "J59.5"), CI_IMPACT.STAGE_REQUIRED_TASKS["M5"])
+        self.assertEqual(("J59.4", "J59.5"), CI_IMPACT.STAGE_REQUIRED_TASKS["M5"])
         self.assertTrue(set(CI_IMPACT.STAGE_REQUIRED_TASKS["M5"]).isdisjoint(
             CI_IMPACT.STAGE_TASKS["m5"]
         ))
