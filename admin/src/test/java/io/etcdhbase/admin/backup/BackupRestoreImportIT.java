@@ -365,7 +365,7 @@ final class BackupRestoreImportIT {
       case SEPARATE_HISTORY_TABLE -> "history-table.json";
       case NATIVE_CELL_VERSIONS -> "native-cell-versions.json";
       case UNDECIDED -> throw new IllegalArgumentException("history layout is undecided");
-    }
+    };
     ObjectNode tree = (ObjectNode) JSON.readTree(Files.readAllBytes(
         Path.of("..", "config", "examples", "j05", fileName)));
     String namespace = "j57it_" + UUID.randomUUID().toString().replace("-", "");
@@ -821,7 +821,6 @@ final class BackupRestoreImportIT {
   }
 
   private void verifyCorruptAndMissingArtifactsFailBeforeDdl(Connection connection,
-  private void verifyCorruptAndMissingArtifactsFailBeforeDdl(Connection connection,
       User administrator, InitializationConfiguration initialization, Path backupDirectory,
       Admin admin, HistoryLayout layout) throws Exception {
     Path corrupt = copyBackup(backupDirectory,
@@ -860,7 +859,6 @@ final class BackupRestoreImportIT {
     assertNoOperationTables(admin, missingOperation);
   }
 
-  private void verifyLegacyAndUnsupportedBackupsFailBeforeDdl(Connection connection,
   private void verifyLegacyAndUnsupportedBackupsFailBeforeDdl(Connection connection,
       User administrator, InitializationConfiguration initialization, Path backupDirectory,
       Admin admin, HistoryLayout layout) throws Exception {
