@@ -689,16 +689,22 @@ class J57RegistryTest(unittest.TestCase):
         registered = m5_report._validate_registry()
         self.assertIn("J57", registered)
         surefire, failsafe = m5_report._maven_selectors(registered["J57"])
-        self.assertEqual("BackupRestoreImportTest", surefire)
+        self.assertEqual("BackupRestoreImportTest,BackupRestoreOperationsTest", surefire)
         self.assertEqual(
             "BackupRestoreImportIT#importsPublishedBackupIntoSeparateHistoryTableAndResumes+"
             "importsPublishedBackupWithNativeCellVersionHistoryLayout,"
             "BackupSnapshotExportIT#executesExportSnapshotAndRejectsAnIdentityWithoutTableAdminPermission",
             failsafe)
-        test_directory = self.repo / "admin/src/test/java/io/etcdhbase/admin/backup"
+        admin_test_root = self.repo / "admin/src/test/java/io/etcdhbase/admin"
+        operations_test = (admin_test_root / "BackupRestoreOperationsTest.java").read_text(
+            encoding="utf-8")
+        self.assertIn("restoreTableNamesAreDeterministicPerOperationAndDistinctByRoleAndTable",
+                      operations_test)
+        self.assertNotIn("BackupRestoreImportIT", operations_test)
+        test_directory = admin_test_root / "backup"
         for duplicate_entry in (
-                "BackupRestoreOperationsTest.java", "BackupRestoreActivationTest.java",
-                "BackupRestoreIdentityTest.java", "BackupRestoreLeaseTest.java"):
+                "BackupRestoreActivationTest.java", "BackupRestoreIdentityTest.java",
+                "BackupRestoreLeaseTest.java"):
             with self.subTest(duplicate_entry=duplicate_entry):
                 self.assertFalse((test_directory / duplicate_entry).exists())
 

@@ -50,6 +50,14 @@
     {
       "module": "admin",
       "kind": "surefire",
+      "class": "io.etcdhbase.admin.BackupRestoreOperationsTest",
+      "methods": [
+        "restoreTableNamesAreDeterministicPerOperationAndDistinctByRoleAndTable"
+      ]
+    },
+    {
+      "module": "admin",
+      "kind": "surefire",
       "class": "io.etcdhbase.admin.BackupRestoreImportTest",
       "methods": [
         "parserRequiresExplicitNewOperationAndSelectedJ55Layout",

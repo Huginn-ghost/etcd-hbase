@@ -478,6 +478,8 @@ J57_SCENARIOS = {
     "candidate-bound-measured-rpo-and-rto-by-layout",
 }
 J57_REQUIRED_TESTS = {
+    ("admin", "surefire", "io.etcdhbase.admin.BackupRestoreOperationsTest"):
+        {"restoreTableNamesAreDeterministicPerOperationAndDistinctByRoleAndTable"},
     ("admin", "failsafe", "io.etcdhbase.admin.backup.BackupRestoreImportIT"):
         {"importsPublishedBackupIntoSeparateHistoryTableAndResumes",
          "importsPublishedBackupWithNativeCellVersionHistoryLayout"},
