@@ -763,6 +763,7 @@ J52_REQUIRED_TESTS = {
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT'): {
         'selectedPublicationStopsRetirementBeforeAnyMutation',
         'retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess',
+        'retirementHandlesLargeCandidateIdentityWithoutAllowingResurrection',
         'lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding',
         'successorRowFenceRejectsAnAlreadyDispatchedWindowClose',
         'descriptorChangesAfterOpenRejectFenceAndRetirementWithoutMutations',
