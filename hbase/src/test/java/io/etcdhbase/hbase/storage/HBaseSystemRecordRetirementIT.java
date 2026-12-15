@@ -32,6 +32,7 @@ import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -560,6 +561,34 @@ class HBaseSystemRecordRetirementIT {
           "a retired identity must not be recreated by an absent-CAS");
       assertTrue(store.readTombstone(SystemRecordType.WORKSET, identity, scope)
           .join().isPresent(), "the tombstone survives both rejected recreations");
+    }
+  }
+
+  @Test
+  void retirementHandlesLargeCandidateIdentityWithoutAllowingResurrection() throws Exception {
+    try (M1TestEnvironment environment = M1TestEnvironment.start(1);
+        RequestScope scope = RequestScope.withTimeout(Duration.ofMinutes(3))) {
+      HBaseSystemRecordStore store = open(environment, scope);
+      byte[] key = new byte[8 * 1024];
+      ByteKey identity = ByteKey.copyOf(ByteBuffer.allocate(16 + Integer.BYTES + key.length)
+          .put(TransactionId.create().bytes()).putInt(key.length).put(key).array());
+      ByteKey value = ByteKey.copyOf(new byte[] {9, 8, 7});
+      assertEquals(SystemRecordStore.CreateResult.CREATED,
+          store.createIfAbsent(SystemRecordType.CANDIDATE, identity, value, scope).join());
+      var permit = permit(store, scope);
+
+      var outcome = store.retire(SystemRecordType.CANDIDATE, identity, value, permit,
+          SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).join();
+
+      assertTrue(outcome.retiredNow());
+      assertTrue(store.read(SystemRecordType.CANDIDATE, identity, scope).join().isEmpty());
+      var tombstone = store.readTombstone(SystemRecordType.CANDIDATE, identity, scope).join().orElseThrow();
+      assertEquals(identity, tombstone.identity());
+      assertThrows(CompletionException.class,
+          () -> store.createIfAbsent(SystemRecordType.CANDIDATE, identity, value, scope).join());
+      assertFalse(store.compareAndSet(SystemRecordType.CANDIDATE, identity, Optional.empty(), value,
+          scope).join());
+      assertEquals(Optional.of(tombstone), store.readTombstone(SystemRecordType.CANDIDATE, identity, scope).join());
     }
   }
 

@@ -10,6 +10,7 @@ import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.hbase.codec.SystemRecordRetirementMessages;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -90,6 +91,25 @@ class SystemRecordGcFenceTest {
         SystemRecordType.WORKSET, identity, FAMILY, retiredCells));
     assertThrows(IllegalArgumentException.class, () -> HBaseSystemRecordStore.decodeScanned(
         SystemRecordType.MANIFEST, identity, FAMILY, new Cell[0]));
+  }
+
+  @Test
+  void retirementTombstonesSupportCandidateIdentitiesForLargeKeys() {
+    byte[] key = new byte[8 * 1024];
+    ByteBuffer identityBytes = ByteBuffer.allocate(16 + Integer.BYTES + key.length)
+        .put(TransactionId.create().bytes()).putInt(key.length).put(key);
+    ByteKey identity = ByteKey.copyOf(identityBytes.array());
+    var tombstone = new RetirementTombstone(SystemRecordType.CANDIDATE, identity,
+        ByteKey.copyOf(new byte[32]), 3, InvocationId.create(),
+        SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, 8, 9);
+
+    byte[] encoded = SystemRecordRetirementMessages.encode(tombstone);
+
+    assertTrue(encoded.length > 4096, "the supported candidate identity exceeds the old cap");
+    assertTrue(encoded.length <= SystemRecordRetirementMessages.MAX_BYTES);
+    assertEquals(tombstone, SystemRecordRetirementMessages.decode(encoded));
+    assertThrows(IllegalArgumentException.class, () -> SystemRecordRetirementMessages.decode(
+        new byte[SystemRecordRetirementMessages.MAX_BYTES + 1]));
   }
 
   private static KeyValue cell(byte[] qualifier, long timestamp, byte[] value) {

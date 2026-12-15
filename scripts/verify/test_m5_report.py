@@ -1103,6 +1103,62 @@ class M5J56PackageReportTest(unittest.TestCase):
 
 
 class M5J52ReportTest(unittest.TestCase):
+    def test_large_candidate_retirement_is_registered_and_selected(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J52.json"
+        task = json.loads(path.read_text(encoding="utf-8"))
+        class_name = "io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT"
+        method = "retirementHandlesLargeCandidateIdentityWithoutAllowingResurrection"
+        suite = next(test for test in task["tests"] if test["class"] == class_name)
+
+        m5_report._validate_task(task, path, repo)
+        _, failsafe = m5_report._maven_selectors(task)
+        selector = next(
+            part for part in failsafe.split(",")
+            if part.startswith("HBaseSystemRecordRetirementIT#"))
+        self.assertIn(method, selector.split("#", 1)[1].split("+"))
+
+        suite["methods"].remove(method)
+        with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+            m5_report._validate_task(task, path, repo)
+
+    def test_large_candidate_retirement_report_is_required(self) -> None:
+        method = "retirementHandlesLargeCandidateIdentityWithoutAllowingResurrection"
+        class_name = "io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT"
+        task = {"tests": [{
+            "module": "hbase",
+            "kind": "failsafe",
+            "class": class_name,
+            "methods": [method],
+        }]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            artifact_root = repo / ".artifacts/m5/run"
+            artifact_root.mkdir(parents=True)
+            (artifact_root / "run.json").write_text(json.dumps({
+                "schema": m5_report.RUN_SCHEMA,
+                "task": "J52",
+                "scope": "public",
+                "status": "running",
+                "commands": [{"name": "maven-verify", "exit_code": 0}],
+            }), encoding="utf-8")
+
+            report = (repo / "hbase/target/failsafe-reports"
+                      / f"TEST-{class_name}.xml")
+            report.parent.mkdir(parents=True)
+            suite = ET.Element("testsuite", tests="1", failures="0", errors="0", skipped="0")
+            ET.SubElement(
+                suite, "testcase", {"classname": class_name, "name": "anotherRetirementTest"})
+            ET.ElementTree(suite).write(report, encoding="utf-8", xml_declaration=True)
+
+            with (
+                mock.patch.object(m5_report, "_load_task", return_value=task),
+                mock.patch.object(m5_report, "_verify_j52_oracle"),
+            ):
+                with self.assertRaisesRegex(m5_report.ReportError, "test methods did not run"):
+                    m5_report.verify_reports(repo, "J52", artifact_root)
+
     def test_j57_page_suites_are_required_by_j52_case_registry(self) -> None:
         repo = Path(__file__).parents[2]
         path = repo / "testkit/cases/m5/J52.json"
