@@ -216,6 +216,18 @@ class ImpactSelectionTest(unittest.TestCase):
         self.assertNotIn("  workflow_dispatch:", chart_workflow)
         self.assertNotIn("  pull_request:", chart_workflow)
 
+    def test_dynamic_owner_forwarding_it_selects_the_j54_gate(self):
+        path = "server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java"
+        self.assertTrue((ROOT / path).is_file())
+        selection = CI_IMPACT.classify_paths((path,))
+
+        self.assertEqual(["m5"], selection["groups"])
+        self.assertEqual(["J54"], selection["tasks"]["m5"])
+        self.assertEqual([], selection["tasks"]["m3"])
+        self.assertEqual([], selection["tasks"]["m4"])
+        self.assertTrue(selection["maven"])
+        self.assertFalse(selection["full"])
+
     def test_j57_1_group_executes_the_packaged_plan_status_commands(self):
         workflow = (ROOT / ".github/workflows/j57-backup.yml").read_text(encoding="utf-8")
         script = (ROOT / "scripts/verify/j57-backup.sh").read_text(encoding="utf-8")

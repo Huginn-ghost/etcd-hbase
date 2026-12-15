@@ -583,6 +583,7 @@
                 <include>**/J54MemberListAuthorizationIT.java</include>
                 <include>**/J54MemberDirectorySyncIT.java</include>
                 <include>**/J54MemberDirectoryRevocationIT.java</include>
+                <include>**/DynamicOwnerForwardingIT.java</include>
                 <include>**/DeploymentBindingLifecycleIT.java</include>
                 <include>**/M5MaintenanceAlarmSourceIT.java</include>
                 <include>**/M5MaintenanceAlarmGetIT.java</include>

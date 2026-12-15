@@ -53,6 +53,9 @@ M3_SCENARIO_TASKS = {
 M3_SHARED_HELPER_TASKS = {
     "testkit/go/internal/scenario/m3_txn.go": ("J31", "J32", "J33", "J34", "J35"),
 }
+M5_TEST_TASKS = {
+    "server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java": ("J54",),
+}
 WORKFLOW_TASK_REGISTRY = {
     "j09": ("J09",),
     "j36-proof": ("J36",),
@@ -198,6 +201,8 @@ def _groups_for_path(path: str) -> frozenset[str] | None:
         return TASK_WORKFLOW_GROUPS[path]
     if path in TASK_SCRIPT_GROUPS:
         return TASK_SCRIPT_GROUPS[path]
+    if path in M5_TEST_TASKS:
+        return frozenset({"m5"})
     if path.startswith(("protocol/src/", "grpc/src/")):
         return PROTOCOL_DEPENDENT_GROUPS
     if path.startswith("testkit/src/"):
@@ -325,6 +330,8 @@ def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
                 or "m4_watch" in file_name):
             return ["J44", "J45", "J46", "J47"]
         return None
+    if stage == "m5" and path in M5_TEST_TASKS:
+        return list(M5_TEST_TASKS[path])
     if stage == "m5" and path.startswith("testkit/cases/m5/") and file_name.endswith(".json"):
         task = file_name[:-5]
         if task in STAGE_TASKS["m5"]:

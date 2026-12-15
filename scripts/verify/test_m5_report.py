@@ -199,6 +199,10 @@ class M5ReportTest(unittest.TestCase):
         path = repo / "testkit/cases/m5/J54.json"
         original = json.loads(path.read_text(encoding="utf-8"))
         m5_report._validate_task(original, path, repo)
+        _, failsafe_selector = m5_report._maven_selectors(m5_report._validate_registry()["J54"])
+        self.assertIn(
+            "DynamicOwnerForwardingIT#oldReplicaForwardsWriteToExpandedOwnerUsingPublishedPodIdentity",
+            failsafe_selector.split(","))
         for scenario in original["scenarios"]:
             task = json.loads(json.dumps(original))
             task["scenarios"].remove(scenario)
@@ -223,6 +227,7 @@ class M5ReportTest(unittest.TestCase):
                                 ("server", "J54MemberListAuthorizationIT"),
                                 ("server", "J54MemberDirectorySyncIT"),
                                 ("server", "J54MemberDirectoryRevocationIT"),
+                                ("server", "DynamicOwnerForwardingIT"),
                                 ("server", "DeploymentBindingLifecycleIT"),
                                 ("server", "M5MaintenanceAlarmSourceIT"),
                                 ("server", "M5MaintenanceAlarmGetIT"),
