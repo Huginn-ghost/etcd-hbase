@@ -418,7 +418,8 @@ class FocusedSelectionTest(unittest.TestCase):
 
     def test_only_changed_test_is_planned(self):
         selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
-        self.assertEqual([], selection["groups"])
+        self.assertEqual(["m5"], selection["groups"])
+        self.assertEqual(["J54"], selection["tasks"]["m5"])
         self.assertEqual(1, len(selection["focused_tests"]))
         self.assertEqual("changed-test", selection["focused_tests"][0]["reason"])
 
@@ -427,7 +428,8 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), shared["groups"])
         self.assertTrue(shared["focused_tests"])
         specialized = self.candidate([f"{self.SERVER_TESTS}/J52PhysicalCompactIT.java"])
-        self.assertTrue(specialized["full"])
+        self.assertEqual(["m5"], specialized["groups"])
+        self.assertEqual(["J52"], specialized["tasks"]["m5"])
         self.assertNotIn("focused_tests", specialized)
 
     def test_rename_and_addition_use_candidate_suite_name_without_pom_includes(self):

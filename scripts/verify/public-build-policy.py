@@ -394,13 +394,21 @@ def ci_orchestration_policy(root, content=None):
             or f"    uses: ./{MAVEN_PREPARATION}\n" not in preparation):
         raise ValueError("CI must call Maven preparation once when a selected check needs it")
     shared_tests = jobs["shared-unit-tests"]
+    job_condition = (
+        "    if: >-\n"
+        "      ${{ !cancelled() && needs.plan.result == 'success' &&\n"
+        "          (needs.plan.outputs.unit_test_provider == 'shared-unit-tests' ||\n"
+        "           needs.plan.outputs.focused_tests != '[]') &&\n"
+        "          needs.maven-dependencies.result == 'success' }}\n"
+    )
+    focused_step = shared_tests.partition("      - name: 执行并核对定向 Maven 测试\n")[2].partition("      - name:")[0]
+    shared_step = shared_tests.partition("      - name: 执行与任务门禁共用映射的单元测试\n")[2]
     if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
-            or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
-            or "needs.maven-dependencies.result == 'success'" not in shared_tests
-            or "needs.plan.outputs.focused_tests != '[]'" not in shared_tests
-            or "--run-focused-tests" not in shared_tests
-            or "if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
-            or "--run-shared-unit-tests" not in shared_tests):
+            or job_condition not in shared_tests.partition("    steps:\n")[0]
+            or "        if: needs.plan.outputs.focused_tests != '[]'\n" not in focused_step
+            or "--run-focused-tests" not in focused_step
+            or "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n" not in shared_step
+            or "--run-shared-unit-tests" not in shared_step):
         raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]

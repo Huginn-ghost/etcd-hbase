@@ -457,6 +457,7 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
     if paths is None:
         return all_checks("changed-path-diff-incomplete", include_docs=True)
     tests, covered = plan_tests(root, paths, base_sha, head_sha)
+    covered.difference_update(M5_TEST_TASKS)
     selection = classify_paths((path for path in paths if path not in covered), focused=bool(tests))
     if tests:
         selection["focused_tests"] = tests

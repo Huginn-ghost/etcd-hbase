@@ -271,6 +271,16 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
+                "        if: needs.plan.outputs.focused_tests != '[]'\n",
+                "        if: false\n",
+                1,
+            ),
+            content.replace(
+                "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n",
+                "        if: false\n",
+                1,
+            ),
+            content.replace(
                 "      expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}\n",
                 "",
                 1,
