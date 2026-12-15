@@ -47,8 +47,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(17, result["maven_consumer_workflows"])
-        self.assertEqual(39, result["maven_validation_jobs"])
-        self.assertEqual(41, result["locked_jdk_archive_jobs"])
+        self.assertEqual(40, result["maven_validation_jobs"])
+        self.assertEqual(42, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -174,9 +174,7 @@ class MavenCachePolicyTest(unittest.TestCase):
 
     def test_j56_passes_setup_java_home_to_the_runtime_gate(self):
         content = (ROOT / ".github/workflows/m5.yml").read_text()
-        start = content.index("  j56:\n")
-        end = content.index("  summary:\n", start)
-        job = content[start:end]
+        job = POLICY.workflow_job_blocks(content)["j56"]
         setup_java = job.index("uses: actions/setup-java@")
         runtime_gate = job.index('ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/m5.sh')
         self.assertLess(setup_java, runtime_gate)
@@ -203,6 +201,8 @@ class MavenCachePolicyTest(unittest.TestCase):
              "          J55_RESULT: ${{ needs.j55.result }}\n"),
             (".github/workflows/m5.yml", "      - j56\n",
              "          J56_RESULT: ${{ needs.j56.result }}\n"),
+            (".github/workflows/m5.yml", "      - j57\n",
+             "          J57_RESULT: ${{ needs.j57.result }}\n"),
         )
         for workflow_path, missing_need, missing_result in cases:
             workflow = ROOT / workflow_path
