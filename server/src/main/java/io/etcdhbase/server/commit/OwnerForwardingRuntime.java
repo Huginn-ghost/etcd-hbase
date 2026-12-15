@@ -104,6 +104,7 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
   private final Map<String, InternalOwnerGrpcService.Handler> handlers = new ConcurrentHashMap<>();
   private final Map<String, MemberDirectoryService> membersByGroup = new ConcurrentHashMap<>();
   private final Map<String, ManagedChannel> channels = new ConcurrentHashMap<>();
+  // Runtime-owned; access and eviction use lifecycle, and close drains cached channels.
   private final java.util.LinkedHashMap<DynamicChannelKey, ManagedChannel> dynamicChannels =
       new java.util.LinkedHashMap<>(16, 0.75f, true);
   private final SslContext clientTls;
@@ -341,6 +342,16 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
 
   private CompletableFuture<OwnerForwarding.Reply> sendDynamicOnce(
       OwnerForwarding.Route route, MutationForwardRequest request, RequestScope scope) {
+    Optional<DynamicRouteContext> routeContext = validateDynamicRoute(route, request);
+    if (routeContext.isEmpty()) {
+      return CompletableFuture.completedFuture(
+          new OwnerForwarding.Rejected(BackendFailure.Category.PERMISSION));
+    }
+    return revalidateDynamicBinding(route, request, scope, routeContext.orElseThrow());
+  }
+
+  private Optional<DynamicRouteContext> validateDynamicRoute(
+      OwnerForwarding.Route route, MutationForwardRequest request) {
     DeploymentBinding.OwnerRoute ownerRoute = route.ownerRoute().orElse(null);
     DeploymentBindingFence fence = route.bindingFence().orElse(null);
     String routeKey = OwnerIncarnation.routeKeyFromInstance(route.ownerInstance());
@@ -358,38 +369,70 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
         || fence.incarnation() != incarnation.orElseThrow()
         || request.expectedOwnerEpoch() != route.ownerEpoch()
         || request.hopCount() != MutationForwardRequest.MAX_HOPS) {
+      return Optional.empty();
+    }
+    return Optional.of(new DynamicRouteContext(directory, ownerRoute, fence, routeKey,
+        memberId.orElseThrow()));
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> revalidateDynamicBinding(
+      OwnerForwarding.Route route, MutationForwardRequest request, RequestScope scope,
+      DynamicRouteContext routeContext) {
+    return routeContext.directory().resolveOwnerBinding(
+            routeContext.memberId(), routeContext.routeKey(), scope)
+        .thenCompose(observed -> dispatchWithActiveBinding(
+            request, scope, routeContext, observed));
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> dispatchWithActiveBinding(
+      MutationForwardRequest request, RequestScope scope, DynamicRouteContext routeContext,
+      Optional<DeploymentBinding> observed) {
+    if (observed.isEmpty()) {
       return CompletableFuture.completedFuture(
           new OwnerForwarding.Rejected(BackendFailure.Category.PERMISSION));
     }
-    return directory.resolveOwnerBinding(memberId.orElseThrow(), routeKey, scope)
-        .thenCompose(observed -> {
-          DeploymentBinding binding = observed.orElse(null);
-          if (binding == null || !fence.matches(binding)
-              || !ownerRoute.equals(binding.ownerRoute().orElse(null))) {
-            return CompletableFuture.completedFuture(
-                new OwnerForwarding.Rejected(BackendFailure.Category.PERMISSION));
-          }
-          ManagedChannel channel;
-          synchronized (lifecycle) {
-            if (!started || closing) {
-              return CompletableFuture.completedFuture(
-                  new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE));
-            }
-            try {
-              channel = dynamicChannel(ownerRoute);
-            } catch (IOException | RuntimeException failure) {
-              return CompletableFuture.completedFuture(
-                  new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE));
-            }
-          }
-          long remaining = Math.min(request.remainingTimeoutNanos(), scope.remainingDeadlineNanos());
-          if (remaining <= 0) {
-            return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(
-                scope.isDeadlineExceeded() ? BackendFailure.Category.TIMEOUT
-                    : BackendFailure.Category.CANCELLED));
-          }
-          return callOnce(channel, request, scope, remaining);
-        });
+    DeploymentBinding binding = observed.orElseThrow();
+    if (!routeContext.fence().matches(binding)
+        || !routeContext.ownerRoute().equals(binding.ownerRoute().orElse(null))) {
+      return CompletableFuture.completedFuture(
+          new OwnerForwarding.Rejected(BackendFailure.Category.PERMISSION));
+    }
+    return dispatchDynamicOnce(routeContext.ownerRoute(), request, scope);
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> dispatchDynamicOnce(
+      DeploymentBinding.OwnerRoute ownerRoute, MutationForwardRequest request, RequestScope scope) {
+    Optional<ManagedChannel> activeChannel;
+    try {
+      activeChannel = activeDynamicChannel(ownerRoute);
+    } catch (IOException | RuntimeException failure) {
+      return CompletableFuture.completedFuture(
+          new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE));
+    }
+    if (activeChannel.isEmpty()) {
+      return CompletableFuture.completedFuture(
+          new OwnerForwarding.Rejected(BackendFailure.Category.UNAVAILABLE));
+    }
+    return dispatchWithinRemainingDeadline(activeChannel.orElseThrow(), request, scope);
+  }
+
+  private CompletableFuture<OwnerForwarding.Reply> dispatchWithinRemainingDeadline(
+      ManagedChannel channel, MutationForwardRequest request, RequestScope scope) {
+    long remaining = Math.min(request.remainingTimeoutNanos(), scope.remainingDeadlineNanos());
+    if (remaining <= 0) {
+      return CompletableFuture.completedFuture(new OwnerForwarding.Unknown(
+          scope.isDeadlineExceeded() ? BackendFailure.Category.TIMEOUT
+              : BackendFailure.Category.CANCELLED));
+    }
+    return callOnce(channel, request, scope, remaining);
+  }
+
+  private Optional<ManagedChannel> activeDynamicChannel(DeploymentBinding.OwnerRoute ownerRoute)
+      throws IOException {
+    synchronized (lifecycle) {
+      if (!started || closing) return Optional.empty();
+      return Optional.of(dynamicChannel(ownerRoute));
+    }
   }
 
   private ManagedChannel dynamicChannel(DeploymentBinding.OwnerRoute route) throws IOException {
@@ -731,4 +774,8 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
   }
 
   private record DynamicChannelKey(String ownerRouteKey, ByteKey certificateDigest) {}
+
+  private record DynamicRouteContext(MemberDirectoryService directory,
+      DeploymentBinding.OwnerRoute ownerRoute, DeploymentBindingFence fence,
+      String routeKey, long memberId) {}
 }

@@ -137,88 +137,140 @@ class M5AuthenticateGatewayProcessIT {
              List.of("m52.old-replica.owner.ns.svc.cluster.local"));
          var newOwnerCertificate = TestTlsCertificate.createWithDnsSans(temporary, "new-owner",
              List.of("m53.new-owner.owner.ns.svc.cluster.local"))) {
-      Configuration hbase = cluster.clientConfiguration();
-      String realm = required(hbase, "etcdhbase.test.security.realm");
-      String adminPrincipal = "admin@" + realm;
-      Path adminKeytab = Path.of(required(hbase, "etcdhbase.test.security.admin.keytab"));
-      Path krb5Configuration = Path.of(required(hbase, "etcdhbase.test.security.krb5"));
-      Path hbaseSite = writeHBaseSite(hbase);
-      SecretFiles secrets = writeSecrets(adminKeytab, realm);
-      String namespace = "j213" + UUID.randomUUID().toString().replace("-", "");
-      InitializationConfiguration initialization = initialization(repositoryRoot, namespace,
-          hbase.getInt("hbase.zookeeper.property.clientPort", -1));
-      M3TableGroupPlan plan = M3TableGroupPlan.from(
-          TableGroupPlanFactory.create(initialization, TABLE_GROUP, null));
-      M3RuntimeConfiguration bootstrap = activation("53");
-      var clusters = initializeTableGroup(hbase, plan, adminPrincipal, adminKeytab, bootstrap);
-      enableMemberCapabilities(hbase, plan, adminPrincipal, adminKeytab);
-      grantUserDataAccess(hbase, plan, adminPrincipal, adminKeytab);
-      initializeAuthControl(hbase, plan, adminPrincipal, adminKeytab);
-
-      int oldApiPort = freePort();
-      int newApiPort = freePort();
-      Path oldRuntime = writeRuntimeConfiguration(initialization, clusters.hbaseClusterId(),
-          adminPrincipal, secrets.directory(), hbaseSite, apiCertificate, oldApiPort);
-      Path newRuntime = writeRuntimeConfiguration(initialization, clusters.hbaseClusterId(),
-          adminPrincipal, secrets.directory(), hbaseSite, apiCertificate, newApiPort);
-      initializeRegistry(oldRuntime, repositoryRoot, clusters.tableGroupClusterId());
-      int oldOwnerPort = freePort();
-      int newOwnerPort = freePort();
-      KeyPair issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-      Path issuerPublicKey = writeIssuerPublicKey(issuer);
-      PodIdentity oldIdentity = writePodIdentity(issuer, issuerPublicKey, "old-replica",
-          "old-pod-uid", "52", oldOwnerPort, oldReplicaCertificate);
-      PodIdentity newIdentity = writePodIdentity(issuer, issuerPublicKey, "new-owner",
-          "new-pod-uid", "53", newOwnerPort, newOwnerCertificate);
-      Path oldActivation = writeDynamicActivation("old-replica", "52", oldOwnerPort,
-          oldReplicaCertificate, newOwnerCertificate, oldApiPort, oldIdentity);
-      Path newActivation = writeDynamicActivation("new-owner", "53", newOwnerPort,
-          newOwnerCertificate, oldReplicaCertificate, newApiPort, newIdentity);
-
-      try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab);
+      DynamicOwnerFixture fixture = prepareDynamicOwnerFixture(cluster, repositoryRoot,
+          apiCertificate, oldReplicaCertificate, newOwnerCertificate);
+      SecureOwnerEnvironment environment = fixture.environment();
+      try (var ownerControl = openOwnerControl(environment.hbase(), environment.plan(),
+          environment.adminPrincipal(), environment.adminKeytab());
            var runtimes = new RuntimeProcesses()) {
-        ProcessNode oldReplica = runtimes.start(oldRuntime, oldActivation, hbaseSite,
-            krb5Configuration,
-            "dynamic-old-replica.log", oldApiPort, false,
-            Map.of("POD_UID", "old-pod-uid", "POD_IP", "127.0.0.1"));
-        CommitState oldOwner = ownerControl.read();
-        assertTrue(oldOwner.ownerInstance().isPresent(), "the original replica must acquire first");
-        oldReplica.pause();
-        runtimes.start(newRuntime, newActivation, hbaseSite, krb5Configuration,
-            "dynamic-new-owner.log", newApiPort, false,
-            Map.of("POD_UID", "new-pod-uid", "POD_IP", "127.0.0.1"));
-        CommitState expandedOwner = awaitOwnerDifferent(ownerControl,
-            oldOwner.ownerInstance().orElseThrow(), Duration.ofSeconds(30));
-        oldReplica.resume();
-        assertEquals(Set.of(52L, 53L), Set.copyOf(ownerControl.memberIds(TABLE_GROUP)));
-
-        ManagedChannel channel = tlsChannel(oldApiPort, apiCertificate.certificate());
-        try {
-          String token = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
-              .authenticate(Rpc.AuthenticateRequest.newBuilder()
-                  .setName("alice@" + realm).setPassword(fixturePassword()).build())
-              .getToken();
-          CommitState before = ownerControl.read();
-          assertEquals(expandedOwner.ownerInstance(), before.ownerInstance(),
-              "the expanded Pod must keep the owner lease while the old replica writes");
-          Rpc.PutResponse put = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
-              .put(Rpc.PutRequest.newBuilder()
-                  .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put"))
-                  .setValue(ByteString.copyFromUtf8("forwarded-to-expanded-owner")).build());
-          CommitState after = ownerControl.read();
-          assertEquals(52, put.getHeader().getMemberId(),
-              "the public response must retain the old replica's member identity");
-          assertEquals(expandedOwner.ownerInstance(), after.ownerInstance());
-          assertEquals(before.publishedRevision() + 1, after.publishedRevision());
-          assertEquals(after.publishedRevision(), put.getHeader().getRevision());
-          Rpc.RangeResponse readback = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
-              .range(Rpc.RangeRequest.newBuilder()
-                  .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put")).build());
-          assertEquals("forwarded-to-expanded-owner", readback.getKvs(0).getValue().toStringUtf8());
-        } finally {
-          closeChannel(channel);
-        }
+        OwnerPromotion promotion = promoteExpandedOwner(fixture, ownerControl, runtimes);
+        assertForwardedWriteThroughOldReplica(fixture, promotion, ownerControl,
+            apiCertificate.certificate());
       }
+    }
+  }
+
+  private DynamicOwnerFixture prepareDynamicOwnerFixture(TemporaryHBaseClusterProcess cluster,
+      Path repositoryRoot, TestTlsCertificate apiCertificate,
+      TestTlsCertificate oldReplicaCertificate, TestTlsCertificate newOwnerCertificate)
+      throws Exception {
+    SecureOwnerEnvironment environment = initializeDynamicOwnerTableGroup(cluster, repositoryRoot);
+    int oldApiPort = freePort();
+    int newApiPort = freePort();
+
+    KeyPair issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+    Path issuerPublicKey = writeIssuerPublicKey(issuer);
+    OwnerProcessConfiguration oldReplica = writeDynamicOwnerProcessConfiguration(environment,
+        apiCertificate, issuer, issuerPublicKey, "old-replica", "old-pod-uid", 52, oldApiPort,
+        oldReplicaCertificate, newOwnerCertificate);
+    OwnerProcessConfiguration newOwner = writeDynamicOwnerProcessConfiguration(environment,
+        apiCertificate, issuer, issuerPublicKey, "new-owner", "new-pod-uid", 53, newApiPort,
+        newOwnerCertificate, oldReplicaCertificate);
+    initializeRegistry(oldReplica.runtime(), repositoryRoot,
+        environment.clusters().tableGroupClusterId());
+    return new DynamicOwnerFixture(environment, oldReplica, newOwner);
+  }
+
+  private SecureOwnerEnvironment initializeDynamicOwnerTableGroup(
+      TemporaryHBaseClusterProcess cluster, Path repositoryRoot) throws Exception {
+    Configuration hbase = cluster.clientConfiguration();
+    String realm = required(hbase, "etcdhbase.test.security.realm");
+    String adminPrincipal = "admin@" + realm;
+    Path adminKeytab = Path.of(required(hbase, "etcdhbase.test.security.admin.keytab"));
+    Path krb5Configuration = Path.of(required(hbase, "etcdhbase.test.security.krb5"));
+    Path hbaseSite = writeHBaseSite(hbase);
+    SecretFiles secrets = writeSecrets(adminKeytab, realm);
+    String namespace = "j213" + UUID.randomUUID().toString().replace("-", "");
+    InitializationConfiguration initialization = initialization(repositoryRoot, namespace,
+        hbase.getInt("hbase.zookeeper.property.clientPort", -1));
+    M3TableGroupPlan plan = M3TableGroupPlan.from(
+        TableGroupPlanFactory.create(initialization, TABLE_GROUP, null));
+    var clusters = initializeTableGroup(hbase, plan, adminPrincipal, adminKeytab, activation("53"));
+    enableMemberCapabilities(hbase, plan, adminPrincipal, adminKeytab);
+    grantUserDataAccess(hbase, plan, adminPrincipal, adminKeytab);
+    initializeAuthControl(hbase, plan, adminPrincipal, adminKeytab);
+    return new SecureOwnerEnvironment(hbase, realm, adminPrincipal, adminKeytab,
+        krb5Configuration, hbaseSite, secrets, initialization, plan, clusters);
+  }
+
+  private OwnerProcessConfiguration writeDynamicOwnerProcessConfiguration(
+      SecureOwnerEnvironment environment, TestTlsCertificate apiCertificate,
+      KeyPair issuer, Path issuerPublicKey, String nodeName, String podUid, long memberId,
+      int apiPort, TestTlsCertificate certificate,
+      TestTlsCertificate peerCertificate) throws Exception {
+    int ownerPort = freePort();
+    String configuredMemberId = Long.toString(memberId);
+    PodIdentity identity = writePodIdentity(issuer, issuerPublicKey, nodeName, podUid,
+        configuredMemberId, ownerPort, certificate);
+    Path runtime = writeRuntimeConfiguration(environment.initialization(),
+        environment.clusters().hbaseClusterId(), environment.adminPrincipal(),
+        environment.secrets().directory(), environment.hbaseSite(), apiCertificate, apiPort);
+    Path activation = writeDynamicActivation(nodeName, configuredMemberId, ownerPort,
+        certificate, peerCertificate, apiPort, identity);
+    return new OwnerProcessConfiguration(nodeName, memberId, podUid, apiPort, runtime, activation);
+  }
+
+  private OwnerPromotion promoteExpandedOwner(DynamicOwnerFixture fixture,
+      OwnerControlReader ownerControl, RuntimeProcesses runtimes) throws Exception {
+    SecureOwnerEnvironment environment = fixture.environment();
+    ProcessNode oldReplica = startDynamicOwnerProcess(environment, fixture.oldReplica(), runtimes);
+    long originalProcessId = oldReplica.pid();
+    CommitState oldOwner = ownerControl.read();
+    assertTrue(oldOwner.ownerInstance().isPresent(), "the original replica must acquire first");
+
+    oldReplica.pause();
+    CommitState expandedOwner;
+    try {
+      startDynamicOwnerProcess(environment, fixture.newOwner(), runtimes);
+      expandedOwner = awaitOwnerDifferent(ownerControl,
+          oldOwner.ownerInstance().orElseThrow(), Duration.ofSeconds(30));
+    } finally {
+      oldReplica.resume();
+    }
+    assertTrue(oldReplica.isAlive(), "the old replica must resume without restarting");
+    assertEquals(originalProcessId, oldReplica.pid(), "the original runtime process must be reused");
+    assertEquals(Set.of(fixture.oldReplica().memberId(), fixture.newOwner().memberId()),
+        Set.copyOf(ownerControl.memberIds(TABLE_GROUP)));
+    return new OwnerPromotion(expandedOwner);
+  }
+
+  private ProcessNode startDynamicOwnerProcess(SecureOwnerEnvironment environment,
+      OwnerProcessConfiguration processConfiguration, RuntimeProcesses runtimes) throws Exception {
+    return runtimes.start(processConfiguration.runtime(), processConfiguration.activation(),
+        environment.hbaseSite(), environment.krb5Configuration(),
+        "dynamic-" + processConfiguration.nodeName() + ".log", processConfiguration.apiPort(),
+        false, Map.of("POD_UID", processConfiguration.podUid(), "POD_IP", "127.0.0.1"));
+  }
+
+  private void assertForwardedWriteThroughOldReplica(DynamicOwnerFixture fixture,
+      OwnerPromotion promotion, OwnerControlReader ownerControl, Path apiCertificate)
+      throws Exception {
+    ManagedChannel channel = tlsChannel(fixture.oldReplica().apiPort(), apiCertificate);
+    try {
+      String token = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .authenticate(Rpc.AuthenticateRequest.newBuilder()
+              .setName("alice@" + fixture.environment().realm())
+              .setPassword(fixturePassword()).build())
+          .getToken();
+      CommitState before = ownerControl.read();
+      assertEquals(promotion.expandedOwner().ownerInstance(), before.ownerInstance(),
+          "the expanded Pod must keep the owner lease while the old replica writes");
+      Rpc.PutResponse put = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .put(Rpc.PutRequest.newBuilder()
+              .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put"))
+              .setValue(ByteString.copyFromUtf8("forwarded-to-expanded-owner")).build());
+      CommitState after = ownerControl.read();
+      assertEquals(fixture.oldReplica().memberId(), put.getHeader().getMemberId(),
+          "the public response must retain the old replica's member identity");
+      assertEquals(promotion.expandedOwner().ownerInstance(), after.ownerInstance());
+      assertEquals(before.publishedRevision() + 1, after.publishedRevision());
+      assertEquals(after.publishedRevision(), put.getHeader().getRevision());
+      Rpc.RangeResponse readback = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .range(Rpc.RangeRequest.newBuilder()
+              .setKey(ByteString.copyFromUtf8("j21.3-dynamic-owner-put")).build());
+      assertEquals("forwarded-to-expanded-owner", readback.getKvs(0).getValue().toStringUtf8());
+    } finally {
+      closeChannel(channel);
     }
   }
 
@@ -1458,7 +1510,9 @@ class M5AuthenticateGatewayProcessIT {
     Path output = temporary.resolve("dynamic-activation-" + instanceId + ".json");
     Files.write(output, mapper.writeValueAsBytes(tree));
     try (var input = Files.newInputStream(output)) {
-      new io.etcdhbase.server.config.M3RuntimeConfigurationLoader().load(input);
+      var configuration = new io.etcdhbase.server.config.M3RuntimeConfigurationLoader().load(input);
+      assertTrue(configuration.ownerForwarding().peers().isEmpty(),
+          "dynamic owner discovery must not rely on a static peer list");
     }
     return output;
   }
@@ -1945,6 +1999,19 @@ class M5AuthenticateGatewayProcessIT {
 
   private record InitializedClusters(String hbaseClusterId, long tableGroupClusterId) {}
 
+  private record SecureOwnerEnvironment(Configuration hbase, String realm, String adminPrincipal,
+      Path adminKeytab, Path krb5Configuration, Path hbaseSite, SecretFiles secrets,
+      InitializationConfiguration initialization, M3TableGroupPlan plan,
+      InitializedClusters clusters) {}
+
+  private record OwnerProcessConfiguration(String nodeName, long memberId, String podUid,
+      int apiPort, Path runtime, Path activation) {}
+
+  private record DynamicOwnerFixture(SecureOwnerEnvironment environment,
+      OwnerProcessConfiguration oldReplica, OwnerProcessConfiguration newOwner) {}
+
+  private record OwnerPromotion(CommitState expandedOwner) {}
+
   private static final class OwnerControlReader implements AutoCloseable {
     private final HBaseBackendIdentityProvider provider;
     private final HBaseCommitControlStore control;
@@ -2026,6 +2093,7 @@ class M5AuthenticateGatewayProcessIT {
 
     long pid() { return process.pid(); }
     int port() { return expectedPort; }
+    boolean isAlive() { return process.isAlive(); }
 
     private void pause() throws Exception {
       if (!process.isAlive()) throw new IllegalStateException("cannot pause an exited runtime process");
