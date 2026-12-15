@@ -1,7 +1,9 @@
 package io.etcdhbase.core.commit;
 
+import io.etcdhbase.core.lease.EmptyLeaseExpiryWindowProof;
 import io.etcdhbase.core.request.RequestScope;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,8 +57,15 @@ public final class CommitPlanVerifier {
 
   CompletableFuture<VerifiedPlan> verifyForPublication(
       InvocationBinding invocation, ManifestRoot proposed, RequestScope scope) {
+    return verifyForPublication(invocation, proposed, scope, Optional.empty());
+  }
+
+  CompletableFuture<VerifiedPlan> verifyForPublication(
+      InvocationBinding invocation, ManifestRoot proposed, RequestScope scope,
+      Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     Objects.requireNonNull(invocation, "invocation");
     Objects.requireNonNull(proposed, "proposed");
+    Objects.requireNonNull(expiryProof, "expiryProof");
     if (invocation.state() != InvocationBinding.State.SEALED
         || invocation.manifestRoot().filter(proposed.systemIdentity()::equals).isEmpty()
         || !invocation.transactionId().equals(proposed.transactionId())
@@ -112,7 +121,7 @@ public final class CommitPlanVerifier {
                         && !backfill.compareAndSet(null, EventIndexBackfillCheckpoint.decode(record.payload()))) {
                       throw new IllegalStateException("multiple event backfill checkpoints in one publication");
                     }
-                    return auxiliaryMaterialization.preflight(record, scope);
+                    return auxiliaryMaterialization.preflight(record, scope, expiryProof);
                   }))
           .thenApply(ignored -> {
             if (leasePlan != null) leasePlan.finish();

@@ -2,8 +2,10 @@ package io.etcdhbase.core.commit;
 
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.error.CompletionFailures;
+import io.etcdhbase.core.lease.EmptyLeaseExpiryWindowProof;
 import io.etcdhbase.core.request.RequestScope;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /** Publishes a sealed manifest at the control-row CAS linearization point. */
@@ -56,6 +58,24 @@ public final class CommitPublisher {
       RequestScope requestScope,
       CommitAuthorizationProof authorization,
       Runnable beforeSelection) {
+    return publish(invocation, owner, manifest, requestScope, authorization, beforeSelection, Optional.empty());
+  }
+
+  /** Publishes an expiry checkpoint using evidence captured by this request before selection. */
+  public CompletableFuture<CommitOutcomeResolver.Resolution> publishWithExpiryWindowProof(
+      InvocationBinding invocation, CommitOwnerService.OwnerToken owner, ManifestRoot manifest,
+      RequestScope requestScope, CommitAuthorizationProof authorization,
+      EmptyLeaseExpiryWindowProof expiryProof) {
+    Objects.requireNonNull(expiryProof, "expiryProof");
+    if (!expiryProof.belongsTo(requestScope)) return CompletableFuture.failedFuture(
+        new IllegalArgumentException("expiry-window proof belongs to another request"));
+    return publish(invocation, owner, manifest, requestScope, authorization, () -> {}, Optional.of(expiryProof));
+  }
+
+  private CompletableFuture<CommitOutcomeResolver.Resolution> publish(
+      InvocationBinding invocation, CommitOwnerService.OwnerToken owner, ManifestRoot manifest,
+      RequestScope requestScope, CommitAuthorizationProof authorization, Runnable beforeSelection,
+      Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
     Objects.requireNonNull(invocation, "invocation");
     Objects.requireNonNull(owner, "owner");
     Objects.requireNonNull(manifest, "manifest");
@@ -71,10 +91,10 @@ public final class CommitPublisher {
       return BackupWriterTicketWork.runForCurrentOwner(control, tableGroupId.orElseThrow(),
           BackupWriterTicket.Kind.OWNER_MUTATION,
           BackupWriterTicketWork.ticketIdForInvocation(invocation.invocationId()), requestScope,
-          admitted -> publishAdmitted(invocation, owner, manifest, admitted, authorization, beforeSelection),
+          admitted -> publishAdmitted(invocation, owner, manifest, admitted, authorization, beforeSelection, expiryProof),
           CommitPublisher::ticketCanBeReleased);
     }
-    return publishAdmitted(invocation, owner, manifest, requestScope, authorization, beforeSelection);
+    return publishAdmitted(invocation, owner, manifest, requestScope, authorization, beforeSelection, expiryProof);
   }
 
   private static boolean ticketCanBeReleased(CommitOutcomeResolver.Resolution resolution) {
@@ -88,8 +108,8 @@ public final class CommitPublisher {
       ManifestRoot manifest,
       RequestScope requestScope,
       CommitAuthorizationProof authorization,
-      Runnable beforeSelection) {
-    return planVerifier.verifyForPublication(invocation, manifest, requestScope).thenCompose(verified ->
+      Runnable beforeSelection, Optional<EmptyLeaseExpiryWindowProof> expiryProof) {
+    return planVerifier.verifyForPublication(invocation, manifest, requestScope, expiryProof).thenCompose(verified ->
         invocations.read(invocation.invocationId(), requestScope).thenCompose(found -> {
           InvocationBinding durable = found.orElseThrow(() ->
               new IllegalStateException("sealed invocation was not persisted"));
