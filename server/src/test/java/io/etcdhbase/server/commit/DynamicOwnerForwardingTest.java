@@ -62,11 +62,9 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-@Tag("owner-forwarding")
 class DynamicOwnerForwardingTest {
   private static final String GROUP = "group-a";
   private static final String TRUST = "trust-a";

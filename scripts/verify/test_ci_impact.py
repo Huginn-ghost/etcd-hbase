@@ -383,31 +383,6 @@ class FocusedSelectionTest(unittest.TestCase):
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
             return CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
 
-    def test_implementation_finds_unmodified_cross_module_contract_suite(self):
-        selection = self.candidate([self.OWNER_IMPLEMENTATION])
-        self.assertTrue(selection["full"])
-        self.assertIn("j09", selection["groups"])
-        self.assertTrue(selection["maven"])
-        tests = selection["focused_tests"]
-        self.assertIn({
-            "module": "server", "runner": "failsafe",
-            "classname": "io.etcdhbase.server.DynamicOwnerForwardingIT",
-            "reason": "owner-forwarding-component",
-        }, tests)
-        self.assertEqual({"core", "server"}, {test["module"] for test in tests})
-        self.assertNotIn("MutationOwnerLaneTest", {test["classname"].split(".")[-1] for test in tests})
-
-    def test_receiver_implementation_selects_receiver_regression(self):
-        path = "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java"
-        selection = self.candidate([path])
-        self.assertTrue(selection["full"])
-        self.assertIn("j09", selection["groups"])
-        self.assertIn({
-            "module": "server", "runner": "surefire",
-            "classname": "io.etcdhbase.server.commit.MutationForwardReceiverTest",
-            "reason": "owner-forwarding-component",
-        }, selection["focused_tests"])
-
     def test_production_changes_preserve_full_unit_coverage_for_untagged_consumers(self):
         paths = (
             "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java",
@@ -422,27 +397,16 @@ class FocusedSelectionTest(unittest.TestCase):
                 self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
                 self.assertIn("server", selection["modules"])
 
-    def test_core_contract_selects_direct_consumer_tests(self):
-        selection = self.candidate([self.OWNER_CONTRACT])
-        self.assertTrue(selection["full"])
-        self.assertIn("j09", selection["groups"])
-        consumer_classes = {
-            test["classname"].split(".")[-1] for test in selection["focused_tests"]
-            if test["reason"] == "owner-forwarding-contract-change"
-        }
-        self.assertEqual({"MutationOwnerLaneTest"}, consumer_classes)
-
     def test_only_changed_test_is_planned(self):
         selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
         self.assertEqual(["m5"], selection["groups"])
         self.assertEqual(["J54"], selection["tasks"]["m5"])
-        self.assertEqual(1, len(selection["focused_tests"]))
-        self.assertEqual("changed-test", selection["focused_tests"][0]["reason"])
+        self.assertNotIn("focused_tests", selection)
 
     def test_shared_and_specialized_changes_keep_legacy_coverage(self):
         shared = self.candidate([self.OWNER_IMPLEMENTATION, "pom.xml"])
         self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), shared["groups"])
-        self.assertTrue(shared["focused_tests"])
+        self.assertNotIn("focused_tests", shared)
         specialized = self.candidate([f"{self.SERVER_TESTS}/J52PhysicalCompactIT.java"])
         self.assertEqual(["m5"], specialized["groups"])
         self.assertEqual(["J52"], specialized["tasks"]["m5"])
@@ -506,11 +470,12 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_each_planned_report_must_have_executed_and_passed(self):
-        selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
+        path = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"
+        selection = self.candidate([path])
         classname = selection["focused_tests"][0]["classname"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            report = root / "server/target/failsafe-reports" / f"TEST-{classname}.xml"
+            report = root / "core/target/surefire-reports" / f"TEST-{classname}.xml"
             report.parent.mkdir(parents=True)
             with self.assertRaises(ValueError):
                 CI_IMPACT.require_reports(root, selection["focused_tests"])
@@ -1186,7 +1151,7 @@ class UnitTestProviderTest(unittest.TestCase):
 
     def test_focused_suite_runs_alongside_j09_without_changing_complete_unit_provider(self):
         paths = (
-            "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java",
+            "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java",
             "scripts/verify/m0.py",
         )
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=list(paths)):

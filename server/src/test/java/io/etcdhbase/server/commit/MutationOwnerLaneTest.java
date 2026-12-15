@@ -35,10 +35,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-@Tag("owner-forwarding-consumer")
 class MutationOwnerLaneTest {
   private static final String GROUP = "group-a";
   private static final ByteKey DIGEST = ByteKey.copyOf(new byte[32]);

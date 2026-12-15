@@ -4,10 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.etcdhbase.core.bytes.ByteKey;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-@Tag("owner-forwarding")
 class MutationForwardRequestTest {
   @Test
   void constructorValidatesDigestAtTheEnvelopeBoundaryAndKeepsBytesImmutable() {

@@ -24,10 +24,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-@Tag("owner-forwarding")
 class MutationRelayTest {
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);
   private static final OwnerForwarding.Route ROUTE =

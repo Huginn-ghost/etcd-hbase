@@ -24,8 +24,7 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
-| Owner 转发组件文件（core 请求契约、server 转发实现及 owner RPC proto） | 执行原验证范围，另按下方规则选择相关定向测试 |
-| 其余 `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
+| `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
 | `scripts/dev/admin-command.sh` | J09、M3 与独立 J57.1 任务组；不以缺少 J57 的 M5/J50–J56 任务清单代替 backup 检查 |
 | 已登记的 M5 runner、报告脚本和报告测试；M0 报告索引 | M5 全任务或 J09；跨任务使用的构建策略和证据读取脚本全量回退 |
@@ -73,12 +72,10 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | 变更 | 选择依据 |
 | --- | --- |
 | 新增、修改或同模块改名的普通 Java 测试 | 根据 Maven reactor 模块、src/test/java 下的包和类名识别，按 Surefire 或 Failsafe 命名约定点名执行。新增测试不需要登记到 POM include 或 CI 文件清单。 |
-| Owner 转发实现 | 扫描 core 与 server 内标记为 owner-forwarding 的测试，包括真实 Kerberos HBase 和跨进程 mTLS 契约测试。 |
-| Owner 转发接口、请求模型或 RPC proto | 同时扫描 owner-forwarding-consumer 标记的直接调用方场景。组件契约整文件发生变化时执行，以覆盖向后兼容行为。 |
 
-组件边界由 scripts/verify/ci_focused_tests.py 声明，测试归属使用 JUnit @Tag。生产代码变更继续执行原验证范围，完整单测覆盖未标记的消费者。CI 计划输出模块、测试类、执行器、选择理由和 checkout SHA。runner 清理旧的 target 后执行，并按当前 checkout 的 Surefire/Failsafe XML 核验每个计划用例。缺少测试报告、测试被跳过或失败时，汇总门禁失败。
+生产代码变更继续执行原验证范围。CI 计划输出模块、测试类、执行器、选择理由和 checkout SHA。runner 清理旧的 target 后执行，并按当前 checkout 的 Surefire/Failsafe XML 核验每个计划用例。缺少测试报告、测试被跳过或失败时，汇总门禁失败。
 
-没有稳定组件边界、组件缺少单测或契约集成测试、公开契约变更却没有消费方测试、或者删除测试却没有同模块改名的情况，继续沿用保守验证映射。已登记专用 profile 的场景继续由原任务 runner 执行。
+删除测试却没有同模块改名的情况继续沿用保守验证映射。已登记专用 profile 的场景继续由原任务 runner 执行。
 
 ## 2. 单测执行归属与汇总门禁
 

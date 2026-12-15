@@ -34,10 +34,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-@Tag("owner-forwarding")
 class MutationForwardReceiverTest {
   private static final String GROUP = "group-a";
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);

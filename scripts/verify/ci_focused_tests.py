@@ -32,32 +32,6 @@ class JavaTest(NamedTuple):
     classname: str
 
 
-class Component(NamedTuple):
-    tag: str
-    modules: frozenset[str]
-    implementation: re.Pattern
-    contracts: frozenset[str]
-
-
-COMPONENTS = (
-    Component(
-        tag="owner-forwarding",
-        modules=frozenset({"core", "server"}),
-        implementation=re.compile(
-            r"server/src/main/java/io/etcdhbase/server/"
-            r"(?:commit/(?:OwnerForwarding\w*|OwnerPeerIdentity\w*|MutationForwardReceiver|MutationRelay)"
-            r"|membership/OwnerIdentityAssertion)\.java"
-        ),
-        contracts=frozenset({
-            "core/src/main/java/io/etcdhbase/core/commit/OwnerForwarding.java",
-            "core/src/main/java/io/etcdhbase/core/commit/MutationForwardRequest.java",
-            "grpc/src/main/proto/etcdhbase/internal/v1/owner.proto",
-        }),
-    ),
-)
-COMPONENT_TAGS = {tag for component in COMPONENTS for tag in (component.tag, component.tag + "-consumer")}
-
-
 def maven_modules(root: Path) -> set[str]:
     pom = ET.parse(root / "pom.xml")
     return {module.text for module in pom.findall("m:modules/m:module", MAVEN_XML) if module.text}
@@ -75,7 +49,7 @@ def maven_includes(pom: Path) -> dict[str, list[str]]:
     return includes
 
 
-def discover_test(root: Path, path: str, modules: set[str]) -> tuple[JavaTest, set[str]] | None:
+def discover_test(root: Path, path: str, modules: set[str]) -> JavaTest | None:
     match = TEST_PATH.fullmatch(path)
     if not match or match["module"] not in modules:
         return None
@@ -98,8 +72,7 @@ def discover_test(root: Path, path: str, modules: set[str]) -> tuple[JavaTest, s
     )
     if not package_declaration or not declaration or not test_annotation:
         return None
-    tags = set(re.findall(r'(?m)^\s*@Tag\("([a-z0-9-]+)"\)\s*$', source[:declaration.start()]))
-    return JavaTest(match["module"], runners[0], f"{package}.{name}"), tags & COMPONENT_TAGS
+    return JavaTest(match["module"], runners[0], f"{package}.{name}")
 
 
 def mask_java_comment(match: re.Match) -> str:
@@ -137,14 +110,14 @@ def discover_direct_tests(
         discovered = discover_test(root, path, modules)
         if discovered is None:
             continue
-        test, tags = discovered
+        test = discovered
         if test.module not in includes_by_module:
             module_includes = maven_includes(root / test.module / "pom.xml")
             includes_by_module[test.module] = {
                 runner: parent_includes[runner] + module_includes[runner] for runner in RUNNER_PATTERNS
             }
         includes = includes_by_module[test.module]
-        if not tags and has_specialized_registration(path, test, includes):
+        if has_specialized_registration(path, test, includes):
             continue
         selected[test] = {"changed-test"}
         covered.add(path)
@@ -161,49 +134,15 @@ def discover_direct_tests(
     return selected, covered
 
 
-def select_component_tests(
-    root: Path, modules: set[str], component: Component, consumer_changed: bool,
-) -> dict[JavaTest, set[str]]:
-    selected = {}
-    for module in sorted(modules & component.modules):
-        for source in (root / module / "src/test/java").rglob("*.java"):
-            discovered = discover_test(root, source.relative_to(root).as_posix(), modules)
-            if discovered is None:
-                continue
-            test, tags = discovered
-            if component.tag in tags:
-                selected[test] = {f"{component.tag}-component"}
-            if consumer_changed and f"{component.tag}-consumer" in tags:
-                selected.setdefault(test, set()).add(f"{component.tag}-contract-change")
-    return selected
-
-
 def plan_tests(
     root: Path, paths: list[str], base: str, head: str,
 ) -> tuple[list[dict[str, str]], set[str]]:
-    if not (root / "pom.xml").is_file():
+    if not (root / "pom.xml").is_file() or not any(TEST_PATH.fullmatch(path) for path in paths):
         return [], set()
-    by_component = {
-        component: {path for path in paths
-                    if path in component.contracts or component.implementation.fullmatch(path)}
-        for component in COMPONENTS
-    }
-    has_test_changes = any(TEST_PATH.fullmatch(path) for path in paths)
-    if not has_test_changes and not any(by_component.values()):
-        return [], set()
-
     modules = maven_modules(root)
     removed_test = any(TEST_PATH.fullmatch(path) and not (root / path).is_file() for path in paths)
     renames = renamed_tests(root, base, head) if removed_test else {}
     selected, covered = discover_direct_tests(root, paths, modules, renames)
-    for component, component_paths in by_component.items():
-        if not component_paths:
-            continue
-        consumer_changed = bool(component.contracts & component_paths)
-        component_tests = select_component_tests(root, modules, component, consumer_changed)
-        for test, reasons in component_tests.items():
-            selected.setdefault(test, set()).update(reasons)
-
     plan = [dict(test._asdict(), reason=", ".join(sorted(reasons)))
             for test, reasons in sorted(selected.items())]
     return plan, covered

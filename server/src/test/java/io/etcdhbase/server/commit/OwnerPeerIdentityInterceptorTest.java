@@ -10,12 +10,10 @@ import java.nio.file.Path;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.List;
-import org.junit.jupiter.api.Tag;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-@Tag("owner-forwarding")
 class OwnerPeerIdentityInterceptorTest {
   @TempDir Path temporaryDirectory;
 
