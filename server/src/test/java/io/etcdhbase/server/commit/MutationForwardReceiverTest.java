@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-@Tag("owner-forwarding-consumer")
+@Tag("owner-forwarding")
 class MutationForwardReceiverTest {
   private static final String GROUP = "group-a";
   private static final ByteKey FINGERPRINT = ByteKey.copyOf(new byte[32]);

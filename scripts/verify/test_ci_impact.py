@@ -396,6 +396,16 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual({"core", "server"}, {test["module"] for test in tests})
         self.assertNotIn("MutationOwnerLaneTest", {test["classname"].split(".")[-1] for test in tests})
 
+    def test_receiver_implementation_selects_receiver_regression(self):
+        path = "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java"
+        selection = self.candidate([path])
+        self.assertEqual([], selection["groups"])
+        self.assertIn({
+            "module": "server", "runner": "surefire",
+            "classname": "io.etcdhbase.server.commit.MutationForwardReceiverTest",
+            "reason": "owner-forwarding-component",
+        }, selection["focused_tests"])
+
     def test_core_contract_selects_direct_consumer_tests(self):
         selection = self.candidate([self.OWNER_CONTRACT])
         self.assertFalse(selection["full"])
@@ -404,7 +414,7 @@ class FocusedSelectionTest(unittest.TestCase):
             test["classname"].split(".")[-1] for test in selection["focused_tests"]
             if test["reason"] == "owner-forwarding-contract-change"
         }
-        self.assertEqual({"MutationForwardReceiverTest", "MutationOwnerLaneTest"}, consumer_classes)
+        self.assertEqual({"MutationOwnerLaneTest"}, consumer_classes)
 
     def test_only_changed_test_is_planned(self):
         selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
