@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 
 sys.dont_write_bytecode = True
@@ -57,6 +59,17 @@ def summary_selection_for_paths(paths):
         },
     })
     return selection
+
+
+def completed_group_statuses(groups, shared_units):
+    return {
+        "maven-dependencies": (
+            "success" if any(group in CI_IMPACT.MAVEN_GROUPS for group in groups) else "skipped"
+        ),
+        "shared-unit-tests": shared_units,
+        "docs-validation": "skipped",
+        **{group: "success" if group in groups else "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS},
+    }
 
 
 R4_DEPENDENCY_PATHS = (
@@ -356,7 +369,7 @@ class StableSummaryGateTest(unittest.TestCase):
 
         statuses = {
             "maven-dependencies": "success",
-            "shared-unit-tests": "success",
+            "shared-unit-tests": "skipped",
             "docs-validation": "skipped",
             **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
@@ -369,7 +382,7 @@ class StableSummaryGateTest(unittest.TestCase):
 
         statuses = {
             "maven-dependencies": "success",
-            "shared-unit-tests": "success",
+            "shared-unit-tests": "skipped",
             "docs-validation": "skipped",
             **{
                 group: "success" if group in selection["groups"] else "skipped"
@@ -590,7 +603,7 @@ class StableSummaryGateTest(unittest.TestCase):
         }
         statuses = {
             "maven-dependencies": "success",
-            "shared-unit-tests": "success",
+            "shared-unit-tests": "skipped",
             "docs-validation": "success",
             **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
@@ -771,6 +784,137 @@ class StableSummaryGateTest(unittest.TestCase):
                 m5_final = CI_IMPACT.classify_paths((f"testkit/cases/m5/{final_task}.json",))
                 self.assertTrue(m5_final["full"])
                 self.assertFalse(m5_final["stage_valid"])
+
+
+class UnitTestProviderTest(unittest.TestCase):
+    def test_provider_tracks_complete_test_coverage_not_the_full_flag(self):
+        cases = (
+            (["j09"], "j09"),
+            (["j09", "m4"], "j09"),
+            (list(CI_IMPACT.WORKFLOW_GROUPS), "j09"),
+            (["m5"], "shared-unit-tests"),
+            (["j57-backup"], "shared-unit-tests"),
+            (["j56-kubernetes"], "none"),
+            ([], "none"),
+        )
+        for groups, provider in cases:
+            with self.subTest(groups=groups):
+                self.assertEqual(provider, CI_IMPACT.unit_test_provider(groups))
+
+    def test_j09_covers_units_when_the_redundant_job_is_skipped(self):
+        for groups in (["j09"], ["j09", "m4"]):
+            with self.subTest(groups=groups):
+                statuses = completed_group_statuses(groups, "skipped")
+                self.assertEqual([], CI_IMPACT.validate_results(
+                    "success", summary_selection(groups), statuses))
+
+    def test_missing_failed_or_cancelled_j09_cannot_supply_unit_evidence(self):
+        groups = ["j09", "m4"]
+        statuses = completed_group_statuses(groups, "skipped")
+        for result in ("failure", "cancelled", "skipped", "", "missing"):
+            with self.subTest(result=result):
+                statuses["j09"] = result
+                issues = CI_IMPACT.validate_results("success", summary_selection(groups), statuses)
+                self.assertIn(f"j09: expected success, received {result or 'missing'}", issues)
+
+    def test_without_j09_the_shared_job_must_actually_succeed(self):
+        groups = ["m5"]
+        statuses = completed_group_statuses(groups, "success")
+        self.assertEqual([], CI_IMPACT.validate_results("success", summary_selection(groups), statuses))
+        for result in ("skipped", "failure", "cancelled", "", "missing"):
+            with self.subTest(result=result):
+                statuses["shared-unit-tests"] = result
+                issues = CI_IMPACT.validate_results("success", summary_selection(groups), statuses)
+                self.assertIn(
+                    f"shared-unit-tests: expected success, received {result or 'missing'}", issues)
+
+    def test_selected_j09_does_not_hide_an_unexpected_shared_job_result(self):
+        groups = ["j09", "m5"]
+        for result in ("failure", "cancelled", "success", "missing"):
+            with self.subTest(result=result):
+                statuses = completed_group_statuses(groups, result)
+                issues = CI_IMPACT.validate_results("success", summary_selection(groups), statuses)
+                self.assertIn(f"shared-unit-tests: expected skipped, received {result}", issues)
+
+    def test_workflow_routes_each_maven_consumer_through_the_planned_provider(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        shared = workflow.split("\n  shared-unit-tests:\n", 1)[1].split("\n  j03:\n", 1)[0]
+        self.assertIn("needs.plan.outputs.unit_test_provider == 'shared-unit-tests'", shared)
+        self.assertIn(
+            "expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}",
+            workflow)
+        for group in CI_IMPACT.MAVEN_GROUPS:
+            remainder = workflow.split(f"\n  {group}:\n", 1)[1]
+            block = re.split(r"\n  (?=\S)", remainder, maxsplit=1)[0]
+            with self.subTest(group=group):
+                self.assertIn("needs: [plan, maven-dependencies, shared-unit-tests]", block)
+                self.assertIn(
+                    "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
+                    block)
+        j09 = workflow.split("\n  j09:\n", 1)[1].split("\n  j10:\n", 1)[0]
+        self.assertIn("needs: plan", j09)
+        self.assertNotIn("shared-unit-tests", j09)
+
+    def test_j09_builds_all_modules_without_test_filters_or_skip_arguments(self):
+        spec = importlib.util.spec_from_file_location(
+            "reproducible_build", ROOT / "scripts/verify/maven-reproducible-build.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        command = module.maven_command(["m0-public"], "install")
+        self.assertEqual(["clean", "install"], command[-2:])
+        for argument in command[1:]:
+            self.assertFalse(argument.startswith((
+                "-Dskip", "-Dmaven.test.skip", "-Dtest", "-Dit.test", "-pl", "--projects")))
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        parent = ET.parse(ROOT / "pom.xml").getroot()
+        modules = [node.text for node in parent.findall("m:modules/m:module", namespace)]
+        self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, modules)
+
+    def test_m0_profile_does_not_override_default_unit_test_execution(self):
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        profile_path = "m:profiles/m:profile[m:id='m0-public']"
+        override_path = (
+            "m:build/m:plugins/m:plugin[m:artifactId='maven-surefire-plugin']"
+        )
+        for module in ("", *CI_IMPACT.ALL_MAVEN_MODULES):
+            root = ET.parse(ROOT / module / "pom.xml").getroot()
+            for profile in root.findall(profile_path, namespace):
+                with self.subTest(module=module):
+                    self.assertIsNone(profile.find(override_path, namespace))
+
+    def test_j09_public_runner_keeps_the_tested_reproducible_build(self):
+        tree = ast.parse((ROOT / "scripts/verify/m0.py").read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "python"
+                 and node.args and isinstance(node.args[0], ast.Constant)
+                 and node.args[0].value == "reproducible"]
+        self.assertEqual(1, len(calls))
+        arguments = [node.value for node in calls[0].args if isinstance(node, ast.Constant)]
+        self.assertIn("maven-reproducible-build.py", arguments)
+        self.assertNotIn("--artifact-only", arguments)
+        self.assertNotIn("--profile", arguments)
+
+    def test_provider_is_recorded_in_plan_outputs_and_stage_evidence(self):
+        cases = (
+            (["j09"], "j09", "skipped"),
+            (["m5"], "shared-unit-tests", "success"),
+            ([], "none", "skipped"),
+        )
+        for groups, provider, shared_result in cases:
+            selection = summary_selection(groups)
+            selection.update(reason="fixture", stage="", final_task="", candidate_sha="")
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "outputs"
+                with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}):
+                    CI_IMPACT.write_github_outputs(selection, output)
+                content = output.read_text()
+                self.assertRegex(
+                    content, rf"(?m)^unit_test_provider<<[^\n]+\n{re.escape(provider)}\n")
+                self.assertRegex(
+                    content, rf"(?m)^expected_shared_unit_result<<[^\n]+\n{shared_result}\n")
+                evidence = Path(directory) / "stage.json"
+                CI_IMPACT.write_stage_evidence(selection, {}, evidence, "passed", [])
+                self.assertEqual(provider, json.loads(evidence.read_text())["unit_test_provider"])
 
 
 class LockedJdkCacheTest(unittest.TestCase):

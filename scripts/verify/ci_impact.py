@@ -570,7 +570,7 @@ def _validate_result_statuses(
     expected_docs = selection.get("docs") is True
     required = {
         "maven-dependencies": expected_maven,
-        "shared-unit-tests": expected_maven,
+        "shared-unit-tests": unit_test_provider(groups) == "shared-unit-tests",
         "docs-validation": expected_docs,
     }
     required.update({group: group in groups for group in WORKFLOW_GROUPS})
@@ -581,6 +581,15 @@ def _validate_result_statuses(
         if actual != expected:
             issues.append(f"{check_id}: expected {expected}, received {actual or 'missing'}")
     return issues
+
+
+def unit_test_provider(groups: list[str]) -> str:
+    """Choose the current run's complete Java test producer, not a previous run's result."""
+    if "j09" in groups:
+        return "j09"
+    if any(group in MAVEN_GROUPS for group in groups):
+        return "shared-unit-tests"
+    return "none"
 
 
 def _read_bool_environment(name: str) -> bool:
@@ -703,6 +712,7 @@ def write_stage_evidence(
         "groups": selection["groups"],
         "tasks": selection["tasks"],
         "modules": selection["modules"],
+        "unit_test_provider": unit_test_provider(selection["groups"]),
         "statuses": statuses,
         "run_id": run_id,
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
@@ -730,6 +740,7 @@ def run_shared_unit_tests(modules: list[str]) -> int:
 
 
 def write_github_outputs(selection: dict[str, object], output_path: Path) -> None:
+    provider = unit_test_provider(selection["groups"])
     values = {
         "groups": json.dumps(selection["groups"], separators=(",", ":")),
         "tasks": json.dumps(selection["tasks"], separators=(",", ":")),
@@ -739,6 +750,8 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         "modules": json.dumps(selection["modules"], separators=(",", ":")),
         "full": str(selection["full"]).lower(),
         "maven": str(selection["maven"]).lower(),
+        "unit_test_provider": provider,
+        "expected_shared_unit_result": "success" if provider == "shared-unit-tests" else "skipped",
         "docs": str(selection["docs"]).lower(),
         "reason": str(selection["reason"]),
         "stage": str(selection.get("stage", "")),
@@ -762,6 +775,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
             f"- 完整回归：`{str(selection['full']).lower()}`\n"
             f"- 验证组：{groups}\n"
             f"- Maven 公共准备：`{str(selection['maven']).lower()}`\n"
+            f"- 完整 Java 单测执行安排：`{provider}`\n"
             f"- 文档校验：`{str(selection['docs']).lower()}`\n"
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:

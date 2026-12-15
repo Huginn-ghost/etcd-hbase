@@ -259,8 +259,18 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
-                "needs.shared-unit-tests.result == 'success'",
+                "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
                 "needs.shared-unit-tests.result == 'skipped'",
+                1,
+            ),
+            content.replace(
+                "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'",
+                "needs.plan.outputs.unit_test_provider == 'j09'",
+                1,
+            ),
+            content.replace(
+                "      expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}\n",
+                "",
                 1,
             ),
             content.replace(

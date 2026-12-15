@@ -201,7 +201,7 @@ def maven_cache_policy(workflow, content):
         )
         if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
                 or "    needs: [plan, maven-dependencies]\n" not in block
-                or "needs.plan.outputs.maven == 'true'" not in block
+                or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in block
                 or "needs.maven-dependencies.result == 'success'" not in block
                 or "          cache-read-only: true\n" not in block
                 or "--run-shared-unit-tests" not in block):
@@ -379,7 +379,9 @@ def ci_orchestration_policy(root, content=None):
     if ("    name: CI · 计算影响范围\n" not in plan
             or "python3 scripts/verify/test_ci_impact.py\n" not in plan
             or "python3 scripts/verify/ci_impact.py" not in plan
-            or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan):
+            or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan
+            or "      unit_test_provider: " + dollar + "{{ steps.selection.outputs.unit_test_provider }}\n" not in plan
+            or "      expected_shared_unit_result: " + dollar + "{{ steps.selection.outputs.expected_shared_unit_result }}\n" not in plan):
         raise ValueError("CI must test and publish the impact selection before scheduling validation")
 
     preparation = jobs["maven-dependencies"]
@@ -389,7 +391,7 @@ def ci_orchestration_policy(root, content=None):
         raise ValueError("CI must call Maven preparation once when a selected check needs it")
     shared_tests = jobs["shared-unit-tests"]
     if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
-            or "needs.plan.outputs.maven == 'true'" not in shared_tests
+            or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
             or "needs.maven-dependencies.result == 'success'" not in shared_tests
             or "--run-shared-unit-tests" not in shared_tests):
         raise ValueError("shared unit tests must run selected modules only after successful Maven preparation")
@@ -399,7 +401,7 @@ def ci_orchestration_policy(root, content=None):
             "    needs: [plan, maven-dependencies, shared-unit-tests]\n",
             "needs.plan.result == 'success'",
             "needs.maven-dependencies.result == 'success'",
-            "needs.shared-unit-tests.result == 'success'",
+            "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
             "contains(fromJSON(needs.plan.outputs.groups), '" + job_id + "')",
             f"    uses: ./{workflow}\n",
             "    with:\n"

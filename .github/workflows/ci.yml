@@ -56,6 +56,8 @@ jobs:
       modules: ${{ steps.selection.outputs.modules }}
       full: ${{ steps.selection.outputs.full }}
       maven: ${{ steps.selection.outputs.maven }}
+      unit_test_provider: ${{ steps.selection.outputs.unit_test_provider }}
+      expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}
       docs: ${{ steps.selection.outputs.docs }}
       reason: ${{ steps.selection.outputs.reason }}
       stage: ${{ steps.selection.outputs.stage }}
@@ -102,7 +104,7 @@ jobs:
   shared-unit-tests:
     name: CI · 受影响模块共享单元测试
     needs: [plan, maven-dependencies]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.maven == 'true' && needs.maven-dependencies.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.unit_test_provider == 'shared-unit-tests' && needs.maven-dependencies.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -156,7 +158,7 @@ jobs:
   j03:
     name: J03 · gRPC 协议骨架与 Go/Java 互通
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j03') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j03') }}
     uses: ./.github/workflows/j03.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -164,7 +166,7 @@ jobs:
   j04:
     name: J04 · HBase 认证、令牌与 ACL 访问
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j04') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j04') }}
     uses: ./.github/workflows/j04.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -172,7 +174,7 @@ jobs:
   j05:
     name: J05 · 盐配置、路由与 HBase 初始化
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j05') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j05') }}
     uses: ./.github/workflows/j05.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -180,7 +182,7 @@ jobs:
   j06:
     name: J06 · 服务配置、请求生命周期与 HBase
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j06') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j06') }}
     uses: ./.github/workflows/j06.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -188,7 +190,7 @@ jobs:
   j07:
     name: J07 · 原生 etcd 对照与 Go/Java 协议互通
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j07') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j07') }}
     uses: ./.github/workflows/j07.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -196,7 +198,7 @@ jobs:
   j08:
     name: J08 · SPI 契约、模块边界与 HBase 回归
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j08') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j08') }}
     uses: ./.github/workflows/j08.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -210,7 +212,7 @@ jobs:
   j10:
     name: J10 · 字节编码、行键与存储协议
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j10') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j10') }}
     uses: ./.github/workflows/j10.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -218,7 +220,7 @@ jobs:
   j11:
     name: J11 · HBase 访问与历史原型契约
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j11') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j11') }}
     uses: ./.github/workflows/j11.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -226,7 +228,7 @@ jobs:
   j23:
     name: J23 · 提交发布、未知结果与服务交接
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j23') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j23') }}
     uses: ./.github/workflows/j23.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -234,7 +236,7 @@ jobs:
   j24:
     name: J24 · 提交物化与迟到写隔离
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j24') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j24') }}
     uses: ./.github/workflows/j24.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -242,7 +244,7 @@ jobs:
   j36-proof:
     name: J36 · 缓存组件隔离与 HBase 验证
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j36-proof') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j36-proof') }}
     uses: ./.github/workflows/j36-proof.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -250,7 +252,7 @@ jobs:
   m1:
     name: M1 · 存储扫描与资源约束
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'm1') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'm1') }}
     uses: ./.github/workflows/m1.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -258,7 +260,7 @@ jobs:
   m3:
     name: M3 · KV/Range/Txn 与恢复集成
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'm3') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'm3') }}
     uses: ./.github/workflows/m3.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -267,7 +269,7 @@ jobs:
   m4:
     name: M4 · Lease 生命周期与 Watch 流
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'm4') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'm4') }}
     uses: ./.github/workflows/m4.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -276,7 +278,7 @@ jobs:
   m5:
     name: M5 · 认证、回收与生命周期
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'm5') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'm5') }}
     uses: ./.github/workflows/m5.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -285,7 +287,7 @@ jobs:
   j53-1:
     name: J53.1 · 后台 GC 调度与准备闭包回收
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j53-1') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j53-1') }}
     uses: ./.github/workflows/j53-1.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
@@ -299,7 +301,7 @@ jobs:
   j57-backup:
     name: J57.1 · 打包后 backup plan/status CLI
     needs: [plan, maven-dependencies, shared-unit-tests]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == 'success' && contains(fromJSON(needs.plan.outputs.groups), 'j57-backup') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j57-backup') }}
     uses: ./.github/workflows/j57-backup.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
