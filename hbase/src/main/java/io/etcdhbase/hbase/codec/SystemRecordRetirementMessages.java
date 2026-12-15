@@ -9,6 +9,7 @@ import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.hbase.storage.proto.CommitProtos;
 import java.util.Objects;
+import org.apache.hadoop.hbase.HConstants;
 
 /**
  * Strict encoding for the tombstone that replaces a retired system record.
@@ -19,7 +20,9 @@ import java.util.Objects;
  */
 public final class SystemRecordRetirementMessages {
   public static final int FORMAT_VERSION = 1;
-  public static final int MAX_BYTES = 4096;
+  // A format-1 tombstone embeds the system-row identity, whose supported row key is HBase-bounded.
+  // Leave room for the protobuf fields while keeping point reads and writes strictly bounded.
+  public static final int MAX_BYTES = HConstants.MAX_ROW_LENGTH + 256;
 
   private SystemRecordRetirementMessages() {}
 
