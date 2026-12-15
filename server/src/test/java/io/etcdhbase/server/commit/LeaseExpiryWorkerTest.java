@@ -476,7 +476,8 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void standbyWaitsForTheActiveOwnersDurableExpiryClosure() throws Exception {
+  void healthyStandbyWorkerSignalsInitialReadinessWithoutAnOwnerCheckpoint() throws Exception {
+    // This standby has no local owner token; it relies on the active owner's durable checkpoint.
     M3OwnerLease owner = mock(M3OwnerLease.class);
     when(owner.currentToken()).thenReturn(Optional.empty());
     CommitControlStore control = mock(CommitControlStore.class);
