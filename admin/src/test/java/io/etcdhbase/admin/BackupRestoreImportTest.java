@@ -3,6 +3,7 @@ package io.etcdhbase.admin;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.etcdhbase.admin.config.InitializationConfiguration.HistoryLayout;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
