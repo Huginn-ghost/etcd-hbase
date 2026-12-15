@@ -60,6 +60,9 @@ import javax.net.ssl.X509TrustManager;
 /** Bounded mTLS forwarding with either static peers or strongly resolved owner bindings. */
 public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     OwnerForwarding.AuthenticatedChannel, AutoCloseable {
+  private static final java.util.regex.Pattern STATIC_PEER_DNS_NAME = java.util.regex.Pattern.compile(
+      "(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+          + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*");
   private static final int MAX_CONCURRENT_INTERNAL_REQUESTS = 1_024;
   private static final int MESSAGE_ALLOWANCE_BYTES = 16 * 1024;
   private static final int MEMORY_BUDGET_DENOMINATOR = 8;
@@ -101,6 +104,8 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
   private final Map<String, M3RuntimeConfiguration.OwnerPeer> peersByInstance;
   private final Map<String, M3RuntimeConfiguration.OwnerPeer> peersByRouteKey;
   private final Map<String, String> identitiesByLowercase;
+  private final Map<String, Long> staticMemberIdsByInstance;
+  private final java.util.Set<Long> ambiguousStaticMemberIds;
   private final Map<String, InternalOwnerGrpcService.Handler> handlers = new ConcurrentHashMap<>();
   private final Map<String, MemberDirectoryService> membersByGroup = new ConcurrentHashMap<>();
   private final Map<String, ManagedChannel> channels = new ConcurrentHashMap<>();
@@ -137,12 +142,20 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     var peers = new java.util.HashMap<String, M3RuntimeConfiguration.OwnerPeer>();
     var identities = new java.util.HashMap<String, String>();
     var routes = new java.util.HashMap<String, M3RuntimeConfiguration.OwnerPeer>();
+    var memberIds = new java.util.HashMap<String, Long>();
+    var memberIdCounts = new java.util.HashMap<Long, Integer>();
     for (var peer : settings.peers()) {
       if (peers.putIfAbsent(peer.instanceId(), peer) != null
           || routes.putIfAbsent(OwnerIncarnation.routeKey(peer.instanceId()), peer) != null
           || identities.putIfAbsent(peer.peerIdentity().toLowerCase(java.util.Locale.ROOT),
               peer.peerIdentity()) != null) {
         throw new IllegalArgumentException("owner peers must have unique instance and certificate identities");
+      }
+      java.util.OptionalLong memberId = staticPeerMemberId(peer.peerIdentity());
+      if (memberId.isPresent()) {
+        long identityMemberId = memberId.getAsLong();
+        memberIds.put(peer.instanceId(), identityMemberId);
+        memberIdCounts.merge(identityMemberId, 1, Integer::sum);
       }
     }
     if (!dynamicIdentity && !peers.containsKey(localInstanceId)) {
@@ -151,6 +164,10 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     peersByInstance = Map.copyOf(peers);
     peersByRouteKey = Map.copyOf(routes);
     identitiesByLowercase = Map.copyOf(identities);
+    staticMemberIdsByInstance = Map.copyOf(memberIds);
+    ambiguousStaticMemberIds = memberIdCounts.entrySet().stream()
+        .filter(entry -> entry.getValue() != 1).map(Map.Entry::getKey)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
     clientTls = dynamicIdentity ? null : buildClientTls(settings);
   }
 
@@ -278,32 +295,75 @@ public final class OwnerForwardingRuntime implements OwnerForwarding.Directory,
     }
     if (ownerEpoch <= 0) return CompletableFuture.failedFuture(
         new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-    String routeKey = OwnerIncarnation.routeKeyFromInstance(ownerInstance);
-    java.util.OptionalLong memberId = OwnerIncarnation.memberIdFromInstance(ownerInstance);
-    java.util.OptionalLong incarnation = OwnerIncarnation.incarnationFromInstance(ownerInstance);
-    MemberDirectoryService directory = membersByGroup.get(tableGroupId);
-    if (routeKey == null || memberId.isEmpty() || incarnation.isEmpty() || directory == null) {
-      return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-    }
-    return directory.resolveOwnerBinding(memberId.orElseThrow(), routeKey, scope)
+    return readCurrentDynamicOwnerBinding(tableGroupId, ownerInstance, scope)
         .thenApply(observed -> {
-          DeploymentBinding binding = observed.filter(candidate ->
-              candidate.incarnation() == incarnation.orElseThrow()).orElseThrow(() ->
-                  new java.util.concurrent.CompletionException(
-                      new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
-          DeploymentBinding.OwnerRoute ownerRoute = binding.ownerRoute().orElseThrow(() ->
-              new java.util.concurrent.CompletionException(
-                  new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+          DeploymentBinding binding = observed.orElseThrow(OwnerForwardingRuntime::unavailable);
+          DeploymentBinding.OwnerRoute ownerRoute = binding.ownerRoute().orElseThrow(
+              OwnerForwardingRuntime::unavailable);
           return new OwnerForwarding.Route(ownerInstance, ownerEpoch,
               ownerRoute.endpoint().toASCIIString(), ownerRoute.tlsSan(), Optional.of(ownerRoute),
               Optional.of(DeploymentBindingFence.from(binding)));
         });
   }
 
+  /** Resolves the current owner's member ID through the forwarding route's trust checks. */
+  CompletableFuture<java.util.OptionalLong> resolveStatusOwnerMemberId(
+      String tableGroupId, String ownerInstance, RequestScope scope) {
+    Objects.requireNonNull(tableGroupId, "tableGroupId");
+    Objects.requireNonNull(ownerInstance, "ownerInstance");
+    Objects.requireNonNull(scope, "scope");
+    if (dynamicIdentity) {
+      return readCurrentDynamicOwnerBinding(tableGroupId, ownerInstance, scope)
+          .thenApply(binding -> binding.map(value -> java.util.OptionalLong.of(value.memberId()))
+              .orElseGet(java.util.OptionalLong::empty));
+    }
+    M3RuntimeConfiguration.OwnerPeer peer = peerForOwner(ownerInstance);
+    if (peer == null) return CompletableFuture.completedFuture(java.util.OptionalLong.empty());
+    Long memberId = staticMemberIdsByInstance.get(peer.instanceId());
+    if (memberId == null || ambiguousStaticMemberIds.contains(memberId)) {
+      return CompletableFuture.completedFuture(java.util.OptionalLong.empty());
+    }
+    java.util.OptionalLong encodedMemberId = OwnerIncarnation.memberIdFromInstance(ownerInstance);
+    if (encodedMemberId.isPresent() && encodedMemberId.getAsLong() != memberId) {
+      return CompletableFuture.completedFuture(java.util.OptionalLong.empty());
+    }
+    return CompletableFuture.completedFuture(java.util.OptionalLong.of(memberId));
+  }
+
+  private CompletableFuture<Optional<DeploymentBinding>> readCurrentDynamicOwnerBinding(
+      String tableGroupId, String ownerInstance, RequestScope scope) {
+    String routeKey = OwnerIncarnation.routeKeyFromInstance(ownerInstance);
+    java.util.OptionalLong memberId = OwnerIncarnation.memberIdFromInstance(ownerInstance);
+    java.util.OptionalLong incarnation = OwnerIncarnation.incarnationFromInstance(ownerInstance);
+    MemberDirectoryService directory = membersByGroup.get(tableGroupId);
+    if (routeKey == null || memberId.isEmpty() || incarnation.isEmpty() || directory == null) {
+      return CompletableFuture.completedFuture(Optional.empty());
+    }
+    return directory.resolveOwnerBinding(memberId.getAsLong(), routeKey, scope)
+        .thenApply(observed -> observed.filter(binding ->
+            binding.incarnation() == incarnation.getAsLong() && binding.ownerRoute().isPresent()));
+  }
+
+  private static java.util.concurrent.CompletionException unavailable() {
+    return new java.util.concurrent.CompletionException(
+        new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+  }
+
   private M3RuntimeConfiguration.OwnerPeer peerForOwner(String ownerInstance) {
     String routeKey = OwnerIncarnation.routeKeyFromInstance(ownerInstance);
     // Existing unexpired control rows may contain the legacy peer ID during rolling upgrades.
     return routeKey == null ? peersByInstance.get(ownerInstance) : peersByRouteKey.get(routeKey);
+  }
+
+  private static java.util.OptionalLong staticPeerMemberId(String peerIdentity) {
+    if (!STATIC_PEER_DNS_NAME.matcher(peerIdentity).matches()) {
+      return java.util.OptionalLong.empty();
+    }
+    try {
+      return java.util.OptionalLong.of(OwnerIdentityAssertion.memberIdFromTlsSan(peerIdentity));
+    } catch (IllegalArgumentException missingMemberId) {
+      return java.util.OptionalLong.empty();
+    }
   }
 
   @Override
