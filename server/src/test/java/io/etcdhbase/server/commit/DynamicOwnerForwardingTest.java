@@ -29,7 +29,9 @@ import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
 import io.etcdhbase.server.membership.OwnerIdentityAssertion;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.grpc.Attributes;
 import io.grpc.Server;
+import io.grpc.ServerTransportFilter;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -57,6 +59,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -144,7 +147,7 @@ class DynamicOwnerForwardingTest {
   }
 
   @Test
-  void reconnectsWhenPublishedOwnerEndpointChangesAndCertificateRotates() throws Exception {
+  void reusesStableRouteAndReconnectsForEndpointOrCertificateChanges() throws Exception {
     String ownerSan = "m2.new-owner.owner.ns.svc.cluster.local";
     try (TestTlsCertificate oldReplicaCertificate = certificate("old-replica", 1);
          TestTlsCertificate ownerCertificate = TestTlsCertificate.createWithDnsSans(
@@ -182,8 +185,14 @@ class DynamicOwnerForwardingTest {
       TargetEndpoint endpointA, TargetEndpoint endpointB) throws Exception {
     OwnerForwarding.Route routeA = routeFor(ownerA, 7);
     assertEquals("endpoint-a", send(forwarding, routeA));
-    assertEquals("endpoint-a", send(forwarding, routeA));
+    renewOwner(ownerA);
+    OwnerForwarding.Route renewedRouteA = routeFor(ownerA, 7);
+    assertSameRouteIdentity(routeA, renewedRouteA);
+    assertNotEquals(routeA.bindingFence().orElseThrow().version(),
+        renewedRouteA.bindingFence().orElseThrow().version());
+    assertEquals("endpoint-a", send(forwarding, renewedRouteA));
     assertEquals(2, endpointA.calls().get());
+    assertEquals(1, endpointA.connections().get(), "binding renewal should reuse the channel");
     assertEquals(0, endpointB.calls().get());
 
     MemberIdentity ownerB = replaceOwner(fixture, ownerA, 3, endpointB.port(),
@@ -193,8 +202,11 @@ class DynamicOwnerForwardingTest {
     assertNotEquals(routeA.ownerInstance(), routeB.ownerInstance());
     assertNotEquals(routeA.endpointId(), routeB.endpointId());
     assertEquals("endpoint-b", send(forwarding, routeB));
+    assertTrue(endpointA.awaitTransportTermination(), "the old route channel should be closed");
     assertEquals(2, endpointA.calls().get(), "the stale endpoint must not receive the new route");
+    assertEquals(1, endpointA.connections().get());
     assertEquals(1, endpointB.calls().get());
+    assertEquals(1, endpointB.connections().get());
     return ownerB;
   }
 
@@ -249,6 +261,13 @@ class DynamicOwnerForwardingTest {
     }
     return fixture.register(Math.toIntExact(current.claims().memberId()), incarnation, port,
         current.claims().podUid(), certificate, issuer);
+  }
+
+  private static void renewOwner(MemberIdentity owner) {
+    try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      owner.service().renewAndPublish(owner.authorizedIdentity(), scope)
+          .toCompletableFuture().join();
+    }
   }
 
   private static OwnerForwarding.Route routeFor(MemberIdentity identity, long ownerEpoch) {
@@ -323,6 +342,8 @@ class DynamicOwnerForwardingTest {
     private TargetEndpoint start(TestTlsCertificate certificate, int requestedPort,
         String result) throws Exception {
       int port = requestedPort == 0 ? freePort() : requestedPort;
+      AtomicInteger connections = new AtomicInteger();
+      CountDownLatch transportTerminated = new CountDownLatch(1);
       var tls = GrpcSslContexts.configure(SslContextBuilder.forServer(
               certificate.certificate().toFile(), certificate.privateKey().toFile())
           .trustManager(trustedClient.certificate().toFile())
@@ -339,9 +360,22 @@ class DynamicOwnerForwardingTest {
           responseObserver.onCompleted();
         }
       };
+      var transportFilter = new ServerTransportFilter() {
+        @Override
+        public Attributes transportReady(Attributes transportAttributes) {
+          connections.incrementAndGet();
+          return transportAttributes;
+        }
+
+        @Override
+        public void transportTerminated(Attributes transportAttributes) {
+          transportTerminated.countDown();
+        }
+      };
       Server server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-          .sslContext(tls).addService(service).build().start();
-      TargetEndpoint endpoint = new TargetEndpoint(server, port, calls);
+          .sslContext(tls).addTransportFilter(transportFilter).addService(service).build().start();
+      TargetEndpoint endpoint = new TargetEndpoint(server, port, calls, connections,
+          transportTerminated);
       endpoints.add(endpoint);
       return endpoint;
     }
@@ -365,16 +399,25 @@ class DynamicOwnerForwardingTest {
     private final Server server;
     private final int port;
     private final AtomicInteger calls;
+    private final AtomicInteger connections;
+    private final CountDownLatch transportTerminated;
     private boolean closed;
 
-    private TargetEndpoint(Server server, int port, AtomicInteger calls) {
+    private TargetEndpoint(Server server, int port, AtomicInteger calls,
+        AtomicInteger connections, CountDownLatch transportTerminated) {
       this.server = server;
       this.port = port;
       this.calls = calls;
+      this.connections = connections;
+      this.transportTerminated = transportTerminated;
     }
 
     private int port() { return port; }
     private AtomicInteger calls() { return calls; }
+    private AtomicInteger connections() { return connections; }
+    private boolean awaitTransportTermination() throws InterruptedException {
+      return transportTerminated.await(5, TimeUnit.SECONDS);
+    }
 
     @Override
     public synchronized void close() throws InterruptedException {
