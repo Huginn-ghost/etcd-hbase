@@ -133,9 +133,11 @@ class J54MemberDirectorySyncIT {
       TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
       throws Exception {
     RuntimeConfiguration runtime = runtimeConfiguration(initialization, tableGroupId);
+    M3RuntimeConfiguration activationA = activation("101");
+    M3RuntimeConfiguration activationB = activation("102");
 
     try (OwnerServers owners = startOwnerServersWithRetry(
-            runtime, ownerACertificate, ownerBCertificate);
+            runtime, activationA, activationB, ownerACertificate, ownerBCertificate);
         RequestScope scope = RequestScope.withTimeout(REQUEST_TIMEOUT)) {
       RuntimeServer memberA = owners.memberA();
       RuntimeServer memberB = owners.memberB();
@@ -152,12 +154,14 @@ class J54MemberDirectorySyncIT {
   }
 
   private OwnerServers startOwnerServersWithRetry(RuntimeConfiguration runtime,
+      M3RuntimeConfiguration activationA, M3RuntimeConfiguration activationB,
       TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
       throws IOException {
     IOException lastBindFailure = null;
     for (int attempt = 0; attempt < MAX_OWNER_START_ATTEMPTS; attempt++) {
       try {
-        return startOwnerServers(runtime, ownerACertificate, ownerBCertificate);
+        return startOwnerServers(runtime, activationA, activationB,
+            ownerACertificate, ownerBCertificate);
       } catch (IOException failure) {
         if (!isAddressAlreadyInUse(failure)) throw failure;
         lastBindFailure = failure;
@@ -168,6 +172,7 @@ class J54MemberDirectorySyncIT {
   }
 
   private OwnerServers startOwnerServers(RuntimeConfiguration runtime,
+      M3RuntimeConfiguration activationA, M3RuntimeConfiguration activationB,
       TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate)
       throws IOException {
     OwnerPorts ports = availableOwnerPorts();
@@ -186,10 +191,10 @@ class J54MemberDirectorySyncIT {
         ownerBCertificate.privateKey().toString(), trustedPeers.toString(), peers);
 
     RuntimeServer memberA = RuntimeServer.startM3(runtime,
-        ownerActivation("101", "owner-a", ownerAForwarding));
+        ownerActivation(activationA, "owner-a", ownerAForwarding));
     try {
       RuntimeServer memberB = RuntimeServer.startM3(runtime,
-          ownerActivation("102", "owner-b", ownerBForwarding));
+          ownerActivation(activationB, "owner-b", ownerBForwarding));
       return new OwnerServers(memberA, memberB);
     } catch (IOException | RuntimeException | Error failure) {
       closeAfterStartupFailure(memberA, failure);
@@ -459,9 +464,9 @@ class J54MemberDirectorySyncIT {
         .load(new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
   }
 
-  private static M3RuntimeConfiguration ownerActivation(String memberId, String instanceId,
-      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) throws Exception {
-    M3RuntimeConfiguration base = activation(memberId);
+  private static M3RuntimeConfiguration ownerActivation(
+      M3RuntimeConfiguration base, String instanceId,
+      M3RuntimeConfiguration.OwnerForwardingSettings forwarding) {
     return new M3RuntimeConfiguration(base.memberId(), base.ownerLeaseMs(), base.heartbeatMs(),
         base.startupTimeoutMs(), base.shutdownTimeoutMs(), base.memoryBytes(),
         base.maxEtcdRequestBytes(), base.pinShards(), base.pinSlotsPerShard(), base.pinLeaseMs(),
