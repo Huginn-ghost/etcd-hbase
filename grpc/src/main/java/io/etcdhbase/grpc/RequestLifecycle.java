@@ -31,6 +31,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
   private final int maxRequestBytes;
   private final AtomicBoolean finished = new AtomicBoolean();
   private final AtomicBoolean transportClosed = new AtomicBoolean();
+  private volatile Status transportCloseStatus;
   private final Object transportGate = new Object();
   private boolean sending;
   private Status deferredCloseStatus;
@@ -91,6 +92,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
             if (!transportClosed.compareAndSet(false, true)) return;
             boolean deferred;
             synchronized (transportGate) {
+              transportCloseStatus = status;
               deferred = sending;
               if (deferred) {
                 deferredCloseStatus = status;
@@ -172,7 +174,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
         } catch (RuntimeException failure) {
           fail(failure);
         } finally {
-          finish(Status.OK);
+          finish(completionStatusOr(Status.OK));
         }
       }
 
@@ -215,7 +217,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
       @Override public void onMessage(RequestT ignored) { reject(status); }
       @Override public void onHalfClose() { reject(status); }
       @Override public void onCancel() { finish(cancelledStatus()); }
-      @Override public void onComplete() { finish(Status.OK); }
+      @Override public void onComplete() { finish(completionStatusOr(Status.OK)); }
     };
   }
 
@@ -320,7 +322,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
       @Override public synchronized void onComplete() {
         cancelTimers();
         if (delegate != null) delegate.onComplete();
-        else finish(Status.OK);
+        else finish(completionStatusOr(Status.OK));
       }
       private void cancelTimers() {
         var pendingDeadline = deadline;
@@ -337,6 +339,11 @@ final class RequestLifecycle<RequestT, ResponseT> {
 
   void cancelForDrain() {
     context.cancel(null);
+  }
+
+  private Status completionStatusOr(Status fallback) {
+    Status closeStatus = transportCloseStatus;
+    return closeStatus == null ? fallback : closeStatus;
   }
 
   void finish(Status status) {
