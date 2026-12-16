@@ -17,7 +17,6 @@ from evidence import java_reports
 JAVA_NAME = r"[A-Za-z_$][A-Za-z0-9_$]*"
 TEST_PATH = re.compile(rf"(?P<module>[a-z][a-z0-9-]*)/src/test/java/"
                        rf"(?P<package>(?:{JAVA_NAME}/)+)(?P<classname>{JAVA_NAME})\.java")
-JAVA_PRODUCTION = re.compile(rf"[a-z][a-z0-9-]*/src/main/java/(?:{JAVA_NAME}/)+{JAVA_NAME}\.java")
 QUALIFIED_NAME = re.compile(rf"(?:{JAVA_NAME}\.)+{JAVA_NAME}")
 JAVA_COMMENTS_AND_STRINGS = re.compile(
     r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/'
