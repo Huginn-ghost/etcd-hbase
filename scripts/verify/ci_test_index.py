@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and read commit-bound Java test dependencies and observed child JVM coverage."""
+"""Build commit-bound Java test dependencies and observed child JVM coverage."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ import xml.etree.ElementTree as ET
 
 SCHEMA = 1
 MAX_INDEX_BYTES = 16 * 1024 * 1024
-SHA = re.compile(r"[0-9a-f]{40,64}")
 JAVA_TYPE = re.compile(r"(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*", re.ASCII)
 JDEPS_EDGE = re.compile(r"^\s+(\S+)\s+->\s+(\S+)\s+\S")
 COVERAGE_ENTRY = re.compile(r"^\s*[0-9a-f]+\s+[1-9]\d*\s+of\s+\d+\s+(\S+)$")
@@ -122,58 +121,6 @@ def write_index(root: Path, output: Path, kind: str, sources: dict[str, list[str
         "sources": sources,
     }, sort_keys=True) + "\n", encoding="utf-8")
     print(f"{kind}: {len(sources)} Java source files indexed at {output}")
-
-
-def load_index(path: Path, kind: str) -> tuple[str, dict[str, list[str]]]:
-    if path.is_symlink() or path.stat().st_size > MAX_INDEX_BYTES:
-        raise ValueError("Java test index is linked or exceeds the size limit")
-    with path.open(encoding="utf-8") as stream:
-        data = json.load(stream)
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("kind") != kind:
-        raise ValueError(f"unsupported Java test {kind} index")
-    checkout, sources = data.get("checkout"), data.get("sources")
-    if not isinstance(checkout, str) or not SHA.fullmatch(checkout) or not isinstance(sources, dict):
-        raise ValueError(f"invalid Java test {kind} index")
-    for source, tests in sources.items():
-        if not isinstance(source, str) or not isinstance(tests, list):
-            raise ValueError("invalid Java test index entry")
-        if not all(isinstance(test, str) for test in tests):
-            raise ValueError("invalid Java test index test path")
-    return checkout, sources
-
-
-def read_index(root: Path, variable: str, kind: str, base: str) -> tuple[str, dict[str, list[str]]]:
-    index_path = os.environ.get(variable)
-    if not index_path or not Path(index_path).is_file():
-        return "", {}
-    try:
-        checkout, sources = load_index(Path(index_path), kind)
-        if checkout == base:
-            return checkout, sources
-        if kind == "coverage" and coverage_still_applies(root, checkout, base):
-            return checkout, sources
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        print(f"Java test {kind} index unavailable: {error}", file=sys.stderr)
-    return "", {}
-
-
-def coverage_still_applies(root: Path, checkout: str, base: str) -> bool:
-    if subprocess.run(["git", "merge-base", "--is-ancestor", checkout, base], cwd=root,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-        return False
-    from ci_focused_tests import discover_test
-
-    # A newly added ordinary unit test cannot alter a previously observed child JVM route.
-    modules = maven_modules(root)
-    changed = git(root, "diff", "--name-status", "--no-renames", checkout, base)
-    for line in changed.splitlines():
-        status, _, path = line.partition("\t")
-        if path.endswith(".md"):
-            continue
-        test = discover_test(root, path, modules) if status == "A" else None
-        if not test or test.runner != "surefire":
-            return False
-    return True
 
 
 def download_coverage_tools(directory: Path) -> None:
