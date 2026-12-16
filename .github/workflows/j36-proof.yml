@@ -2,12 +2,12 @@ name: "J36 · 缓存组件隔离与 HBase 验证"
 on:
   workflow_call:
     inputs:
-      stage_tests:
-        description: Complete changed suites routed to J36.
-        required: true
-        type: string
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
+        required: true
+        type: string
+      stage_tests:
+        description: Complete changed suites routed to J36.
         required: true
         type: string
 
