@@ -14,6 +14,8 @@ import java.util.Objects;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /** Discovers provider factories once at process startup and validates configured identities. */
 final class BackendIdentityProviderFactories {
@@ -148,18 +150,32 @@ final class BackendIdentityProviderFactories {
     }
   }
 
+  static final class RejectedProviderException extends IllegalStateException {
+    private final CompletionStage<Void> cleanup;
+
+    RejectedProviderException(IllegalStateException failure, CompletionStage<Void> cleanup) {
+      super(failure.getMessage(), failure.getCause());
+      for (Throwable suppressed : failure.getSuppressed()) addSuppressed(suppressed);
+      this.cleanup = cleanup;
+    }
+
+    CompletionStage<Void> cleanup() { return cleanup; }
+  }
+
   private static IllegalStateException closeAndFail(BackendIdentityProvider provider,
       IllegalStateException failure) {
     try {
       provider.close();
     } catch (RuntimeException | Error cleanup) {
-      failure.addSuppressed(cleanup);
-    }
-    try {
-      provider.drained().toCompletableFuture().join();
-    } catch (RuntimeException | Error cleanup) {
       if (cleanup != failure) failure.addSuppressed(cleanup);
     }
-    return failure;
+    CompletionStage<Void> drained;
+    try {
+      drained = Objects.requireNonNull(provider.drained(), "provider drain stage");
+    } catch (RuntimeException | Error cleanup) {
+      if (cleanup != failure) failure.addSuppressed(cleanup);
+      drained = CompletableFuture.completedFuture(null);
+    }
+    return new RejectedProviderException(failure, drained);
   }
 }

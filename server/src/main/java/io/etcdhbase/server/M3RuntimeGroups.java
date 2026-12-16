@@ -646,8 +646,10 @@ final class M3RuntimeGroups implements AutoCloseable {
         catch (RuntimeException | Error cleanup) {
           if (cleanup != failure) failure.addSuppressed(cleanup);
         }
-        awaitCleanup(closeAfter(CompletableFuture.completedFuture(null), resources,
-            requestsDrained), deadline, failure);
+        CompletionStage<Void> rejectedProviderDrain =
+            failure instanceof BackendIdentityProviderFactories.RejectedProviderException rejected
+                ? rejected.cleanup() : CompletableFuture.completedFuture(null);
+        awaitCleanup(closeAfter(rejectedProviderDrain, resources, requestsDrained), deadline, failure);
         if (deadline.isExpired()) startupRollback.stopOwnerRenewalsAfterShutdownDeadline(failure);
       }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -1566,7 +1568,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
-  private static void awaitCleanup(CompletableFuture<Void> cleanup,
+  static void awaitCleanup(CompletableFuture<Void> cleanup,
       RuntimeShutdownDeadline deadline, Throwable primary) {
     try {
       cleanup.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);

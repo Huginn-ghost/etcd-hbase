@@ -143,14 +143,14 @@ public final class MutationForwardReceiver {
     CompletableFuture<Void> producerDrain = CompletableFuture.allOf(
         effectiveScope.cleanupOutcomeCompletion().toCompletableFuture(),
         effectiveScope.physicalProducersCompletion().toCompletableFuture());
-    CompletableFuture<Void> effectiveDrain = producerDrain;
-    CompletableFuture<Void> receiverDrain = new CompletableFuture<>();
+    CompletableFuture<Void> ticketSettlement = new CompletableFuture<>();
+    CompletableFuture<Void> effectiveDrain = CompletableFuture.allOf(producerDrain, ticketSettlement);
     RequestScope.ScopedCleanup parentRegistration = scope.registerScopedCleanup(
         () -> {
           if (scope.isCancelled()) effectiveScope.cancel();
           else effectiveScope.close();
         },
-        receiverDrain);
+        effectiveDrain);
     var ticketReference = new AtomicReference<BackupWriterTicket>();
     CompletableFuture<OwnerForwarding.Reply> execution;
     try {
@@ -160,60 +160,19 @@ public final class MutationForwardReceiver {
         closeScopeRegistration(parentRegistration);
       } catch (RuntimeException | Error cleanupFailure) {
         if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+      } finally {
+        ticketSettlement.complete(null);
       }
-      finishReceiverDrain(effectiveDrain, receiverDrain, ticketReference.get(), scope, true);
       throw failure;
     }
-    CompletableFuture<OwnerForwarding.Reply> receiverResponse = execution
-        .handle((reply, failure) -> new ForwardResult(reply, failure))
+    return execution.handle((reply, failure) -> new ForwardResult(reply, failure))
         .thenApply(result -> {
           if (result.failure() != null) recordFailure("receiver-execution", result.failure());
           Throwable closeFailure = closeParentScopeRegistration(parentRegistration);
-          Throwable operationFailure = unwrapOrNull(result.failure());
-          boolean retainTicket = closeFailure != null
-              || operationFailure != null && !safeToRelease(operationFailure)
-              || result.reply() instanceof OwnerForwarding.Unknown unknown
-                  && uncertain(unknown.category());
-          finishReceiverDrain(effectiveDrain, receiverDrain, ticketReference.get(), scope,
-              retainTicket);
+          finishTicketAfterDrain(result, closeFailure, producerDrain, ticketSettlement,
+              ticketReference, scope);
           return projectRequestReply(result, closeFailure);
         });
-    // Keep receiver cleanup attached if the RPC cancels the response future it receives.
-    return receiverResponse.thenApply(reply -> reply);
-  }
-
-  private void finishReceiverDrain(CompletableFuture<Void> effectiveDrain,
-      CompletableFuture<Void> receiverDrain, BackupWriterTicket ticket, RequestScope scope,
-      boolean retainTicket) {
-    effectiveDrain.whenComplete((ignored, drainFailure) -> {
-      if (drainFailure != null) {
-        Throwable cause = CompletionFailures.unwrapCompletion(drainFailure);
-        recordFailure("receiver-drain", cause);
-        receiverDrain.completeExceptionally(cause);
-        return;
-      }
-      if (retainTicket) {
-        receiverDrain.complete(null);
-        return;
-      }
-      CompletableFuture<Void> release;
-      try {
-        release = releaseTicket(ticket, scope);
-      } catch (RuntimeException | Error failure) {
-        recordFailure("receiver-ticket-release", failure);
-        receiverDrain.completeExceptionally(failure);
-        return;
-      }
-      release.whenComplete((released, releaseFailure) -> {
-        if (releaseFailure == null) {
-          receiverDrain.complete(null);
-          return;
-        }
-        Throwable cause = CompletionFailures.unwrapCompletion(releaseFailure);
-        recordFailure("receiver-ticket-release", cause);
-        receiverDrain.completeExceptionally(cause);
-      });
-    });
   }
 
   private void finishTicketAfterDrain(ForwardResult result, Throwable closeFailure,
