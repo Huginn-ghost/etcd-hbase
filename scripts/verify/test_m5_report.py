@@ -889,7 +889,7 @@ class M5J56PackageReportTest(unittest.TestCase):
             "tracked_dirty": False,
             "checkout": self.head,
             "source_tree": self.tree,
-            "command": ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+            "command": ["-B", "-ntp", "-U", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
                         "-Dj03.skipWire=true", "clean", "install"],
             "builds": [
                 {"run": run_number, "test_execution": "not-run",
@@ -1120,6 +1120,20 @@ class M5J56PackageReportTest(unittest.TestCase):
                     m5_report.ReportError,
                     "runtime package does not match|runtime manifest does not match"):
                 m5_report._j56_package_input_evidence(self.repo, self.artifact_root, source)
+
+    def test_artifact_only_evidence_matches_the_generated_maven_command(self):
+        script = Path(__file__).with_name("maven-reproducible-build.py")
+        spec = importlib.util.spec_from_file_location("maven_reproducible_j56", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.build["command"] = module.maven_command(["m0-public"], "install", artifact_only=True)[1:]
+        self._write("reproducible/summary.json", self.build)
+        m5_report._validate_j56_build(self.run, self.artifact_root)
+        for argument in ("-U", "-DskipTests=true", "-DskipITs=true", "-Dj03.skipWire=true"):
+            altered = dict(self.build, command=[item for item in self.build["command"] if item != argument])
+            self._write("reproducible/summary.json", altered)
+            with self.subTest(argument=argument), self.assertRaises(m5_report.ReportError):
+                m5_report._validate_j56_build(self.run, self.artifact_root)
 
     def test_artifact_only_contract_rejects_missing_failsafe_skip_flag(self):
         self.build["command"].remove("-DskipITs=true")
