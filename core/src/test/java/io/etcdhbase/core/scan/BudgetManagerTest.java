@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StoragePage;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -20,6 +22,70 @@ class BudgetManagerTest {
   private static final BudgetManager.Limits GROUP = new BudgetManager.Limits(2, 2, 1, 1, 1, 2048, 4096);
   private static final BudgetManager.Limits REQUEST = new BudgetManager.Limits(1, 2, 1, 1, 1, 1024, 2048);
   private static final BudgetManager.Reservation MEMORY = new BudgetManager.Reservation(512, 512, 512, 512);
+
+  @Test
+  void reportsMemoryWorkAndReadBudgetRejectionsWithoutChangingAdmissionResults() throws Exception {
+    var manager = new BudgetManager(GLOBAL, Map.of("alpha", GROUP), REQUEST);
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    var scope = RequestScope.withoutDeadline();
+    scope.attachResourceRejectionObserver(UUID.fromString("daf6bb4b-ec06-421d-97a4-56e2c944b3d1"),
+        "KV_UNARY", rejections::add);
+    var readLimits = new BudgetManager.ReadLimits(1, 4, 1, 1, 1);
+    try (scope; var account = manager.admit("alpha", scope, MEMORY, readLimits)) {
+      var scanner = account.tryAcquire(BudgetManager.Work.scan()).orElseThrow();
+      assertTrue(account.tryAcquire(BudgetManager.Work.scan()).isEmpty());
+      scanner.close();
+      try (var head = account.tryRetain(BudgetManager.Memory.HEAD, 512).orElseThrow()) {
+        assertTrue(account.tryRetain(BudgetManager.Memory.HEAD, 1).isEmpty());
+      }
+      account.chargeInternalScanPage(1, 4, 1);
+      BackendFailure scanFailure = assertThrows(BackendFailure.class,
+          () -> account.chargeInternalScanPage(1, 0, 1));
+      assertEquals(BackendFailure.Category.RESOURCE_LIMIT, scanFailure.category());
+    }
+
+    assertEquals(3, rejections.size());
+    assertRejection(rejections.get(0), RequestScope.ResourceRejectionReason.BUDGET_SCAN_WORK,
+        RequestScope.ResourceScope.GLOBAL, RequestScope.ResourceDimension.SCANNERS, 1, 1, 1);
+    assertRejection(rejections.get(1), RequestScope.ResourceRejectionReason.BUDGET_MEMORY_RESERVATION,
+        RequestScope.ResourceScope.ACCOUNT, RequestScope.ResourceDimension.MEMORY_BYTES, 512, 512, 1);
+    assertRejection(rejections.get(2), RequestScope.ResourceRejectionReason.BUDGET_SCAN_READ,
+        RequestScope.ResourceScope.REQUEST, RequestScope.ResourceDimension.PHYSICAL_ROWS, 1, 1, 1);
+    assertEquals(0, manager.snapshot().requests());
+    assertEquals(0, manager.snapshot().allocatedBytes());
+  }
+
+  @Test
+  void reportsConfiguredMemoryAdmissionFailureAndAllowsAnInLimitReservation() throws Exception {
+    var manager = new BudgetManager(GLOBAL, Map.of("alpha", GROUP), REQUEST);
+    var firstScope = RequestScope.withoutDeadline();
+    var secondScope = RequestScope.withoutDeadline();
+    var rejectedScope = RequestScope.withoutDeadline();
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    rejectedScope.attachResourceRejectionObserver(
+        UUID.fromString("02bb3276-d63e-4e31-9300-63a98c40e3a1"), "KV_UNARY", rejections::add);
+    try (firstScope; secondScope; rejectedScope;
+        var first = manager.admit("alpha", firstScope, MEMORY);
+        var second = manager.admit("alpha", secondScope, MEMORY)) {
+      assertThrows(BackendFailure.class, () -> manager.admit("alpha", rejectedScope, MEMORY));
+      assertEquals(1, rejections.size());
+      assertRejection(rejections.get(0), RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION,
+          RequestScope.ResourceScope.GROUP, RequestScope.ResourceDimension.CONCURRENT_REQUESTS,
+          2, 2, 1);
+    }
+    assertEquals(0, manager.snapshot().requests());
+  }
+
+  private static void assertRejection(RequestScope.ResourceRejection rejection,
+      RequestScope.ResourceRejectionReason reason, RequestScope.ResourceScope scope,
+      RequestScope.ResourceDimension dimension, long used, long capacity, long attempted) {
+    assertEquals(reason, rejection.reason());
+    assertEquals(scope, rejection.capacity().scope());
+    assertEquals(dimension, rejection.capacity().dimension());
+    assertEquals(used, rejection.capacity().used());
+    assertEquals(capacity, rejection.capacity().capacity());
+    assertEquals(attempted, rejection.capacity().attempted());
+  }
 
   @Test
   void invalidReadLimitsCannotConsumeAdmissionOrMemory() throws Exception {
@@ -40,17 +106,29 @@ class BudgetManagerTest {
   @Test
   void serviceMemoryUsesGlobalAndGroupCapacityWithoutTakingRequestAdmission() throws Exception {
     var manager = new BudgetManager(GLOBAL, Map.of("alpha", GROUP, "beta", GROUP, "gamma", GROUP), REQUEST);
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    UUID traceId = UUID.fromString("cda9acb1-6963-41d2-8a52-fcfa6f96f32f");
     try (var alphaScope = RequestScope.withoutDeadline();
          var betaScope = RequestScope.withoutDeadline();
          var requestScope = RequestScope.withoutDeadline();
          var alpha = manager.reserveServiceMemory("alpha", alphaScope, 3072);
          var beta = manager.reserveServiceMemory("beta", betaScope, 4096);
          var rest = manager.reserveServiceMemory("alpha", alphaScope, 1024)) {
+      requestScope.attachResourceRejectionObserver(traceId, "KV_UNARY", rejections::add);
       assertEquals(0, manager.snapshot().requests());
       assertEquals(8192, manager.snapshot().reservedBytes());
       assertEquals(8192, manager.snapshot().allocatedBytes());
       assertThrows(BackendFailure.class, () -> manager.reserveServiceMemory("gamma", requestScope, 1));
+      assertEquals(1, rejections.size());
+      assertEquals(traceId, rejections.get(0).traceId());
+      assertRejection(rejections.get(0), RequestScope.ResourceRejectionReason.BUDGET_SERVICE_MEMORY,
+          RequestScope.ResourceScope.GLOBAL, RequestScope.ResourceDimension.MEMORY_BYTES,
+          8192, 8192, 1);
       assertThrows(BackendFailure.class, () -> manager.admit("alpha", requestScope, MEMORY));
+      assertEquals(2, rejections.size());
+      assertRejection(rejections.get(1), RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION,
+          RequestScope.ResourceScope.GLOBAL, RequestScope.ResourceDimension.MEMORY_BYTES,
+          8192, 8192, MEMORY.total());
       alpha.close();
       try (var request = manager.admit("alpha", requestScope, MEMORY)) {
         assertEquals(1, manager.snapshot().requests());
@@ -58,6 +136,7 @@ class BudgetManagerTest {
         assertFalse(beta.permits(request));
       }
       assertFalse(alpha.isActive());
+      assertEquals(2, rejections.size(), "an in-limit admission must not be diagnosed as rejected");
     }
     assertEquals(0, manager.snapshot().requests());
     assertEquals(0, manager.snapshot().reservedBytes());

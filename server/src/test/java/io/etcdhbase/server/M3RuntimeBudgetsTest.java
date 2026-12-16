@@ -11,7 +11,9 @@ import io.etcdhbase.server.commit.LeaseBudgetProfile;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3MemoryReservations;
 import io.etcdhbase.server.config.RuntimeConfiguration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class M3RuntimeBudgetsTest {
@@ -127,10 +129,23 @@ class M3RuntimeBudgetsTest {
         256L << 20, 1_572_864, 2, 16, 60_000);
     var budgets = M3RuntimeBudgets.create(configuration, activation);
     var reservation = new BudgetManager.Reservation(0, 1, 1, 0, 160L << 20);
-    try (var first = RequestScope.withoutDeadline(); var second = RequestScope.withoutDeadline();
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    var second = RequestScope.withoutDeadline();
+    second.attachResourceRejectionObserver(
+        UUID.fromString("44d98e38-7c95-4c23-a5c3-cc229ee7c616"), "KV_UNARY", rejections::add);
+    try (var first = RequestScope.withoutDeadline(); second;
          var admitted = budgets.admit("a", first, reservation)) {
       var failure = assertThrows(BackendFailure.class, () -> budgets.admit("b", second, reservation));
       assertEquals(BackendFailure.Category.RESOURCE_LIMIT, failure.category());
+      assertEquals(1, rejections.size());
+      var rejection = rejections.get(0);
+      assertEquals(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION,
+          rejection.reason());
+      assertEquals(RequestScope.ResourceScope.GLOBAL, rejection.capacity().scope());
+      assertEquals(RequestScope.ResourceDimension.MEMORY_BYTES,
+          rejection.capacity().dimension());
+      assertTrue(rejection.capacity().used() + rejection.capacity().attempted()
+          > rejection.capacity().capacity());
     }
     assertEquals(0, budgets.snapshot().reservedBytes());
     try (var scope = RequestScope.withoutDeadline();

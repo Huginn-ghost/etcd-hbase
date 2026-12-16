@@ -7,9 +7,12 @@ import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.grpc.RequestCompletionRecorder;
+import io.etcdhbase.grpc.RequestScopeInterceptor;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -23,11 +26,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Full bounded-dimension counters, with rate-limited summaries for unexpected failures only. */
-public final class RequestMetrics implements RequestCompletionRecorder {
+public final class RequestMetrics implements RequestCompletionRecorder,
+    RequestScopeInterceptor.ResourceRejectionRecorder {
   private static final Logger LOGGER = LoggerFactory.getLogger(RequestMetrics.class);
   private static final Pattern TRACE_ID =
       Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
   static final long WARNING_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
+  private static final int RESOURCE_REJECTION_HISTORY_LIMIT = 64;
+  private final Object resourceRejectionLock = new Object();
+  private final ArrayDeque<RequestScope.ResourceRejection> resourceRejectionHistory =
+      new ArrayDeque<>();
+  private final Map<RequestScope.ResourceRejectionReason, LongAdder> resourceRejectionCounts;
   private final Map<Series, Counter> counters;
   private final Map<PutStage, StageCounter> putStages;
   private final Map<TxnStage, StageCounter> txnStages;
@@ -98,6 +107,7 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   private final LongSupplier nanoTime;
   private final Consumer<FailureSummary> warnings;
   private final AtomicLong lastWarningNanos;
+  private final AtomicLong lastResourceRejectionWarningNanos;
 
   public RequestMetrics() {
     this(System::nanoTime, RequestMetrics::logSummary);
@@ -107,6 +117,14 @@ public final class RequestMetrics implements RequestCompletionRecorder {
     this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     this.warnings = Objects.requireNonNull(warnings, "warnings");
     lastWarningNanos = new AtomicLong(nanoTime.getAsLong() - WARNING_INTERVAL_NANOS);
+    lastResourceRejectionWarningNanos =
+        new AtomicLong(nanoTime.getAsLong() - WARNING_INTERVAL_NANOS);
+    Map<RequestScope.ResourceRejectionReason, LongAdder> rejectionCounts =
+        new EnumMap<>(RequestScope.ResourceRejectionReason.class);
+    for (RequestScope.ResourceRejectionReason reason : RequestScope.ResourceRejectionReason.values()) {
+      rejectionCounts.put(reason, new LongAdder());
+    }
+    resourceRejectionCounts = Map.copyOf(rejectionCounts);
     Map<Series, Counter> initialized = new HashMap<>();
     for (MethodClass methodClass : MethodClass.values()) {
       for (Outcome outcome : Outcome.values())
@@ -212,6 +230,51 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   public Optional<BudgetManager.AdmissionFailureSnapshot>
       watchReplayLookupAdmissionFailure() {
     return Optional.ofNullable(watchReplayLookupAdmissionFailure.get());
+  }
+
+  @Override
+  public void recordResourceRejection(RequestScope.ResourceRejection rejection) {
+    Objects.requireNonNull(rejection, "rejection");
+    if (!TRACE_ID.matcher(rejection.traceId().toString()).matches()) {
+      throw new IllegalArgumentException("resource rejection trace ID must be a UUID");
+    }
+    MethodClass.valueOf(rejection.methodClass());
+    resourceRejectionCounts.get(rejection.reason()).increment();
+    synchronized (resourceRejectionLock) {
+      if (resourceRejectionHistory.size() == RESOURCE_REJECTION_HISTORY_LIMIT) {
+        resourceRejectionHistory.removeFirst();
+      }
+      resourceRejectionHistory.addLast(rejection);
+    }
+    if (reserveResourceRejectionWarning()) logResourceRejection(rejection);
+  }
+
+  public List<RequestScope.ResourceRejection> resourceRejectionHistory() {
+    synchronized (resourceRejectionLock) {
+      return List.copyOf(resourceRejectionHistory);
+    }
+  }
+
+  public Map<RequestScope.ResourceRejectionReason, Long> resourceRejectionCounts() {
+    Map<RequestScope.ResourceRejectionReason, Long> snapshot =
+        new EnumMap<>(RequestScope.ResourceRejectionReason.class);
+    resourceRejectionCounts.forEach((reason, count) -> snapshot.put(reason, count.sum()));
+    return Map.copyOf(snapshot);
+  }
+
+  private boolean reserveResourceRejectionWarning() {
+    long now = nanoTime.getAsLong();
+    long previous = lastResourceRejectionWarningNanos.get();
+    return now - previous >= WARNING_INTERVAL_NANOS
+        && lastResourceRejectionWarningNanos.compareAndSet(previous, now);
+  }
+
+  private static void logResourceRejection(RequestScope.ResourceRejection rejection) {
+    var capacity = rejection.capacity();
+    LOGGER.warn("resource_rejection method_class={} trace_id={} reason={} resource_scope={}"
+            + " dimension={} used={} capacity={} attempted={}",
+        rejection.methodClass(), rejection.traceId(), rejection.reason(), capacity.scope(),
+        capacity.dimension(), capacity.used(), capacity.capacity(), capacity.attempted());
   }
 
   public void recordTxnStage(TxnStage stage, long elapsedNanos) {

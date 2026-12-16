@@ -1,7 +1,9 @@
 package io.etcdhbase.grpc;
 
+import com.google.protobuf.MessageLite;
 import io.etcdhbase.core.request.RequestScope;
 import io.grpc.Context;
+import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -20,14 +22,22 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
  * Enforces bounded admission and propagates client/server deadlines into request-owned resources.
  */
 public final class RequestScopeInterceptor implements ServerInterceptor, AutoCloseable {
-  private record AdmissionAttempt(Status rejection, boolean capacityExhausted) { }
+  private record AdmissionAttempt(Status rejection, boolean capacityExhausted,
+      int activeAtRejection) { }
+
+  @FunctionalInterface
+  public interface ResourceRejectionRecorder {
+    void recordResourceRejection(RequestScope.ResourceRejection rejection);
+  }
 
   static final Context.Key<RequestScope> SCOPE = Context.key("etcd-hbase-request-scope");
   static final Context.Key<String> TRACE = Context.key("etcd-hbase-trace-id");
@@ -133,12 +143,19 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         return rejectAfterFirstMessage(call, fullMethodName, methodClass, rejected);
       }
       if (attempt.capacityExhausted()) {
+        UUID traceId = UUID.randomUUID();
         try (var scope = RequestScope.withTimeout(timeout)) {
-          scope.close();
+          scope.attachResourceRejectionObserver(traceId, methodClass.name(),
+              this::recordResourceRejection);
+          scope.recordResourceRejection(
+              RequestScope.ResourceRejectionReason.GRPC_CONCURRENT_REQUEST_LIMIT,
+              new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.RPC,
+                  RequestScope.ResourceDimension.CONCURRENT_REQUESTS,
+                  attempt.activeAtRejection(), maxConcurrentRequests, 1));
           record(
               methodClass,
               RequestCompletionRecorder.Outcome.RESOURCE_EXHAUSTED,
-              UUID.randomUUID().toString(),
+              traceId.toString(),
               scope,
               0);
         }
@@ -159,7 +176,9 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
         return new ServerCall.Listener<>() {};
       }
-      return lifecycle.start(headers, next);
+      var requestScope = new AtomicReference<RequestScope>();
+      var listener = lifecycle.start(headers, observedHandler(next, methodClass, requestScope));
+      return observeOversizedMessages(listener, requestScope.get());
     } catch (RuntimeException failure) {
       if (lifecycle != null) lifecycle.fail(failure);
       else {
@@ -191,7 +210,10 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
         return new ServerCall.Listener<>() {};
       }
-      return lifecycle.awaitRecovery(headers, next, scheduler, timeout);
+      var requestScope = new AtomicReference<RequestScope>();
+      var listener = lifecycle.awaitRecovery(headers,
+          observedHandler(next, methodClass, requestScope), scheduler, timeout);
+      return observeOversizedMessages(listener, requestScope.get());
     } catch (RuntimeException failure) {
       if (lifecycle != null) lifecycle.fail(failure);
       else {
@@ -259,20 +281,67 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
   private AdmissionAttempt acquire(String fullMethodName) {
     synchronized (gate) {
       if (closing) {
-        return new AdmissionAttempt(Status.UNAVAILABLE.withDescription("runtime is draining"), false);
+        return new AdmissionAttempt(Status.UNAVAILABLE.withDescription("runtime is draining"), false, 0);
       }
       try {
         Optional<Status> rejected = Objects.requireNonNull(
             runtimeAdmission.apply(fullMethodName), "admission result");
-        if (rejected.isPresent()) return new AdmissionAttempt(rejected.orElseThrow(), false);
+        if (rejected.isPresent()) return new AdmissionAttempt(rejected.orElseThrow(), false, 0);
       } catch (RuntimeException failure) {
         observationFailures.incrementAndGet();
         return new AdmissionAttempt(
-            Status.UNAVAILABLE.withDescription("runtime admission is unavailable"), false);
+            Status.UNAVAILABLE.withDescription("runtime admission is unavailable"), false, 0);
       }
-      return admission.tryAcquire() ? new AdmissionAttempt(null, false)
-          : new AdmissionAttempt(
-              Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), true);
+      if (admission.tryAcquire()) return new AdmissionAttempt(null, false, 0);
+      return new AdmissionAttempt(
+          Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), true,
+          maxConcurrentRequests - admission.availablePermits());
+    }
+  }
+
+  private <RequestT, ResponseT> ServerCallHandler<RequestT, ResponseT> observedHandler(
+      ServerCallHandler<RequestT, ResponseT> next,
+      RequestCompletionRecorder.MethodClass methodClass,
+      AtomicReference<RequestScope> requestScope) {
+    return (call, headers) -> {
+      RequestScope scope = currentScope();
+      scope.attachResourceRejectionObserver(UUID.fromString(currentTraceId()),
+          methodClass.name(), this::recordResourceRejection);
+      requestScope.set(scope);
+      return next.startCall(call, headers);
+    };
+  }
+
+  private <RequestT> ServerCall.Listener<RequestT> observeOversizedMessages(
+      ServerCall.Listener<RequestT> listener, RequestScope scope) {
+    if (scope == null) return listener;
+    var recorded = new AtomicBoolean();
+    return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
+      @Override
+      public void onMessage(RequestT message) {
+        recordOversizedMessage(scope, message, recorded);
+        super.onMessage(message);
+      }
+    };
+  }
+
+  private void recordOversizedMessage(RequestScope scope, Object message,
+      AtomicBoolean recorded) {
+    if (!(message instanceof MessageLite wire)
+        || wire.getSerializedSize() <= maxRequestBytes
+        || !recorded.compareAndSet(false, true)) return;
+    long attemptedBytes = Math.min((long) wire.getSerializedSize(), (long) maxRequestBytes + 1);
+    scope.recordResourceRejection(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
+        new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.RPC,
+            RequestScope.ResourceDimension.REQUEST_BYTES, 0, maxRequestBytes, attemptedBytes));
+  }
+
+  private void recordResourceRejection(RequestScope.ResourceRejection rejection) {
+    if (!(recorder instanceof ResourceRejectionRecorder observer)) return;
+    try {
+      observer.recordResourceRejection(rejection);
+    } catch (RuntimeException failure) {
+      observationFailures.incrementAndGet();
     }
   }
 
