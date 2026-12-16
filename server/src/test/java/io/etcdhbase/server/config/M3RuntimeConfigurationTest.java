@@ -219,6 +219,33 @@ class M3RuntimeConfigurationTest {
     }
   }
 
+  @Test
+  void staticPeerMemberIdIsOptionalAndValidatedAsUint64() {
+    String legacy = staticOwnerConfiguration();
+    assertNull(load(legacy).ownerForwarding().peers().get(0).memberId());
+    String configured = legacy.replace("9223372036854775808", "18446744073709551615")
+        .replace("\"peer_identity\":\"owner-one.example\"",
+        "\"peer_identity\":\"owner-one.example\",\"member_id\":\"18446744073709551615\"");
+    assertEquals("18446744073709551615", load(configured).ownerForwarding().peers().get(0).memberId());
+    for (String invalid : new String[] {"0", "01", "18446744073709551616", "-1"}) {
+      assertThrows(IllegalArgumentException.class,
+          () -> load(configured.replace("18446744073709551615", invalid)));
+    }
+  }
+
+  @Test
+  void rejectsLocalStaticPeerMemberIdThatDiffersFromRuntime() {
+    String legacy = staticOwnerConfiguration();
+    String mismatched = legacy.replace("\"peer_identity\":\"owner-one.example\"",
+        "\"peer_identity\":\"owner-one.example\",\"member_id\":\"3\"");
+    var failure = assertThrows(IllegalArgumentException.class, () -> load(mismatched));
+    assertEquals("configuration violates its JSON schema", failure.getMessage());
+    String matching = mismatched.replace("\"member_id\":\"3\"",
+        "\"member_id\":\"9223372036854775808\"");
+    assertEquals("9223372036854775808", load(matching).ownerForwarding().peers().get(0).memberId());
+    assertNull(load(legacy).ownerForwarding().peers().get(0).memberId());
+  }
+
   private static M3RuntimeConfiguration load(String json) {
     return new M3RuntimeConfigurationLoader()
         .load(new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8)));

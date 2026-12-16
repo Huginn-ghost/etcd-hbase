@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,9 +57,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -70,6 +73,135 @@ class DynamicOwnerForwardingTest {
   private static final String TRUST = "trust-a";
 
   @TempDir Path temporaryDirectory;
+
+  @Test
+  void reproducesStatusDigestMissWhileTheCurrentOwnerBindingIsReadable() throws Exception {
+    try (TestTlsCertificate ownerCertificate = certificate("new-owner", 2)) {
+      var issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+      Fixture fixture = new Fixture();
+      MemberIdentity owner = fixture.register(2, 2, 23_802, "new-pod-uid",
+          ownerCertificate, issuer);
+      String ownerInstance = OwnerIncarnation.newIdForRouteKey(
+          owner.claims().ownerRouteKey(), owner.claims().memberId(), owner.claims().incarnation());
+
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+        OptionalLong oldStatusLookup = fixture.lifecycle.memberIdForInstanceDigest(GROUP,
+            OwnerIncarnation.digestFromInstance(ownerInstance).orElseThrow(), scope).join();
+        DeploymentBinding currentBinding = owner.service().resolveOwnerBinding(
+            owner.claims().memberId(), owner.claims().ownerRouteKey(), scope).join().orElseThrow();
+
+        assertFalse(oldStatusLookup.isPresent());
+        assertEquals(owner.claims().memberId(), currentBinding.memberId());
+      }
+    }
+  }
+
+  @Test
+  void resolvesOnlyTheCurrentDynamicOwnerIncarnationForStatus() throws Exception {
+    try (TestTlsCertificate replicaCertificate = certificate("old-replica", 1);
+         TestTlsCertificate ownerCertificate = certificate("new-owner", 2)) {
+      var issuer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+      Fixture fixture = new Fixture();
+      MemberIdentity owner = fixture.register(2, 2, 23_802, "new-pod-uid",
+          ownerCertificate, issuer);
+      Path trustedCa = writeTrustedCertificate(ownerCertificate);
+      try (OwnerForwardingRuntime forwarding = dynamicStatusForwardingRuntime(
+          replicaCertificate, trustedCa)) {
+        forwarding.register(GROUP, (peer, request, scope) -> CompletableFuture.completedFuture(
+            new OwnerForwarding.Unknown(io.etcdhbase.core.error.BackendFailure.Category.UNAVAILABLE)),
+            owner.service());
+        String current = OwnerIncarnation.newIdForRouteKey(owner.claims().ownerRouteKey(),
+            owner.claims().memberId(), owner.claims().incarnation());
+        String staleIncarnation = OwnerIncarnation.newIdForRouteKey(owner.claims().ownerRouteKey(),
+            owner.claims().memberId(), owner.claims().incarnation() + 1);
+        String mismatchedMember = OwnerIncarnation.newIdForRouteKey(owner.claims().ownerRouteKey(),
+            owner.claims().memberId() + 1, owner.claims().incarnation());
+
+        try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+          assertEquals(OptionalLong.of(owner.claims().memberId()), forwarding
+              .resolveStatusOwnerMemberId(GROUP, current, scope).join());
+          assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP, staleIncarnation, scope)
+              .join().isPresent());
+          assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP, mismatchedMember, scope)
+              .join().isPresent());
+        }
+
+        try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+          owner.service().revokeAndWithdraw(owner.authorizedIdentity(), scope)
+              .toCompletableFuture().join();
+        }
+        try (var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+          CompletionException failure = assertThrows(CompletionException.class,
+              () -> forwarding.resolveStatusOwnerMemberId(GROUP, current, scope).join());
+          assertInstanceOf(MemberDirectoryLifecycle.DirectoryFailure.class, failure.getCause());
+        }
+      }
+    }
+  }
+
+  @Test
+  void resolvesStaticStatusMembersOnlyForUniqueWellFormedPeerMappings() throws Exception {
+    try (TestTlsCertificate localCertificate = certificate("local-owner", 1)) {
+      Path trustedCa = writeTrustedCertificate(localCertificate);
+      var knownPeers = List.of(
+          new M3RuntimeConfiguration.OwnerPeer("local", "127.0.0.1", 23_801,
+              "local-owner.example", "1"),
+          new M3RuntimeConfiguration.OwnerPeer("remote", "127.0.0.1", 23_802,
+              "remote-owner.example", "2"),
+          new M3RuntimeConfiguration.OwnerPeer("unmapped", "127.0.0.1", 23_804,
+              "unmapped-owner.example"),
+          new M3RuntimeConfiguration.OwnerPeer("malformed", "127.0.0.1", 23_806,
+              "m3.name-looks-like-member.example"));
+      try (OwnerForwardingRuntime forwarding = staticForwardingRuntime(
+          localCertificate, trustedCa, knownPeers);
+           var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+        assertEquals(OptionalLong.of(1), forwarding.resolveStatusOwnerMemberId(
+            GROUP, OwnerIncarnation.newId("local"), scope).join());
+        assertEquals(OptionalLong.of(2), forwarding.resolveStatusOwnerMemberId(
+            GROUP, OwnerIncarnation.newId("remote"), scope).join());
+        assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,
+            OwnerIncarnation.newId("unmapped"), scope).join().isPresent());
+        assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,
+            OwnerIncarnation.newId("malformed"), scope).join().isPresent());
+        assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,
+            OwnerIncarnation.newId("removed-peer"), scope).join().isPresent());
+        String mismatched = OwnerIncarnation.newIdForRouteKey(
+            OwnerIncarnation.routeKey("remote"), 3, 1);
+        assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP, mismatched, scope)
+            .join().isPresent());
+      }
+      List<M3RuntimeConfiguration.OwnerPeer> ambiguousPeers = new ArrayList<>(knownPeers);
+      ambiguousPeers.add(new M3RuntimeConfiguration.OwnerPeer("other-remote", "127.0.0.1",
+          23_805, "other-owner.example", "2"));
+      try (OwnerForwardingRuntime forwarding = staticForwardingRuntime(
+          localCertificate, trustedCa, ambiguousPeers);
+           var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+        assertFalse(forwarding.resolveStatusOwnerMemberId(GROUP,
+            OwnerIncarnation.newId("remote"), scope).join().isPresent());
+      }
+    }
+  }
+
+  private OwnerForwardingRuntime staticForwardingRuntime(TestTlsCertificate localCertificate,
+      Path trustedCa, List<M3RuntimeConfiguration.OwnerPeer> peers) throws IOException {
+    var settings = new M3RuntimeConfiguration.OwnerForwardingSettings("127.0.0.1", 23_890,
+        localCertificate.certificate().toString(), localCertificate.privateKey().toString(),
+        trustedCa.toString(), peers);
+    return new OwnerForwardingRuntime("local", settings,
+        new OwnerForwardingRuntime.RequestLimits(65_536, 1, 262_144), 5_000, 5_000);
+  }
+
+  private OwnerForwardingRuntime dynamicStatusForwardingRuntime(
+      TestTlsCertificate localCertificate, Path trustedCa) throws IOException {
+    var identity = new M3RuntimeConfiguration.OwnerIdentitySettings(
+        temporaryDirectory.resolve("assertions").toString(),
+        temporaryDirectory.resolve("issuer-public.pem").toString(), "POD_UID", "POD_IP");
+    var settings = new M3RuntimeConfiguration.OwnerForwardingSettings("127.0.0.1", 23_891,
+        localCertificate.certificate().toString(), localCertificate.privateKey().toString(),
+        trustedCa.toString(), List.of(), identity);
+    return new OwnerForwardingRuntime("replica", settings,
+        new OwnerForwardingRuntime.RequestLimits(65_536, 1, 262_144), 5_000, 5_000);
+  }
 
   @Test
   void resolvesPublishedPodRouteAndAuthenticatesExactPeerCertificate() throws Exception {
@@ -328,6 +460,15 @@ class DynamicOwnerForwardingTest {
     return ByteKey.copyOf(MessageDigest.getInstance("SHA-256").digest(value));
   }
 
+  private static ByteKey deploymentInstanceDigest(String instanceId) throws Exception {
+    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    digest.update("etcd-hbase/m5/deployment-instance/v1".getBytes(StandardCharsets.US_ASCII));
+    byte[] instance = instanceId.getBytes(StandardCharsets.UTF_8);
+    digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(instance.length).array());
+    digest.update(instance);
+    return ByteKey.copyOf(digest.digest());
+  }
+
   private record MemberIdentity(OwnerIdentityAssertion.Claims claims,
       MemberDirectoryService service, AuthorizedBackendIdentity authorizedIdentity) {}
 
@@ -460,7 +601,7 @@ class DynamicOwnerForwardingTest {
       var route = verified.ownerRoute();
       var configuration = new DeploymentMemberConfiguration(TRUST, GROUP, memberId, incarnation,
           "provider-" + memberId, "realm-a", "profile-a", digest(3),
-          sha256(instanceId.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+          deploymentInstanceDigest(instanceId),
           Set.of("read", "write"), List.of(URI.create("https://member-" + memberId
               + ".example:2379")), Optional.of(route), 60_000, verified.expiresAtEpochMillis());
       DeploymentBindingAuthorizer authorizer = (identity, member, scope) ->

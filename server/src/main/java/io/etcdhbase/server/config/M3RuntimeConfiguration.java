@@ -67,7 +67,8 @@ public record M3RuntimeConfiguration(
     }
   }
 
-  public record OwnerPeer(String instanceId, String host, int port, String peerIdentity) {
+  public record OwnerPeer(String instanceId, String host, int port, String peerIdentity,
+      @JsonProperty(required = false) String memberId) {
     public OwnerPeer {
       if (instanceId == null || !instanceId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
           || host == null || host.isBlank() || host.length() > 253
@@ -75,6 +76,19 @@ public record M3RuntimeConfiguration(
           || !peerIdentity.matches("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")) {
         throw new IllegalArgumentException("invalid authenticated owner peer");
       }
+      if (memberId != null) {
+        try {
+          if (!memberId.matches("[1-9][0-9]{0,19}") || Long.parseUnsignedLong(memberId) == 0) {
+            throw new NumberFormatException();
+          }
+        } catch (NumberFormatException invalid) {
+          throw new IllegalArgumentException("owner peer member ID must be a nonzero uint64", invalid);
+        }
+      }
+    }
+
+    public OwnerPeer(String instanceId, String host, int port, String peerIdentity) {
+      this(instanceId, host, port, peerIdentity, null);
     }
   }
 
@@ -340,6 +354,9 @@ public record M3RuntimeConfiguration(
       if (ownerInstanceId == null || ownerInstanceId.isBlank() || ownerInstanceId.length() > 128
           || localPeer == null || localPeer.port() != ownerForwarding.port()) {
         throw new IllegalArgumentException("local owner instance must match its forwarding listener");
+      }
+      if (localPeer.memberId() != null && !localPeer.memberId().equals(memberId)) {
+        throw new IllegalArgumentException("local owner peer member ID must match runtime member ID");
       }
     }
   }
