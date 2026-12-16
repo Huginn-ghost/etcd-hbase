@@ -177,9 +177,9 @@ public final class IdentityProviderTck {
           "different accounts must not share a provider context reference");
       await(primary.retire(second), timeout);
       // A completed result or retirement need not release an outstanding notification slot.
-      // Use a fresh provider for each error category so capacity cannot mask the error under test.
-      expectCredentialFailure(fixture, rejectedAccount, scope, Reason.INVALID_CREDENTIALS, timeout);
-      expectCredentialFailure(fixture, deniedAccount, scope,
+      // Retry only transient capacity rejections while keeping the original identity active.
+      expectCredentialFailure(primary, rejectedAccount, scope, Reason.INVALID_CREDENTIALS, timeout);
+      expectCredentialFailure(primary, deniedAccount, scope,
           Reason.INSUFFICIENT_PERMISSION, timeout);
       await(replica.retire(replicaIdentity), timeout);
       await(primary.verifyCurrentAccess(first), timeout);
@@ -307,32 +307,36 @@ public final class IdentityProviderTck {
     }
   }
 
-  private static void expectCredentialFailure(Fixture fixture, Account account,
-      AuthenticationScope scope, Reason reason, Duration timeout) throws Exception {
-    BackendIdentityProvider provider = fixture.createProvider(scope);
-    try {
-      expectCredentialFailure(provider, account, scope, reason, timeout);
-    } finally {
-      closeAndDrain(provider, timeout);
-    }
-  }
-
   private static void expectCredentialFailure(BackendIdentityProvider provider, Account account,
-      AuthenticationScope scope, Reason reason, Duration timeout) {
+      AuthenticationScope scope, Reason reason, Duration timeout) throws Exception {
+    long deadline = System.nanoTime() + timeout.toNanos();
     try (BackendCredentials credentials = account.credentials()) {
-      CompletionStage<?> stage = provider.authenticate(credentials, scope);
-      Throwable failure = failure(stage, timeout);
-      String actualReason = failure instanceof BackendIdentityException identityFailure
-          ? identityFailure.reason().name() : "NON_IDENTITY_FAILURE";
-      check(failure instanceof BackendIdentityException identityFailure
-              && identityFailure.reason() == reason,
-          "provider returned the wrong credential error category: expected=" + reason.name()
-              + " actual=" + actualReason);
-      String diagnostic = failure.getMessage();
-      check(diagnostic == null || !diagnostic.contains(account.principal()),
-          "provider error diagnostics must not expose credential principals");
-      check(diagnostic == null || !containsCharacters(diagnostic, account.secret),
-          "provider error diagnostics must not expose credential secrets");
+      while (true) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining < TimeUnit.MILLISECONDS.toNanos(1)) {
+          throw new AssertionError("provider returned the wrong credential error category: expected="
+              + reason.name() + " actual=RESOURCE_LIMIT");
+        }
+        Throwable failure = failure(provider.authenticate(credentials, scope), Duration.ofNanos(remaining));
+        String diagnostic = failure.getMessage();
+        check(diagnostic == null || !diagnostic.contains(account.principal()),
+            "provider error diagnostics must not expose credential principals");
+        check(diagnostic == null || !containsCharacters(diagnostic, account.secret),
+            "provider error diagnostics must not expose credential secrets");
+        String actualReason = failure instanceof BackendIdentityException identityFailure
+            ? identityFailure.reason().name() : "NON_IDENTITY_FAILURE";
+        if (reason != Reason.RESOURCE_LIMIT && failure instanceof BackendIdentityException identityFailure
+            && identityFailure.reason() == Reason.RESOURCE_LIMIT) {
+          TimeUnit.NANOSECONDS.sleep(Math.min(Math.max(0, deadline - System.nanoTime()),
+              TimeUnit.MILLISECONDS.toNanos(5)));
+          continue;
+        }
+        check(failure instanceof BackendIdentityException identityFailure
+                && identityFailure.reason() == reason,
+            "provider returned the wrong credential error category: expected=" + reason.name()
+                + " actual=" + actualReason);
+        return;
+      }
     }
   }
 

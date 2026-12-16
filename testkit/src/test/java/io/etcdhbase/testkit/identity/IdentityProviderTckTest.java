@@ -44,12 +44,20 @@ class IdentityProviderTckTest {
   }
 
   @Test
+  void rejectsProviderThatInvalidatesAnExistingIdentityOnFailedAuthentication() {
+    var fixture = new TestFixture();
+    fixture.invalidateExistingIdentityOnRejectedCredentials = true;
+    assertThrows(BackendIdentityException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(5)));
+  }
+
+  @Test
   void reportsCredentialCategoriesWithoutAccountDetails() {
     var fixture = new TestFixture();
     fixture.rejectWithWrongReason = true;
 
     AssertionError failure = assertThrows(AssertionError.class,
-        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(5)));
+        () -> IdentityProviderTck.verify(fixture, Duration.ofMillis(500)));
     assertTrue(failure.getMessage().contains("expected=INVALID_CREDENTIALS actual=RESOURCE_LIMIT"));
     assertFalse(failure.getMessage().contains("alice"));
     assertFalse(failure.getMessage().contains("rejected-password"));
@@ -63,6 +71,7 @@ class IdentityProviderTckTest {
     private final CopyOnWriteArrayList<char[]> providerSecrets = new CopyOnWriteArrayList<>();
     private volatile TestProvider pendingProvider;
     private boolean rejectWithWrongReason;
+    private boolean invalidateExistingIdentityOnRejectedCredentials;
     private boolean reserveCapacityAfterSuccessfulAuthentication;
     private boolean rejectFirstAuthenticationAfterRetirement;
 
@@ -158,6 +167,7 @@ class IdentityProviderTckTest {
     private char[] pendingSecret;
     private boolean pendingWork;
     private boolean authenticated;
+    private final Set<String> transientNegativeRejections = new java.util.HashSet<>();
     private boolean retirementNotificationPending;
     private boolean closed;
 
@@ -196,14 +206,17 @@ class IdentityProviderTckTest {
       }
       if (!matches(credentials.principal(), secret)) {
         Arrays.fill(secret, '\0');
+        if (fixture.invalidateExistingIdentityOnRejectedCredentials) identities.clear();
         return rejected(fixture.rejectWithWrongReason
             || fixture.reserveCapacityAfterSuccessfulAuthentication && authenticated
+                && transientNegativeRejections.add("invalid")
                 ? Reason.RESOURCE_LIMIT : Reason.INVALID_CREDENTIALS);
       }
       Arrays.fill(secret, '\0');
       if ("denied".equals(credentials.principal())) {
         return rejected(fixture.reserveCapacityAfterSuccessfulAuthentication && authenticated
-            ? Reason.RESOURCE_LIMIT : Reason.INSUFFICIENT_PERMISSION);
+            && transientNegativeRejections.add("denied")
+                ? Reason.RESOURCE_LIMIT : Reason.INSUFFICIENT_PERMISSION);
       }
       if (identities.size() >= MAXIMUM_IDENTITIES) return rejected(Reason.RESOURCE_LIMIT);
       AuthorizedBackendIdentity identity = issue(credentials.principal());
