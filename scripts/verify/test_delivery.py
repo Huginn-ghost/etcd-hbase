@@ -559,6 +559,18 @@ sys.exit(0 if os.environ['TASK_DOCKER_RETRY'] == 'success' else 1)
             combined = (output / "docker-build.log").read_text()
             return succeeded, call_paths, combined, (ambient / "config.json").read_text()
 
+    def test_docker_info_does_not_persist_login_or_proxy_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            docker = image.Docker(output)
+            response = subprocess.CompletedProcess([], 0, b"Username: synthetic-user\nHTTP Proxy: synthetic-secret\n", b"")
+            with mock.patch.object(image.subprocess, "run", return_value=response):
+                docker.call(["info"], log="docker-info.log")
+            saved = (output / "docker-info.log").read_text()
+            self.assertIn("succeeded", saved)
+            self.assertNotIn("synthetic-user", saved)
+            self.assertNotIn("synthetic-secret", saved)
+
     def test_hub_401_retries_once_with_empty_config(self):
         result, calls, combined, ambient = self.run_build(
             "failed to fetch auth.docker.io/token: 401 Unauthorized", True)

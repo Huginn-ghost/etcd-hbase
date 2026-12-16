@@ -31,7 +31,14 @@ class Docker:
     def call(self, args, log=None, timeout=30):
         result = subprocess.run([*self.prefix, *args], capture_output=True, timeout=timeout)
         if log:
-            (self.output / log).write_bytes(result.stdout + result.stderr)
+            # docker info can expose a logged-in username and proxy credentials. Its output
+            # is only used to diagnose daemon availability, so never persist the raw details.
+            if args == ["info"]:
+                content = (b"Docker daemon info succeeded; details withheld.\n" if result.returncode == 0
+                           else b"Docker daemon info failed; details withheld.\n")
+            else:
+                content = result.stdout + result.stderr
+            (self.output / log).write_bytes(content)
         if result.returncode:
             raise ValueError("owned Docker verification command failed: " + args[0])
         return result.stdout.decode().strip()
