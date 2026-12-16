@@ -524,3 +524,5 @@ class SecureHBaseAuthenticationIT {
     return future.get(30, TimeUnit.SECONDS);
   }
 }
+
+// 专项执行链探针。

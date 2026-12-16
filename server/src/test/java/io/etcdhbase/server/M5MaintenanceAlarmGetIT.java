@@ -508,3 +508,5 @@ class M5MaintenanceAlarmGetIT {
   private record AlarmSnapshot(Optional<MaintenanceAlarm> noSpace,
       Optional<MaintenanceAlarm> corrupt, long publishedRevision) { }
 }
+
+// 专项执行链探针。
