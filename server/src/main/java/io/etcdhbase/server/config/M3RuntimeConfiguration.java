@@ -355,6 +355,9 @@ public record M3RuntimeConfiguration(
           || localPeer == null || localPeer.port() != ownerForwarding.port()) {
         throw new IllegalArgumentException("local owner instance must match its forwarding listener");
       }
+      if (localPeer.memberId() != null && !localPeer.memberId().equals(memberId)) {
+        throw new IllegalArgumentException("local owner peer member ID must match runtime member ID");
+      }
     }
   }
 
