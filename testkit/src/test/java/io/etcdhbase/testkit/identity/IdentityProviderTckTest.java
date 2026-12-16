@@ -36,6 +36,14 @@ class IdentityProviderTckTest {
   }
 
   @Test
+  void credentialFailuresDoNotDependOnPreviousNotificationCapacity() throws Exception {
+    var fixture = new TestFixture();
+    fixture.reserveCapacityAfterSuccessfulAuthentication = true;
+    fixture.rejectFirstAuthenticationAfterRetirement = true;
+    IdentityProviderTck.verify(fixture, Duration.ofSeconds(5));
+  }
+
+  @Test
   void reportsCredentialCategoriesWithoutAccountDetails() {
     var fixture = new TestFixture();
     fixture.rejectWithWrongReason = true;
@@ -55,6 +63,8 @@ class IdentityProviderTckTest {
     private final CopyOnWriteArrayList<char[]> providerSecrets = new CopyOnWriteArrayList<>();
     private volatile TestProvider pendingProvider;
     private boolean rejectWithWrongReason;
+    private boolean reserveCapacityAfterSuccessfulAuthentication;
+    private boolean rejectFirstAuthenticationAfterRetirement;
 
     @Override public String providerId() { return "tck"; }
     @Override public AuthenticationScope scope() { return scope; }
@@ -147,6 +157,8 @@ class IdentityProviderTckTest {
     private CompletableFuture<AuthorizedBackendIdentity> pending;
     private char[] pendingSecret;
     private boolean pendingWork;
+    private boolean authenticated;
+    private boolean retirementNotificationPending;
     private boolean closed;
 
     TestProvider(TestFixture fixture, AuthenticationScope scope) {
@@ -161,6 +173,10 @@ class IdentityProviderTckTest {
         BackendCredentials credentials, AuthenticationScope requestedScope) {
       if (closed) return rejected(Reason.BACKEND_UNAVAILABLE);
       if (!scope.equals(requestedScope)) return rejected(Reason.INSUFFICIENT_PERMISSION);
+      if (retirementNotificationPending) {
+        retirementNotificationPending = false;
+        return rejected(Reason.RESOURCE_LIMIT);
+      }
       char[] secret;
       try {
         secret = credentials.copySecret();
@@ -180,14 +196,18 @@ class IdentityProviderTckTest {
       }
       if (!matches(credentials.principal(), secret)) {
         Arrays.fill(secret, '\0');
-        return rejected(fixture.rejectWithWrongReason ? Reason.RESOURCE_LIMIT : Reason.INVALID_CREDENTIALS);
+        return rejected(fixture.rejectWithWrongReason
+            || fixture.reserveCapacityAfterSuccessfulAuthentication && authenticated
+                ? Reason.RESOURCE_LIMIT : Reason.INVALID_CREDENTIALS);
       }
       Arrays.fill(secret, '\0');
       if ("denied".equals(credentials.principal())) {
-        return rejected(Reason.INSUFFICIENT_PERMISSION);
+        return rejected(fixture.reserveCapacityAfterSuccessfulAuthentication && authenticated
+            ? Reason.RESOURCE_LIMIT : Reason.INSUFFICIENT_PERMISSION);
       }
       if (identities.size() >= MAXIMUM_IDENTITIES) return rejected(Reason.RESOURCE_LIMIT);
       AuthorizedBackendIdentity identity = issue(credentials.principal());
+      authenticated = true;
       return CompletableFuture.completedFuture(identity);
     }
 
@@ -252,6 +272,7 @@ class IdentityProviderTckTest {
         return rejectedVoid(Reason.INSUFFICIENT_PERMISSION);
       }
       entry.retiring = true;
+      if (fixture.rejectFirstAuthenticationAfterRetirement) retirementNotificationPending = true;
       if (entry.borrowers == 0) remove(entry);
       return entry.retired;
     }
