@@ -6,7 +6,7 @@
 
 ## 2. 当前前置与增量边界
 
-PR #103 已于 2026-12-15 合入 <code>main</code>，合并提交为 <code>9669a00288f3f752e9c36c952fb988cffdd2e461</code>。当前 PR #105 以该提交为 base；PR Files 中的 J58.1 独立增量只有本文、<code>scripts/verify/j58-api-boundary.py</code> 和 <code>scripts/verify/test_j58_api_boundary.py</code>。继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
+PR #103 已于 2026-12-15 合入 <code>main</code>，合并提交为 <code>9669a00288f3f752e9c36c952fb988cffdd2e461</code>。PR #105 以最新 <code>main</code> 为目标，实际差异见 PR Files；独立增量包括本文、边界检查器及其夹具，并在 J08 workflow 中执行检查器。继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
 
 ## 3. 公共边界
 
