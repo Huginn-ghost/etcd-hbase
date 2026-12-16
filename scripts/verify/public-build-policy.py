@@ -500,7 +500,7 @@ def static_policy(root=ROOT):
                 raise ValueError("checkout credentials must not persist")
     if preparation_jobs != 1 or consumer_jobs != MAVEN_VALIDATION_JOB_COUNT:
         raise ValueError(f"CI must keep one Maven preparation job and all {MAVEN_VALIDATION_JOB_COUNT} Maven validation jobs")
-    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 2:
+    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 3:
         raise ValueError("every Java validation job must restore the locked JDK archive")
     orchestration = ci_orchestration_policy(root)
     return {"workflows": len(workflows), "immutable_action_pins": len(action_pins),
