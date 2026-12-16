@@ -113,7 +113,10 @@ final class EventHistoryWorker {
     boolean idle;
     CompletableFuture<Void> waitingForCycle;
     synchronized (lock) {
-      if (!running && started) return;
+      if (!running && started) {
+        cancelCycleDiagnostics();
+        return;
+      }
       started = true;
       running = false;
       state = State.STOPPED;
@@ -139,6 +142,7 @@ final class EventHistoryWorker {
       scheduled = timer.schedule(this::dispatch, delayMillis, TimeUnit.MILLISECONDS);
     } catch (RuntimeException failure) {
       running = false;
+      cancelCycleDiagnostics();
       state = State.STOPPED;
       drainFailure = failure;
       lastFailure = Optional.of(BackendFailure.Category.UNAVAILABLE);

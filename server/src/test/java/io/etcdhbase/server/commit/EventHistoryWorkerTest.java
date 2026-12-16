@@ -139,6 +139,50 @@ class EventHistoryWorkerTest {
   }
 
   @Test
+  void rejectedFirstCycleCancelsPreviouslyAcceptedDiagnostics() throws Exception {
+    var timer = new RejectCycleAfterDiagnosticsExecutor();
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(OWNER),
+        (owner, scope) -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false)),
+        new RequestMetrics());
+    try {
+      worker.start();
+      assertTrue(timer.diagnostics.isCancelled());
+      var completion = assertThrows(ExecutionException.class, () -> worker.completion().get(5, TimeUnit.SECONDS));
+      assertTrue(completion.getCause() instanceof java.util.concurrent.RejectedExecutionException);
+      var drained = assertThrows(ExecutionException.class, () -> worker.drained().get(5, TimeUnit.SECONDS));
+      assertTrue(drained.getCause() instanceof java.util.concurrent.RejectedExecutionException);
+      org.junit.jupiter.api.Assertions.assertSame(completion.getCause(), drained.getCause());
+      worker.stop();
+      assertTrue(timer.diagnostics.isCancelled());
+      assertTrue(timer.getQueue().isEmpty());
+    } finally {
+      worker.stop();
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  private static final class RejectCycleAfterDiagnosticsExecutor extends ScheduledThreadPoolExecutor {
+    private java.util.concurrent.ScheduledFuture<?> diagnostics;
+
+    RejectCycleAfterDiagnosticsExecutor() {
+      super(1);
+      setRemoveOnCancelPolicy(true);
+    }
+
+    @Override public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(
+        Runnable command, long initialDelay, long period, TimeUnit unit) {
+      diagnostics = super.scheduleAtFixedRate(command, 1, 1, TimeUnit.DAYS);
+      return diagnostics;
+    }
+
+    @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+        Runnable command, long delay, TimeUnit unit) {
+      throw new java.util.concurrent.RejectedExecutionException("cycle rejected");
+    }
+  }
+
+  @Test
   void retriesResourceLimitAndOnlyCompletesAfterSuccessfulProgress() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     var lane = new SerialMutationQueue(0, 1024, 1, 1024, Duration.ofSeconds(5));
