@@ -196,6 +196,12 @@ final class ClosureReferenceProof {
     if (domain == Domain.RESULT && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
       return resultDirectoryReferences(scope);
     }
+    // ManifestRoot validates its auxiliary reference as the canonical directory identity.
+    // Auxiliary pages and records still require the complete auxiliary-parent scan below.
+    if (domain == Domain.AUXILIARY
+        && target.identity().bytes()[16] != ManifestRecordFormat.AUXILIARY_DIRECTORY) {
+      return auxiliaryEdges(domain, scope);
+    }
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
         entry, domain.recordType(), target.identity()), scope)
         .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
