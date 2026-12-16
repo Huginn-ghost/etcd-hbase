@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from build_process import run_logged, termination_is_exception
@@ -98,9 +99,33 @@ def _prepare_image_probe(output):
 
 
 def _build_image(docker, runtime, lock, dockerfile, image, token):
-    if run_logged([*docker.prefix, "build", "--platform", lock["platform"], "--network", "none", "--pull",
-                   "--force-rm", "--label", "etcd-hbase.m0.verify=" + token, "--file", str(dockerfile), "--tag", image, str(runtime)],
-                  docker.output / "docker-build.log", ROOT, timeout=600):
+    command = [*docker.prefix, "build", "--platform", lock["platform"], "--network", "none", "--pull",
+               "--force-rm", "--label", "etcd-hbase.m0.verify=" + token, "--file", str(dockerfile),
+               "--tag", image, str(runtime)]
+    log = docker.output / "docker-build.log"
+    deadline = time.monotonic() + 600
+    if not run_logged(command, log, ROOT, timeout=600):
+        return
+    details = log.read_text(errors="replace")
+    if not re.search(r"(?m)^.*auth\.docker\.io/token[^\r\n]*\b401 Unauthorized\b", details):
+        raise ValueError("runtime image build failed")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("runtime image build failed")
+    # The pinned public image does not require credentials. A runner may inherit expired
+    # Docker Hub credentials; try once with an empty client config without altering it.
+    retry_log = docker.output / "docker-build-anonymous.log"
+    with tempfile.TemporaryDirectory(prefix="etcd-hbase-docker-config-") as config:
+        environment = dict(os.environ, DOCKER_CONFIG=config)
+        try:
+            result = run_logged(command, retry_log, ROOT, timeout=remaining, environment=environment)
+        finally:
+            if retry_log.is_file():
+                with log.open("ab") as combined:
+                    combined.write(b"\n--- anonymous public registry retry ---\n")
+                    with retry_log.open("rb") as retry:
+                        shutil.copyfileobj(retry, combined)
+    if result:
         raise ValueError("runtime image build failed")
 
 
