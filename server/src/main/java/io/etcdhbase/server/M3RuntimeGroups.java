@@ -439,22 +439,13 @@ final class M3RuntimeGroups implements AutoCloseable {
       var background = auth.backgroundIdentities().stream()
           .filter(binding -> binding.tableGroupId().equals(group)).findFirst()
           .orElseThrow(() -> new IllegalArgumentException("secure background identity is missing"));
-      mergeCapabilities(requirements, endpoint.providerId(), identityProviderCapabilities());
-      mergeCapabilities(requirements, background.providerId(), identityProviderCapabilities());
-      mergeCapabilities(requirements, auth.authControl().providerId(), identityProviderCapabilities());
-      if (background.identity().source() != CredentialSource.CREDENTIAL_REFERENCE) {
-        mergeCapabilities(requirements, background.providerId(), Set.of(
-            Capability.TRUSTED_AUTHENTICATION));
-      }
-      if (auth.authControl().identity().source() != CredentialSource.CREDENTIAL_REFERENCE) {
-        mergeCapabilities(requirements, auth.authControl().providerId(), Set.of(
-            Capability.TRUSTED_AUTHENTICATION));
-      }
-      if (activation.memberAdvertisements().stream()
-          .anyMatch(advertisement -> advertisement.tableGroupId().equals(group))) {
-        mergeCapabilities(requirements, background.providerId(), Set.of(
-            Capability.CURRENT_ACCESS_VERIFICATION));
-      }
+      mergeCapabilities(requirements, endpoint.providerId(), roleCapabilities(false, true));
+      mergeCapabilities(requirements, background.providerId(), roleCapabilities(
+          background.identity().source() != CredentialSource.CREDENTIAL_REFERENCE,
+          activation.memberAdvertisements().stream()
+              .anyMatch(advertisement -> advertisement.tableGroupId().equals(group))));
+      mergeCapabilities(requirements, auth.authControl().providerId(), roleCapabilities(
+          auth.authControl().identity().source() != CredentialSource.CREDENTIAL_REFERENCE, false));
     }
     requirements.forEach(factories::require);
     return factories;
@@ -475,6 +466,13 @@ final class M3RuntimeGroups implements AutoCloseable {
   private static Set<Capability> identityProviderCapabilities() {
     return Set.of(Capability.AUTHENTICATE, Capability.BORROW, Capability.RETIRE,
         Capability.CLOSE, Capability.DRAIN, Capability.CONNECTION_FACTORY);
+  }
+
+  static Set<Capability> roleCapabilities(boolean trusted, boolean currentAccess) {
+    var required = java.util.EnumSet.copyOf(identityProviderCapabilities());
+    if (trusted) required.add(Capability.TRUSTED_AUTHENTICATION);
+    if (currentAccess) required.add(Capability.CURRENT_ACCESS_VERIFICATION);
+    return Set.copyOf(required);
   }
 
   private static void requireMemberAdvertisementCapabilities(RuntimeConfiguration configuration,
@@ -649,7 +647,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         CompletionStage<Void> rejectedProviderDrain =
             failure instanceof BackendIdentityProviderFactories.RejectedProviderException rejected
                 ? rejected.cleanup() : CompletableFuture.completedFuture(null);
-        awaitCleanup(closeAfter(rejectedProviderDrain, resources, requestsDrained), deadline, failure);
+        awaitCleanup(closeAfterRejectedProvider(rejectedProviderDrain, resources, requestsDrained),
+            deadline, failure);
         if (deadline.isExpired()) startupRollback.stopOwnerRenewalsAfterShutdownDeadline(failure);
       }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -766,7 +765,10 @@ final class M3RuntimeGroups implements AutoCloseable {
     ClientProfile backgroundClient = clientProfile(auth, background.clientProfileId());
     BackendIdentityProvider backend = createSecureProvider(configuration, backgroundClient,
         background.providerId(), scope, dataAccess, activation, providerFactories, false,
-        auth.secretDirectory());
+        auth.secretDirectory(), roleCapabilities(
+            background.identity().source() != CredentialSource.CREDENTIAL_REFERENCE,
+            activation.memberAdvertisements().stream()
+                .anyMatch(advertisement -> advertisement.tableGroupId().equals(group))));
     resources.backendProvider = backend;
     AuthorizedBackendIdentity serviceIdentity = activateConfiguredIdentity(backend,
         background.identity(), auth.secretDirectory(), scope, activation);
@@ -776,7 +778,8 @@ final class M3RuntimeGroups implements AutoCloseable {
     ClientProfile endpointClient = clientProfile(auth, endpoint.clientProfileId());
     ProviderSessionIdentityManager identities = new ProviderSessionIdentityManager(
         () -> createSecureProvider(configuration, endpointClient, endpoint.providerId(),
-            scope, dataAccess, activation, providerFactories, true, auth.secretDirectory()),
+            scope, dataAccess, activation, providerFactories, true, auth.secretDirectory(),
+            roleCapabilities(false, true)),
         router, scope, endpoint.providerId(),
         auth.maximumIdentityContainers());
     resources.sessionIdentities = identities;
@@ -810,7 +813,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         Set.of(Action.READ, Action.WRITE, Action.ADMIN)));
     BackendIdentityProvider controlProvider = createSecureProvider(configuration,
         controlClient, configuredControl.providerId(), controlScope, controlAccess, activation,
-        providerFactories, false, auth.secretDirectory());
+        providerFactories, false, auth.secretDirectory(), roleCapabilities(
+            configuredControl.identity().source() != CredentialSource.CREDENTIAL_REFERENCE, false));
     resources.authControlProvider = controlProvider;
     AuthorizedBackendIdentity controlIdentity = activateConfiguredIdentity(controlProvider,
         configuredControl.identity(), auth.secretDirectory(), controlScope, activation);
@@ -854,7 +858,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
         1, 1, timeout);
     return createIdentityProvider(providerFactories, source.identityProviderId(), scope, construction,
-        Map.of("hbase.profile", source.hbaseProfile().id(), "authentication.mode", "DEV_NO_AUTH"));
+        Map.of("hbase.profile", source.hbaseProfile().id(), "authentication.mode", "DEV_NO_AUTH"),
+        identityProviderCapabilities());
   }
 
   private static AuthorizedBackendIdentity authenticate(BackendIdentityProvider provider,
@@ -945,7 +950,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       RuntimeConfiguration runtime, ClientProfile client, String providerId,
       AuthenticationScope scope, List<HBaseAccessVerifiers.TableAccess> access,
       M3RuntimeConfiguration activation, BackendIdentityProviderFactories providerFactories,
-      boolean userCredentials, String secretDirectory) {
+      boolean userCredentials, String secretDirectory, Set<Capability> required) {
     HBaseProfile profile = hbaseProfile(runtime, client.hbaseProfileId());
     if (profile.authenticationMode() != AuthenticationMode.CREDENTIAL_REFERENCE) {
       throw new IllegalArgumentException("secure client profile does not select a credentialed backend");
@@ -972,7 +977,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     var timeout = Duration.ofMillis(Math.min(activation.startupTimeoutMs(), 300_000));
     return createIdentityProvider(providerFactories, providerId, scope,
         new HBaseProviderConstruction(configuration, authenticator, verifiedAccess, 1, 1, timeout),
-        secureProviderConfiguration(client));
+        secureProviderConfiguration(client), required);
   }
 
   private static Map<String, String> secureProviderConfiguration(ClientProfile client) {
@@ -987,9 +992,9 @@ final class M3RuntimeGroups implements AutoCloseable {
   private static BackendIdentityProvider createIdentityProvider(
       BackendIdentityProviderFactories providerFactories, String providerId,
       AuthenticationScope scope, HBaseProviderConstruction construction,
-      Map<String, String> settings) {
+      Map<String, String> settings, Set<Capability> required) {
     BackendIdentityProvider provider = providerFactories.create(providerId, scope, settings,
-        Map.of(HBaseProviderConstruction.class, construction), identityProviderCapabilities());
+        Map.of(HBaseProviderConstruction.class, construction), required);
     if (provider instanceof HBaseConnectionFactory) return provider;
     try {
       provider.close();
@@ -1391,8 +1396,8 @@ final class M3RuntimeGroups implements AutoCloseable {
       var workDrained = CompletableFuture.allOf(requestsDrained.toCompletableFuture(),
           group.resources().recoveryDrained(), group.resources().stopMemberRenewals(),
           group.resources().memberLifecycleDrained());
-      cleanup.add(closeWhenDrained(group.runtime().drained(), scansDrained, workDrained,
-          group.resources()::close));
+      cleanup.add(closeResourcesAfter(List.of(group.runtime().drained(), scansDrained, workDrained),
+          group.resources()));
     }
     closeAfterSettled(cleanup, () -> {}).whenComplete((ignored, failure) ->
         ownerDeadlineStop.complete(drained,
@@ -1449,8 +1454,24 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   static CompletableFuture<Void> closeAfter(CompletionStage<Void> completion,
       GroupResources resources, CompletionStage<Void> requestsDrained) {
-    return closeAfterSettled(List.of(completion, resources.recoveryDrained(), requestsDrained,
-        resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources::close);
+    return closeResourcesAfter(List.of(completion, resources.recoveryDrained(), requestsDrained,
+        resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources);
+  }
+
+  static CompletableFuture<Void> closeAfterRejectedProvider(CompletionStage<Void> rejected,
+      GroupResources resources, CompletionStage<Void> requestsDrained) {
+    var resourcesClosed = closeAfter(CompletableFuture.completedFuture(null), resources, requestsDrained);
+    return closeAfterSettled(List.of(rejected, resourcesClosed), () -> {});
+  }
+
+  private static CompletableFuture<Void> closeResourcesAfter(
+      List<? extends CompletionStage<?>> prerequisites, GroupResources resources) {
+    var closed = closeAfterSettled(prerequisites, resources::close);
+    return closed.handle((ignored, failure) -> failure).thenCompose(failure -> {
+      CompletionStage<Void> initial = failure == null ? CompletableFuture.completedFuture(null)
+          : CompletableFuture.failedFuture(unwrapCompletion(failure));
+      return closeAfterSettled(List.of(initial, resources.providerDrained()), () -> {});
+    });
   }
 
   private static void renewMemberAdvertisement(ManagedGroup group, int timeoutMs) {
@@ -1617,6 +1638,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     private int activeMemberRenewals;
     private CompletableFuture<Void> memberRenewalsDrained;
     private boolean closed;
+    private final List<CompletionStage<?>> providerDrains = new ArrayList<>();
 
     void configureAuthSessionService(AuthSessionService service) {
       if (authSessionService != null || closed) {
@@ -1805,7 +1827,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) router = null;
-      outcome = closeComponent(first, authControlProvider == null ? null : authControlProvider::close);
+      outcome = closeProvider(first, authControlProvider);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) authControlProvider = null;
@@ -1813,7 +1835,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) credentialKeys = null;
-      outcome = closeComponent(first, backendProvider == null ? null : backendProvider::close);
+      outcome = closeProvider(first, backendProvider);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) backendProvider = null;
@@ -1831,6 +1853,21 @@ final class M3RuntimeGroups implements AutoCloseable {
       } catch (RuntimeException | Error failure) {
         return new CloseOutcome(appendFailure(first, failure), false);
       }
+    }
+
+    private CloseOutcome closeProvider(Throwable first, BackendIdentityProvider provider) {
+      if (provider == null) return new CloseOutcome(first, true);
+      CloseOutcome outcome = closeComponent(first, provider::close);
+      try {
+        providerDrains.add(Objects.requireNonNull(provider.drained(), "provider drain stage"));
+      } catch (RuntimeException | Error failure) {
+        providerDrains.add(CompletableFuture.failedFuture(failure));
+      }
+      return outcome;
+    }
+
+    synchronized CompletableFuture<Void> providerDrained() {
+      return closeAfterSettled(List.copyOf(providerDrains), () -> {});
     }
 
     private record CloseOutcome(Throwable failure, boolean succeeded) { }

@@ -25,6 +25,69 @@ import org.junit.jupiter.api.Test;
 
 class M3RuntimeGroupsTest {
   @Test
+  void rejectedProviderDrainDoesNotBlockClosingExistingGroupResources() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var existing = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var closed = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(call -> { closed.countDown(); return null; }).when(existing).close();
+    org.mockito.Mockito.when(existing.drained()).thenReturn(CompletableFuture.completedFuture(null));
+    setProvider(resources, "backendProvider", existing);
+    var rejectedDrain = new CompletableFuture<Void>();
+    var cleanup = M3RuntimeGroups.closeAfterRejectedProvider(rejectedDrain, resources,
+        CompletableFuture.completedFuture(null));
+    assertTrue(closed.await(2, TimeUnit.SECONDS));
+    assertFalse(cleanup.isDone(), "overall cleanup still waits for rejected provider drain");
+    rejectedDrain.complete(null);
+    cleanup.get(2, TimeUnit.SECONDS);
+  }
+
+  @Test
+  void groupCleanupWaitsForBothProviderDrains() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var background = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var control = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var backgroundDrain = new CompletableFuture<Void>();
+    var controlDrain = new CompletableFuture<Void>();
+    var closed = new CountDownLatch(2);
+    for (var provider : List.of(background, control)) {
+      org.mockito.Mockito.doAnswer(call -> { closed.countDown(); return null; }).when(provider).close();
+    }
+    org.mockito.Mockito.when(background.drained()).thenReturn(backgroundDrain);
+    org.mockito.Mockito.when(control.drained()).thenReturn(controlDrain);
+    setProvider(resources, "backendProvider", background);
+    setProvider(resources, "authControlProvider", control);
+    var cleanup = M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null), resources,
+        CompletableFuture.completedFuture(null));
+    assertTrue(closed.await(2, TimeUnit.SECONDS));
+    assertFalse(cleanup.isDone());
+    backgroundDrain.complete(null);
+    assertFalse(cleanup.isDone());
+    controlDrain.complete(null);
+    cleanup.get(2, TimeUnit.SECONDS);
+  }
+
+  @Test
+  void groupCleanupReportsProviderDrainFailure() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var provider = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var drain = new CompletableFuture<Void>();
+    org.mockito.Mockito.when(provider.drained()).thenReturn(drain);
+    setProvider(resources, "authControlProvider", provider);
+    var cleanup = M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null), resources,
+        CompletableFuture.completedFuture(null));
+    drain.completeExceptionally(new IllegalStateException("provider drain failed"));
+    var failure = assertThrows(ExecutionException.class, () -> cleanup.get(2, TimeUnit.SECONDS));
+    assertTrue(failure.getCause().getMessage().contains("provider drain failed"));
+  }
+
+  private static void setProvider(M3RuntimeGroups.GroupResources resources, String field,
+      io.etcdhbase.spi.identity.BackendIdentityProvider provider) throws Exception {
+    var slot = M3RuntimeGroups.GroupResources.class.getDeclaredField(field);
+    slot.setAccessible(true);
+    slot.set(resources, provider);
+  }
+
+  @Test
   void runtimeStartupListenerStopsAdmissionOnFailure() {
     var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
     lifecycle.authenticationReady("group");
