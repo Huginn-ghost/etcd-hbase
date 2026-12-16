@@ -56,6 +56,8 @@ jobs:
       modules: ${{ steps.selection.outputs.modules }}
       focused_tests: ${{ steps.selection.outputs.focused_tests }}
       focused_checkout: ${{ steps.selection.outputs.focused_checkout }}
+      packaged_tests: ${{ steps.selection.outputs.packaged_tests }}
+      stage_tests: ${{ steps.selection.outputs.stage_tests }}
       full: ${{ steps.selection.outputs.full }}
       maven: ${{ steps.selection.outputs.maven }}
       unit_test_provider: ${{ steps.selection.outputs.unit_test_provider }}
@@ -279,6 +281,7 @@ jobs:
     uses: ./.github/workflows/j36-proof.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      stage_tests: ${{ needs.plan.outputs.stage_tests }}
 
   m1:
     name: M1 · 存储扫描与资源约束
@@ -314,6 +317,8 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       selected_tasks: ${{ needs.plan.outputs.m5_tasks }}
+      packaged_tests: ${{ needs.plan.outputs.packaged_tests }}
+      stage_tests: ${{ needs.plan.outputs.stage_tests }}
 
   j53-1:
     name: J53.1 · 后台 GC 调度与准备闭包回收
@@ -417,6 +422,10 @@ jobs:
           RUN_FULL: ${{ needs.plan.outputs.full }}
           RUN_MAVEN: ${{ needs.plan.outputs.maven }}
           FOCUSED_TESTS: ${{ needs.plan.outputs.focused_tests }}
+          PACKAGED_TESTS: ${{ needs.plan.outputs.packaged_tests }}
+          WORKFLOW_PACKAGED_TESTS: ${{ needs.plan.outputs.packaged_tests }}
+          STAGE_TESTS: ${{ needs.plan.outputs.stage_tests }}
+          WORKFLOW_STAGE_TESTS: ${{ needs.plan.outputs.stage_tests }}
           FOCUSED_CHECKOUT: ${{ needs.plan.outputs.focused_checkout }}
           FOCUSED_VERIFIED_CHECKOUT: ${{ needs.shared-unit-tests.outputs.focused_checkout }}
           WORKFLOW_CHECKOUT_SHA: ${{ github.sha }}

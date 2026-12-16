@@ -190,6 +190,12 @@ if [[ "$task" == J56 ]]; then
 fi
 selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task")"
 IFS=$'\t' read -r surefire_selector failsafe_selector <<< "$selectors"
+if [[ "$task" != J56.2 && "$task" != J56.3 ]]; then
+  full_stage_selector="$(python3 scripts/verify/ci_stage_tests.py selectors m5 "$task")"
+  if [[ -n "$full_stage_selector" ]]; then
+    failsafe_selector="${failsafe_selector:+$failsafe_selector,}$full_stage_selector"
+  fi
+fi
 [[ -n "$surefire_selector" ]] || {
   echo "$task Maven selectors are incomplete" >&2
   exit 2
@@ -222,6 +228,12 @@ elif [[ "$task" == J52 ]]; then
     scripts/dev/go-m0.sh test -json -count=1 -run '^TestM5CompactPinnedNativeBoundaries$' ./internal/scenario
 elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo "$task packaged runtime selector is missing" >&2; exit 2; }
+  if [[ "$task" == J56.3 ]]; then
+    full_class_selector="$(python3 scripts/verify/ci_packaged_tests.py selectors)"
+    if [[ -n "$full_class_selector" ]]; then
+      failsafe_selector="$failsafe_selector,$full_class_selector"
+    fi
+  fi
   run_logged maven-verify maven.log maven.stderr \
     env J56_TEST_RUNTIME_DIR="$package_root/runtime" \
       scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j56.2-public \
@@ -247,6 +259,12 @@ else
     scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify "-Pm5-${profile}-public" \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
+fi
+if [[ "$task" == J56.3 ]]; then
+  python3 scripts/verify/ci_packaged_tests.py verify
+fi
+if [[ "$task" != J56.2 && "$task" != J56.3 ]]; then
+  python3 scripts/verify/ci_stage_tests.py verify m5 "$task"
 fi
 if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   run_logged report-verify report-validation.log report-validation.stderr \

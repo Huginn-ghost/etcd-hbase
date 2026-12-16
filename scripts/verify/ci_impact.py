@@ -13,7 +13,8 @@ import subprocess
 import sys
 import uuid
 
-from ci_focused_tests import maven_command, plan_tests, require_reports, valid_plan
+from ci_focused_tests import MavenIncludes, discover_test, maven_command, plan_tests, require_reports, valid_plan
+from ci_test_index import maven_modules
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -265,6 +266,7 @@ def _groups_for_path(path: str) -> frozenset[str] | None:
 
 def classify_paths(
     changed_paths: Iterable[str], complete: bool = True, *, focused: bool = False,
+    stage_checks: Iterable[tuple[str, str]] = (),
 ) -> dict[str, object]:
     if not complete:
         return all_checks("changed-path-diff-incomplete", include_docs=True)
@@ -275,7 +277,13 @@ def classify_paths(
         if path is None:
             return all_checks("invalid-changed-path", include_docs=True)
         paths.append(path)
-    if not paths and not focused:
+    additional_checks: dict[str, set[str]] = {}
+    for group, task in stage_checks:
+        if group not in WORKFLOW_GROUPS or (group in STAGE_TASKS and task not in STAGE_TASKS[group]):
+            return all_checks("unrecognized-indexed-stage-task", include_docs=True)
+        additional_checks.setdefault(group, set()).add(task)
+
+    if not paths and not focused and not additional_checks:
         return all_checks("no-changed-paths")
 
     if any(path in {
@@ -289,7 +297,7 @@ def classify_paths(
         return selection
 
     include_docs = any(path.lower().endswith(".md") for path in paths)
-    selected_groups: set[str] = set()
+    selected_groups = set(additional_checks)
     for path in paths:
         if path.lower().endswith(".md"):
             continue
@@ -315,7 +323,7 @@ def classify_paths(
 
     ordered_groups = [group for group in WORKFLOW_GROUPS if group in selected_groups]
     full = ordered_groups == list(WORKFLOW_GROUPS)
-    task_selection = _tasks_for_paths(paths, ordered_groups)
+    task_selection = _tasks_for_paths(paths, ordered_groups, additional_checks)
     if full:
         task_selection = {
             stage: list(task_ids) for stage, task_ids in STAGE_TASKS.items()
@@ -358,8 +366,10 @@ def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
     return None
 
 
-def _tasks_for_paths(paths: list[str], groups: list[str]) -> dict[str, list[str]]:
-    selected = {name: set() for name in STAGE_TASKS}
+def _tasks_for_paths(
+    paths: list[str], groups: list[str], additional_checks: dict[str, set[str]],
+) -> dict[str, list[str]]:
+    selected = {name: set(additional_checks.get(name, ())) for name in STAGE_TASKS}
     unmapped = {name: False for name in STAGE_TASKS}
     for stage in STAGE_TASKS:
         if stage not in groups:
@@ -456,13 +466,15 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
     paths = git_changed_paths(base_sha, head_sha, root)
     if paths is None:
         return all_checks("changed-path-diff-incomplete", include_docs=True)
-    tests, covered = plan_tests(root, paths, base_sha, head_sha)
-    covered.difference_update(M5_TEST_TASKS)
-    selection = classify_paths((path for path in paths if path not in covered), focused=bool(tests))
+    plan = plan_tests(root, paths, base_sha, head_sha)
+    fallback_paths = (path for path in paths if path not in plan.covered)
+    selection = classify_paths(fallback_paths, focused=bool(plan.tests), stage_checks=plan.stage_checks)
+    selection["packaged_tests"] = plan.packaged_tests
+    selection["stage_tests"] = plan.stage_tests
     provider = unit_test_provider(selection["groups"])
     covered_modules = (set(ALL_MAVEN_MODULES) if provider == "j09" else
                        set(selection["modules"]) if provider == "shared-unit-tests" else set())
-    tests = [test for test in tests
+    tests = [test for test in plan.tests
              if test["runner"] != "surefire" or test["module"] not in covered_modules]
     if tests:
         selection["focused_tests"] = tests
@@ -546,6 +558,26 @@ def _validate_selection_metadata(
     tests = selection.get("focused_tests", [])
     if not valid_plan(tests) or any(test["module"] not in ALL_MAVEN_MODULES for test in tests):
         issues.append("focused test selection is missing, invalid, or duplicated")
+    packaged = selection.get("packaged_tests", [])
+    if not valid_plan(packaged):
+        issues.append("packaged test selection is invalid")
+    elif packaged and ("J56.3" not in selection.get("tasks", {}).get("m5", [])
+                       or selection.get("workflow_packaged_tests") != packaged):
+        issues.append("packaged test selection was not passed to the J56.3 runner")
+    stage_tests = selection.get("stage_tests", [])
+    if not valid_plan(stage_tests) or (stage_tests and selection.get("workflow_stage_tests") != stage_tests):
+        issues.append("stage test selection was not passed to the specialized runner")
+    if valid_plan(stage_tests) and stage_tests:
+        modules = maven_modules(ROOT)
+        includes = MavenIncludes(ROOT)
+        selected_tasks = selection.get("tasks", {}).get("m5", [])
+        for entry in stage_tests:
+            path = f'{entry["module"]}/src/test/java/{entry["classname"].replace(".", "/")}.java'
+            test = discover_test(ROOT, path, modules)
+            routes = includes.routes(test) if test else set()
+            if not any((group == "m5" and group in groups and task in selected_tasks)
+                       or (group == "j36-proof" and group in groups) for group, task in routes):
+                issues.append(f"stage test has no selected runner: {entry['classname']}")
     expected_checkout = selection.get("focused_checkout", "")
     if tests and (
         not re.fullmatch(r"[0-9a-f]{40,64}", expected_checkout)
@@ -670,9 +702,13 @@ def _selection_from_environment() -> dict[str, object]:
         },
         "maven": _read_bool_environment("RUN_MAVEN"),
         "focused_tests": _read_json_environment("FOCUSED_TESTS"),
+        "packaged_tests": _read_json_environment("PACKAGED_TESTS"),
+        "stage_tests": _read_json_environment("STAGE_TESTS"),
+        "workflow_stage_tests": _read_json_environment("WORKFLOW_STAGE_TESTS"),
         "focused_checkout": os.environ.get("FOCUSED_CHECKOUT", ""),
         "focused_verified_checkout": os.environ.get("FOCUSED_VERIFIED_CHECKOUT", ""),
         "workflow_checkout": os.environ.get("WORKFLOW_CHECKOUT_SHA", ""),
+        "workflow_packaged_tests": _read_json_environment("WORKFLOW_PACKAGED_TESTS"),
         "docs": _read_bool_environment("RUN_DOCS"),
         "stage": os.environ.get("STAGE", ""),
         "final_task": os.environ.get("FINAL_TASK", ""),
@@ -812,6 +848,8 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
             else "skipped"
         ),
         "focused_tests": json.dumps(selection.get("focused_tests", []), separators=(",", ":")),
+        "packaged_tests": json.dumps(selection.get("packaged_tests", []), separators=(",", ":")),
+        "stage_tests": json.dumps(selection.get("stage_tests", []), separators=(",", ":")),
         "focused_checkout": str(selection.get("focused_checkout", "")),
         "full": str(selection["full"]).lower(),
         "maven": str(selection["maven"]).lower(),

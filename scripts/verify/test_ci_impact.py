@@ -245,7 +245,8 @@ class ImpactSelectionTest(unittest.TestCase):
     def test_dynamic_owner_forwarding_it_selects_the_j54_gate(self):
         path = "server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java"
         self.assertTrue((ROOT / path).is_file())
-        selection = CI_IMPACT.classify_paths((path,))
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
 
         self.assertEqual(["m5"], selection["groups"])
         self.assertEqual(["J54"], selection["tasks"]["m5"])
@@ -378,24 +379,33 @@ class FocusedSelectionTest(unittest.TestCase):
     SERVER_TESTS = "server/src/test/java/io/etcdhbase/server"
     OWNER_IMPLEMENTATION = "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java"
     OWNER_CONTRACT = "core/src/main/java/io/etcdhbase/core/commit/OwnerForwarding.java"
+    UNIT_TEST_PATH = f"{SERVER_TESTS}/commit/DynamicOwnerForwardingTest.java"
+    CONTRACT_TEST_PATH = f"{SERVER_TESTS}/DynamicOwnerForwardingIT.java"
 
     def candidate(self, paths):
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
             return CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
 
-    def test_production_changes_preserve_full_unit_coverage_for_untagged_consumers(self):
-        paths = (
-            "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java",
-            "server/src/main/java/io/etcdhbase/server/commit/MutationRelay.java",
-            self.OWNER_IMPLEMENTATION,
-        )
-        for path in paths:
-            with self.subTest(path=path):
-                selection = self.candidate([path])
-                self.assertTrue(selection["full"])
-                self.assertIn("j09", selection["groups"])
-                self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
-                self.assertIn("server", selection["modules"])
+    def test_production_change_keeps_original_plan_even_when_index_is_available(self):
+        checkout = self.git(ROOT, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as directory:
+            index = Path(directory) / "dependencies"
+            index.write_text(json.dumps({
+                "schema": 1, "kind": "dependencies", "checkout": checkout,
+                "sources": {self.OWNER_CONTRACT: [self.UNIT_TEST_PATH]},
+            }))
+            with patch.dict("os.environ", {"CI_JAVA_DEPENDENCIES": str(index)}):
+                with patch.object(CI_IMPACT, "git_changed_paths", return_value=[self.OWNER_CONTRACT]):
+                    selection = CI_IMPACT.classify_event("pull_request", checkout, checkout)
+        self.assertTrue(selection["full"])
+        self.assertNotIn("focused_tests", selection)
+        self.assertEqual([], selection["packaged_tests"])
+
+    def test_missing_index_keeps_legacy_coverage(self):
+        with patch.dict("os.environ", {"CI_JAVA_DEPENDENCIES": "", "CI_JAVA_COVERAGE": ""}):
+            selection = self.candidate([self.OWNER_CONTRACT])
+        self.assertTrue(selection["full"])
+        self.assertNotIn("focused_tests", selection)
 
     def test_test_classes_used_as_fixtures_keep_existing_validation(self):
         paths = (
@@ -416,20 +426,180 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertIn("core", selection["modules"])
         self.assertNotIn("focused_tests", selection)
 
-    def test_only_changed_test_is_planned(self):
-        selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
-        self.assertEqual(["m5"], selection["groups"])
-        self.assertEqual(["J54"], selection["tasks"]["m5"])
-        self.assertNotIn("focused_tests", selection)
+    def test_production_changes_preserve_full_unit_coverage_for_untagged_consumers(self):
+        paths = (
+            "server/src/main/java/io/etcdhbase/server/commit/MutationForwardReceiver.java",
+            "server/src/main/java/io/etcdhbase/server/commit/MutationRelay.java",
+            self.OWNER_IMPLEMENTATION,
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                selection = self.candidate([path])
+                self.assertTrue(selection["full"])
+                self.assertIn("j09", selection["groups"])
+                self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
+                self.assertIn("server", selection["modules"])
+
+    def test_only_changed_unit_test_is_planned(self):
+        selection = self.candidate([self.UNIT_TEST_PATH])
+        self.assertEqual([], selection["groups"])
+        self.assertEqual(1, len(selection["focused_tests"]))
+        self.assertEqual("changed-test", selection["focused_tests"][0]["reason"])
 
     def test_shared_and_specialized_changes_keep_legacy_coverage(self):
-        shared = self.candidate([self.OWNER_IMPLEMENTATION, "pom.xml"])
+        shared = self.candidate([self.UNIT_TEST_PATH, "pom.xml"])
         self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), shared["groups"])
         self.assertNotIn("focused_tests", shared)
-        specialized = self.candidate([f"{self.SERVER_TESTS}/J52PhysicalCompactIT.java"])
-        self.assertEqual(["m5"], specialized["groups"])
-        self.assertEqual(["J52"], specialized["tasks"]["m5"])
+        specialized = self.candidate([self.CONTRACT_TEST_PATH])
+        self.assertEqual(["J54"], specialized["tasks"]["m5"])
         self.assertNotIn("focused_tests", specialized)
+
+    def test_shared_integration_suite_keeps_original_checks_and_executes_all_methods(self):
+        path = "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseMaintenanceAlarmStoreIT.java"
+        selection = self.candidate([path])
+        self.assertTrue(selection["full"])
+        self.assertIn("j03", selection["groups"])
+        self.assertIn("J54", selection["tasks"]["m5"])
+        self.assertNotIn("focused_tests", selection)
+
+    def test_registered_integration_suite_uses_specialized_runner(self):
+        from ci_focused_tests import MavenIncludes, plan_tests
+
+        path = "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseMaintenanceAlarmStoreIT.java"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / path
+            source.parent.mkdir(parents=True)
+            namespace = "http://maven.apache.org/POM/4.0.0"
+            (root / "pom.xml").write_text(
+                f'<project xmlns="{namespace}"><modules><module>hbase</module></modules></project>'
+            )
+            (root / "hbase/pom.xml").write_text(f'<project xmlns="{namespace}"/>')
+            source.write_text(
+                "package io.etcdhbase.hbase.storage;\n"
+                "class HBaseMaintenanceAlarmStoreIT {\n"
+                "  @Test\n  void alreadyRegistered() {}\n"
+                "  @Test\n  void newlyAddedMethod() {}\n"
+                "}\n"
+            )
+            routes = {("m5", "J54")}
+            with patch.object(MavenIncludes, "routes", return_value=routes):
+                plan = plan_tests(root, [path], "a" * 40, "b" * 40)
+            self.assertNotIn(path, plan.covered)
+            self.assertIn(("m5", "J54"), plan.stage_checks)
+            self.assertEqual([], plan.tests)
+            self.assertTrue(CI_IMPACT.classify_paths([path])["full"])
+
+    def test_stage_runner_selects_only_registered_full_suites(self):
+        from ci_stage_tests import select_stage_tests
+
+        entry = {"module": "server", "runner": "failsafe",
+                 "classname": "io.etcdhbase.server.M5MaintenanceAlarmGetIT",
+                 "reason": "changed-integration-test"}
+        self.assertEqual([entry], select_stage_tests(ROOT, [entry], "m5", "J54"))
+        self.assertEqual([], select_stage_tests(ROOT, [entry], "m5", "J52"))
+        with self.assertRaises(ValueError):
+            select_stage_tests(ROOT, [dict(entry, classname="missing.SuiteIT")], "m5", "J54")
+
+    def test_stage_suite_report_must_exist_and_pass(self):
+        from ci_focused_tests import require_reports
+
+        plan = [{"module": "server", "runner": "failsafe",
+                 "classname": "io.etcdhbase.server.M5MaintenanceAlarmGetIT",
+                 "reason": "changed-integration-test"}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "server/target/failsafe-reports/TEST-io.etcdhbase.server.M5MaintenanceAlarmGetIT.xml"
+            report.parent.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                require_reports(root, plan)
+            report.write_text('<testsuite name="io.etcdhbase.server.M5MaintenanceAlarmGetIT" tests="1" failures="0" errors="0" skipped="1"><testcase name="test"><skipped/></testcase></testsuite>')
+            with self.assertRaises(ValueError):
+                require_reports(root, plan)
+            report.write_text('<testsuite name="io.etcdhbase.server.M5MaintenanceAlarmGetIT" tests="1" failures="0" errors="0" skipped="0"><testcase name="test"/></testsuite>')
+            require_reports(root, plan)
+
+    def test_j36_partial_suite_uses_complete_specialized_runner(self):
+        path = "hbase/src/test/java/io/etcdhbase/hbase/probe/SecureHBaseAuthenticationIT.java"
+        selection = self.candidate([path])
+        self.assertIn("j36-proof", selection["groups"])
+        self.assertNotIn("focused_tests", selection)
+        self.assertEqual("io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
+                         selection["stage_tests"][0]["classname"])
+        from ci_stage_tests import select_stage_tests
+        self.assertEqual(selection["stage_tests"],
+                         select_stage_tests(ROOT, selection["stage_tests"], "j36-proof", ""))
+        script = (ROOT / "scripts/verify/j36-proof.sh").read_text()
+        self.assertIn("ci_stage_tests.py selectors j36-proof", script)
+        self.assertIn("ci_stage_tests.py verify j36-proof", script)
+
+    def test_etcdctl_integration_uses_j54_without_generic_runner(self):
+        path = f"{self.SERVER_TESTS}/M5MaintenanceAlarmGetIT.java"
+        selection = self.candidate([path])
+        self.assertIn("J54", selection["tasks"]["m5"])
+        self.assertNotIn("focused_tests", selection)
+        entry = selection["stage_tests"][0]
+        self.assertEqual("io.etcdhbase.server.M5MaintenanceAlarmGetIT", entry["classname"])
+        selection["workflow_task_inputs"] = selection["tasks"]
+        self.assertTrue(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        selection["workflow_stage_tests"] = selection["stage_tests"]
+        self.assertFalse(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        saved_tasks = selection["tasks"]["m5"]
+        selection["tasks"]["m5"] = []
+        self.assertTrue(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        selection["tasks"]["m5"] = saved_tasks
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text()
+        job = workflow.split("\n  j54:\n", 1)[1].split("\n  j55:\n", 1)[0]
+        self.assertIn("STAGE_TESTS: ${{ inputs.stage_tests }}", job)
+        script = (ROOT / "scripts/verify/m5.sh").read_text()
+        self.assertIn('ci_stage_tests.py selectors m5 "$task"', script)
+        self.assertIn('ci_stage_tests.py verify m5 "$task"', script)
+        self.assertIn('ETCDCTL_BIN=$artifact_root/bin/etcdctl', script)
+
+    def test_packaged_integration_reuses_j56_stage_and_covers_full_class(self):
+        path = f"{self.SERVER_TESTS}/M5AuthenticateGatewayProcessIT.java"
+        selection = self.candidate([path])
+        self.assertNotIn("focused_tests", selection)
+        self.assertEqual(["J56", "J56.2", "J56.3"],
+                         [task for task in selection["tasks"]["m5"] if task.startswith("J56")])
+        self.assertEqual("io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+                         selection["packaged_tests"][0]["classname"])
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text()
+        job = workflow.split("\n  j56_3:\n", 1)[1].split("\n  j57:\n", 1)[0]
+        self.assertIn("needs.j56.result == 'success'", job)
+        self.assertIn("needs.j56_2.result == 'success'", job)
+        self.assertIn("--j56-package-root", job)
+        self.assertIn("PACKAGED_TESTS:", job)
+        script = (ROOT / "scripts/verify/m5.sh").read_text()
+        self.assertIn("ci_packaged_tests.py selectors", script)
+        self.assertIn("ci_packaged_tests.py verify", script)
+        self.assertIn('env J56_TEST_RUNTIME_DIR="$package_root/runtime"', script)
+        self.assertEqual(1, script.count('env J56_TEST_RUNTIME_DIR="$package_root/runtime"'))
+
+    def test_packaged_plan_rejects_missing_stage_or_unforwarded_test_selection(self):
+        path = f"{self.SERVER_TESTS}/M5AuthenticateGatewayProcessIT.java"
+        selection = self.candidate([path])
+        selection["workflow_task_inputs"] = selection["tasks"]
+        selection["workflow_packaged_tests"] = selection["packaged_tests"]
+        self.assertFalse(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        selection["workflow_packaged_tests"] = []
+        self.assertTrue(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+
+    def test_production_to_production_edges_reach_indirect_tests(self):
+        from ci_test_index import dependent_tests, test_edges
+        output = """
+   sample.DirectTest -> sample.Backend       project
+   sample.Client -> sample.Backend           project
+   sample.IntegrationIT -> sample.Client      project
+"""
+        with patch("ci_test_index.subprocess.check_output", return_value=output):
+            reverse = test_edges([Path("classes"), Path("test-classes")], {
+                "sample.Backend", "sample.Client", "sample.DirectTest", "sample.IntegrationIT",
+            })
+        suites = {"sample.DirectTest": {"DirectTest.java"},
+                  "sample.IntegrationIT": {"IntegrationIT.java"}}
+        self.assertEqual({"DirectTest.java", "IntegrationIT.java"},
+                         dependent_tests("sample.Backend", reverse, suites))
 
     def test_rename_and_addition_use_candidate_suite_name_without_pom_includes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -454,10 +624,9 @@ class FocusedSelectionTest(unittest.TestCase):
             self.write_test(changed.with_name("UnregisteredForwardingIT.java"))
             head = self.commit(root, "rename and add")
             selection = CI_IMPACT.classify_event("pull_request", base, head, root=root)
-            self.assertEqual([], selection["groups"])
+            self.assertTrue(selection["full"])
             self.assertEqual(head, selection["focused_checkout"])
             expected = {
-                ("surefire", "io.etcdhbase.server.ForwardingTest"),
                 ("failsafe", "io.etcdhbase.server.UnregisteredForwardingIT"),
             }
             self.assertEqual(expected, {
@@ -470,8 +639,7 @@ class FocusedSelectionTest(unittest.TestCase):
             self.assertTrue(selection["full"])
 
     def test_summary_requires_success_and_verified_checkout_even_without_legacy_groups(self):
-        path = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"
-        selection = self.candidate([path])
+        selection = self.candidate([self.UNIT_TEST_PATH])
         selection["workflow_task_inputs"] = selection["tasks"]
         statuses = {group: "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS}
         statuses.update({"maven-dependencies": "success", "shared-unit-tests": "success",
@@ -489,12 +657,11 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_each_planned_report_must_have_executed_and_passed(self):
-        path = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"
-        selection = self.candidate([path])
+        selection = self.candidate([self.UNIT_TEST_PATH])
         classname = selection["focused_tests"][0]["classname"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            report = root / "core/target/surefire-reports" / f"TEST-{classname}.xml"
+            report = root / "server/target/surefire-reports" / f"TEST-{classname}.xml"
             report.parent.mkdir(parents=True)
             with self.assertRaises(ValueError):
                 CI_IMPACT.require_reports(root, selection["focused_tests"])
@@ -1171,6 +1338,24 @@ class UnitTestProviderTest(unittest.TestCase):
     def test_j09_eliminates_duplicate_focused_unit_execution(self):
         paths = (
             "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java",
+            "scripts/verify/m0.py",
+        )
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=list(paths)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertIn("j09", selection["groups"])
+        self.assertNotIn("focused_tests", selection)
+        selection.update({"reason": "fixture", "stage": "", "final_task": "", "candidate_sha": ""})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            with patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}):
+                CI_IMPACT.write_github_outputs(selection, output)
+            content = output.read_text()
+            self.assertRegex(content, r"(?m)^unit_test_provider<<[^\n]+\nj09\n")
+            self.assertRegex(content, r"(?m)^expected_shared_unit_result<<[^\n]+\nskipped\n")
+
+    def test_j09_reuses_its_complete_unit_coverage_without_focused_duplicate(self):
+        paths = (
+            FocusedSelectionTest.UNIT_TEST_PATH,
             "scripts/verify/m0.py",
         )
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=list(paths)):

@@ -1584,6 +1584,7 @@ class M5AuthenticateGatewayProcessIT {
         activation.toString(), hbaseSite.toString(), krb5Configuration.toString()));
     if (publicTestLease) command.add("PUBLIC_TEST");
     if (holdAtAuthenticationReady) command.add("HOLD_AUTH_READY");
+    ChildJvmCoverage.instrument(command);
     var builder = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile());
@@ -1640,6 +1641,7 @@ class M5AuthenticateGatewayProcessIT {
         "-cp", classpath,
         M5RuntimeShutdownProcess.class.getName(), runtime.toString(), activation.toString(),
         hbaseSite.toString(), krb5Configuration.toString()));
+    ChildJvmCoverage.instrument(command);
     var process = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile()).start();
