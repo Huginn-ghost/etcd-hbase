@@ -151,9 +151,13 @@ class HBaseBackendIdentityProviderTest {
       var notificationDrain = provider.accessChecksDrained().toCompletableFuture();
       assertFalse(notificationDrain.isDone());
       provider.retire(identity).toCompletableFuture().get(5, TimeUnit.SECONDS);
+      provider.close();
+      var providerDrain = provider.drained().toCompletableFuture();
+      assertFalse(providerDrain.isDone(), "provider drain must wait for the access callback");
       releaseCallback.countDown();
       callback.get(5, TimeUnit.SECONDS);
       notificationDrain.get(5, TimeUnit.SECONDS);
+      providerDrain.get(5, TimeUnit.SECONDS);
     } finally {
       pending.complete(null);
       releaseCallback.countDown();
@@ -1148,6 +1152,10 @@ class HBaseBackendIdentityProviderTest {
       var second = authenticate(provider, "bob").get(2, TimeUnit.SECONDS);
       provider.connectionFor(second).toCompletableFuture().get(2, TimeUnit.SECONDS);
       executor.submit(provider::close).get(2, TimeUnit.SECONDS);
+      var providerDrain = provider.drained().toCompletableFuture();
+      assertFalse(providerDrain.isDone(), "provider drain must wait for the authentication callback");
+      releaseCallback.countDown();
+      providerDrain.get(5, TimeUnit.SECONDS);
     } finally {
       releaseCallback.countDown();
       verification.complete(null);
