@@ -145,13 +145,13 @@ class DynamicOwnerForwardingTest {
       Path trustedCa = writeTrustedCertificate(localCertificate);
       var knownPeers = List.of(
           new M3RuntimeConfiguration.OwnerPeer("local", "127.0.0.1", 23_801,
-              "m1.local-owner.owner.ns.svc.cluster.local"),
+              "local-owner.example", "1"),
           new M3RuntimeConfiguration.OwnerPeer("remote", "127.0.0.1", 23_802,
-              "m2.remote-owner.owner.ns.svc.cluster.local"),
+              "remote-owner.example", "2"),
           new M3RuntimeConfiguration.OwnerPeer("unmapped", "127.0.0.1", 23_804,
               "unmapped-owner.example"),
           new M3RuntimeConfiguration.OwnerPeer("malformed", "127.0.0.1", 23_806,
-              "m3.bad-.example"));
+              "m3.name-looks-like-member.example"));
       try (OwnerForwardingRuntime forwarding = staticForwardingRuntime(
           localCertificate, trustedCa, knownPeers);
            var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
@@ -172,7 +172,7 @@ class DynamicOwnerForwardingTest {
       }
       List<M3RuntimeConfiguration.OwnerPeer> ambiguousPeers = new ArrayList<>(knownPeers);
       ambiguousPeers.add(new M3RuntimeConfiguration.OwnerPeer("other-remote", "127.0.0.1",
-          23_805, "m2.other-owner.owner.ns.svc.cluster.local"));
+          23_805, "other-owner.example", "2"));
       try (OwnerForwardingRuntime forwarding = staticForwardingRuntime(
           localCertificate, trustedCa, ambiguousPeers);
            var scope = RequestScope.withTimeout(Duration.ofSeconds(5))) {

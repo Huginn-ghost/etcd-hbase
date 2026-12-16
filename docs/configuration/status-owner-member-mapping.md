@@ -5,6 +5,6 @@
 本地 owner 只在当前有效 Owner token 与控制行中的 instance、epoch 同时匹配时映射为本机 `member_id`。远程 owner 通过 owner forwarding 配置验证：
 
 - **动态身份**：Status 使用 owner instance 中的 member ID 和 route key 强读成员目录，并要求当前 binding 的 incarnation 与 owner instance 一致且包含已验证的 owner route。过期、撤销、缺失或不匹配的 binding 不提供 `leader`。
-- **静态 peer**：要让 peer 为 Status 提供 member ID，`owner_forwarding.peers[].peer_identity` 的 TLS DNS SAN 必须以规范的 `m<member_id>.` 开头，`member_id` 是非零 uint64 十进制值。例如 `m42.replica.example`。member ID 按 mTLS peer 配置验证；旧 peer 名称仍可用于 forwarding，但不能证明 Status 的 member ID，因此对应 owner 会报告不可用。
+- **静态 peer**：`owner_forwarding.peers[].member_id` 可显式配置非零 uint64 十进制字符串。该字段与同一 peer 的 `instance_id` 和 mTLS `peer_identity` 一起构成受信任映射；证书 DNS 名称无需编码 member ID。旧配置可省略该字段，但无法为该 peer 解析 Status owner ID。
 
-静态配置中 peer 身份没有可解析的 member ID、多个 peer 映射到同一个 member ID，或 owner instance 编码的 member ID 与 peer 身份不一致时，Status 不猜测映射并返回不可用。owner 移动时，所有静态 peer 配置应使用各自稳定、唯一的 member ID SAN；提交控制行中的当前 owner 决定 Status 返回哪个成员。
+映射缺失、多个 peer 声明同一 member ID，或 owner instance 编码的 member ID 与配置不一致时，Status 不猜测并报告不可用。配置生成方需为静态 peers 提供稳定且唯一的 member ID。
