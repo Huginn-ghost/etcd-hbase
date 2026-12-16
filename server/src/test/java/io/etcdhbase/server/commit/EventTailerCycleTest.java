@@ -124,8 +124,9 @@ class EventTailerCycleTest {
       return candidate;
     }).when(pending).installEventTailer(any());
 
+    var metrics = new RequestMetrics();
     var cycle = new EventTailerCycle(TABLE_GROUP, ownerLane, () -> Optional.of(owner), stores,
-        eventPins, budgets, AUTHORIZATION, pending, mock(RequestMetrics.class));
+        eventPins, budgets, AUTHORIZATION, pending, metrics);
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(10))) {
       cycle.run(Optional.of(owner), scope).join();
 
@@ -136,6 +137,13 @@ class EventTailerCycleTest {
       assertEquals(100, tailer.observedPublishedSequence());
       assertEquals(2, legacy.upperSequence());
       assertEquals(4, legacy.upperRevision());
+      var cycleMetrics = metrics.eventTailer();
+      assertEquals(1, cycleMetrics.cycles());
+      assertEquals(40, cycleMetrics.sequence());
+      assertEquals(30, cycleMetrics.revision());
+      assertEquals(100, cycleMetrics.observedPublishedSequence());
+      assertEquals(0, cycleMetrics.subscriptions());
+      assertTrue(cycleMetrics.lastCycleElapsedNanos() >= 0);
       tailer.close();
     } finally {
       memoryScope.close();
