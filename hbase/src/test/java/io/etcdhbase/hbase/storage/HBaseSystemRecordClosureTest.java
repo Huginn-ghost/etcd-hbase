@@ -910,6 +910,10 @@ class HBaseSystemRecordClosureTest {
           .thenReturn(CompletableFuture.completedFuture(targetPage));
       when(records.scanBucket(eq(SystemRecordType.MANIFEST), eq(0), any(), anyInt(), anyLong(), eq(scope)))
           .thenReturn(CompletableFuture.completedFuture(page(reference)));
+      if (domain == SystemRecordClosure.Domain.RESULT) {
+        when(records.read(SystemRecordType.MANIFEST, reference.identity(), scope))
+            .thenReturn(CompletableFuture.completedFuture(Optional.of(reference.value())));
+      }
       when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
           .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
       var permit = permit(scope);
@@ -1019,6 +1023,77 @@ class HBaseSystemRecordClosureTest {
         .seal(root.systemIdentity());
     return new SystemRecordEntry(ByteKey.copyOf(invocationId.bytes()),
         ByteKey.copyOf(InvocationMessages.encode(binding)));
+  }
+
+  @Test
+  void resultDirectoryChecksItsCanonicalManifestRoot() {
+    for (int state = 0; state < 4; state++) {
+      try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+        var records = mock(SystemRecordStore.class);
+        var retirement = mock(HBaseSystemRecordStore.class);
+        var identity = new ResultIdentity(InvocationId.create(), TransactionId.create(), DIGEST, DIGEST, 1, 0, 1);
+        var resultPage = new ResultPage(identity, 0, new byte[] {1});
+        var directory = ResultDirectory.create(identity, List.of(ResultPageReference.from(resultPage)));
+        var target = new SystemRecordEntry(directory.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(directory)));
+        var root = ManifestRoot.createWithResult(identity.transactionId(), 1, 0, 1, 0, 0,
+            Optional.empty(), 0, 0, Optional.empty(), directory.reference());
+        var other = ManifestRoot.create(TransactionId.create(), 1, 0, 1, 0, 0, Optional.empty());
+        stubEmptyScans(records, scope);
+        when(records.scanBucket(eq(SystemRecordType.RESULT), eq(0), any(), eq(1), anyLong(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(page(target)));
+        when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+            CompletableFuture.completedFuture(state == 1 ? Optional.empty() : Optional.of(state == 3 ? key(9)
+                : ByteKey.copyOf(ManifestMessages.encode(state == 2 ? other : root)))));
+        when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+        var collected = closure(records, retirement, DIGEST, 1)
+            .collect(SystemRecordClosure.Domain.RESULT, 0, Optional.empty(), 1, permit(scope), scope);
+        if (state >= 2) {
+          org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class, collected::join);
+          org.mockito.Mockito.verify(retirement, never()).retire(any(), any(), any(), any(), any(), any());
+        } else {
+          var result = collected.join();
+          assertEquals(state == 0 ? 1 : 0, result.pending());
+          assertEquals(state == 1 ? 1 : 0, result.retired());
+        }
+        org.mockito.Mockito.verify(records, never()).scanBucket(
+            eq(SystemRecordType.MANIFEST), anyInt(), any(), anyInt(), anyLong(), any());
+      }
+    }
+  }
+
+  @Test
+  void resultDirectoryRootReadResumesAfterReferenceBudgetIsExhausted() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var identity = new ResultIdentity(InvocationId.create(), TransactionId.create(), DIGEST, DIGEST, 1, 0, 1);
+      var resultPage = new ResultPage(identity, 0, new byte[] {1});
+      var directory = ResultDirectory.create(identity, List.of(ResultPageReference.from(resultPage)));
+      var target = new SystemRecordEntry(directory.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(directory)));
+      var root = ManifestRoot.createWithResult(identity.transactionId(), 1, 0, 1, 0, 0,
+          Optional.empty(), 0, 0, Optional.empty(), directory.reference());
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(ManifestMessages.encode(root)))));
+      ByteKey digest = ByteKey.copyOf(java.security.MessageDigest.getInstance("SHA-256").digest(target.value().bytes()));
+      var checkpoint = new SystemRecordClosure.Proof(target.identity(), digest,
+          SystemRecordClosure.ProofStage.MANIFEST, 0, Optional.empty(), 2, 1);
+      var budget = new ClosureReferenceProof.Budget();
+      budget.charge(new SystemRecordPage(List.of(), Optional.empty(), true, (48L << 20) + 1, 0, 1));
+      var paused = new ClosureReferenceProof(records, 1, target, Optional.of(checkpoint), budget,
+          retirement, ignored -> CompletableFuture.completedFuture(false));
+      var failure = org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> paused.referenced(SystemRecordClosure.Domain.RESULT,
+              SystemRecordGcTarget.prepared(identity.transactionId(), 1, 0), permit(scope), scope).join());
+      assertTrue(failure.getCause() instanceof ClosureReferenceProof.Paused);
+      verify(records, never()).read(eq(SystemRecordType.MANIFEST), any(), eq(scope));
+      var resumed = new ClosureReferenceProof(records, 1, target,
+          Optional.of(((ClosureReferenceProof.Paused) failure.getCause()).proof()),
+          new ClosureReferenceProof.Budget(), retirement, ignored -> CompletableFuture.completedFuture(false));
+      assertTrue(resumed.referenced(SystemRecordClosure.Domain.RESULT,
+          SystemRecordGcTarget.prepared(identity.transactionId(), 1, 0), permit(scope), scope).join());
+      verify(records).read(SystemRecordType.MANIFEST, root.systemIdentity(), scope);
+    }
   }
 
   @Test

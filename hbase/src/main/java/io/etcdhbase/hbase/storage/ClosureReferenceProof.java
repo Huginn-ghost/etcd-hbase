@@ -193,8 +193,11 @@ final class ClosureReferenceProof {
     if (domain == Domain.DECISION || domain == Domain.EVENT_INDEX) return auxiliaryEdges(domain, scope);
     // Manifest roots refer to result directories, whose kind differs from result pages. Pages
     // can only be referenced by their exact result directory, so no manifest scan is needed.
-    if (domain == Domain.RESULT && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
-      return resultDirectoryReferences(scope);
+    if (domain == Domain.RESULT) {
+      if (target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
+        return resultDirectoryReferences(scope);
+      }
+      return resultManifestReference(scope);
     }
     // ManifestRoot validates its auxiliary reference as the canonical directory identity.
     // Auxiliary pages and records still require the complete auxiliary-parent scan below.
@@ -205,6 +208,29 @@ final class ClosureReferenceProof {
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
         entry, domain.recordType(), target.identity()), scope)
         .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
+  }
+
+  private CompletableFuture<Boolean> resultManifestReference(RequestScope scope) {
+    int manifestStage = ProofStage.MANIFEST.ordinal();
+    if (stage > manifestStage) return CompletableFuture.completedFuture(false);
+    stage = manifestStage;
+    bucket = 0;
+    after = Optional.empty();
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.MANIFEST, bucket, after, revision, sequence)));
+    // A result directory and its only valid manifest root share the same transaction identity.
+    byte[] identity = target.identity().bytes();
+    identity[16] = ManifestRecordFormat.MANIFEST_ROOT;
+    ByteKey root = ByteKey.copyOf(identity);
+    return records.read(SystemRecordType.MANIFEST, root, scope).thenApply(found -> {
+      budget.chargePoint(root, found);
+      if (found.isPresent() && SystemRecordReferences.manifestReferences(
+          new SystemRecordEntry(root, found.orElseThrow()), SystemRecordType.RESULT, target.identity())) {
+        return true;
+      }
+      stage = manifestStage + 1;
+      return false;
+    });
   }
 
   private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
@@ -313,9 +339,15 @@ final class ClosureReferenceProof {
     int rows() { return 1024; }
     long bytes() { return MAX_SCAN_BYTES; }
     void charge(SystemRecordPage page) {
+      charge(page.physicalRows(), page.encodedBytes());
+    }
+    void chargePoint(ByteKey identity, Optional<ByteKey> value) {
+      charge(1, Math.addExact(identity.length(), value.map(ByteKey::length).orElse(0)));
+    }
+    private void charge(long scannedRows, long scannedBytes) {
       scans++;
-      rows = Math.addExact(rows, page.physicalRows());
-      bytes = Math.addExact(bytes, page.encodedBytes());
+      rows = Math.addExact(rows, scannedRows);
+      bytes = Math.addExact(bytes, scannedBytes);
       if (rows > MAX_ROWS || bytes > MAX_BYTES) throw new IllegalStateException("closure proof page exceeded budget");
     }
   }
