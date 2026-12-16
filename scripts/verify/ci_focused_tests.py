@@ -81,6 +81,7 @@ class Plan(NamedTuple):
     covered: set[str]
     stage_checks: set[tuple[str, str]]
     packaged_tests: list[dict[str, str]]
+    stage_tests: list[dict[str, str]]
 
 
 def discover_test(root: Path, path: str, modules: set[str]) -> JavaTest | None:
@@ -150,10 +151,37 @@ def select_test(
     return True
 
 
+def existing_runner_covers_full_suite(path: str, test: JavaTest, includes: MavenIncludes,
+                                      routes: set[tuple[str, str]]) -> bool:
+    """Recognize runners whose existing Maven command executes the entire class."""
+    profiles = includes.profiles(path, test.module, test.runner)
+    m3_profiles = {
+        "J28.2": {"m3-j28-history-public"}, "J30": {"m3-public", "m3-hbase-local", "m3-init-local"},
+        "J31": {"m3-j31-public"}, "J32": {"m3-j32-public"}, "J33": {"m3-j33-public"},
+        "J34": {"m3-j34-public"}, "J35": {"m3-j35-public"},
+    }
+    for group, task in routes:
+        if group == "m3" and profiles & m3_profiles.get(task, set()):
+            return True
+        if group == "m4" and task in {"J40", "J41", "J42", "J43", "J44"}:
+            if f"m4-{task.lower()}-public" in profiles:
+                return True
+        if group == "m4" and task == "J46" and test.classname.endswith(".M4WatchRpcIT"):
+            return True
+        if group == "m4" and task == "J47" and test.classname.endswith(".J47WatchReplayGcIT"):
+            return True
+        if group == "j36-proof" and test.classname.rsplit(".", 1)[-1] in {
+            "M2ReadViewIT", "M3CacheProofIT", "M3CacheRuntimeIT", "M3CacheProcessIT", "M3CacheOversizeIT"
+        }:
+            return True
+    return False
+
+
 def discover_direct_tests(
     root: Path, paths: list[str], modules: set[str], includes: MavenIncludes,
     renames: dict[str, str], focused: dict[JavaTest, set[str]],
     stage_checks: set[tuple[str, str]], packaged: dict[JavaTest, set[str]],
+    stage_tests: dict[JavaTest, set[str]],
 ) -> set[str]:
     covered = set()
     for path in paths:
@@ -168,6 +196,11 @@ def discover_direct_tests(
             if ("m5", "J56.2") in routes or ("m5", "J56.3") in routes:
                 stage_checks.add(("m5", "J56.3"))
                 packaged.setdefault(test, set()).add("changed-packaged-integration-test")
+            elif existing_runner_covers_full_suite(path, test, includes, routes):
+                pass
+            elif routes and all((group == "m5" and task in {"J50", "J52", "J53", "J54", "J55", "J57"})
+                                or group == "j36-proof" for group, task in routes):
+                stage_tests.setdefault(test, set()).add("changed-integration-test")
             else:
                 focused.setdefault(test, set()).add("changed-integration-test")
         elif selected:
@@ -190,9 +223,9 @@ def plan_entries(tests: dict[JavaTest, set[str]]) -> list[dict[str, str]]:
 
 def plan_tests(root: Path, paths: list[str], base: str, head: str) -> Plan:
     if not (root / "pom.xml").is_file():
-        return Plan([], set(), set(), [])
+        return Plan([], set(), set(), [], [])
     if not any(TEST_PATH.fullmatch(path) for path in paths):
-        return Plan([], set(), set(), [])
+        return Plan([], set(), set(), [], [])
 
     modules = maven_modules(root)
     includes = MavenIncludes(root)
@@ -201,8 +234,9 @@ def plan_tests(root: Path, paths: list[str], base: str, head: str) -> Plan:
     focused: dict[JavaTest, set[str]] = {}
     packaged: dict[JavaTest, set[str]] = {}
     stage_checks: set[tuple[str, str]] = set()
-    covered = discover_direct_tests(root, paths, modules, includes, renames, focused, stage_checks, packaged)
-    return Plan(plan_entries(focused), covered, stage_checks, plan_entries(packaged))
+    stage_tests: dict[JavaTest, set[str]] = {}
+    covered = discover_direct_tests(root, paths, modules, includes, renames, focused, stage_checks, packaged, stage_tests)
+    return Plan(plan_entries(focused), covered, stage_checks, plan_entries(packaged), plan_entries(stage_tests))
 
 
 def valid_plan(plan: object) -> bool:

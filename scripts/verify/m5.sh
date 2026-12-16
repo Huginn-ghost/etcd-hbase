@@ -190,6 +190,12 @@ if [[ "$task" == J56 ]]; then
 fi
 selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task")"
 IFS=$'\t' read -r surefire_selector failsafe_selector <<< "$selectors"
+if [[ "$task" != J56.2 && "$task" != J56.3 ]]; then
+  full_stage_selector="$(python3 scripts/verify/ci_stage_tests.py selectors m5 "$task")"
+  if [[ -n "$full_stage_selector" ]]; then
+    failsafe_selector="${failsafe_selector:+$failsafe_selector,}$full_stage_selector"
+  fi
+fi
 [[ -n "$surefire_selector" ]] || {
   echo "$task Maven selectors are incomplete" >&2
   exit 2
@@ -256,6 +262,9 @@ else
 fi
 if [[ "$task" == J56.3 ]]; then
   python3 scripts/verify/ci_packaged_tests.py verify
+fi
+if [[ "$task" != J56.2 && "$task" != J56.3 ]]; then
+  python3 scripts/verify/ci_stage_tests.py verify m5 "$task"
 fi
 if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   run_logged report-verify report-validation.log report-validation.stderr \

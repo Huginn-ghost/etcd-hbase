@@ -2,6 +2,10 @@ name: "J36 · 缓存组件隔离与 HBase 验证"
 on:
   workflow_call:
     inputs:
+      stage_tests:
+        description: Complete changed suites routed to J36.
+        required: true
+        type: string
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -57,4 +61,5 @@ jobs:
       - name: 验证组件；不代表缓存启用验收
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          STAGE_TESTS: ${{ inputs.stage_tests }}
         run: scripts/verify/j36-proof.sh --artifact-root .artifacts/j36-proof/ci

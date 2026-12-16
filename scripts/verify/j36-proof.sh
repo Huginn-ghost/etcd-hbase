@@ -29,13 +29,17 @@ print(candidate)
 PY
 )"
 python3 scripts/verify/test_j36_proof_report.py
+stage_selector="$(python3 scripts/verify/ci_stage_tests.py selectors j36-proof '')"
+base_selector='M2ReadViewIT,M3CacheProofIT,M3CacheRuntimeIT,M3CacheProcessIT,M3CacheOversizeIT,SecureHBaseAuthenticationIT#revokedPermissionDeniesLiveBackendReadsAndFreshAuthentication'
+if [[ -n "$stage_selector" ]]; then base_selector="$base_selector,$stage_selector"; fi
 scripts/dev/mvn21.sh -B -ntp -pl server -am -P m3-j35-public \
   -Dtest=ReadViewRecordStoreTest,ManifestPreparationTest,RangeResultCacheTest,BudgetManagerTest,RuntimeServerTest,M3RuntimeConfigurationTest,HBaseSystemRecordDecodeTest,M3CacheScopeDrainTest \
-  -Dsurefire.failIfNoSpecifiedTests=false '-Dit.test=M2ReadViewIT,M3CacheProofIT,M3CacheRuntimeIT,M3CacheProcessIT,M3CacheOversizeIT,SecureHBaseAuthenticationIT#revokedPermissionDeniesLiveBackendReadsAndFreshAuthentication' \
+  -Dsurefire.failIfNoSpecifiedTests=false "-Dit.test=$base_selector" \
   -Dfailsafe.failIfNoSpecifiedTests=false clean verify > "$artifact_root/maven.log" 2>&1 || {
     tail -n 120 "$artifact_root/maven.log" >&2
     exit 1
   }
+python3 scripts/verify/ci_stage_tests.py verify j36-proof ''
 for module in core hbase server; do
   for kind in surefire-reports failsafe-reports; do
     for report in "$module"/target/"$kind"/TEST-*.xml; do

@@ -452,8 +452,7 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertNotIn("focused_tests", shared)
         specialized = self.candidate([self.CONTRACT_TEST_PATH])
         self.assertEqual(["J54"], specialized["tasks"]["m5"])
-        self.assertEqual("io.etcdhbase.server.DynamicOwnerForwardingIT",
-                         specialized["focused_tests"][0]["classname"])
+        self.assertNotIn("focused_tests", specialized)
 
     def test_shared_integration_suite_keeps_original_checks_and_executes_all_methods(self):
         path = "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseMaintenanceAlarmStoreIT.java"
@@ -461,10 +460,9 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertTrue(selection["full"])
         self.assertIn("j03", selection["groups"])
         self.assertIn("J54", selection["tasks"]["m5"])
-        self.assertIn("io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT",
-                      {entry["classname"] for entry in selection["focused_tests"]})
+        self.assertNotIn("focused_tests", selection)
 
-    def test_new_method_on_registered_integration_suite_runs_full_class(self):
+    def test_registered_integration_suite_uses_specialized_runner(self):
         from ci_focused_tests import MavenIncludes, plan_tests
 
         path = "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseMaintenanceAlarmStoreIT.java"
@@ -489,12 +487,74 @@ class FocusedSelectionTest(unittest.TestCase):
                 plan = plan_tests(root, [path], "a" * 40, "b" * 40)
             self.assertNotIn(path, plan.covered)
             self.assertIn(("m5", "J54"), plan.stage_checks)
-            self.assertEqual([{
-                "module": "hbase", "runner": "failsafe",
-                "classname": "io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreIT",
-                "reason": "changed-integration-test",
-            }], plan.tests)
+            self.assertEqual([], plan.tests)
             self.assertTrue(CI_IMPACT.classify_paths([path])["full"])
+
+    def test_stage_runner_selects_only_registered_full_suites(self):
+        from ci_stage_tests import select_stage_tests
+
+        entry = {"module": "server", "runner": "failsafe",
+                 "classname": "io.etcdhbase.server.M5MaintenanceAlarmGetIT",
+                 "reason": "changed-integration-test"}
+        self.assertEqual([entry], select_stage_tests(ROOT, [entry], "m5", "J54"))
+        self.assertEqual([], select_stage_tests(ROOT, [entry], "m5", "J52"))
+        with self.assertRaises(ValueError):
+            select_stage_tests(ROOT, [dict(entry, classname="missing.SuiteIT")], "m5", "J54")
+
+    def test_stage_suite_report_must_exist_and_pass(self):
+        from ci_focused_tests import require_reports
+
+        plan = [{"module": "server", "runner": "failsafe",
+                 "classname": "io.etcdhbase.server.M5MaintenanceAlarmGetIT",
+                 "reason": "changed-integration-test"}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "server/target/failsafe-reports/TEST-io.etcdhbase.server.M5MaintenanceAlarmGetIT.xml"
+            report.parent.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                require_reports(root, plan)
+            report.write_text('<testsuite name="io.etcdhbase.server.M5MaintenanceAlarmGetIT" tests="1" failures="0" errors="0" skipped="1"><testcase name="test"><skipped/></testcase></testsuite>')
+            with self.assertRaises(ValueError):
+                require_reports(root, plan)
+            report.write_text('<testsuite name="io.etcdhbase.server.M5MaintenanceAlarmGetIT" tests="1" failures="0" errors="0" skipped="0"><testcase name="test"/></testsuite>')
+            require_reports(root, plan)
+
+    def test_j36_partial_suite_uses_complete_specialized_runner(self):
+        path = "hbase/src/test/java/io/etcdhbase/hbase/probe/SecureHBaseAuthenticationIT.java"
+        selection = self.candidate([path])
+        self.assertIn("j36-proof", selection["groups"])
+        self.assertNotIn("focused_tests", selection)
+        self.assertEqual("io.etcdhbase.hbase.probe.SecureHBaseAuthenticationIT",
+                         selection["stage_tests"][0]["classname"])
+        from ci_stage_tests import select_stage_tests
+        self.assertEqual(selection["stage_tests"],
+                         select_stage_tests(ROOT, selection["stage_tests"], "j36-proof", ""))
+        script = (ROOT / "scripts/verify/j36-proof.sh").read_text()
+        self.assertIn("ci_stage_tests.py selectors j36-proof", script)
+        self.assertIn("ci_stage_tests.py verify j36-proof", script)
+
+    def test_etcdctl_integration_uses_j54_without_generic_runner(self):
+        path = f"{self.SERVER_TESTS}/M5MaintenanceAlarmGetIT.java"
+        selection = self.candidate([path])
+        self.assertIn("J54", selection["tasks"]["m5"])
+        self.assertNotIn("focused_tests", selection)
+        entry = selection["stage_tests"][0]
+        self.assertEqual("io.etcdhbase.server.M5MaintenanceAlarmGetIT", entry["classname"])
+        selection["workflow_task_inputs"] = selection["tasks"]
+        self.assertTrue(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        selection["workflow_stage_tests"] = selection["stage_tests"]
+        self.assertFalse(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        saved_tasks = selection["tasks"]["m5"]
+        selection["tasks"]["m5"] = []
+        self.assertTrue(CI_IMPACT._validate_selection_metadata(selection, selection["groups"], ""))
+        selection["tasks"]["m5"] = saved_tasks
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text()
+        job = workflow.split("\n  j54:\n", 1)[1].split("\n  j55:\n", 1)[0]
+        self.assertIn("STAGE_TESTS: ${{ inputs.stage_tests }}", job)
+        script = (ROOT / "scripts/verify/m5.sh").read_text()
+        self.assertIn('ci_stage_tests.py selectors m5 "$task"', script)
+        self.assertIn('ci_stage_tests.py verify m5 "$task"', script)
+        self.assertIn('ETCDCTL_BIN=$artifact_root/bin/etcdctl', script)
 
     def test_packaged_integration_reuses_j56_stage_and_covers_full_class(self):
         path = f"{self.SERVER_TESTS}/M5AuthenticateGatewayProcessIT.java"
