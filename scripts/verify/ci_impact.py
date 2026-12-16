@@ -459,6 +459,11 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
     tests, covered = plan_tests(root, paths, base_sha, head_sha)
     covered.difference_update(M5_TEST_TASKS)
     selection = classify_paths((path for path in paths if path not in covered), focused=bool(tests))
+    provider = unit_test_provider(selection["groups"])
+    covered_modules = (set(ALL_MAVEN_MODULES) if provider == "j09" else
+                       set(selection["modules"]) if provider == "shared-unit-tests" else set())
+    tests = [test for test in tests
+             if test["runner"] != "surefire" or test["module"] not in covered_modules]
     if tests:
         selection["focused_tests"] = tests
         selection["focused_checkout"] = git_checkout(root)

@@ -397,6 +397,25 @@ class FocusedSelectionTest(unittest.TestCase):
                 self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
                 self.assertIn("server", selection["modules"])
 
+    def test_test_classes_used_as_fixtures_keep_existing_validation(self):
+        paths = (
+            "core/src/test/java/io/etcdhbase/core/maintenance/GenerationRebuildPlanTest.java",
+            "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationLoaderTest.java",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                selection = self.candidate([path])
+                self.assertTrue(selection["full"])
+                self.assertIn("j09", selection["groups"])
+                self.assertNotIn("focused_tests", selection)
+
+    def test_shared_provider_removes_only_covered_unit_tests(self):
+        test = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"
+        selection = self.candidate([test, "config/examples/m4/watch.yaml"])
+        self.assertEqual(["m4"], selection["groups"])
+        self.assertIn("core", selection["modules"])
+        self.assertNotIn("focused_tests", selection)
+
     def test_only_changed_test_is_planned(self):
         selection = self.candidate([f"{self.SERVER_TESTS}/DynamicOwnerForwardingIT.java"])
         self.assertEqual(["m5"], selection["groups"])
@@ -1149,7 +1168,7 @@ class UnitTestProviderTest(unittest.TestCase):
         self.assertNotIn("--artifact-only", arguments)
         self.assertNotIn("--profile", arguments)
 
-    def test_focused_suite_runs_alongside_j09_without_changing_complete_unit_provider(self):
+    def test_j09_eliminates_duplicate_focused_unit_execution(self):
         paths = (
             "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java",
             "scripts/verify/m0.py",
@@ -1157,7 +1176,7 @@ class UnitTestProviderTest(unittest.TestCase):
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=list(paths)):
             selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
         self.assertIn("j09", selection["groups"])
-        self.assertTrue(selection["focused_tests"])
+        self.assertNotIn("focused_tests", selection)
         selection.update({"reason": "fixture", "stage": "", "final_task": "", "candidate_sha": ""})
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "outputs"
@@ -1165,7 +1184,7 @@ class UnitTestProviderTest(unittest.TestCase):
                 CI_IMPACT.write_github_outputs(selection, output)
             content = output.read_text()
             self.assertRegex(content, r"(?m)^unit_test_provider<<[^\n]+\nj09\n")
-            self.assertRegex(content, r"(?m)^expected_shared_unit_result<<[^\n]+\nsuccess\n")
+            self.assertRegex(content, r"(?m)^expected_shared_unit_result<<[^\n]+\nskipped\n")
 
     def test_provider_is_recorded_in_plan_outputs_and_stage_evidence(self):
         cases = (

@@ -99,6 +99,18 @@ def renamed_tests(root: Path, base: str, head: str) -> dict[str, str]:
     return dict(zip(fields[1::3], fields[2::3]))
 
 
+def referenced_by_other_test(root: Path, test: JavaTest, source_path: str) -> bool:
+    class_name = test.classname.rsplit(".", 1)[-1]
+    token = re.compile(rf"\b{re.escape(class_name)}\b")
+    for module in maven_modules(root):
+        for source in (root / module / "src/test").rglob("*.java"):
+            if source.relative_to(root).as_posix() == source_path:
+                continue
+            if source.is_symlink() or token.search(source.read_text(encoding="utf-8")):
+                return True
+    return False
+
+
 def discover_direct_tests(
     root: Path, changed_paths: list[str], modules: set[str], renames: dict[str, str],
 ) -> tuple[dict[JavaTest, set[str]], set[str]]:
@@ -118,6 +130,8 @@ def discover_direct_tests(
             }
         includes = includes_by_module[test.module]
         if has_specialized_registration(path, test, includes):
+            continue
+        if referenced_by_other_test(root, test, path):
             continue
         selected[test] = {"changed-test"}
         covered.add(path)

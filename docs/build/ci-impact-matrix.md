@@ -73,7 +73,7 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 | --- | --- |
 | 新增、修改或同模块改名的普通 Java 测试 | 根据 Maven reactor 模块、src/test/java 下的包和类名识别，按 Surefire 或 Failsafe 命名约定点名执行。新增测试不需要登记到 POM include 或 CI 文件清单。 |
 
-生产代码变更继续执行原验证范围。CI 计划输出模块、测试类、执行器、选择理由和 checkout SHA。runner 清理旧的 target 后执行，并按当前 checkout 的 Surefire/Failsafe XML 核验每个计划用例。缺少测试报告、测试被跳过或失败时，汇总门禁失败。
+生产代码变更继续执行原验证范围。测试类被其他 Java 测试引用时保留原路径验证，避免遗漏共享夹具的消费方；当前检查基于源码中的类名，动态间接引用仍需项目测试约定覆盖。已由 J09 或所选共享单测模块覆盖的单测不再重复定向运行。CI 计划输出模块、测试类、执行器、选择理由和 checkout SHA。runner 清理旧的 target 后执行，并按当前 checkout 的 Surefire/Failsafe XML 核验每个计划用例。缺少测试报告、测试被跳过或失败时，汇总门禁失败。
 
 删除测试却没有同模块改名的情况继续沿用保守验证映射。已登记专用 profile 的场景继续由原任务 runner 执行。
 
