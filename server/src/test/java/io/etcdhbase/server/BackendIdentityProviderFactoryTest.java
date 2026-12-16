@@ -101,8 +101,45 @@ class BackendIdentityProviderFactoryTest {
     }
   }
 
+  @Test
+  void rejectedProviderCloseFailureWaitsForDrainAndRetainsCapacity() throws Exception {
+    var drain = new CompletableFuture<Void>();
+    var creations = new java.util.concurrent.atomic.AtomicInteger();
+    var closeFailure = new IllegalStateException("close failed");
+    var factories = rejectedLazyFactory(drain, creations, new AtomicBoolean(), closeFailure);
+    var scope = new AuthenticationScope("group", "profile");
+    var router = new io.etcdhbase.hbase.connection.HBaseConnectionRouter(
+        org.mockito.Mockito.mock(io.etcdhbase.hbase.api.HBaseConnectionFactory.class));
+    var manager = new io.etcdhbase.server.auth.ProviderSessionIdentityManager(
+        () -> factories.create("selected", scope, Map.of(), Map.of(), Set.of(Capability.AUTHENTICATE)),
+        router, scope, "selected", 1);
+    try (var credentials = new io.etcdhbase.spi.identity.BackendCredentials("user", new char[] {'p'})) {
+      var rejection = assertThrows(BackendIdentityProviderFactories.RejectedProviderException.class,
+          () -> manager.authenticate(credentials, scope));
+      assertEquals(closeFailure, rejection.getSuppressed()[0]);
+      assertThrows(java.util.concurrent.CompletionException.class,
+          () -> manager.authenticate(credentials, scope).toCompletableFuture().join());
+      assertEquals(1, creations.get());
+      var shutdown = CompletableFuture.runAsync(manager::close);
+      assertThrows(java.util.concurrent.TimeoutException.class,
+          () -> shutdown.get(100, java.util.concurrent.TimeUnit.MILLISECONDS));
+      drain.complete(null);
+      var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> shutdown.get(2, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(closeFailure, failure.getCause());
+    } finally {
+      drain.complete(null);
+      router.close();
+    }
+  }
+
   private static BackendIdentityProviderFactories rejectedLazyFactory(CompletableFuture<Void> drain,
       java.util.concurrent.atomic.AtomicInteger creations, AtomicBoolean closed) {
+    return rejectedLazyFactory(drain, creations, closed, null);
+  }
+
+  private static BackendIdentityProviderFactories rejectedLazyFactory(CompletableFuture<Void> drain,
+      java.util.concurrent.atomic.AtomicInteger creations, AtomicBoolean closed, RuntimeException closeFailure) {
     BackendIdentityProviderFactory factory = new BackendIdentityProviderFactory() {
       @Override public String providerId() { return "selected"; }
       @Override public Set<Capability> capabilities() { return Set.of(Capability.AUTHENTICATE); }
@@ -112,7 +149,11 @@ class BackendIdentityProviderFactoryTest {
             BackendIdentityProvider.class.getClassLoader(), new Class<?>[] {BackendIdentityProvider.class},
             (proxy, method, arguments) -> {
               if (method.getName().equals("providerId")) return "wrong";
-              if (method.getName().equals("close")) { closed.set(true); return null; }
+              if (method.getName().equals("close")) {
+                closed.set(true);
+                if (closeFailure != null) throw closeFailure;
+                return null;
+              }
               if (method.getName().equals("drained")) return drain;
               return null;
             });
