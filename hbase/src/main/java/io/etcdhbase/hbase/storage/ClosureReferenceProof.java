@@ -197,20 +197,23 @@ final class ClosureReferenceProof {
       if (target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
         return resultDirectoryReferences(scope);
       }
-      return resultManifestReference(scope);
+      return canonicalManifestReference(SystemRecordType.RESULT, scope);
     }
     // ManifestRoot validates its auxiliary reference as the canonical directory identity.
     // Auxiliary pages and records still require the complete auxiliary-parent scan below.
-    if (domain == Domain.AUXILIARY
-        && target.identity().bytes()[16] != ManifestRecordFormat.AUXILIARY_DIRECTORY) {
-      return auxiliaryEdges(domain, scope);
+    if (domain == Domain.AUXILIARY) {
+      if (target.identity().bytes()[16] != ManifestRecordFormat.AUXILIARY_DIRECTORY) {
+        return auxiliaryEdges(domain, scope);
+      }
+      return canonicalManifestReference(SystemRecordType.AUXILIARY, scope)
+          .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
     }
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
         entry, domain.recordType(), target.identity()), scope)
         .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
   }
 
-  private CompletableFuture<Boolean> resultManifestReference(RequestScope scope) {
+  private CompletableFuture<Boolean> canonicalManifestReference(SystemRecordType type, RequestScope scope) {
     int manifestStage = ProofStage.MANIFEST.ordinal();
     if (stage > manifestStage) return CompletableFuture.completedFuture(false);
     stage = manifestStage;
@@ -218,14 +221,14 @@ final class ClosureReferenceProof {
     after = Optional.empty();
     if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
         new Proof(target.identity(), digest, ProofStage.MANIFEST, bucket, after, revision, sequence)));
-    // A result directory and its only valid manifest root share the same transaction identity.
+    // Result and auxiliary directories share a transaction identity with their only valid root.
     byte[] identity = target.identity().bytes();
     identity[16] = ManifestRecordFormat.MANIFEST_ROOT;
     ByteKey root = ByteKey.copyOf(identity);
     return records.read(SystemRecordType.MANIFEST, root, scope).thenApply(found -> {
       budget.chargePoint(root, found);
       if (found.isPresent() && SystemRecordReferences.manifestReferences(
-          new SystemRecordEntry(root, found.orElseThrow()), SystemRecordType.RESULT, target.identity())) {
+          new SystemRecordEntry(root, found.orElseThrow()), type, target.identity())) {
         return true;
       }
       stage = manifestStage + 1;

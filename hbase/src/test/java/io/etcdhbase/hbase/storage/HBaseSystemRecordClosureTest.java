@@ -539,10 +539,74 @@ class HBaseSystemRecordClosureTest {
           0, Optional.empty(), 1, permit(scope), scope).join();
       assertEquals(1, result.pending());
       assertEquals(0, result.retired());
-      org.mockito.Mockito.verify(records).scanBucket(eq(SystemRecordType.MANIFEST), eq(0),
-          any(), eq(1024), anyLong(), eq(scope));
+      org.mockito.Mockito.verify(records, org.mockito.Mockito.never()).scanBucket(
+          eq(SystemRecordType.MANIFEST), anyInt(), any(), anyInt(), anyLong(), eq(scope));
+      org.mockito.Mockito.verify(records, org.mockito.Mockito.times(2))
+          .read(SystemRecordType.MANIFEST, root.systemIdentity(), scope);
       org.mockito.Mockito.verify(retirement, org.mockito.Mockito.never())
           .retire(any(), any(), any(), any(), any(), any());
+    }
+  }
+
+  @Test
+  void auxiliaryDirectoryWithoutRootStillChecksArbitraryAuxiliaryParents() {
+    for (boolean parentPresent : new boolean[] {true, false}) {
+      try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+        var records = mock(SystemRecordStore.class);
+        var retirement = mock(HBaseSystemRecordStore.class);
+        var transaction = TransactionId.create();
+        var prepared = PreparedAuxiliaryRecord.create(transaction, 1, 1, 0,
+            SystemRecordType.LEASE_RESULT, ByteKey.copyOf(new byte[16]), key(5));
+        var child = AuxiliaryPage.create(transaction, 0, List.of(new AuxiliaryRecordReference(0,
+            prepared.systemIdentity(), prepared.digest(), prepared.encodedBytes())));
+        var directory = AuxiliaryDirectory.create(transaction, List.of(child.reference()));
+        var target = new SystemRecordEntry(directory.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(directory)));
+        // An arbitrary cross-transaction pointer must remain conservative even if it is not a
+        // valid sealed graph; direct root addressing cannot replace the auxiliary-parent scan.
+        var parent = AuxiliaryPage.create(TransactionId.create(), 0,
+            List.of(new AuxiliaryRecordReference(0, directory.systemIdentity(), DIGEST, 1)));
+        var parentEntry = new SystemRecordEntry(parent.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(parent)));
+        stubEmptyScans(records, scope);
+        when(records.read(eq(SystemRecordType.MANIFEST), any(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+        when(records.scanBucket(eq(SystemRecordType.AUXILIARY), eq(0), any(), eq(1), anyLong(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(page(target)));
+        when(records.scanBucket(eq(SystemRecordType.AUXILIARY), eq(0), any(), eq(1024), anyLong(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(parentPresent ? page(parentEntry) : empty()));
+        when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+        var result = closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.AUXILIARY,
+            0, Optional.empty(), 1, permit(scope), scope).join();
+        assertEquals(parentPresent ? 1 : 0, result.pending());
+        assertEquals(parentPresent ? 0 : 1, result.retired());
+        verify(records, never()).scanBucket(eq(SystemRecordType.MANIFEST), anyInt(), any(), anyInt(), anyLong(), any());
+      }
+    }
+  }
+
+  @Test
+  void auxiliaryDirectoryRejectsCorruptRootDuringReferenceProof() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var transaction = TransactionId.create();
+      var prepared = PreparedAuxiliaryRecord.create(transaction, 1, 1, 0,
+          SystemRecordType.LEASE_RESULT, ByteKey.copyOf(new byte[16]), key(5));
+      var page = AuxiliaryPage.create(transaction, 0, List.of(new AuxiliaryRecordReference(0,
+          prepared.systemIdentity(), prepared.digest(), prepared.encodedBytes())));
+      var directory = AuxiliaryDirectory.create(transaction, List.of(page.reference()));
+      var root = ManifestRoot.createWithAuxiliary(transaction, 1, 1, 1, Optional.of(directory.reference()));
+      var target = new SystemRecordEntry(directory.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(directory)));
+      stubEmptyScans(records, scope);
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(ManifestMessages.encode(root)))),
+          CompletableFuture.completedFuture(Optional.of(key(9))));
+      when(records.scanBucket(eq(SystemRecordType.AUXILIARY), eq(0), any(), eq(1), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(target)));
+      org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.AUXILIARY,
+              0, Optional.empty(), 1, permit(scope), scope).join());
+      verify(retirement, never()).retire(any(), any(), any(), any(), any(), any());
     }
   }
 
