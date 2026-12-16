@@ -181,6 +181,24 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn('${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}', job)
         self.assertNotIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", job)
 
+    def test_maven_preparation_requires_cache_validation(self):
+        path = Path(POLICY.MAVEN_PREPARATION)
+        content = (ROOT / path).read_text()
+        damaged = content.replace("scripts/dev/ensure-maven-dependencies.sh", "scripts/dev/prepare-maven-dependencies.py")
+        self.assertNotEqual(content, damaged)
+        with self.assertRaises(ValueError):
+            POLICY.maven_cache_policy(path, damaged)
+        self.assertEqual(1, POLICY.maven_cache_policy(path, content))
+
+    def test_consumer_cannot_skip_local_cache_validation(self):
+        path = Path(".github/workflows/j08.yml")
+        content = (ROOT / path).read_text()
+        damaged = content.replace("      - name: 验证当前 runner 的 Maven 缓存\n",
+                                  "      - name: 验证当前 runner 的 Maven 缓存\n        if: false\n", 1)
+        self.assertNotEqual(content, damaged)
+        with self.assertRaises(ValueError):
+            POLICY.maven_cache_policy(path, damaged)
+
     def test_multi_job_summaries_reject_missing_or_ignored_results(self):
         cases = (
             (".github/workflows/m3.yml", "      - j34\n",
@@ -368,7 +386,62 @@ class MavenCachePolicyTest(unittest.TestCase):
                 POLICY.workflow_actions("    uses: " + action, ROOT, pins)
 
 
+class MavenConsumerRepairTest(unittest.TestCase):
+    def run_consumer(self, *, initially_complete, repair_succeeds):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/dev").mkdir(parents=True)
+            (root / "scripts/verify").mkdir(parents=True)
+            (root / "bin").mkdir()
+            script = root / "scripts/dev/ensure-maven-dependencies.sh"
+            shutil.copyfile(ROOT / "scripts/dev/ensure-maven-dependencies.sh", script)
+            marker = root / "complete"
+            if initially_complete:
+                marker.touch()
+            fake_python = root / "bin/python3"
+            fake_python.write_text(
+                '#!/bin/sh\n'
+                'case "$1" in\n'
+                '  scripts/verify/maven-lock.py) test -f "$TASK_CACHE_MARKER" ;;\n'
+                '  scripts/dev/prepare-maven-dependencies.py)\n'
+                '    echo repair >> "$TASK_CACHE_LOG"\n'
+                '    if [ "$TASK_CACHE_REPAIR" = yes ]; then touch "$TASK_CACHE_MARKER"; else exit 1; fi ;;\n'
+                '  *) exit 3 ;;\n'
+                'esac\n'
+            )
+            fake_python.chmod(0o755)
+            maven = root / "scripts/dev/mvn21.sh"
+            maven.write_text('#!/bin/sh\ntest -f "$TASK_CACHE_MARKER"\n')
+            maven.chmod(0o755)
+            log = root / "repair.log"
+            env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                       TASK_CACHE_MARKER=str(marker), TASK_CACHE_LOG=str(log),
+                       TASK_CACHE_REPAIR="yes" if repair_succeeds else "no")
+            result = subprocess.run(["bash", str(script)], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode, log.read_text().splitlines() if log.exists() else []
+
+    def test_complete_consumer_does_not_download_again(self):
+        code, repairs = self.run_consumer(initially_complete=True, repair_succeeds=True)
+        self.assertEqual(0, code)
+        self.assertEqual([], repairs)
+
+    def test_incomplete_consumer_repairs_its_own_repository(self):
+        code, repairs = self.run_consumer(initially_complete=False, repair_succeeds=True)
+        self.assertEqual(0, code)
+        self.assertEqual(["repair"], repairs)
+
+    def test_failed_repair_does_not_allow_consumer_to_proceed(self):
+        code, repairs = self.run_consumer(initially_complete=False, repair_succeeds=False)
+        self.assertNotEqual(0, code)
+        self.assertEqual(["repair"], repairs)
+
+
 class MavenOfflineCacheRepairTest(unittest.TestCase):
+    def test_cache_repair_revalidates_negative_repository_results(self):
+        command = PREPARATION.maven_command("validate")
+        self.assertEqual(1, command.count("-U"))
+
     def test_missing_coordinates_preserve_classifier_and_deduplicate(self):
         diagnostic = ("net.bytebuddy:byte-buddy:jar:1.18.3 (absent), "
                       "com.google.protobuf:protoc:exe:linux-x86_64:4.35.0 (absent), "
@@ -553,6 +626,29 @@ class MavenHttpResilienceTest(unittest.TestCase):
                                  "-Dmaven.repo.local=" + str(root / "repository"), "validate"],
                                 cwd=root, env=self.environment, capture_output=True, text=True, timeout=25)
         return result, observations, time.monotonic() - started
+
+    def test_missing_bom_is_retried_after_negative_cache_with_force_update(self):
+        root, observations = self.fixture(404, 1)
+        (root / "pom.xml").write_text("""<project xmlns="http://maven.apache.org/POM/4.0.0">
+          <modelVersion>4.0.0</modelVersion><groupId>resilience.fixture</groupId>
+          <artifactId>consumer</artifactId><version>1</version><packaging>pom</packaging>
+          <dependencyManagement><dependencies><dependency>
+            <groupId>resilience.fixture</groupId><artifactId>parent</artifactId><version>1</version>
+            <type>pom</type><scope>import</scope>
+          </dependency></dependencies></dependencyManagement></project>""")
+        command = [self.maven, "-B", "-ntp", "-s", "settings.xml", "-gs", "settings.xml",
+                   "-Dmaven.repo.local=" + str(root / "repository")]
+        def validate(*options):
+            return subprocess.run([*command, *options, "validate"], cwd=root,
+                                  env=self.environment, capture_output=True, text=True, timeout=25)
+
+        self.assertNotEqual(0, validate().returncode)
+        self.assertEqual(1, len(observations))
+        self.assertNotEqual(0, validate().returncode)
+        self.assertEqual(1, len(observations), "Maven should reuse the negative result")
+        updated = validate("-U")
+        self.assertEqual(0, updated.returncode, updated.stdout[-4000:] + updated.stderr[-1000:])
+        self.assertEqual(2, len(observations))
 
     def test_four_rate_limited_requests_recover_and_obey_retry_after(self):
         result, observations, elapsed = self.validate(429, 4)

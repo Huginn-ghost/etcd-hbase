@@ -29,7 +29,7 @@ def request_coordinate(artifact):
 
 
 def maven_command(*arguments):
-    return [str(ROOT / "scripts/dev/mvn21.sh"), "-B", "-ntp",
+    return [str(ROOT / "scripts/dev/mvn21.sh"), "-B", "-ntp", "-U",
             "-Dmaven.artifact.threads=1", *arguments]
 
 

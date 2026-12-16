@@ -57,5 +57,7 @@ jobs:
             scripts/dev/maven-repository.sh
             scripts/dev/prepare-maven-dependencies.py
             .github/workflows/maven-dependencies.yml
+      - name: 验证当前 runner 的 Maven 缓存
+        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
       - name: 验证 J07 公开协议工具链
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/j07.sh

@@ -190,11 +190,16 @@ def maven_cache_policy(workflow, content):
             raise ValueError("Maven cache must have exactly one preparation job")
         block = cache_jobs[0][1]
         if ("run: python3 scripts/verify/test_maven_resilience.py" not in block
-                or "run: python3 scripts/dev/prepare-maven-dependencies.py" not in block
-                or "if: steps.java-cache.outputs.cache-hit != 'true'" not in block
+                or 'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh' not in block
                 or "cache-read-only: true" in block):
-            raise ValueError("Maven cache must be tested and populated before it is saved")
+            raise ValueError("Maven cache must be validated and repaired before it is saved")
         return 1
+
+    consumer_check = ('      - name: 验证当前 runner 的 Maven 缓存\n'
+                      '        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh\n')
+    for _, block in cache_jobs:
+        if consumer_check not in block or block.index(consumer_check) < block.index("cache: maven"):
+            raise ValueError("each Maven cache consumer must validate and repair its own repository")
 
     if workflow.name == "java-test-index.yml":
         blocks = [block for job, block in cache_jobs if job == "index"]
