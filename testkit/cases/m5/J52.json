@@ -716,7 +716,7 @@
       "kind": "surefire",
       "class": "io.etcdhbase.server.commit.LeaseExpiryWorkerTest",
       "methods": [
-        "emptyWindowPublishesAnExpiryStepAfterTheIdleInterval",
+        "coalescesEmptyWindowsWithoutDelayingDueCandidates",
         "cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain"
       ]
     },
