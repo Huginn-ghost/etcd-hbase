@@ -1659,8 +1659,8 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
         raise ReportError("admin profiles must isolate secure MiniCluster tests by JVM")
     if (module == "server" and profile_id == "m5-j52-public"
-            and configuration.findtext("m:forkCount", namespaces=namespace) != "2"):
-        raise ReportError("J52 server profile must use exactly two isolated JVM forks")
+            and configuration.findtext("m:forkCount", namespaces=namespace) != "1"):
+        raise ReportError("J52 server profile must run one isolated JVM fork at a time")
 
 
 def _validate_all(registered: dict[str, dict[str, object]]) -> None:

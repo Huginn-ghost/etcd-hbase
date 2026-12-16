@@ -1666,8 +1666,8 @@ class M5J52ReportTest(unittest.TestCase):
             for invalid in (
                     original.replace("**/J52PhysicalCompactIT.java", "**/MissingIT.java"),
                     original.replace("**/J52PhysicalCompactRecoveryIT.java", "**/MissingRecoveryIT.java"),
-                    original.replace("<forkCount>2</forkCount>", "<forkCount>1</forkCount>"),
-                    original.replace("<forkCount>2</forkCount>", "<forkCount>3</forkCount>"),
+                    original.replace("<forkCount>1</forkCount>", "<forkCount>2</forkCount>"),
+                    original.replace("<forkCount>1</forkCount>", "<forkCount>3</forkCount>"),
                     original.replace("**/M5AuthenticateGatewayProcessIT.java", "**/MissingAuthIT.java"),
                     original.replace("<reuseForks>false</reuseForks>", "")):
                 pom.write_text(invalid, encoding="utf-8")
