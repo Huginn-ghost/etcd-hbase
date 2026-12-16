@@ -14,7 +14,7 @@ PR #103 已于 2026-12-15 合入 <code>main</code>，合并提交为 <code>9669a
 
 | 边界 | 位置 | 约束与当前检查结果 |
 |---|---|---|
-| 通用 SPI | 独立 Maven 模块 <code>spi</code>，包前缀 <code>io.etcdhbase.spi</code> | POM 无生产依赖；源码、公开签名和打包字节码只引用 JDK 和本 SPI。锁定 JDK 的 <code>jdeps</code> 输出为 <code>java.base</code>，未解析依赖检查为空。 |
+| 通用 SPI | 独立 Maven 模块 <code>spi</code>，包前缀 <code>io.etcdhbase.spi</code> | POM 无生产依赖；源码、公开签名和打包字节码只引用 JDK 和本 SPI。Java 21 工具链的 <code>jdeps</code> 输出为 <code>java.base</code>，未解析依赖检查为空。 |
 | HBase API | <code>hbase</code> 模块中的 <code>io.etcdhbase.hbase.api</code> 包 | 包内四个公开类型只使用 <code>java.*</code>、<code>spi</code>、HBase client/security 类型及 <code>org.apache.hadoop.conf.Configuration</code>；未批准的 <code>javax.*</code> 引用也会被拒绝。没有把 HBase 类型放进通用 SPI。 |
 | HBase artifact | <code>io.etcdhbase:hbase</code> | 这是包含实现代码的模块，不是只含 API 的独立 artifact；直接生产依赖为 <code>core</code>、<code>spi</code>、<code>protobuf-java</code>、Hadoop common 和 HBase shaded client。包边界通过不代表整个 artifact 与实现模块隔离。 |
 
@@ -42,7 +42,9 @@ Maven POM 的项目内依赖方向（箭头从消费者指向依赖）为 <code>
 
 ## 4. 当前签名基线
 
-先从源码执行干净 Maven 编译，再由检查器对实际 JAR 运行锁定 JDK 的 <code>javap -public -s</code>，保存每个公开类型的声明和 JVM descriptor；同时核对源码与二进制类型清单，并要求 API 包内 JAR class 字节与本次 Maven 编译输出逐项一致。SPI artifact 的全部 class 文件也必须与该输出一致，且不能带入 SPI 包之外的 class。检查器读取 JDK 自带的 <code>release</code> 元数据并拒绝非 JDK 21，也用 <code>jdeps --missing-deps</code> 拒绝未解析的 SPI 依赖。
+先从源码执行干净 Maven 编译，再由检查器使用传入的 Java 21 工具链中的 <code>javap -public -s</code> 检查实际 JAR，保存每个公开类型的声明和 JVM descriptor；同时核对源码与二进制类型清单，并要求 API 包内 JAR class 字节与本次 Maven 编译输出逐项一致。SPI artifact 的全部 class 文件也必须与该输出一致，且不能带入 SPI 包之外的 class。检查器读取 JDK 自带的 <code>release</code> 元数据并拒绝主版本不是 21，也用 <code>jdeps --missing-deps</code> 拒绝未解析的 SPI 依赖。
+
+检查器单独运行时只验证 Java 主版本为 21 和 implementor 元数据存在，不验证厂商或补丁版本。按本节使用 <code>scripts/dev/mvn21.sh</code> 构建时，包装器会调用 <code>configure-toolchain.py</code> 并校验锁定的 Temurin 21.0.12.1+1；精确发行版证据来自该包装器和构建记录，直接运行检查器本身不提供此保证。
 
 下表是便于阅读的主要成员摘要，不是完整签名清单。它未逐项列出 record 自动生成的 <code>equals</code>、<code>hashCode</code>、<code>toString</code>，或 enum 自动生成的 <code>values</code>、<code>valueOf</code>。完整公开声明和 JVM descriptor 以检查器 JSON 输出的 <code>public_signatures_javap_public_s</code> 字段为准。
 
@@ -105,7 +107,7 @@ HBase 持久格式结论仍需 J55.3 descriptor/准入证据绑定到精确 HEAD
       --hbase-jar hbase/target/hbase-0.1.0-SNAPSHOT.jar \
       --java-home "$ETCD_HBASE_JDK21_HOME"
 
-本轮 J58.1 边界夹具 18/18 通过；独立 salt fixture 的 8 个向量和 15 个 split key 通过。Temurin 21 clean package 成功，Maven wrapper 的 20 个 lock 测试、8 个本地仓库参数用例、59 个已缓存依赖摘要核对也通过；<code>maven.test.skip=true</code> 表示未编译或运行 Java 单测/集成测试。检查器基于本次新构建的两个 JAR，确认 SPI 的源码/二进制类型清单一致、JAR class 与 Maven 输出逐字节一致、SPI 无生产依赖且模块依赖只有 <code>java.base</code>；与重构前检查器对同一产物生成的 JSON 完全一致。J58.1 直接检查通过；J58 总体验收门禁未运行，当前共享 <code>m5.sh</code> 尚未登记 J58 任务，且不属于本 PR 的允许文件窗口。
+本轮 J58.1 边界夹具 20/20 通过；独立 salt fixture 的 8 个向量和 15 个 split key 通过。Temurin 21 clean package 成功，Maven wrapper 的 20 个 lock 测试、8 个本地仓库参数用例、59 个已缓存依赖摘要核对也通过；<code>maven.test.skip=true</code> 表示未编译或运行 Java 单测/集成测试。检查器基于本次新构建的两个 JAR，确认 SPI 的源码/二进制类型清单一致、JAR class 与 Maven 输出逐字节一致、SPI 无生产依赖且模块依赖只有 <code>java.base</code>；与重构前检查器对同一产物生成的 JSON 完全一致。J58.1 直接检查通过；J58 总体验收门禁未运行，当前共享 <code>m5.sh</code> 尚未登记 J58 任务，且不属于本 PR 的允许文件窗口。
 
 独立公开盐 profile fixture 通过 8 个向量和 15 个 split key 检查；它只验证已记录的 CRC32 与大端编码向量，不证明目标 B01/表组绑定或持久读写、降级兼容。
 

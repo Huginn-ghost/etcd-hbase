@@ -42,9 +42,9 @@ QUALIFIED_REFERENCE_RE = re.compile(
     r"\b(?:java|javax|org|com|io)(?:\.[A-Za-z_$][A-Za-z0-9_$]*){2,}"
 )
 TYPE_DECLARATION_RE = re.compile(
-    r"\b(?:(public|protected|private)\s+)?"
+    r"(?<![A-Za-z0-9_$@])(?:(public|protected|private)\s+)?"
     r"(?:(?:abstract|final|static|sealed|non-sealed|strictfp)\s+)*"
-    r"(?:class|interface|enum|record|@interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+    r"(@interface|class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)"
 )
 PUBLIC_BINARY_RE = re.compile(
     r"(?m)^\s*public\s+(?:(?:abstract|final|static|sealed|non-sealed|strictfp)\s+)*"
@@ -64,6 +64,7 @@ class SourceTypeDeclaration:
     start: int
     opening: int
     closing: int
+    kind: str
     name: str
     public: bool
 
@@ -87,7 +88,7 @@ def jdk_metadata(java_home: Path) -> dict[str, str]:
     try:
         lines = release_file.read_text(encoding="utf-8").splitlines()
     except OSError:
-        raise BoundaryError("locked JDK release metadata is missing") from None
+        raise BoundaryError("Java release metadata is missing") from None
     values = {}
     for line in lines:
         key, separator, value = line.partition("=")
@@ -95,10 +96,10 @@ def jdk_metadata(java_home: Path) -> dict[str, str]:
             values[key] = value.strip().strip('"')
     version = values.get("JAVA_VERSION", "")
     if not re.match(r"^21(?:\.|$)", version):
-        raise BoundaryError("locked JDK must have major version 21")
+        raise BoundaryError("Java major version must be 21")
     implementor = values.get("IMPLEMENTOR", "")
     if not implementor:
-        raise BoundaryError("locked JDK implementor is missing")
+        raise BoundaryError("Java implementor metadata is missing")
     return {"version": version, "implementor": implementor}
 
 
@@ -397,15 +398,23 @@ def source_type_declarations(
                 start=match.start(),
                 opening=opening,
                 closing=closing,
-                name=match.group(2),
+                kind=match.group(2),
+                name=match.group(3),
                 public=match.group(1) == "public",
             )
         )
     return declarations
 
 
+def is_direct_member_type(
+    code: str, parent: SourceTypeDeclaration, declaration: SourceTypeDeclaration
+) -> bool:
+    body_prefix = code[parent.opening + 1 : declaration.start]
+    return body_prefix.count("{") == body_prefix.count("}")
+
+
 def public_types_in_source(
-    declarations: list[SourceTypeDeclaration], source_package: str
+    code: str, declarations: list[SourceTypeDeclaration], source_package: str
 ) -> set[str]:
     binary_names: dict[int, str] = {}
     public_types = set()
@@ -422,7 +431,12 @@ def public_types_in_source(
             else source_package + "." + declaration.name
         )
         binary_names[declaration.start] = binary_name
-        if declaration.public:
+        implicitly_public = (
+            parent is not None
+            and parent.kind in {"interface", "@interface"}
+            and is_direct_member_type(code, parent, declaration)
+        )
+        if declaration.public or implicitly_public:
             public_types.add(binary_name)
     return public_types
 
@@ -442,7 +456,7 @@ def source_public_types(
         source_package = validate_source_package(code, package)
         validate_source_references(code, package, allowed_imports)
         declarations = source_type_declarations(code, source_file)
-        declared_types.update(public_types_in_source(declarations, source_package))
+        declared_types.update(public_types_in_source(code, declarations, source_package))
     if not declared_types:
         raise BoundaryError("public source package {} declares no public types".format(package))
     return source_files, declared_types
@@ -507,9 +521,9 @@ def run_jdk_tool(executable: Path, arguments: list[str], description: str) -> st
             check=False,
         )
     except OSError:
-        raise BoundaryError("locked JDK {} could not be started".format(description)) from None
+        raise BoundaryError("Java 21 toolchain {} could not be started".format(description)) from None
     if result.returncode != 0:
-        raise BoundaryError("locked JDK {} failed".format(description))
+        raise BoundaryError("Java 21 toolchain {} failed".format(description))
     return result.stdout
 
 
@@ -658,7 +672,7 @@ def inspect_public_binary_api(
 ) -> tuple[set[str], dict[str, str]]:
     javap = java_home / "bin" / "javap"
     if not javap.is_file():
-        raise BoundaryError("locked JDK javap is missing")
+        raise BoundaryError("Java 21 toolchain javap is missing")
 
     binary_types = set()
     signatures = {}
@@ -728,7 +742,7 @@ def inspect_jdk_modules(
         return None
     jdeps = java_home / "bin" / "jdeps"
     if not jdeps.is_file():
-        raise BoundaryError("locked JDK jdeps is missing")
+        raise BoundaryError("Java 21 toolchain jdeps is missing")
     missing_dependencies = run_jdk_tool(
         jdeps,
         ["--multi-release", release, "--missing-deps", jar_argument],

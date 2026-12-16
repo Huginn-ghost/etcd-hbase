@@ -345,7 +345,7 @@ class ApiBoundaryTest(unittest.TestCase):
             'IMPLEMENTOR="Example JDK"\nJAVA_VERSION="17.0.10"\n',
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(boundary.BoundaryError, "major version 21"):
+        with self.assertRaisesRegex(boundary.BoundaryError, "major version must be 21"):
             self.verify_fixture()
 
     def test_javap_quoted_array_references_are_normalized(self):
@@ -390,6 +390,37 @@ class ApiBoundaryTest(unittest.TestCase):
         result = self.verify_fixture()
         self.assertIn(
             "io.etcdhbase.spi.Outer$Reason",
+            result["artifacts"]["spi"]["source_public_types"],
+        )
+
+    def test_interface_member_enum_is_implicitly_public(self):
+        source = self.root / "spi/src/main/java/io/etcdhbase/spi/Api.java"
+        source.write_text(
+            "package io.etcdhbase.spi; "
+            "public interface Api { enum Mode { DEFAULT } }",
+            encoding="utf-8",
+        )
+        self.write_jar(
+            "spi",
+            self.spi_pom,
+            ["io/etcdhbase/spi/Api.class", "io/etcdhbase/spi/Api$Mode.class"],
+        )
+        result = self.verify_fixture()
+        self.assertEqual(
+            ["io.etcdhbase.spi.Api", "io.etcdhbase.spi.Api$Mode"],
+            result["artifacts"]["spi"]["source_public_types"],
+        )
+
+    def test_local_class_in_interface_method_is_not_public_api(self):
+        source = self.root / "spi/src/main/java/io/etcdhbase/spi/Api.java"
+        source.write_text(
+            "package io.etcdhbase.spi; "
+            "public interface Api { default void run() { class Local {} } }",
+            encoding="utf-8",
+        )
+        result = self.verify_fixture()
+        self.assertEqual(
+            ["io.etcdhbase.spi.Api"],
             result["artifacts"]["spi"]["source_public_types"],
         )
 
