@@ -911,6 +911,7 @@ J42_CRITICAL_JAVA_TESTS = {
         "realGoKeepAliveMatchesNativeAcrossLayouts",
         "expiredLeaseIsDurablyRevokedBeforeKeepAliveRetry",
         "dualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner",
+        "standbyWatchReceivesWriteFromOwner",
         "dualProcessKeepAliveSurvivesOwnerFailureAndFencesStaleEpoch",
         "persistedKeepAliveSurvivesLostOwnerReplyAndRestart",
         "persistedKeepAliveSurvivesClientCancellationBeforeResponse",

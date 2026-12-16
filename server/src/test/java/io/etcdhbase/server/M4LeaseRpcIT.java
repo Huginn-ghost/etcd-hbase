@@ -447,6 +447,11 @@ class M4LeaseRpcIT {
 
   static OwnerTakeoverEvidence verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(
       Path testDirectory) throws Exception {
+    return verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(testDirectory, false);
+  }
+
+  static OwnerTakeoverEvidence verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(
+      Path testDirectory, boolean verifyCrossReplicaWatch) throws Exception {
     RunContext run = prepareRun();
     try (var cluster = TemporaryHBaseClusterProcess.start()) {
       int clientPort = cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1);
@@ -529,6 +534,7 @@ class M4LeaseRpcIT {
                     "an unresolved forwarded service context must be rejected before invocation binding");
               }
 
+              if (verifyCrossReplicaWatch) verifyWatchAcrossReplicas(ownerA, ownerB);
               Rpc.PutResponse forwardedPut = putThrough(ownerB, "forwarded-before-takeover", 2);
               assertEquals(initialized.clusterId(), forwardedPut.getHeader().getClusterId());
               assertEquals(2, forwardedPut.getHeader().getMemberId());
@@ -2748,6 +2754,37 @@ class M4LeaseRpcIT {
         base.leaseClockUncertaintyMs(), base.leaseClockMaxDriftPpm(), base.leaseMaximumBindings(),
         base.leaseMaximumKeyBytes(), base.leaseMaximumRevokeCostBytes(), instanceId, forwarding,
         base.activationProfile(), base.resultWindowRetentionMs());
+  }
+
+  private static void verifyWatchAcrossReplicas(RuntimeServer owner, RuntimeServer standby) throws Exception {
+    var channel = NettyChannelBuilder.forAddress("127.0.0.1",
+        standby.boundListeners().getFirst().port()).usePlaintext().build();
+    var replies = new java.util.concurrent.LinkedBlockingQueue<Rpc.WatchResponse>();
+    var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+    var key = ByteString.copyFromUtf8("cross-replica-watch-" + UUID.randomUUID());
+    try {
+      StreamObserver<Rpc.WatchRequest> requests = etcdserverpb.WatchGrpc.newStub(channel)
+          .withDeadlineAfter(90, TimeUnit.SECONDS).watch(new StreamObserver<>() {
+            @Override public void onNext(Rpc.WatchResponse response) { replies.add(response); }
+            @Override public void onError(Throwable error) { failure.set(error); }
+            @Override public void onCompleted() { }
+          });
+      requests.onNext(Rpc.WatchRequest.newBuilder().setCreateRequest(
+          Rpc.WatchCreateRequest.newBuilder().setKey(key)).build());
+      Rpc.WatchResponse created = replies.poll(30, TimeUnit.SECONDS);
+      assertTrue(created != null && created.getCreated(), "standby Watch did not open: " + failure.get());
+      Rpc.PutResponse put = putThrough(owner, key.toStringUtf8(), 1);
+      Rpc.WatchResponse delivered = replies.poll(60, TimeUnit.SECONDS);
+      assertTrue(delivered != null && delivered.getEventsCount() == 1,
+          "standby Watch did not receive owner write: " + failure.get());
+      assertEquals(key, delivered.getEvents(0).getKv().getKey());
+      assertEquals(ByteString.copyFromUtf8("m4-owner-forwarding"), delivered.getEvents(0).getKv().getValue());
+      assertEquals(put.getHeader().getRevision(), delivered.getEvents(0).getKv().getModRevision());
+      requests.onCompleted();
+    } finally {
+      channel.shutdownNow();
+      assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
+    }
   }
 
   private static Rpc.PutResponse putThrough(RuntimeServer server, String key, long expectedMemberId)

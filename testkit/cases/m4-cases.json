@@ -747,6 +747,7 @@
           "realGoKeepAliveMatchesNativeAcrossLayouts",
           "expiredLeaseIsDurablyRevokedBeforeKeepAliveRetry",
           "dualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner",
+          "standbyWatchReceivesWriteFromOwner",
           "dualProcessKeepAliveSurvivesOwnerFailureAndFencesStaleEpoch",
           "persistedKeepAliveSurvivesLostOwnerReplyAndRestart",
           "persistedKeepAliveSurvivesClientCancellationBeforeResponse"
