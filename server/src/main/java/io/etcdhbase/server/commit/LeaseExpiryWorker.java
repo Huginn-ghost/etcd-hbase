@@ -39,7 +39,6 @@ import java.util.function.Supplier;
 /** Runs a single bounded expiry step at a time while this table-group runtime owns M2. */
 public final class LeaseExpiryWorker {
   private static final long IDLE_POLL_MILLIS = 1_000;
-  private static final long EMPTY_WINDOW_CHECKPOINT_INTERVAL_MILLIS = 10_000;
   private static final long PROGRESS_DELAY_MILLIS = 20;
   private static final long RETRY_DELAY_MILLIS = 250;
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("m4-expiry-cleanup").start(task);
@@ -363,15 +362,10 @@ public final class LeaseExpiryWorker {
     return probe.thenCompose(found -> {
       if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
       if (!found) {
-        var window = status.idleWindow().orElseThrow();
-        // A complete empty probe satisfies this owner's startup barrier. Standbys still
-        // require a durable checkpoint, so coalesce empty windows without delaying candidates.
+        // The owner may use the empty probe locally; standbys require the fenced checkpoint.
         markInitialExpiryClosureComplete(token.epoch());
         completeInitialReadinessIfReady();
         readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
-        if (window.stop() - window.start() < EMPTY_WINDOW_CHECKPOINT_INTERVAL_MILLIS) {
-          return CompletableFuture.completedFuture(StepOutcome.IDLE);
-        }
       }
       readinessProgress.set("j53-step-pending-sequence=" + status.checkpointSequence());
       return sendStep(token, status.checkpointSequence(), scope)

@@ -129,7 +129,7 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void coalescesEmptyWindowsWithoutDelayingDueCandidates() throws Exception {
+  void publishesEmptyWindowsAndDoesNotDelayDueCandidates() throws Exception {
     assertIdleWindowCadence(1_000);
     assertIdleWindowCadence(1_999);
   }
@@ -186,23 +186,11 @@ class LeaseExpiryWorkerTest {
       now.set(2_999);
       next.run();
       next = ticks.poll(5, TimeUnit.SECONDS);
-      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
-      verify(relay, never()).forward(any(), any());
+      assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
+      verify(relay).forward(any(), any());
       worker.initialReadiness().get(5, TimeUnit.SECONDS);
 
       now.set(3_999);
-      next.run();
-      next = ticks.poll(5, TimeUnit.SECONDS);
-      assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
-      verify(relay).forward(any(), any());
-
-      now.set(10_999);
-      next.run();
-      next = ticks.poll(5, TimeUnit.SECONDS);
-      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
-      verify(relay).forward(any(), any());
-
-      now.set(11_000);
       next.run();
       assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
       verify(relay, times(2)).forward(any(), any());
@@ -492,6 +480,135 @@ class LeaseExpiryWorkerTest {
       assertEquals(0, budgets.snapshot().scanners());
       assertEquals(0, budgets.snapshot().cleanup());
       assertEquals(0, budgets.snapshot().allocatedBytes());
+    }
+  }
+
+  @Test
+  void ownerLossDuringEmptyProbeDoesNotCompleteReadinessOrPublish() throws Exception {
+    var token = new CommitOwnerService.OwnerToken("owner-a", 7);
+    var currentOwner = new AtomicReference<>(Optional.of(token));
+    var owner = mock(M3OwnerLease.class);
+    when(owner.currentToken()).thenAnswer(call -> currentOwner.get());
+    var control = mock(CommitControlStore.class);
+    var state = checkpointState(1);
+    when(control.read(any())).thenReturn(CompletableFuture.completedFuture(
+        Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+    var records = mock(SystemRecordStore.class);
+    var checkpoint = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001));
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT), any(), eq(1L), any()))
+        .thenReturn(CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+            LeaseExpiryCheckpoint.versionIdentity(1), checkpoint.encode()))));
+    var probe = new CompletableFuture<SystemRecordPage>();
+    when(records.scanExpiryWindow(anyInt(), anyLong(), anyLong(), eq(Optional.empty()), eq(1),
+        eq(LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES), any())).thenReturn(probe);
+    var timer = mock(ScheduledExecutorService.class);
+    var ticks = new LinkedBlockingQueue<Runnable>();
+    when(timer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenAnswer(call -> {
+      ticks.add(call.getArgument(0));
+      return mock(ScheduledFuture.class);
+    });
+    var relay = mock(MutationRelay.class);
+    var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
+        new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
+    var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, owner, relay, identity,
+        () -> new LeaseTimeObservation(2_000, 2_000, true), reservedWorkerBudgets(),
+        LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, timer,
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+    try {
+      worker.start();
+      ticks.poll(5, TimeUnit.SECONDS).run();
+      ticks.poll(5, TimeUnit.SECONDS).run();
+      verify(records).scanExpiryWindow(anyInt(), anyLong(), anyLong(), eq(Optional.empty()), eq(1),
+          eq(LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES), any());
+      currentOwner.set(Optional.empty());
+      probe.complete(new SystemRecordPage(List.of(), Optional.empty(), true, 0));
+      assertFalse(worker.initialReadinessSucceeded());
+      assertFalse(worker.isReady());
+      verify(relay, never()).forward(any(), any());
+    } finally {
+      probe.complete(new SystemRecordPage(List.of(), Optional.empty(), true, 0));
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void idleOwnerClosesNewStandbyStartupWithinFiveSeconds() throws Exception {
+    var token = new CommitOwnerService.OwnerToken("owner-a", 7);
+    var activeOwner = mock(M3OwnerLease.class);
+    when(activeOwner.currentToken()).thenReturn(Optional.of(token));
+    var standbyOwner = mock(M3OwnerLease.class);
+    when(standbyOwner.currentToken()).thenReturn(Optional.empty());
+    var control = mock(CommitControlStore.class);
+    var state = checkpointState(1);
+    var finalized = new AtomicLong(1);
+    when(state.finalizedSequence()).thenAnswer(call -> finalized.get());
+    when(control.read(any())).thenReturn(CompletableFuture.completedFuture(
+        Optional.of(new ControlSnapshot(state, new byte[] {1}))));
+    var checkpoint = new AtomicReference<>(new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
+        LeaseExpiryCheckpoint.idleAt(1_001)));
+    var records = mock(SystemRecordStore.class);
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT), any(), anyLong(), any()))
+        .thenAnswer(call -> {
+          var current = checkpoint.get();
+          return CompletableFuture.completedFuture(Optional.of(new SystemRecordEntry(
+              LeaseExpiryCheckpoint.versionIdentity(current.sequence()), current.encode())));
+        });
+    when(records.scanExpiryWindow(anyInt(), anyLong(), anyLong(), eq(Optional.empty()), eq(1),
+        eq(LeaseBudgetProfile.MAX_EXPIRY_IDLE_PROBE_BYTES), any()))
+        .thenReturn(CompletableFuture.completedFuture(new SystemRecordPage(List.of(), Optional.empty(), true, 0)));
+    var now = new AtomicLong(1_001);
+    var relay = mock(MutationRelay.class);
+    when(relay.forward(any(), any())).thenAnswer(call -> {
+      long sequence = finalized.incrementAndGet();
+      checkpoint.set(new LeaseExpiryCheckpoint(7, sequence, 4, sequence - 1, now.get(),
+          LeaseExpiryCheckpoint.idleAt(now.get() + 1)));
+      MutationForwardRequest request = call.getArgument(0);
+      return CompletableFuture.completedFuture(new MutationRelay.KnownResult(request.invocationId().bytes()));
+    });
+    var ownerTicks = new LinkedBlockingQueue<Runnable>();
+    var standbyTicks = new LinkedBlockingQueue<Runnable>();
+    var ownerTimer = mock(ScheduledExecutorService.class);
+    var standbyTimer = mock(ScheduledExecutorService.class);
+    when(ownerTimer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenAnswer(call -> {
+      ownerTicks.add(call.getArgument(0));
+      return mock(ScheduledFuture.class);
+    });
+    when(standbyTimer.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS))).thenAnswer(call -> {
+      standbyTicks.add(call.getArgument(0));
+      return mock(ScheduledFuture.class);
+    });
+    var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
+        new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
+    LeaseTimeSource time = () -> new LeaseTimeObservation(now.get(), now.get(), true);
+    var ownerWorker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, activeOwner, relay, identity, time, reservedWorkerBudgets(),
+        LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, ownerTimer,
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+    var standbyWorker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, standbyOwner, mock(MutationRelay.class), identity, time,
+        reservedWorkerBudgets(), LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, standbyTimer,
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+    try {
+      ownerWorker.start();
+      standbyWorker.start();
+      ownerTicks.poll(5, TimeUnit.SECONDS).run();
+      standbyTicks.poll(5, TimeUnit.SECONDS).run();
+      assertFalse(standbyWorker.initialReadiness().isDone());
+      for (long elapsed = 1_000; elapsed < 5_000; elapsed += 1_000) {
+        now.set(1_001 + elapsed);
+        ownerTicks.poll(5, TimeUnit.SECONDS).run();
+        standbyTicks.poll(5, TimeUnit.SECONDS).run();
+      }
+      assertTrue(standbyWorker.initialReadinessSucceeded(),
+          "a healthy idle owner must not make a five-second standby startup time out");
+    } finally {
+      ownerWorker.stop();
+      standbyWorker.stop();
+      ownerWorker.drained().get(5, TimeUnit.SECONDS);
+      standbyWorker.drained().get(5, TimeUnit.SECONDS);
     }
   }
 
