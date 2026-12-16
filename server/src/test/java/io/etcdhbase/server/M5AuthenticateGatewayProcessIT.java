@@ -480,6 +480,7 @@ class M5AuthenticateGatewayProcessIT {
         assertTrue(ownerControl.read().ownerInstance().isEmpty(),
             "the unique test table group must have no owner before A starts");
       }
+      Throwable primaryFailure = null;
       try {
         if (scenario == Scenario.SIGTERM_OUTBOUND
             || scenario == Scenario.SIGTERM_OUTBOUND_FORCED) {
@@ -574,10 +575,11 @@ class M5AuthenticateGatewayProcessIT {
           verifyPersistedTokenOnRestartedReplica(
               processC.port(), apiCertificate.certificate(), token);
         }
+      } catch (Exception | Error failure) {
+        primaryFailure = failure;
+        throw failure;
       } finally {
-        closeProcess(processC);
-        closeProcess(processB);
-        closeProcess(processA);
+        closeProcesses(primaryFailure, processC, processB, processA);
       }
     }
   }
@@ -1955,6 +1957,23 @@ class M5AuthenticateGatewayProcessIT {
     if (!channel.awaitTermination(5, TimeUnit.SECONDS)) {
       channel.shutdownNow();
       assertTrue(channel.awaitTermination(5, TimeUnit.SECONDS), "test TLS channel did not terminate");
+    }
+  }
+
+  static void closeProcesses(Throwable primaryFailure, AutoCloseable... processes) throws Exception {
+    Throwable failure = primaryFailure;
+    for (AutoCloseable process : processes) {
+      if (process == null) continue;
+      try {
+        process.close();
+      } catch (Exception | Error cleanup) {
+        if (failure == null) failure = cleanup;
+        else if (failure != cleanup) failure.addSuppressed(cleanup);
+      }
+    }
+    if (primaryFailure == null) {
+      if (failure instanceof Exception exception) throw exception;
+      if (failure instanceof Error fatal) throw fatal;
     }
   }
 
