@@ -31,7 +31,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
   private final int maxRequestBytes;
   private final AtomicBoolean finished = new AtomicBoolean();
   private final AtomicBoolean transportClosed = new AtomicBoolean();
-  private volatile Status transportCloseStatus;
+  private Status transportCloseStatus;
   private final Object transportGate = new Object();
   private boolean sending;
   private Status deferredCloseStatus;
@@ -89,9 +89,9 @@ final class RequestLifecycle<RequestT, ResponseT> {
 
           @Override
           public void close(Status status, Metadata trailers) {
-            if (!transportClosed.compareAndSet(false, true)) return;
             boolean deferred;
             synchronized (transportGate) {
+              if (!transportClosed.compareAndSet(false, true)) return;
               transportCloseStatus = status;
               deferred = sending;
               if (deferred) {
@@ -342,8 +342,9 @@ final class RequestLifecycle<RequestT, ResponseT> {
   }
 
   private Status completionStatusOr(Status fallback) {
-    Status closeStatus = transportCloseStatus;
-    return closeStatus == null ? fallback : closeStatus;
+    synchronized (transportGate) {
+      return transportCloseStatus == null ? fallback : transportCloseStatus;
+    }
   }
 
   void finish(Status status) {
