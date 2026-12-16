@@ -141,6 +141,8 @@ def require_ci_status_summary(block, job_ids):
         "FOCUSED_TESTS": dollar + "{{ needs.plan.outputs.focused_tests }}",
         "FOCUSED_CHECKOUT": dollar + "{{ needs.plan.outputs.focused_checkout }}",
         "FOCUSED_VERIFIED_CHECKOUT": dollar + "{{ needs.shared-unit-tests.outputs.focused_checkout }}",
+        "PACKAGED_TESTS": dollar + "{{ needs.plan.outputs.packaged_tests }}",
+        "WORKFLOW_PACKAGED_TESTS": dollar + "{{ needs.plan.outputs.packaged_tests }}",
         "WORKFLOW_CHECKOUT_SHA": dollar + "{{ github.sha }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
@@ -193,6 +195,15 @@ def maven_cache_policy(workflow, content):
                 or "cache-read-only: true" in block):
             raise ValueError("Maven cache must be tested and populated before it is saved")
         return 1
+
+    if workflow.name == "java-test-index.yml":
+        blocks = [block for job, block in cache_jobs if job == "index"]
+        if (len(cache_jobs) != 1 or len(blocks) != 1
+                or "if: github.ref == 'refs/heads/main'" not in blocks[0]
+                or "cache-read-only: true" not in blocks[0]
+                or "-DskipTests test-compile" not in blocks[0]):
+            raise ValueError("the Java index compiler must use read-only Maven caching on main")
+        return 0
 
     if workflow.name == Path(MAVEN_ORCHESTRATION).name:
         if len(cache_jobs) != 1 or cache_jobs[0][0] != "shared-unit-tests":
@@ -432,6 +443,21 @@ def ci_orchestration_policy(root, content=None):
                 or "maven_preparation_result:" in independent):
             raise ValueError(f"{job_id} must run only when selected and independently of Maven preparation")
 
+    m5 = jobs["m5"]
+    if "      packaged_tests: " + dollar + "{{ needs.plan.outputs.packaged_tests }}\n" not in m5:
+        raise ValueError("M5 must receive the planned packaged test list")
+    m5_workflow = workflow_job_blocks((root / CI_WORKFLOW_CALLS["m5"]).read_text())
+    packaged_job = m5_workflow["j56_3"]
+    if ("PACKAGED_TESTS: " + dollar + "{{ inputs.packaged_tests }}" not in packaged_job
+            or "--j56-package-root" not in packaged_job
+            or "scripts/verify/m5.sh --scope public --task J56.3" not in packaged_job):
+        raise ValueError("J56.3 must execute planned full suites with its bound runtime package")
+    m5_script = (root / "scripts/verify/m5.sh").read_text()
+    if ("ci_packaged_tests.py selectors" not in m5_script
+            or "ci_packaged_tests.py verify" not in m5_script
+            or 'env J56_TEST_RUNTIME_DIR="$package_root/runtime"' not in m5_script):
+        raise ValueError("J56.3 must add and verify complete suites on its bound runtime")
+
     docs = jobs["docs-validation"]
     if ("    needs: plan\n" not in docs
             or "needs.plan.outputs.docs == 'true'" not in docs
@@ -500,7 +526,7 @@ def static_policy(root=ROOT):
                 raise ValueError("checkout credentials must not persist")
     if preparation_jobs != 1 or consumer_jobs != MAVEN_VALIDATION_JOB_COUNT:
         raise ValueError(f"CI must keep one Maven preparation job and all {MAVEN_VALIDATION_JOB_COUNT} Maven validation jobs")
-    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 3:
+    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 4:
         raise ValueError("every Java validation job must restore the locked JDK archive")
     orchestration = ci_orchestration_policy(root)
     return {"workflows": len(workflows), "immutable_action_pins": len(action_pins),

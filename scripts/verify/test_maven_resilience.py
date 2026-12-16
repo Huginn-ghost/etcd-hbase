@@ -43,12 +43,12 @@ class MavenCachePolicyTest(unittest.TestCase):
     def test_actual_workflows_keep_public_pins_and_cache_barriers(self):
         result = POLICY.static_policy()
         self.assertTrue(result["public_maven_only"])
-        self.assertEqual(5, result["immutable_action_pins"])
+        self.assertEqual(7, result["immutable_action_pins"])
         self.assertEqual(1, result["maven_preparation_jobs"])
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(17, result["maven_consumer_workflows"])
         self.assertEqual(40, result["maven_validation_jobs"])
-        self.assertEqual(43, result["locked_jdk_archive_jobs"])
+        self.assertEqual(44, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -296,8 +296,8 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
-                "needs.maven-dependencies.result == 'success'",
-                "needs.maven-dependencies.result == 'skipped'",
+                "needs.maven-dependencies.result == 'success' }}",
+                "needs.maven-dependencies.result == 'skipped' }}",
                 1,
             ),
             content.replace(
