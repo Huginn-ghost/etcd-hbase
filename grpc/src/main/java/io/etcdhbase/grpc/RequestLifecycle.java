@@ -30,7 +30,8 @@ final class RequestLifecycle<RequestT, ResponseT> {
   private final RequestScopeInterceptor owner;
   private final int maxRequestBytes;
   private final AtomicBoolean finished = new AtomicBoolean();
-  private final AtomicBoolean transportClosed = new AtomicBoolean();
+  private final java.util.concurrent.atomic.AtomicReference<Status> transportStatus =
+      new java.util.concurrent.atomic.AtomicReference<>();
   private final Object transportGate = new Object();
   private boolean sending;
   private Status deferredCloseStatus;
@@ -61,7 +62,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
           public void sendMessage(ResponseT message) {
             var sendDrained = new CompletableFuture<Void>();
             synchronized (transportGate) {
-              if (transportClosed.get()) return;
+              if (transportStatus.get() != null) return;
               if (sending) throw new IllegalStateException("concurrent response sends");
               if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(sendDrained))) return;
               sending = true;
@@ -88,7 +89,8 @@ final class RequestLifecycle<RequestT, ResponseT> {
 
           @Override
           public void close(Status status, Metadata trailers) {
-            if (!transportClosed.compareAndSet(false, true)) return;
+            java.util.Objects.requireNonNull(status, "status");
+            if (!transportStatus.compareAndSet(null, status)) return;
             boolean deferred;
             synchronized (transportGate) {
               deferred = sending;
@@ -172,7 +174,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
         } catch (RuntimeException failure) {
           fail(failure);
         } finally {
-          finish(Status.OK);
+          finish(transportStatusOr(Status.OK));
         }
       }
 
@@ -215,7 +217,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
       @Override public void onMessage(RequestT ignored) { reject(status); }
       @Override public void onHalfClose() { reject(status); }
       @Override public void onCancel() { finish(cancelledStatus()); }
-      @Override public void onComplete() { finish(Status.OK); }
+      @Override public void onComplete() { finish(transportStatusOr(Status.OK)); }
     };
   }
 
@@ -381,6 +383,11 @@ final class RequestLifecycle<RequestT, ResponseT> {
             ? scope.cancelAsync(executor)
             : scope.closeAsync(executor);
     if (!started) owner.executeCleanup(closeContext);
+  }
+
+  private Status transportStatusOr(Status fallback) {
+    Status selected = transportStatus.get();
+    return selected == null ? fallback : selected;
   }
 
   private Status cancelledStatus() {
