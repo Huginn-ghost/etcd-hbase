@@ -70,6 +70,16 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("retention-days: 7", workflow)
         self.assertNotIn("build/ci-action-lock.json", POLICY.MAVEN_CACHE_INPUTS)
 
+    def test_focused_regression_warms_locked_wrapper_before_testing(self):
+        workflow = (ROOT / ".github/workflows/ci-focused-regression.yml").read_text()
+        pins = POLICY.approved_action_pins(ROOT, json.loads((ROOT / "build/dependency-lock.json").read_text()))
+        POLICY.workflow_actions(workflow, ROOT, pins)
+        self.assertIn("path: ~/.m2/wrapper/dists", workflow)
+        self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", workflow)
+        self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
+                        workflow.index("--run-focused-tests"))
+        self.assertIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", workflow)
+
     def test_m5_j56_2_uses_the_same_run_j56_package_artifact(self):
         workflow = (ROOT / ".github/workflows/m5.yml").read_text()
         jobs = POLICY.workflow_job_blocks(workflow)
