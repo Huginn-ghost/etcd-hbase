@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -79,6 +80,30 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
                         workflow.index("--run-focused-tests"))
         self.assertIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", workflow)
+
+    def test_focused_wrapper_step_loads_its_local_modules(self):
+        workflow = (ROOT / ".github/workflows/ci-focused-regression.yml").read_text()
+        snippet = textwrap.dedent(workflow.split("          python3 -B - <<'PYCODE'\n", 1)[1]
+                                 .split("          PYCODE\n", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts/verify"
+            scripts.mkdir(parents=True)
+            (scripts / "evidence.py").write_text("MARKER = 'ready'\n")
+            (scripts / "maven-reproducible-build.py").write_text(
+                "import evidence\ndef prepare_maven_wrapper(output):\n"
+                "    (output / 'marker').write_text(evidence.MARKER)\n")
+            env = dict(os.environ, RUNNER_TEMP=str(root))
+            env.pop("PYTHONPATH", None)
+            missing_path = snippet.replace("sys.path.insert(0, 'scripts/verify')", "")
+            failure = subprocess.run([sys.executable, "-B", "-c", missing_path], cwd=root,
+                                     env=env, capture_output=True, text=True)
+            self.assertNotEqual(0, failure.returncode)
+            self.assertIn("ModuleNotFoundError", failure.stderr)
+            success = subprocess.run([sys.executable, "-B", "-c", snippet], cwd=root,
+                                     env=env, capture_output=True, text=True)
+            self.assertEqual(0, success.returncode, success.stderr)
+            self.assertEqual("ready", (root / "focused-maven-wrapper/marker").read_text())
 
     def test_m5_j56_2_uses_the_same_run_j56_package_artifact(self):
         workflow = (ROOT / ".github/workflows/m5.yml").read_text()
