@@ -1,0 +1,2 @@
+io.etcdhbase.server.identity.HBaseBackendIdentityProviderFactory
+io.etcdhbase.server.identity.DevelopmentNoAuthIdentityProviderFactory

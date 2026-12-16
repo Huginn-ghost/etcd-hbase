@@ -2,9 +2,10 @@ package io.etcdhbase.hbase.connection;
 
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
-import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import io.etcdhbase.spi.identity.BackendIdentityException.Reason;
+import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -25,34 +26,48 @@ public final class HBaseConnectionRouter implements HBaseConnectionFactory {
   }
 
   /** Registers an identity only after its owning provider has completed backend verification. */
-  public void register(AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider owner) {
+  public void register(AuthorizedBackendIdentity identity, BackendIdentityProvider identityOwner,
+      HBaseConnectionFactory connectionOwner) {
     Objects.requireNonNull(identity, "identity");
-    Objects.requireNonNull(owner, "owner");
-    if (!owner.providerId().equals(identity.providerId())) {
+    Objects.requireNonNull(identityOwner, "identityOwner");
+    Objects.requireNonNull(connectionOwner, "connectionOwner");
+    if (!identityOwner.providerId().equals(identity.providerId())) {
       throw new IllegalArgumentException("identity provider does not match its owner");
     }
     synchronized (gate) {
       if (closed) throw new IllegalStateException("connection router is closed");
-      Route previous = routes.putIfAbsent(identity.contextRef(), new Route(identity, owner));
+      Route previous = routes.putIfAbsent(identity.contextRef(),
+          new Route(identity, identityOwner, connectionOwner));
       if (previous != null) throw new IllegalStateException("identity context is already routed");
     }
   }
 
+  /** Compatibility overload for the default HBase implementation. */
+  public void register(AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider owner) {
+    register(identity, owner, owner);
+  }
+
   /** Removes exactly the isolated provider route; its session manager owns provider closure. */
-  public CompletionStage<Void> unregister(
-      AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider owner) {
+  public CompletionStage<Void> unregister(AuthorizedBackendIdentity identity,
+      BackendIdentityProvider identityOwner) {
     Objects.requireNonNull(identity, "identity");
-    Objects.requireNonNull(owner, "owner");
+    Objects.requireNonNull(identityOwner, "identityOwner");
     synchronized (gate) {
       Route route = routes.get(identity.contextRef());
       if (route == null) return CompletableFuture.completedFuture(null);
-      if (route.identity() != identity || route.owner() != owner) {
+      if (route.identity() != identity || route.identityOwner() != identityOwner) {
         return CompletableFuture.failedFuture(new BackendIdentityException(
             Reason.INSUFFICIENT_PERMISSION));
       }
       routes.remove(identity.contextRef(), route);
       return CompletableFuture.completedFuture(null);
     }
+  }
+
+  /** Compatibility overload for the default HBase implementation. */
+  public CompletionStage<Void> unregister(AuthorizedBackendIdentity identity,
+      HBaseBackendIdentityProvider owner) {
+    return unregister(identity, (BackendIdentityProvider) owner);
   }
 
   @Override
@@ -68,7 +83,7 @@ public final class HBaseConnectionRouter implements HBaseConnectionFactory {
             new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION));
       }
     }
-    return route == null ? base.connectionFor(identity) : route.owner().connectionFor(identity);
+    return route == null ? base.connectionFor(identity) : route.connectionOwner().connectionFor(identity);
   }
 
   /** Marks routing unavailable; active routes must be retired by their owning session managers. */
@@ -88,5 +103,6 @@ public final class HBaseConnectionRouter implements HBaseConnectionFactory {
     }
   }
 
-  private record Route(AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider owner) {}
+  private record Route(AuthorizedBackendIdentity identity, BackendIdentityProvider identityOwner,
+      HBaseConnectionFactory connectionOwner) {}
 }

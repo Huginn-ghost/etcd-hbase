@@ -32,7 +32,6 @@ import io.etcdhbase.hbase.api.HBaseCredentialAuthenticator;
 import io.etcdhbase.hbase.connection.HBaseConnectionRouter;
 import io.etcdhbase.hbase.identity.HBaseAccessVerifiers;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
-import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
 import io.etcdhbase.hbase.storage.AuthControlBinding;
 import io.etcdhbase.hbase.storage.HBaseAuthSessionStore;
@@ -46,6 +45,7 @@ import io.etcdhbase.server.auth.VersionedHBaseAuthenticator;
 import io.etcdhbase.server.auth.CredentialKeyProvider;
 import io.etcdhbase.server.auth.CredentialReferenceResolver;
 import io.etcdhbase.server.auth.FileCredentialKeyProvider;
+import io.etcdhbase.server.identity.HBaseProviderConstruction;
 import io.etcdhbase.server.auth.ProviderSessionIdentityManager;
 import io.etcdhbase.server.config.M3AuthenticationConfiguration;
 import io.etcdhbase.server.config.M3AuthenticationConfiguration.AuthControl;
@@ -62,6 +62,8 @@ import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import io.etcdhbase.spi.identity.BackendIdentityException;
+import io.etcdhbase.spi.identity.BackendIdentityProvider;
+import io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability;
 import io.etcdhbase.spi.salt.HashSaltStrategy;
 import io.etcdhbase.spi.salt.SaltProfile;
 import java.io.File;
@@ -274,7 +276,8 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   static M3RuntimeGroups open(RuntimeConfiguration configuration, M3RuntimeConfiguration activation)
       throws IOException {
-    return openInternal(configuration, activation, Optional.empty(), Map.of(), StartupListener.NONE);
+    return openInternal(configuration, activation, Optional.empty(), Map.of(), StartupListener.NONE,
+        discoverProviderFactories(configuration, activation));
   }
 
   static M3RuntimeGroups openWithLeaseTimeSource(RuntimeConfiguration configuration,
@@ -282,22 +285,32 @@ final class M3RuntimeGroups implements AutoCloseable {
       throws IOException {
     return openInternal(configuration, activation,
         Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")),
-        Map.of(), StartupListener.NONE);
+        Map.of(), StartupListener.NONE, discoverProviderFactories(configuration, activation));
   }
 
   static M3RuntimeGroups openForRuntimeServer(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener) throws IOException {
+    return openForRuntimeServer(configuration, activation, leaseTimeSourceFactory, metricsByGroup,
+        startupListener, discoverProviderFactories(configuration, activation));
+  }
+
+  static M3RuntimeGroups openForRuntimeServer(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener,
+      BackendIdentityProviderFactories providerFactories) throws IOException {
     Objects.requireNonNull(metricsByGroup, "metricsByGroup");
     return openInternal(configuration, activation, leaseTimeSourceFactory, metricsByGroup,
-        Objects.requireNonNull(startupListener, "startupListener"));
+        Objects.requireNonNull(startupListener, "startupListener"), providerFactories);
   }
 
   private static M3RuntimeGroups openInternal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
-      Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener) throws IOException {
+      Map<String, RequestMetrics> metricsByGroup, StartupListener startupListener,
+      BackendIdentityProviderFactories providerFactories) throws IOException {
     requireProductionLeaseCapabilities(configuration, activation);
     requireMemberAdvertisementCapabilities(configuration, activation);
     Map<String, OwnerIdentityAssertion.Claims> ownerIdentityClaims =
@@ -332,7 +345,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         OwnerIdentityAssertion.Claims ownerIdentity = ownerIdentityClaims.get(group);
         ManagedGroup managed = openGroup(plan, configuration, activation, budgets, scans,
             leaseTimeSourceFactory, ownerForwarding, leaseTimers,
-            metrics, startupListener, startupRollback, advertisement, ownerIdentity);
+            metrics, startupListener, startupRollback, advertisement, ownerIdentity, providerFactories);
         try {
           opened.put(group, managed);
         } catch (RuntimeException | Error failure) {
@@ -398,6 +411,73 @@ final class M3RuntimeGroups implements AutoCloseable {
       if (failure instanceof IOException io) throw io;
       throw new IOException("M3 table-group activation failed", failure);
     }
+  }
+
+  /** Discovers and checks all selected factories before RuntimeServer binds any listener. */
+  static BackendIdentityProviderFactories discoverProviderFactories(
+      RuntimeConfiguration configuration, M3RuntimeConfiguration activation) {
+    BackendIdentityProviderFactories factories = BackendIdentityProviderFactories.discover();
+    requireProviderFactories(configuration, activation, factories);
+    return factories;
+  }
+
+  static void requireProviderFactories(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, BackendIdentityProviderFactories factories) {
+    Map<String, Set<Capability>> requirements = new LinkedHashMap<>();
+    for (String group : configuration.listeners().stream()
+        .map(RuntimeConfiguration.Listener::tableGroupId).distinct().toList()) {
+      TableGroupInitializationPlan source = TableGroupPlanFactory.create(
+          configuration.initialization(), group, null);
+      if (source.hbaseProfile().authenticationMode() == AuthenticationMode.DEV_NO_AUTH) {
+        mergeCapabilities(requirements, source.identityProviderId(), Set.of(
+            Capability.AUTHENTICATE, Capability.BORROW, Capability.RETIRE,
+            Capability.CLOSE, Capability.DRAIN, Capability.CONNECTION_FACTORY));
+        continue;
+      }
+      M3AuthenticationConfiguration auth = configuration.authentication();
+      if (auth == null) {
+        throw new IllegalArgumentException("secure identity activation is not configured");
+      }
+      M3AuthenticationConfiguration.validateAgainst(auth, configuration);
+      var endpoint = auth.endpointBindings().stream()
+          .filter(binding -> binding.tableGroupId().equals(group)).findFirst()
+          .orElseThrow(() -> new IllegalArgumentException("secure endpoint identity binding is missing"));
+      var background = auth.backgroundIdentities().stream()
+          .filter(binding -> binding.tableGroupId().equals(group)).findFirst()
+          .orElseThrow(() -> new IllegalArgumentException("secure background identity is missing"));
+      mergeCapabilities(requirements, endpoint.providerId(), roleCapabilities(false, true));
+      mergeCapabilities(requirements, background.providerId(), roleCapabilities(
+          background.identity().source() != CredentialSource.CREDENTIAL_REFERENCE,
+          activation.memberAdvertisements().stream()
+              .anyMatch(advertisement -> advertisement.tableGroupId().equals(group))));
+      mergeCapabilities(requirements, auth.authControl().providerId(), roleCapabilities(
+          auth.authControl().identity().source() != CredentialSource.CREDENTIAL_REFERENCE, false));
+    }
+    requirements.forEach(factories::require);
+  }
+
+  private static void mergeCapabilities(Map<String, Set<Capability>> requirements,
+      String providerId, Set<Capability> capabilities) {
+    Set<Capability> previous = requirements.get(providerId);
+    if (previous == null) {
+      requirements.put(providerId, capabilities);
+      return;
+    }
+    java.util.EnumSet<Capability> merged = java.util.EnumSet.copyOf(previous);
+    merged.addAll(capabilities);
+    requirements.put(providerId, Set.copyOf(merged));
+  }
+
+  private static Set<Capability> identityProviderCapabilities() {
+    return Set.of(Capability.AUTHENTICATE, Capability.BORROW, Capability.RETIRE,
+        Capability.CLOSE, Capability.DRAIN, Capability.CONNECTION_FACTORY);
+  }
+
+  static Set<Capability> roleCapabilities(boolean trusted, boolean currentAccess) {
+    var required = java.util.EnumSet.copyOf(identityProviderCapabilities());
+    if (trusted) required.add(Capability.TRUSTED_AUTHENTICATION);
+    if (currentAccess) required.add(Capability.CURRENT_ACCESS_VERIFICATION);
+    return Set.copyOf(required);
   }
 
   private static void requireMemberAdvertisementCapabilities(RuntimeConfiguration configuration,
@@ -514,14 +594,15 @@ final class M3RuntimeGroups implements AutoCloseable {
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
       RequestMetrics metrics, StartupListener startupListener, StartupRollback startupRollback,
-      MemberAdvertisement advertisement, OwnerIdentityAssertion.Claims ownerIdentity) throws Exception {
+      MemberAdvertisement advertisement, OwnerIdentityAssertion.Claims ownerIdentity,
+      BackendIdentityProviderFactories providerFactories) throws Exception {
     var resources = new GroupResources();
     boolean providerCloseDeferred = false;
     try {
       M3TableGroupRuntime runtime;
       try (var startup = RequestScope.withTimeout(Duration.ofMillis(activation.startupTimeoutMs()))) {
         IdentityActivation identity = activateIdentity(plan, configuration, activation, startup,
-            resources);
+            resources, providerFactories);
         Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration =
             advertisement == null ? Optional.empty() : Optional.of(clusterId ->
                 deploymentMemberConfiguration(plan, configuration, advertisement, clusterId,
@@ -568,8 +649,11 @@ final class M3RuntimeGroups implements AutoCloseable {
         catch (RuntimeException | Error cleanup) {
           if (cleanup != failure) failure.addSuppressed(cleanup);
         }
-        awaitCleanup(closeAfter(CompletableFuture.completedFuture(null), resources,
-            requestsDrained), deadline, failure);
+        CompletionStage<Void> rejectedProviderDrain =
+            failure instanceof BackendIdentityProviderFactories.RejectedProviderException rejected
+                ? rejected.cleanup() : CompletableFuture.completedFuture(null);
+        awaitCleanup(closeAfterRejectedProvider(rejectedProviderDrain, resources, requestsDrained),
+            deadline, failure);
         if (deadline.isExpired()) startupRollback.stopOwnerRenewalsAfterShutdownDeadline(failure);
       }
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -608,22 +692,24 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   private static IdentityActivation activateIdentity(M3TableGroupPlan plan,
       RuntimeConfiguration configuration, M3RuntimeConfiguration activation,
-      RequestScope startup, GroupResources resources) throws Exception {
+      RequestScope startup, GroupResources resources,
+      BackendIdentityProviderFactories providerFactories) throws Exception {
     TableGroupInitializationPlan source = plan.source();
     if (source.hbaseProfile().authenticationMode() == AuthenticationMode.DEV_NO_AUTH) {
       if (!source.identityProviderId().equals(DEVELOPMENT_NO_AUTH_PROVIDER_ID)) {
         throw new IllegalArgumentException("development identity provider binding is invalid");
       }
-      HBaseBackendIdentityProvider provider = createDevelopmentProvider(source, activation);
+      BackendIdentityProvider provider = createDevelopmentProvider(source, activation, providerFactories);
       resources.backendProvider = provider;
-      return new IdentityActivation(provider, authenticate(provider, source, activation), provider, null,
+      return new IdentityActivation(hbaseConnections(provider),
+          authenticate(provider, source, activation), provider, null,
           Optional.empty());
     }
 
     M3AuthenticationConfiguration auth = configuration.authentication();
     if (auth == null) throw new IllegalArgumentException("secure identity activation is not configured");
     SecureBusinessIdentity business = activateSecureBusinessIdentity(
-        plan, configuration, activation, auth, resources);
+        plan, configuration, activation, auth, resources, providerFactories);
     var endpoint = auth.endpointBindings().stream()
         .filter(binding -> binding.tableGroupId().equals(source.tableGroupId())).findFirst().orElseThrow();
     String identityDomain = clientProfile(auth, endpoint.clientProfileId()).backendIdentityDomain();
@@ -631,7 +717,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       throw new IllegalArgumentException("secure endpoint backend identity domain is required");
     }
     OpenedAuthControl control = openAuthControl(configuration, activation, auth, startup,
-        resources);
+        resources, providerFactories);
     CredentialEnvelopeProtector protector = createCredentialProtector(auth, resources);
     M3TableGroupRuntime.AuthSessionFactory sessionFactory = (clusterId, commitControl) -> {
       ByteKey dataset = datasetDigest(source.fingerprint(), auth.trustDomain(), clusterId);
@@ -665,7 +751,8 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   private static SecureBusinessIdentity activateSecureBusinessIdentity(M3TableGroupPlan plan,
       RuntimeConfiguration configuration, M3RuntimeConfiguration activation,
-      M3AuthenticationConfiguration auth, GroupResources resources) throws Exception {
+      M3AuthenticationConfiguration auth, GroupResources resources,
+      BackendIdentityProviderFactories providerFactories) throws Exception {
     TableGroupInitializationPlan source = plan.source();
     String group = source.tableGroupId();
     var scope = new AuthenticationScope(group, source.hbaseProfile().id());
@@ -681,18 +768,24 @@ final class M3RuntimeGroups implements AutoCloseable {
 
     List<HBaseAccessVerifiers.TableAccess> dataAccess = dataTableAccess(plan);
     ClientProfile backgroundClient = clientProfile(auth, background.clientProfileId());
-    HBaseBackendIdentityProvider backend = createSecureProvider(configuration, backgroundClient,
-        background.providerId(), scope, dataAccess, activation);
+    BackendIdentityProvider backend = createSecureProvider(configuration, backgroundClient,
+        background.providerId(), scope, dataAccess, activation, providerFactories, false,
+        auth.secretDirectory(), roleCapabilities(
+            background.identity().source() != CredentialSource.CREDENTIAL_REFERENCE,
+            activation.memberAdvertisements().stream()
+                .anyMatch(advertisement -> advertisement.tableGroupId().equals(group))));
     resources.backendProvider = backend;
     AuthorizedBackendIdentity serviceIdentity = activateConfiguredIdentity(backend,
         background.identity(), auth.secretDirectory(), scope, activation);
 
-    HBaseConnectionRouter router = new HBaseConnectionRouter(backend);
+    HBaseConnectionRouter router = new HBaseConnectionRouter(hbaseConnections(backend));
     resources.router = router;
     ClientProfile endpointClient = clientProfile(auth, endpoint.clientProfileId());
     ProviderSessionIdentityManager identities = new ProviderSessionIdentityManager(
         () -> createSecureProvider(configuration, endpointClient, endpoint.providerId(),
-            scope, dataAccess, activation, true, auth.secretDirectory()), router, scope, endpoint.providerId(),
+            scope, dataAccess, activation, providerFactories, true, auth.secretDirectory(),
+            roleCapabilities(false, true)),
+        router, scope, endpoint.providerId(),
         auth.maximumIdentityContainers());
     resources.sessionIdentities = identities;
     return new SecureBusinessIdentity(router, serviceIdentity, identities, scope,
@@ -702,12 +795,13 @@ final class M3RuntimeGroups implements AutoCloseable {
   static HBaseAuthSessionStore openAuthControlStore(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, M3AuthenticationConfiguration auth, RequestScope startup,
       GroupResources resources) throws Exception {
-    return openAuthControl(configuration, activation, auth, startup, resources).store();
+    return openAuthControl(configuration, activation, auth, startup, resources,
+        discoverProviderFactories(configuration, activation)).store();
   }
 
   private static OpenedAuthControl openAuthControl(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, M3AuthenticationConfiguration auth, RequestScope startup,
-      GroupResources resources) throws Exception {
+      GroupResources resources, BackendIdentityProviderFactories providerFactories) throws Exception {
     AuthControl configuredControl = auth.authControl();
     HBaseProfile controlProfile = hbaseProfile(configuration, configuredControl.hbaseProfileId());
     ClientProfile controlClient = clientProfile(auth, configuredControl.clientProfileId());
@@ -722,12 +816,14 @@ final class M3RuntimeGroups implements AutoCloseable {
         auth.trustDomain(), new HashSaltStrategy(salt));
     var controlAccess = List.of(new HBaseAccessVerifiers.TableAccess(binding.table(),
         Set.of(Action.READ, Action.WRITE, Action.ADMIN)));
-    HBaseBackendIdentityProvider controlProvider = createSecureProvider(configuration,
-        controlClient, configuredControl.providerId(), controlScope, controlAccess, activation);
+    BackendIdentityProvider controlProvider = createSecureProvider(configuration,
+        controlClient, configuredControl.providerId(), controlScope, controlAccess, activation,
+        providerFactories, false, auth.secretDirectory(), roleCapabilities(
+            configuredControl.identity().source() != CredentialSource.CREDENTIAL_REFERENCE, false));
     resources.authControlProvider = controlProvider;
     AuthorizedBackendIdentity controlIdentity = activateConfiguredIdentity(controlProvider,
         configuredControl.identity(), auth.secretDirectory(), controlScope, activation);
-    HBaseAuthSessionStore store = HBaseAuthSessionStore.open(controlProvider, controlIdentity,
+    HBaseAuthSessionStore store = HBaseAuthSessionStore.open(hbaseConnections(controlProvider), controlIdentity,
         binding, startup).get(activation.startupTimeoutMs(), TimeUnit.MILLISECONDS);
     return new OpenedAuthControl(store, BootstrapAuthControlContext.authControlBindingFingerprint(
         binding, controlIdentity.providerId(), controlIdentity.scope()));
@@ -756,17 +852,22 @@ final class M3RuntimeGroups implements AutoCloseable {
     return new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom());
   }
 
-  private static HBaseBackendIdentityProvider createDevelopmentProvider(
-      TableGroupInitializationPlan source, M3RuntimeConfiguration activation) {
+  private static BackendIdentityProvider createDevelopmentProvider(
+      TableGroupInitializationPlan source, M3RuntimeConfiguration activation,
+      BackendIdentityProviderFactories providerFactories) {
     var scope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
     var timeout = Duration.ofMillis(Math.min(activation.startupTimeoutMs(), 300_000));
-    return new HBaseBackendIdentityProvider(source.identityProviderId(), scope,
-        DevelopmentHBaseConfiguration.create(source.hbaseProfile()), HBaseAuthenticators.simpleDevelopment(),
+    var construction = new HBaseProviderConstruction(
+        DevelopmentHBaseConfiguration.create(source.hbaseProfile()),
+        HBaseAuthenticators.simpleDevelopment(),
         (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
         1, 1, timeout);
+    return createIdentityProvider(providerFactories, source.identityProviderId(), scope, construction,
+        Map.of("hbase.profile", source.hbaseProfile().id(), "authentication.mode", "DEV_NO_AUTH"),
+        identityProviderCapabilities());
   }
 
-  private static AuthorizedBackendIdentity authenticate(HBaseBackendIdentityProvider provider,
+  private static AuthorizedBackendIdentity authenticate(BackendIdentityProvider provider,
       TableGroupInitializationPlan source, M3RuntimeConfiguration activation) throws Exception {
     var scope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
     String principal = UserGroupInformation.getCurrentUser().getShortUserName();
@@ -779,7 +880,7 @@ final class M3RuntimeGroups implements AutoCloseable {
   private static M3TableGroupRuntime startRuntime(M3TableGroupPlan plan,
       RuntimeConfiguration configuration, M3RuntimeConfiguration activation,
       BudgetManager budgets, ScanScheduler scans, HBaseConnectionFactory connections,
-      AuthorizedBackendIdentity identity, HBaseBackendIdentityProvider memberAuthorizer,
+      AuthorizedBackendIdentity identity, BackendIdentityProvider memberAuthorizer,
       Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration,
       RequestScope startup,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
@@ -850,17 +951,11 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
-  private static HBaseBackendIdentityProvider createSecureProvider(
+  private static BackendIdentityProvider createSecureProvider(
       RuntimeConfiguration runtime, ClientProfile client, String providerId,
       AuthenticationScope scope, List<HBaseAccessVerifiers.TableAccess> access,
-      M3RuntimeConfiguration activation) {
-    return createSecureProvider(runtime, client, providerId, scope, access, activation, false, null);
-  }
-
-  private static HBaseBackendIdentityProvider createSecureProvider(
-      RuntimeConfiguration runtime, ClientProfile client, String providerId,
-      AuthenticationScope scope, List<HBaseAccessVerifiers.TableAccess> access,
-      M3RuntimeConfiguration activation, boolean userCredentials, String secretDirectory) {
+      M3RuntimeConfiguration activation, BackendIdentityProviderFactories providerFactories,
+      boolean userCredentials, String secretDirectory, Set<Capability> required) {
     HBaseProfile profile = hbaseProfile(runtime, client.hbaseProfileId());
     if (profile.authenticationMode() != AuthenticationMode.CREDENTIAL_REFERENCE) {
       throw new IllegalArgumentException("secure client profile does not select a credentialed backend");
@@ -885,8 +980,43 @@ final class M3RuntimeGroups implements AutoCloseable {
               });
         });
     var timeout = Duration.ofMillis(Math.min(activation.startupTimeoutMs(), 300_000));
-    return new HBaseBackendIdentityProvider(providerId, scope, configuration, authenticator,
-        verifiedAccess, 1, 1, timeout);
+    return createIdentityProvider(providerFactories, providerId, scope,
+        new HBaseProviderConstruction(configuration, authenticator, verifiedAccess, 1, 1, timeout),
+        secureProviderConfiguration(client), required);
+  }
+
+  private static Map<String, String> secureProviderConfiguration(ClientProfile client) {
+    Map<String, String> settings = new LinkedHashMap<>();
+    settings.put("hbase.profile", client.hbaseProfileId());
+    settings.put("authenticator.id", client.authenticatorId());
+    settings.put("hbase.site.file", client.hbaseSiteFile());
+    if (client.clusterId() != null) settings.put("hbase.cluster.id", client.clusterId());
+    return Map.copyOf(settings);
+  }
+
+  private static BackendIdentityProvider createIdentityProvider(
+      BackendIdentityProviderFactories providerFactories, String providerId,
+      AuthenticationScope scope, HBaseProviderConstruction construction,
+      Map<String, String> settings, Set<Capability> required) {
+    BackendIdentityProvider provider = providerFactories.create(providerId, scope, settings,
+        Map.of(HBaseProviderConstruction.class, construction), required);
+    if (provider instanceof HBaseConnectionFactory) return provider;
+    try {
+      provider.close();
+    } catch (RuntimeException | Error cleanup) {
+      IllegalStateException failure = new IllegalStateException(
+          "backend identity provider lacks HBase connection support: " + providerId);
+      failure.addSuppressed(cleanup);
+      throw failure;
+    }
+    throw new IllegalStateException(
+        "backend identity provider lacks HBase connection support: " + providerId);
+  }
+
+  private static HBaseConnectionFactory hbaseConnections(BackendIdentityProvider provider) {
+    if (provider instanceof HBaseConnectionFactory connections) return connections;
+    throw new IllegalStateException("backend identity provider lacks HBase connection support: "
+        + provider.providerId());
   }
 
   private static Configuration secureHBaseConfiguration(HBaseProfile profile,
@@ -919,7 +1049,7 @@ final class M3RuntimeGroups implements AutoCloseable {
   }
 
   private static AuthorizedBackendIdentity activateConfiguredIdentity(
-      HBaseBackendIdentityProvider provider,
+      BackendIdentityProvider provider,
       M3AuthenticationConfiguration.IdentityCredential identity,
       String secretDirectory, AuthenticationScope scope,
       M3RuntimeConfiguration activation) throws Exception {
@@ -934,15 +1064,15 @@ final class M3RuntimeGroups implements AutoCloseable {
       case KERBEROS_KEYTAB -> {
         Path keytab = CredentialReferenceResolver.resolvePrivateSecretFile(
             identity.credentialReference(), secretDirectory);
-        yield provider.activateTrusted(() -> KerberosUserContext.fromKeytab(
-            identity.principal(), keytab)).toCompletableFuture()
+        yield provider.authenticateTrusted(() -> KerberosUserContext.fromKeytab(
+            identity.principal(), keytab), scope).toCompletableFuture()
             .get(activation.startupTimeoutMs(), TimeUnit.MILLISECONDS);
       }
       case KERBEROS_TICKET_CACHE -> {
         Path ticketCache = CredentialReferenceResolver.resolvePrivateSecretFile(
             identity.credentialReference(), secretDirectory);
-        yield provider.activateTrusted(() -> KerberosUserContext.fromTicketCache(
-            identity.principal(), ticketCache)).toCompletableFuture()
+        yield provider.authenticateTrusted(() -> KerberosUserContext.fromTicketCache(
+            identity.principal(), ticketCache), scope).toCompletableFuture()
             .get(activation.startupTimeoutMs(), TimeUnit.MILLISECONDS);
       }
     };
@@ -1271,8 +1401,8 @@ final class M3RuntimeGroups implements AutoCloseable {
       var workDrained = CompletableFuture.allOf(requestsDrained.toCompletableFuture(),
           group.resources().recoveryDrained(), group.resources().stopMemberRenewals(),
           group.resources().memberLifecycleDrained());
-      cleanup.add(closeWhenDrained(group.runtime().drained(), scansDrained, workDrained,
-          group.resources()::close));
+      cleanup.add(closeResourcesAfter(List.of(group.runtime().drained(), scansDrained, workDrained),
+          group.resources()));
     }
     closeAfterSettled(cleanup, () -> {}).whenComplete((ignored, failure) ->
         ownerDeadlineStop.complete(drained,
@@ -1329,8 +1459,24 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   static CompletableFuture<Void> closeAfter(CompletionStage<Void> completion,
       GroupResources resources, CompletionStage<Void> requestsDrained) {
-    return closeAfterSettled(List.of(completion, resources.recoveryDrained(), requestsDrained,
-        resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources::close);
+    return closeResourcesAfter(List.of(completion, resources.recoveryDrained(), requestsDrained,
+        resources.stopMemberRenewals(), resources.memberLifecycleDrained()), resources);
+  }
+
+  static CompletableFuture<Void> closeAfterRejectedProvider(CompletionStage<Void> rejected,
+      GroupResources resources, CompletionStage<Void> requestsDrained) {
+    var resourcesClosed = closeAfter(CompletableFuture.completedFuture(null), resources, requestsDrained);
+    return closeAfterSettled(List.of(rejected, resourcesClosed), () -> {});
+  }
+
+  private static CompletableFuture<Void> closeResourcesAfter(
+      List<? extends CompletionStage<?>> prerequisites, GroupResources resources) {
+    var closed = closeAfterSettled(prerequisites, resources::close);
+    return closed.handle((ignored, failure) -> failure).thenCompose(failure -> {
+      CompletionStage<Void> initial = failure == null ? CompletableFuture.completedFuture(null)
+          : CompletableFuture.failedFuture(unwrapCompletion(failure));
+      return closeAfterSettled(List.of(initial, resources.providerDrained()), () -> {});
+    });
   }
 
   private static void renewMemberAdvertisement(ManagedGroup group, int timeoutMs) {
@@ -1448,7 +1594,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
   }
 
-  private static void awaitCleanup(CompletableFuture<Void> cleanup,
+  static void awaitCleanup(CompletableFuture<Void> cleanup,
       RuntimeShutdownDeadline deadline, Throwable primary) {
     try {
       cleanup.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
@@ -1467,7 +1613,7 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   private record IdentityActivation(HBaseConnectionFactory connections,
       AuthorizedBackendIdentity identity,
-      HBaseBackendIdentityProvider backendProvider,
+      BackendIdentityProvider backendProvider,
       M3TableGroupRuntime.AuthSessionFactory sessionFactory,
       Optional<String> authControlFingerprint) {}
 
@@ -1479,8 +1625,8 @@ final class M3RuntimeGroups implements AutoCloseable {
 
   static final class GroupResources implements AutoCloseable {
     private static final int MAX_RETAINED_MEMBER_LIFECYCLE_FAILURES = 16;
-    private HBaseBackendIdentityProvider backendProvider;
-    private HBaseBackendIdentityProvider authControlProvider;
+    private BackendIdentityProvider backendProvider;
+    private BackendIdentityProvider authControlProvider;
     private ProviderSessionIdentityManager sessionIdentities;
     private HBaseConnectionRouter router;
     private CredentialKeyProvider credentialKeys;
@@ -1497,6 +1643,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     private int activeMemberRenewals;
     private CompletableFuture<Void> memberRenewalsDrained;
     private boolean closed;
+    private final List<CompletionStage<?>> providerDrains = new ArrayList<>();
 
     void configureAuthSessionService(AuthSessionService service) {
       if (authSessionService != null || closed) {
@@ -1685,7 +1832,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) router = null;
-      outcome = closeComponent(first, authControlProvider == null ? null : authControlProvider::close);
+      outcome = closeProvider(first, authControlProvider);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) authControlProvider = null;
@@ -1693,7 +1840,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) credentialKeys = null;
-      outcome = closeComponent(first, backendProvider == null ? null : backendProvider::close);
+      outcome = closeProvider(first, backendProvider);
       first = outcome.failure();
       componentsClosed &= outcome.succeeded();
       if (outcome.succeeded()) backendProvider = null;
@@ -1711,6 +1858,21 @@ final class M3RuntimeGroups implements AutoCloseable {
       } catch (RuntimeException | Error failure) {
         return new CloseOutcome(appendFailure(first, failure), false);
       }
+    }
+
+    private CloseOutcome closeProvider(Throwable first, BackendIdentityProvider provider) {
+      if (provider == null) return new CloseOutcome(first, true);
+      CloseOutcome outcome = closeComponent(first, provider::close);
+      try {
+        providerDrains.add(Objects.requireNonNull(provider.drained(), "provider drain stage"));
+      } catch (RuntimeException | Error failure) {
+        providerDrains.add(CompletableFuture.failedFuture(failure));
+      }
+      return outcome;
+    }
+
+    synchronized CompletableFuture<Void> providerDrained() {
+      return closeAfterSettled(List.copyOf(providerDrains), () -> {});
     }
 
     private record CloseOutcome(Throwable failure, boolean succeeded) { }

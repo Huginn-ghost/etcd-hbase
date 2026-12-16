@@ -19,7 +19,9 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** Operator entry point for the complete, durable authentication deployment inventory. */
 public final class AuthRegistryAdminCommand {
@@ -50,6 +52,10 @@ public final class AuthRegistryAdminCommand {
   interface Handle extends AutoCloseable {
     AuthDeploymentRegistryStore store();
     @Override void close();
+    default CompletionStage<Void> closeAsync() {
+      close();
+      return CompletableFuture.completedFuture(null);
+    }
   }
 
   static int run(String[] args, PrintStream output, PrintStream error, Connector connector) {
@@ -89,7 +95,7 @@ public final class AuthRegistryAdminCommand {
         scope.close();
         throw failure;
       }
-      try (var cleanup = new DrainingClose(scope, opened::close, activation.shutdownTimeoutMs())) {
+      try (var cleanup = new DrainingClose(scope, opened::closeAsync, activation.shutdownTimeoutMs())) {
         var store = opened.store();
         if (options.action().equals("status")) {
           var found = store.readRegistry(scope).toCompletableFuture()
@@ -128,9 +134,14 @@ public final class AuthRegistryAdminCommand {
       return new Handle() {
         @Override public AuthDeploymentRegistryStore store() { return store; }
         @Override public void close() { resources.close(); }
+        @Override public CompletionStage<Void> closeAsync() { return closeResources(resources); }
       };
     } catch (Exception | Error failure) {
-      try { new DrainingClose(scope, resources::close, activation.shutdownTimeoutMs()).close(); }
+      try { new DrainingClose(scope, () -> failure instanceof
+          BackendIdentityProviderFactories.RejectedProviderException rejected
+              ? M3RuntimeGroups.closeAfterRejectedProvider(rejected.cleanup(), resources,
+                  CompletableFuture.completedFuture(null))
+              : closeResources(resources), activation.shutdownTimeoutMs()).close(); }
       catch (Exception | Error cleanup) {
         if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
         failure.addSuppressed(cleanup);
@@ -139,14 +150,19 @@ public final class AuthRegistryAdminCommand {
     }
   }
 
+  static CompletionStage<Void> closeResources(M3RuntimeGroups.GroupResources resources) {
+    return M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null), resources,
+        CompletableFuture.completedFuture(null));
+  }
+
   /** Stop new work, then retain the backend until all physical producers and cleanup finish. */
-  private record DrainingClose(RequestScope scope, Runnable release, int timeoutMs)
+  record DrainingClose(RequestScope scope, Supplier<? extends CompletionStage<Void>> release, int timeoutMs)
       implements AutoCloseable {
     @Override public void close() throws Exception {
       scope.close();
       var drained = CompletableFuture.allOf(scope.cleanupOutcomeCompletion().toCompletableFuture(),
           scope.physicalProducersCompletion().toCompletableFuture());
-      var closed = drained.thenRunAsync(release, task ->
+      var closed = drained.thenComposeAsync(ignored -> release.get(), task ->
           Thread.ofVirtual().name("auth-registry-cleanup").start(task));
       // On timeout the continuation still owns the handle and closes it when the producer stops.
       closed.get(timeoutMs, TimeUnit.MILLISECONDS);
