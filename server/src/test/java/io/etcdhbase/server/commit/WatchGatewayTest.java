@@ -982,7 +982,8 @@ class WatchGatewayTest {
       var barrier = new CompletableFuture<Optional<ControlSnapshot>>();
       when(control.read(scope)).thenReturn(barrier);
       var budgets = budgets();
-      var gateway = gateway(startup, budgets, RESPONSE_BYTES, control);
+      var metrics = new RequestMetrics();
+      var gateway = gateway(startup, budgets, RESPONSE_BYTES, control, metrics);
       var request = Rpc.WatchCreateRequest.newBuilder().setWatchId(19)
           .setStartRevision(startRevision).build();
 
@@ -1001,13 +1002,18 @@ class WatchGatewayTest {
       assertEquals(4, opened.revision());
       assertEquals(2, opened.compactRevision(), "compact boundary comes from the same control snapshot");
       assertEquals(4, opened.barrierSequence(), "the handoff captures the selected sequence too");
+      assertEquals(1, metrics.watchDelivery().activeSubscriptions());
+      assertEquals(1, metrics.watchDelivery().subscriptionsOpened());
       verify(sharedSubscription).finishOpening(5L);
       try (var delivery = opened.subscription().poll().orElseThrow()) {
         assertEquals(5, delivery.revision(), "B+1 is retained after raising the floor");
       }
+      assertEquals(1, metrics.watchDelivery().eventsOffered());
+      assertEquals(5, metrics.watchDelivery().lastEventRevision());
       verify(eventAtBarrier).close();
       verify(eventAfterBarrier).close();
       opened.subscription().close();
+      assertEquals(0, metrics.watchDelivery().activeSubscriptions());
       assertReleased(budgets);
     }
   }

@@ -301,6 +301,7 @@ final class WatchGateway {
           });
           return;
         }
+        subscription.markOpened();
         subscription.drainCompletion().whenComplete(
             (ignored, drainFailure) -> subscriptionDrained(subscription, drainFailure));
         result.complete(opened);
@@ -499,7 +500,7 @@ final class WatchGateway {
             state.publishedSequence(), state.compactRevision(),
             new TailerSubscription(subscription, subscriptionCleanup, watchBudget,
                 stateMemoryCleanup, null, null,
-                state.publishedSequence())));
+                state.publishedSequence(), metrics)));
       }
       if (request.getStartRevision() <= 0) {
         subscription.finishOpening(nextRevision(revision));
@@ -508,7 +509,7 @@ final class WatchGateway {
             state.compactRevision() == 0 ? -1 : state.compactRevision(),
             new TailerSubscription(subscription, subscriptionCleanup, watchBudget,
                 stateMemoryCleanup, null, null,
-                state.publishedSequence())));
+                state.publishedSequence(), metrics)));
       }
       if (request.getStartRevision() <= revision) {
         if (historyPins == null) {
@@ -518,7 +519,7 @@ final class WatchGateway {
               state.compactRevision() == 0 ? -1 : state.compactRevision(),
               new TailerSubscription(subscription, subscriptionCleanup, watchBudget,
                   stateMemoryCleanup, null, null,
-                  state.publishedSequence())));
+                  state.publishedSequence(), metrics)));
         }
         subscription.finishOpening(nextRevision(revision));
         var barrierSnapshot = snapshot.orElseThrow(WatchGateway::unavailable);
@@ -541,7 +542,7 @@ final class WatchGateway {
                 result.compactRevision() == 0 ? -1 : result.compactRevision(),
                 new TailerSubscription(subscription, subscriptionCleanup, watchBudget,
                     stateMemoryCleanup, result.replay().orElse(null),
-                    result.cleanup().orElse(null), result.sequence()),
+                    result.cleanup().orElse(null), result.sequence(), metrics),
                 result.replay().isPresent()));
       }
       subscription.finishOpening(request.getStartRevision());
@@ -550,7 +551,7 @@ final class WatchGateway {
           state.compactRevision() == 0 ? -1 : state.compactRevision(),
           new TailerSubscription(subscription, subscriptionCleanup, watchBudget,
               stateMemoryCleanup, null, null,
-              state.publishedSequence())));
+              state.publishedSequence(), metrics)));
     }
 
   }
@@ -669,15 +670,17 @@ final class WatchGateway {
     private final WatchHistoryReplay history;
     private final RequestScope.ScopedCleanup historyCleanup;
     private final long barrierSequence;
+    private final RequestMetrics metrics;
     private final CompletableFuture<Void> drainCompletion = new CompletableFuture<>();
     private boolean liveDeliveryClosed;
     private boolean closed;
+    private boolean countedAsOpen;
 
     private TailerSubscription(SharedEventTailer.Subscription subscription,
         RequestScope.ScopedCleanup subscriptionCleanup, WatchBudget watchBudget,
         RequestScope.ScopedCleanup stateMemoryCleanup,
         WatchHistoryReplay history, RequestScope.ScopedCleanup historyCleanup,
-        long barrierSequence) {
+        long barrierSequence, RequestMetrics metrics) {
       this.subscription = subscription;
       this.subscriptionCleanup = subscriptionCleanup;
       this.watchBudget = watchBudget;
@@ -685,6 +688,7 @@ final class WatchGateway {
       this.history = history;
       this.historyCleanup = historyCleanup;
       this.barrierSequence = barrierSequence;
+      this.metrics = metrics;
     }
 
     private CompletionStage<Void> drainCompletion() {
@@ -696,7 +700,7 @@ final class WatchGateway {
       if (closed || liveDeliveryClosed) return Optional.empty();
       if (history != null) {
         Optional<WatchStream.Delivery> replayed = history.poll();
-        if (replayed.isPresent()) return replayed;
+        if (replayed.isPresent()) return replayed.map(this::recordOffered);
         if (!history.complete() || history.termination().isPresent()) return Optional.empty();
       }
       Optional<SharedEventTailer.Delivery> polled;
@@ -717,7 +721,19 @@ final class WatchGateway {
         return Optional.empty();
       }
       return polled.map(delivery -> new WatchStream.Delivery(
-          delivery.sequence(), delivery.revision(), delivery.event(), delivery::close));
+          delivery.sequence(), delivery.revision(), delivery.event(), delivery::close))
+          .map(this::recordOffered);
+    }
+
+    private WatchStream.Delivery recordOffered(WatchStream.Delivery delivery) {
+      metrics.recordWatchEventOffered(delivery.sequence(), delivery.revision());
+      return delivery;
+    }
+
+    private synchronized void markOpened() {
+      if (closed || countedAsOpen) return;
+      countedAsOpen = true;
+      metrics.recordWatchSubscriptionOpened();
     }
 
     @Override
@@ -770,6 +786,10 @@ final class WatchGateway {
           () -> closeScopedCleanup(subscriptionCleanup,
               "Watch subscription cleanup registration failed"), failure);
       closed = true;
+      if (countedAsOpen) {
+        countedAsOpen = false;
+        metrics.recordWatchSubscriptionClosed();
+      }
       failure = WatchCleanup.closeAndCollect(() -> {
         if (historyCleanup != null) {
           closeScopedCleanup(historyCleanup, "Watch history cleanup registration failed");

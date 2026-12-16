@@ -160,6 +160,11 @@ class EventTailerCycleTest {
       assertFalse(value.progressed());
       verify(fixture.pin).close();
       assertEquals(0, fixture.budgets.snapshot().reservedBytes());
+      var tailerMetrics = fixture.metrics.eventTailer();
+      assertEquals(1, tailerMetrics.cycles());
+      assertEquals(0, tailerMetrics.subscriptions());
+      assertTrue(tailerMetrics.lastCycleElapsedNanos() >= 0);
+      assertTrue(tailerMetrics.lastCycleAgeNanos() >= 0);
     } finally {
       fixture.physical.complete(null);
       fixture.released.complete(null);
@@ -310,6 +315,7 @@ class EventTailerCycleTest {
     final CountDownLatch started = new CountDownLatch(1);
     final ReadViewPinRegistry.Pin pin = mock(ReadViewPinRegistry.Pin.class);
     final BudgetManager budgets;
+    final RequestMetrics metrics = new RequestMetrics();
     final EventTailerCycle cycle;
 
     AsyncCheckpointFixture() {
@@ -346,7 +352,7 @@ class EventTailerCycleTest {
       var pending = mock(M3TableGroupRuntime.Pending.class);
       when(pending.eventTailer()).thenReturn(Optional.empty());
       cycle = new EventTailerCycle(TABLE_GROUP, mock(SerialMutationQueue.class), Optional::empty,
-          stores, mock(EventHistoryPinManager.class), budgets, AUTHORIZATION, pending, mock(RequestMetrics.class));
+          stores, mock(EventHistoryPinManager.class), budgets, AUTHORIZATION, pending, metrics);
     }
   }
 
