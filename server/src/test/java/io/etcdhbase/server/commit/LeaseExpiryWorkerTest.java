@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -128,7 +129,7 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void emptyWindowPublishesAnExpiryStepAfterTheIdleInterval() throws Exception {
+  void coalescesEmptyWindowsWithoutDelayingDueCandidates() throws Exception {
     assertIdleWindowCadence(1_000);
     assertIdleWindowCadence(1_999);
   }
@@ -184,8 +185,27 @@ class LeaseExpiryWorkerTest {
       verify(relay, never()).forward(any(), any());
       now.set(2_999);
       next.run();
+      next = ticks.poll(5, TimeUnit.SECONDS);
+      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
+      verify(relay, never()).forward(any(), any());
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+
+      now.set(3_999);
+      next.run();
+      next = ticks.poll(5, TimeUnit.SECONDS);
       assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
       verify(relay).forward(any(), any());
+
+      now.set(10_999);
+      next.run();
+      next = ticks.poll(5, TimeUnit.SECONDS);
+      assertEquals(1_000L, delays.poll(5, TimeUnit.SECONDS));
+      verify(relay).forward(any(), any());
+
+      now.set(11_000);
+      next.run();
+      assertEquals(20L, delays.poll(5, TimeUnit.SECONDS));
+      verify(relay, times(2)).forward(any(), any());
     } finally {
       worker.stop();
       worker.drained().get(5, TimeUnit.SECONDS);

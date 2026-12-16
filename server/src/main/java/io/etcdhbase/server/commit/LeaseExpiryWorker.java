@@ -39,6 +39,7 @@ import java.util.function.Supplier;
 /** Runs a single bounded expiry step at a time while this table-group runtime owns M2. */
 public final class LeaseExpiryWorker {
   private static final long IDLE_POLL_MILLIS = 1_000;
+  private static final long EMPTY_WINDOW_CHECKPOINT_INTERVAL_MILLIS = 10_000;
   private static final long PROGRESS_DELAY_MILLIS = 20;
   private static final long RETRY_DELAY_MILLIS = 250;
   private static final Executor CLEANUP = task -> Thread.ofVirtual().name("m4-expiry-cleanup").start(task);
@@ -360,18 +361,18 @@ public final class LeaseExpiryWorker {
         .map(window -> windowMayHaveCandidates(0, window, scope, account))
         .orElseGet(() -> CompletableFuture.completedFuture(true));
     return probe.thenCompose(found -> {
-      if (!found) {
-        if (status.idleWindow().isPresent()) {
-          // The durable checkpoint covers everything before this idle window. Its bounded
-          // HBase probe closed the remaining time range without finding an expiry candidate.
-          markInitialExpiryClosureComplete(token.epoch());
-          completeInitialReadinessIfReady();
-          readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
-        }
-        // Persist the empty window as well: a standby cannot observe this local probe.
-        // Continue through the normal fenced expiry step to publish the checkpoint.
-      }
       if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
+      if (!found) {
+        var window = status.idleWindow().orElseThrow();
+        // A complete empty probe satisfies this owner's startup barrier. Standbys still
+        // require a durable checkpoint, so coalesce empty windows without delaying candidates.
+        markInitialExpiryClosureComplete(token.epoch());
+        completeInitialReadinessIfReady();
+        readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
+        if (window.stop() - window.start() < EMPTY_WINDOW_CHECKPOINT_INTERVAL_MILLIS) {
+          return CompletableFuture.completedFuture(StepOutcome.IDLE);
+        }
+      }
       readinessProgress.set("j53-step-pending-sequence=" + status.checkpointSequence());
       return sendStep(token, status.checkpointSequence(), scope)
           .thenApply(sent -> {
