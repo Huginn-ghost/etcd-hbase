@@ -22,6 +22,8 @@ import io.grpc.protobuf.ProtoUtils;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -186,8 +188,9 @@ class RequestScopeInterceptorTest {
   @Test
   void drainKeepsRequestAdmittedUntilItsPhysicalProducerStops() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
     var interceptor = new RequestScopeInterceptor(scheduler, 1,
-        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP);
+        Duration.ofSeconds(1), 1024, recorder);
     var physicalProducer = new CompletableFuture<Void>();
     try {
       var activeCall = newKeepAliveCall();
@@ -208,6 +211,14 @@ class RequestScopeInterceptorTest {
       interceptor.interceptCall(saturatedCall, new Metadata(), emptyHandler());
       assertTrue(saturatedTerminated.await(1, TimeUnit.SECONDS));
       assertEquals(Status.Code.RESOURCE_EXHAUSTED, saturatedStatus.get().getCode());
+      var rejection = recorder.rejections.get(0);
+      assertEquals(RequestScope.ResourceRejectionReason.GRPC_CONCURRENT_REQUEST_LIMIT,
+          rejection.reason());
+      assertEquals(RequestScope.ResourceDimension.CONCURRENT_REQUESTS,
+          rejection.capacity().dimension());
+      assertEquals(1, rejection.capacity().used());
+      assertEquals(1, rejection.capacity().capacity());
+      assertEquals(rejection.traceId().toString(), recorder.lastCompletionTraceId);
       assertEquals(1, interceptor.activeRequests(),
           "capacity rejection must not release the admitted request's physical producer hold");
 
@@ -295,8 +306,9 @@ class RequestScopeInterceptorTest {
   @Test
   void bidiStreamAppliesRequestByteLimitToEachMessage() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
     var interceptor = new RequestScopeInterceptor(scheduler, 1,
-        Duration.ofSeconds(1), 2, RequestCompletionRecorder.NOOP);
+        Duration.ofSeconds(1), 2, recorder);
     var call = newKeepAliveCall();
     var closed = new AtomicReference<Status>();
     var terminated = new CountDownLatch(1);
@@ -314,9 +326,26 @@ class RequestScopeInterceptorTest {
       Rpc.LeaseKeepAliveRequest request = Rpc.LeaseKeepAliveRequest.newBuilder().setID(1).build();
       assertTrue(request.getSerializedSize() <= 2);
       for (int message = 0; message < 4; message++) listener.onMessage(request);
-
       assertEquals(4, received.get(), "a long-lived stream must not accumulate message bytes");
-      assertNull(closed.get(), "individually bounded requests should remain open");
+      assertTrue(recorder.rejections.isEmpty(),
+          "an in-budget message must not be diagnosed as rejected");
+      Rpc.LeaseKeepAliveRequest oversized =
+          Rpc.LeaseKeepAliveRequest.newBuilder().setID(300).build();
+      assertTrue(oversized.getSerializedSize() > 2);
+      listener.onMessage(oversized);
+
+      assertEquals(4, received.get(), "the rejected oversized message must not reach the service");
+      assertEquals(Status.Code.RESOURCE_EXHAUSTED, closed.get().getCode());
+      assertEquals(1, recorder.rejections.size());
+      var rejection = recorder.rejections.get(0);
+      assertEquals(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
+          rejection.reason());
+      assertEquals("LEASE", rejection.methodClass());
+      assertEquals(2, rejection.capacity().capacity());
+      assertEquals(3, rejection.capacity().attempted());
+      assertTrue(recorder.completionRecorded.await(5, TimeUnit.SECONDS),
+          "request completion should be recorded after asynchronous scope cleanup");
+      assertEquals(rejection.traceId().toString(), recorder.lastCompletionTraceId);
       listener.onCancel();
       interceptor.close();
       assertEquals(0, interceptor.activeRequests());
@@ -330,8 +359,9 @@ class RequestScopeInterceptorTest {
   @Test
   void runtimeAdmissionRejectsBeforeRequestResourcesOrService() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
     var interceptor = new RequestScopeInterceptor(scheduler, 1,
-        Duration.ofSeconds(1), 1024, RequestCompletionRecorder.NOOP,
+        Duration.ofSeconds(1), 1024, recorder,
         method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription("runtime not ready")));
     try {
       var call = newCall(MethodDescriptor.MethodType.UNARY);
@@ -349,6 +379,8 @@ class RequestScopeInterceptorTest {
       assertEquals("runtime not ready", closed.get().getDescription());
       assertEquals(0, entered.get());
       assertEquals(0, interceptor.activeRequests());
+      assertTrue(recorder.rejections.isEmpty(),
+          "non-ResourceExhausted runtime admission failures have a different source");
     } finally {
       interceptor.close();
       scheduler.shutdownNow();
@@ -820,5 +852,24 @@ class RequestScopeInterceptorTest {
       terminated.countDown();
       return null;
     }).when(call).close(any(), any());
+  }
+
+  private static final class RecordingRecorder implements RequestCompletionRecorder,
+      RequestScopeInterceptor.ResourceRejectionRecorder {
+    private final List<RequestScope.ResourceRejection> rejections = new ArrayList<>();
+    private final CountDownLatch completionRecorded = new CountDownLatch(1);
+    private String lastCompletionTraceId;
+
+    @Override
+    public void recordCompletion(MethodClass methodClass, Outcome outcome, String traceId,
+        RequestScope requestScope, long elapsedNanos) {
+      lastCompletionTraceId = traceId;
+      completionRecorded.countDown();
+    }
+
+    @Override
+    public void recordResourceRejection(RequestScope.ResourceRejection rejection) {
+      rejections.add(rejection);
+    }
   }
 }

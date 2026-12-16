@@ -10,6 +10,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
@@ -17,10 +18,58 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Owns request resources; stopping new work and completing cleanup are separate transitions. */
 public final class RequestScope implements AutoCloseable {
+  public enum ResourceRejectionReason {
+    GRPC_CONCURRENT_REQUEST_LIMIT,
+    GRPC_REQUEST_BYTES_LIMIT,
+    BUDGET_MEMORY_ADMISSION,
+    BUDGET_SERVICE_MEMORY,
+    BUDGET_MEMORY_RESERVATION,
+    BUDGET_SCAN_WORK,
+    BUDGET_SCAN_READ,
+    MUTATION_OWNER_QUEUE_CAPACITY
+  }
+
+  public enum ResourceScope {
+    RPC, REQUEST, GLOBAL, GROUP, ACCOUNT, MUTATION_QUEUE_REGULAR, MUTATION_QUEUE_RESERVED,
+    MUTATION_QUEUE_BACKGROUND
+  }
+
+  public enum ResourceDimension {
+    CONCURRENT_REQUESTS, REQUEST_BYTES, MEMORY_BYTES, QUEUED_TASKS, OPERATIONS, SCANNERS,
+    CLEANUP, QUEUED_BYTES, PHYSICAL_ROWS, CELL_BYTES, SCAN_RPC_CALLS, SCAN_PAGES,
+    POINT_OPERATIONS
+  }
+
+  public record ResourceCapacitySnapshot(ResourceScope scope, ResourceDimension dimension,
+      long used, long capacity, long attempted) {
+    public ResourceCapacitySnapshot {
+      Objects.requireNonNull(scope, "scope");
+      Objects.requireNonNull(dimension, "dimension");
+      if (used < 0 || capacity < 0 || attempted < 0) {
+        throw new IllegalArgumentException("resource capacity values must not be negative");
+      }
+    }
+  }
+
+  public record ResourceRejection(UUID traceId, String methodClass,
+      ResourceRejectionReason reason, ResourceCapacitySnapshot capacity) {
+    public ResourceRejection {
+      Objects.requireNonNull(traceId, "traceId");
+      Objects.requireNonNull(methodClass, "methodClass");
+      Objects.requireNonNull(reason, "reason");
+      Objects.requireNonNull(capacity, "capacity");
+      if (methodClass.isBlank() || methodClass.length() > 32
+          || !methodClass.matches("[A-Z_]+")) {
+        throw new IllegalArgumentException("method class must be a bounded enum name");
+      }
+    }
+  }
+
   /** A per-operation admission check used by bounded internal storage work. */
   @FunctionalInterface
   public interface StorageOperationGate {
@@ -66,11 +115,23 @@ public final class RequestScope implements AutoCloseable {
     }
   }
 
+  private static final class ResourceDiagnostics {
+    private volatile ResourceRejectionObserver observer;
+    private volatile UUID traceId;
+    private volatile String methodClass;
+  }
+
+  @FunctionalInterface
+  public interface ResourceRejectionObserver {
+    void record(ResourceRejection rejection);
+  }
+
   private final boolean hasDeadline;
   private final long deadlineNanos;
   private final LongSupplier nanoTime;
   private final StorageOperationGate storageOperationGate;
   private final RequestScope parentScope;
+  private final ResourceDiagnostics resourceDiagnostics;
   private final Object lock = new Object();
   private final Deque<AutoCloseable> cleanupOrder = new ArrayDeque<>();
   private final Set<AutoCloseable> registrations =
@@ -166,7 +227,7 @@ public final class RequestScope implements AutoCloseable {
       timeoutNanos = Long.MAX_VALUE;
     }
     return new RequestScope(true, deadline(timeoutNanos, nanoTime), nanoTime, storageCostLedger,
-        storageOperationGate, null);
+        storageOperationGate, null, resourceDiagnostics);
   }
 
   RequestScope(long timeoutNanos, LongSupplier nanoTime) {
@@ -185,12 +246,21 @@ public final class RequestScope implements AutoCloseable {
   private RequestScope(boolean hasDeadline, long deadlineNanos, LongSupplier nanoTime,
       StorageCostLedger storageCostLedger, StorageOperationGate storageOperationGate,
       RequestScope parentScope) {
+    this(hasDeadline, deadlineNanos, nanoTime, storageCostLedger, storageOperationGate,
+        parentScope, parentScope == null ? null : parentScope.resourceDiagnostics);
+  }
+
+  private RequestScope(boolean hasDeadline, long deadlineNanos, LongSupplier nanoTime,
+      StorageCostLedger storageCostLedger, StorageOperationGate storageOperationGate,
+      RequestScope parentScope, ResourceDiagnostics inheritedDiagnostics) {
     this.hasDeadline = hasDeadline;
     this.deadlineNanos = deadlineNanos;
     this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     this.storageCostLedger = Objects.requireNonNull(storageCostLedger, "storageCostLedger");
     this.storageOperationGate = storageOperationGate;
     this.parentScope = parentScope;
+    this.resourceDiagnostics = inheritedDiagnostics == null
+        ? new ResourceDiagnostics() : inheritedDiagnostics;
     this.backupWriterTicket = parentScope == null ? null : parentScope.backupWriterTicket;
   }
 
@@ -302,6 +372,45 @@ public final class RequestScope implements AutoCloseable {
 
   public StorageCostSnapshot storageCostSnapshot() {
     return storageCostLedger.snapshot();
+  }
+
+  /** Attaches one RPC correlation and observer shared by this scope's derived work. */
+  public void attachResourceRejectionObserver(UUID traceId, String methodClass,
+      ResourceRejectionObserver observer) {
+    Objects.requireNonNull(traceId, "traceId");
+    Objects.requireNonNull(observer, "observer");
+    if (methodClass == null || methodClass.isBlank() || methodClass.length() > 32
+        || !methodClass.matches("[A-Z_]+")) {
+      throw new IllegalArgumentException("method class must be a bounded enum name");
+    }
+    synchronized (resourceDiagnostics) {
+      if (resourceDiagnostics.traceId != null) {
+        if (!resourceDiagnostics.traceId.equals(traceId)
+            || !resourceDiagnostics.methodClass.equals(methodClass)) {
+          throw new IllegalStateException("request resource correlation is already attached");
+        }
+        return;
+      }
+      resourceDiagnostics.traceId = traceId;
+      resourceDiagnostics.methodClass = methodClass;
+      resourceDiagnostics.observer = observer;
+    }
+  }
+
+  /** Reports a bounded rejection after the resource owner's lock has been released. */
+  public void recordResourceRejection(ResourceRejectionReason reason,
+      ResourceCapacitySnapshot capacity) {
+    Objects.requireNonNull(reason, "reason");
+    Objects.requireNonNull(capacity, "capacity");
+    ResourceRejectionObserver observer = resourceDiagnostics.observer;
+    UUID traceId = resourceDiagnostics.traceId;
+    String methodClass = resourceDiagnostics.methodClass;
+    if (observer == null || traceId == null || methodClass == null) return;
+    try {
+      observer.record(new ResourceRejection(traceId, methodClass, reason, capacity));
+    } catch (RuntimeException ignored) {
+      // Diagnostics must never change the resource owner's rejection behavior.
+    }
   }
 
   /** Read-only completion of all resources registered before or during the closing batch. */

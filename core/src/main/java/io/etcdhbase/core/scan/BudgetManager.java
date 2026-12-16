@@ -120,6 +120,8 @@ public final class BudgetManager {
   private static final long DEFAULT_PAGE_LIMIT = 65_536;
   private static final long DEFAULT_POINT_OPERATION_LIMIT = 65_536;
   private static final Work NO_WORK = new Work(0, 0, 0, 0, 0);
+  private record ResourceFailure(RequestScope.ResourceRejectionReason reason,
+      RequestScope.ResourceCapacitySnapshot capacity) {}
   private final Limits globalLimits;
   private final Limits requestLimits;
   private final ReservedCapacity globalReservedCapacity;
@@ -229,20 +231,13 @@ public final class BudgetManager {
     Objects.requireNonNull(readLimits, "readLimits");
     Account account = null;
     AdmissionFailureSnapshot rejectedSnapshot = null;
+    ResourceFailure resourceFailure;
     synchronized (this) {
       Group group = groups.get(groupId);
       if (group == null) throw new IllegalArgumentException("unconfigured group ID");
       checkScope(scope);
-      boolean canAdmit = reserved
-          ? reservation.total() <= requestLimits.memoryBytes()
-              && globalReservedUsage.canAdmitReserved(globalReservedCapacity, reservation.total())
-              && group.reservedUsage.canAdmitReserved(group.reservedCapacity, reservation.total())
-          : reservation.total() <= requestLimits.memoryBytes()
-              && global.canAdmitRegular(globalLimits, globalReservedCapacity, globalReservedUsage,
-                  reservation.total())
-              && group.usage.canAdmitRegular(group.limits, group.reservedCapacity,
-                  group.reservedUsage, reservation.total());
-      if (!canAdmit) {
+      resourceFailure = admissionFailure(group, reservation.total(), reserved);
+      if (resourceFailure != null) {
         if (failureObserver != null) {
           rejectedSnapshot = admissionFailureSnapshot(group, reservation.total(), reserved);
         }
@@ -257,11 +252,80 @@ public final class BudgetManager {
       }
     }
     if (account == null) {
-      if (rejectedSnapshot != null) failureObserver.accept(rejectedSnapshot);
+      scope.recordResourceRejection(resourceFailure.reason(), resourceFailure.capacity());
+      observeAdmissionFailure(failureObserver, rejectedSnapshot);
       throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
     }
     account.registration = scope.registerScopedCleanup(account);
     return account;
+  }
+
+  private ResourceFailure admissionFailure(Group group, long bytes, boolean reserved) {
+    if (bytes > requestLimits.memoryBytes()) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION,
+          RequestScope.ResourceScope.REQUEST, RequestScope.ResourceDimension.MEMORY_BYTES,
+          0, requestLimits.memoryBytes(), bytes);
+    }
+    ResourceFailure globalFailure = reserved
+        ? reservedAdmissionFailure(globalReservedUsage, globalReservedCapacity,
+            RequestScope.ResourceScope.GLOBAL, bytes)
+        : regularAdmissionFailure(global, globalReservedUsage, globalLimits,
+            globalReservedCapacity, RequestScope.ResourceScope.GLOBAL, bytes);
+    if (globalFailure != null) return globalFailure;
+    return reserved
+        ? reservedAdmissionFailure(group.reservedUsage, group.reservedCapacity,
+            RequestScope.ResourceScope.GROUP, bytes)
+        : regularAdmissionFailure(group.usage, group.reservedUsage, group.limits,
+            group.reservedCapacity, RequestScope.ResourceScope.GROUP, bytes);
+  }
+
+  private static ResourceFailure reservedAdmissionFailure(Counters usage,
+      ReservedCapacity capacity, RequestScope.ResourceScope scope, long bytes) {
+    if (usage.requests >= capacity.requests()) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, scope,
+          RequestScope.ResourceDimension.CONCURRENT_REQUESTS, usage.requests,
+          capacity.requests(), 1);
+    }
+    if (bytes > capacity.memoryBytes() - usage.reservedBytes) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, scope,
+          RequestScope.ResourceDimension.MEMORY_BYTES, usage.reservedBytes,
+          capacity.memoryBytes(), bytes);
+    }
+    return null;
+  }
+
+  private static ResourceFailure regularAdmissionFailure(Counters usage, Counters reservedUsage,
+      Limits limits, ReservedCapacity reserved, RequestScope.ResourceScope scope, long bytes) {
+    long requestCapacity = limits.requests() - reserved.requests();
+    long requestUsage = usage.requests - reservedUsage.requests;
+    if (requestUsage >= requestCapacity) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, scope,
+          RequestScope.ResourceDimension.CONCURRENT_REQUESTS, requestUsage, requestCapacity, 1);
+    }
+    long memoryCapacity = limits.memoryBytes() - reserved.memoryBytes();
+    long memoryUsage = usage.reservedBytes - reservedUsage.reservedBytes;
+    if (bytes > memoryCapacity - memoryUsage) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, scope,
+          RequestScope.ResourceDimension.MEMORY_BYTES, memoryUsage, memoryCapacity, bytes);
+    }
+    return null;
+  }
+
+  private static ResourceFailure failure(RequestScope.ResourceRejectionReason reason,
+      RequestScope.ResourceScope scope, RequestScope.ResourceDimension dimension,
+      long used, long capacity, long attempted) {
+    return new ResourceFailure(reason,
+        new RequestScope.ResourceCapacitySnapshot(scope, dimension, used, capacity, attempted));
+  }
+
+  private static void observeAdmissionFailure(Consumer<AdmissionFailureSnapshot> observer,
+      AdmissionFailureSnapshot snapshot) {
+    if (observer == null || snapshot == null) return;
+    try {
+      observer.accept(snapshot);
+    } catch (RuntimeException ignored) {
+      // Diagnostic callbacks cannot replace the configured rejection.
+    }
   }
 
   private AdmissionFailureSnapshot admissionFailureSnapshot(Group group, long bytes,
@@ -288,25 +352,40 @@ public final class BudgetManager {
   public ServiceMemory reserveServiceMemory(String groupId, RequestScope scope, long bytes) throws BackendFailure {
     Objects.requireNonNull(scope, "scope");
     if (bytes <= 0) throw new IllegalArgumentException("service reservation must be positive");
-    ServiceMemory memory;
+    ServiceMemory memory = null;
+    ResourceFailure resourceFailure = null;
     synchronized (this) {
       Group group = groups.get(groupId);
       if (group == null) throw new IllegalArgumentException("unconfigured group ID");
       checkScope(scope);
       long globalRegularBytes = global.reservedBytes - globalReservedUsage.reservedBytes;
       long groupRegularBytes = group.usage.reservedBytes - group.reservedUsage.reservedBytes;
-      if (bytes > globalLimits.memoryBytes() - globalReservedCapacity.memoryBytes() - globalRegularBytes
-          || bytes > group.limits.memoryBytes() - group.reservedCapacity.memoryBytes() - groupRegularBytes) {
-        throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+      long globalCapacity = globalLimits.memoryBytes() - globalReservedCapacity.memoryBytes();
+      long groupCapacity = group.limits.memoryBytes() - group.reservedCapacity.memoryBytes();
+      if (bytes > globalCapacity - globalRegularBytes) {
+        resourceFailure = failure(RequestScope.ResourceRejectionReason.BUDGET_SERVICE_MEMORY,
+            RequestScope.ResourceScope.GLOBAL, RequestScope.ResourceDimension.MEMORY_BYTES,
+            globalRegularBytes, globalCapacity, bytes);
+      } else if (bytes > groupCapacity - groupRegularBytes) {
+        resourceFailure = failure(RequestScope.ResourceRejectionReason.BUDGET_SERVICE_MEMORY,
+            RequestScope.ResourceScope.GROUP, RequestScope.ResourceDimension.MEMORY_BYTES,
+            groupRegularBytes, groupCapacity, bytes);
       }
-      global.reservedBytes += bytes;
-      group.usage.reservedBytes += bytes;
-      global.allocatedBytes += bytes;
-      group.usage.allocatedBytes += bytes;
-      global.peakAllocatedBytes = Math.max(global.peakAllocatedBytes, global.allocatedBytes);
-      group.usage.peakAllocatedBytes = Math.max(group.usage.peakAllocatedBytes, group.usage.allocatedBytes);
-      memory = new ServiceMemory(group, scope, bytes);
+      if (resourceFailure == null) {
+        global.reservedBytes += bytes;
+        group.usage.reservedBytes += bytes;
+        global.allocatedBytes += bytes;
+        group.usage.allocatedBytes += bytes;
+        global.peakAllocatedBytes = Math.max(global.peakAllocatedBytes, global.allocatedBytes);
+        group.usage.peakAllocatedBytes = Math.max(group.usage.peakAllocatedBytes, group.usage.allocatedBytes);
+        memory = new ServiceMemory(group, scope, bytes);
+      }
     }
+    if (resourceFailure != null) {
+      scope.recordResourceRejection(resourceFailure.reason(), resourceFailure.capacity());
+      throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+    }
+    if (memory == null) throw new IllegalStateException("service memory admission produced no result");
     try {
       memory.registration = scope.registerScopedCleanup(memory);
       checkScope(scope);
@@ -426,28 +505,40 @@ public final class BudgetManager {
     public CompletionStage<Void> termination() { return drained.minimalCompletionStage(); }
     public long pointReads() { synchronized (BudgetManager.this) { return pointReads; } }
     void chargePoint() throws BackendFailure {
+      ResourceFailure resourceFailure = null;
       synchronized (BudgetManager.this) {
         requireActive();
         if (pointReads >= readLimits.pointOperations()) {
           readExhausted = true;
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+          resourceFailure = readFailure(RequestScope.ResourceDimension.POINT_OPERATIONS,
+              pointReads, readLimits.pointOperations(), 1);
+        } else {
+          pointReads++;
         }
-        pointReads++;
       }
+      throwIfRejected(resourceFailure);
     }
 
     /** Charges a bounded internal system-record Get before its value is fetched. */
     public void chargeInternalPointRead(long maximumBytes) throws BackendFailure {
       if (maximumBytes < 0) throw new IllegalArgumentException("negative internal read bytes");
+      ResourceFailure resourceFailure = null;
       synchronized (BudgetManager.this) {
         requireActive();
-        if (pointReads >= readLimits.pointOperations() || maximumBytes > readLimits.cellBytes() - cellBytes) {
+        if (pointReads >= readLimits.pointOperations()) {
           readExhausted = true;
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+          resourceFailure = readFailure(RequestScope.ResourceDimension.POINT_OPERATIONS,
+              pointReads, readLimits.pointOperations(), 1);
+        } else if (maximumBytes > readLimits.cellBytes() - cellBytes) {
+          readExhausted = true;
+          resourceFailure = readFailure(RequestScope.ResourceDimension.CELL_BYTES,
+              cellBytes, readLimits.cellBytes(), maximumBytes);
+        } else {
+          pointReads++;
+          cellBytes = Math.addExact(cellBytes, maximumBytes);
         }
-        pointReads++;
-        cellBytes = Math.addExact(cellBytes, maximumBytes);
       }
+      throwIfRejected(resourceFailure);
     }
 
     /** Charges one bounded internal scan page using its returned physical cost. */
@@ -456,102 +547,217 @@ public final class BudgetManager {
       if (physicalRows < 0 || returnedCellBytes < 0 || scanRpcCalls < 1) {
         throw new IllegalArgumentException("invalid internal scan-page cost");
       }
+      ResourceFailure resourceFailure;
       synchronized (BudgetManager.this) {
         requireActive();
-        boolean exceeds = physicalRows > readLimits.physicalRows() - this.physicalRows
-            || returnedCellBytes > readLimits.cellBytes() - cellBytes
-            || scanRpcCalls > readLimits.scanRpcCalls() - this.scanRpcCalls
-            || pages >= readLimits.pages();
-        if (exceeds) {
+        resourceFailure = scanReadFailure(physicalRows, returnedCellBytes, scanRpcCalls);
+        if (resourceFailure != null) {
           readExhausted = true;
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+        } else {
+          this.physicalRows = Math.addExact(this.physicalRows, physicalRows);
+          cellBytes = Math.addExact(cellBytes, returnedCellBytes);
+          this.scanRpcCalls = Math.addExact(this.scanRpcCalls, scanRpcCalls);
+          pages++;
         }
-        this.physicalRows = Math.addExact(this.physicalRows, physicalRows);
-        cellBytes = Math.addExact(cellBytes, returnedCellBytes);
-        this.scanRpcCalls = Math.addExact(this.scanRpcCalls, scanRpcCalls);
-        pages++;
       }
+      throwIfRejected(resourceFailure);
     }
 
     /** Charges a candidate before its value is fetched so limits bound attempted bytes too. */
     public void chargeCandidateRead(long bytes) throws BackendFailure {
       if (bytes < 0) throw new IllegalArgumentException("negative candidate read bytes");
+      ResourceFailure resourceFailure = null;
       synchronized (BudgetManager.this) {
         requireActive();
         if (bytes > readLimits.cellBytes() - cellBytes) {
           readExhausted = true;
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+          resourceFailure = readFailure(RequestScope.ResourceDimension.CELL_BYTES,
+              cellBytes, readLimits.cellBytes(), bytes);
+        } else {
+          cellBytes = Math.addExact(cellBytes, bytes);
+          candidateBytes = Math.addExact(candidateBytes, bytes);
         }
-        cellBytes = Math.addExact(cellBytes, bytes);
-        candidateBytes = Math.addExact(candidateBytes, bytes);
       }
+      throwIfRejected(resourceFailure);
     }
     public boolean isActive() {
       synchronized (BudgetManager.this) { return !closed && !readExhausted && !scope.isClosed() && !scope.isDeadlineExceeded(); }
     }
 
     void charge(StoragePage.Cost cost) throws BackendFailure {
+      ResourceFailure resourceFailure;
       synchronized (BudgetManager.this) {
         requireActive();
         long pageCandidateBytes = cost.observations().getOrDefault(
             StoragePage.Observation.MANIFEST_CANDIDATE_BYTES, 0L);
-        boolean exceeds = cost.physicalRows() > readLimits.physicalRows() - physicalRows
-            || cost.returnedCellBytes() > readLimits.cellBytes() - cellBytes
-            || cost.scanRpcCalls() > readLimits.scanRpcCalls() - scanRpcCalls || pages >= readLimits.pages();
-        if (exceeds) {
+        resourceFailure = scanReadFailure(cost.physicalRows(), cost.returnedCellBytes(),
+            cost.scanRpcCalls());
+        if (resourceFailure != null) {
           readExhausted = true;
-          throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
-        }
-        if (pageCandidateBytes > candidateBytes - reportedCandidateBytes) {
+        } else if (pageCandidateBytes > candidateBytes - reportedCandidateBytes) {
           throw new IllegalStateException("manifest page reports candidate bytes that were not fetched");
+        } else {
+          physicalRows += cost.physicalRows();
+          cellBytes = Math.addExact(cellBytes, cost.returnedCellBytes());
+          reportedCandidateBytes = Math.addExact(reportedCandidateBytes, pageCandidateBytes);
+          scanRpcCalls += cost.scanRpcCalls();
+          pages++;
         }
-        physicalRows += cost.physicalRows();
-        cellBytes = Math.addExact(cellBytes, cost.returnedCellBytes());
-        reportedCandidateBytes = Math.addExact(reportedCandidateBytes, pageCandidateBytes);
-        scanRpcCalls += cost.scanRpcCalls();
-        pages++;
       }
+      throwIfRejected(resourceFailure);
     }
 
     public Optional<Lease> tryAcquire(Work work) throws BackendFailure {
       Objects.requireNonNull(work, "work");
+      ResourceFailure resourceFailure;
       synchronized (BudgetManager.this) {
         requireActive();
-        boolean fitsCapacity = reserved
-            ? globalReservedUsage.fitsReserved(globalReservedCapacity, work)
-                && group.reservedUsage.fitsReserved(group.reservedCapacity, work)
-            : global.fitsRegular(globalLimits, globalReservedCapacity, globalReservedUsage, work)
-                && group.usage.fitsRegular(group.limits, group.reservedCapacity,
-                    group.reservedUsage, work);
-        if (!fitsCapacity || !usage.fits(requestLimits, work)) {
-          return Optional.empty();
+        resourceFailure = workFailure(work);
+        if (resourceFailure == null) {
+          global.add(work, 1);
+          group.usage.add(work, 1);
+          if (reserved) {
+            globalReservedUsage.add(work, 1);
+            group.reservedUsage.add(work, 1);
+          }
+          usage.add(work, 1);
         }
-        global.add(work, 1);
-        group.usage.add(work, 1);
-        if (reserved) {
-          globalReservedUsage.add(work, 1);
-          group.reservedUsage.add(work, 1);
-        }
-        usage.add(work, 1);
-        return Optional.of(new Lease(this, work, null, 0));
       }
+      if (resourceFailure != null) {
+        scope.recordResourceRejection(resourceFailure.reason(), resourceFailure.capacity());
+        return Optional.empty();
+      }
+      return Optional.of(new Lease(this, work, null, 0));
     }
 
     public Optional<Lease> tryRetain(Memory kind, long bytes) throws BackendFailure {
       Objects.requireNonNull(kind, "kind");
       if (bytes < 0) throw new IllegalArgumentException("negative retained bytes");
+      ResourceFailure resourceFailure = null;
       synchronized (BudgetManager.this) {
         requireActive();
-        if (bytes > reservation.capacity(kind) - memory.get(kind)) return Optional.empty();
-        memory.put(kind, memory.get(kind) + bytes);
-        global.allocatedBytes += bytes;
-        group.usage.allocatedBytes += bytes;
-        usage.allocatedBytes += bytes;
-        global.peakAllocatedBytes = Math.max(global.peakAllocatedBytes, global.allocatedBytes);
-        group.usage.peakAllocatedBytes = Math.max(group.usage.peakAllocatedBytes, group.usage.allocatedBytes);
-        usage.peakAllocatedBytes = Math.max(usage.peakAllocatedBytes, usage.allocatedBytes);
-        return Optional.of(new Lease(this, NO_WORK, kind, bytes));
+        long used = memory.get(kind);
+        long capacity = reservation.capacity(kind);
+        if (bytes > capacity - used) {
+          resourceFailure = failure(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_RESERVATION,
+              RequestScope.ResourceScope.ACCOUNT, RequestScope.ResourceDimension.MEMORY_BYTES,
+              used, capacity, bytes);
+        } else {
+          memory.put(kind, used + bytes);
+          global.allocatedBytes += bytes;
+          group.usage.allocatedBytes += bytes;
+          usage.allocatedBytes += bytes;
+          global.peakAllocatedBytes = Math.max(global.peakAllocatedBytes, global.allocatedBytes);
+          group.usage.peakAllocatedBytes = Math.max(group.usage.peakAllocatedBytes,
+              group.usage.allocatedBytes);
+          usage.peakAllocatedBytes = Math.max(usage.peakAllocatedBytes, usage.allocatedBytes);
+        }
       }
+      if (resourceFailure != null) {
+        scope.recordResourceRejection(resourceFailure.reason(), resourceFailure.capacity());
+        return Optional.empty();
+      }
+      return Optional.of(new Lease(this, NO_WORK, kind, bytes));
+    }
+
+    private ResourceFailure scanReadFailure(long attemptedRows, long attemptedBytes,
+        long attemptedCalls) {
+      if (attemptedRows > readLimits.physicalRows() - physicalRows) {
+        return readFailure(RequestScope.ResourceDimension.PHYSICAL_ROWS, physicalRows,
+            readLimits.physicalRows(), attemptedRows);
+      }
+      if (attemptedBytes > readLimits.cellBytes() - cellBytes) {
+        return readFailure(RequestScope.ResourceDimension.CELL_BYTES, cellBytes,
+            readLimits.cellBytes(), attemptedBytes);
+      }
+      if (attemptedCalls > readLimits.scanRpcCalls() - scanRpcCalls) {
+        return readFailure(RequestScope.ResourceDimension.SCAN_RPC_CALLS, scanRpcCalls,
+            readLimits.scanRpcCalls(), attemptedCalls);
+      }
+      if (pages >= readLimits.pages()) {
+        return readFailure(RequestScope.ResourceDimension.SCAN_PAGES, pages,
+            readLimits.pages(), 1);
+      }
+      return null;
+    }
+
+    private ResourceFailure workFailure(Work work) {
+      ResourceFailure failure;
+      if (reserved) {
+        failure = workCapacityFailure(work, globalReservedUsage, null,
+            globalReservedCapacity.queued(), globalReservedCapacity.operations(),
+            globalReservedCapacity.scanners(), globalReservedCapacity.cleanup(),
+            globalReservedCapacity.queuedBytes(), RequestScope.ResourceScope.GLOBAL);
+        if (failure != null) return failure;
+        failure = workCapacityFailure(work, group.reservedUsage, null,
+            group.reservedCapacity.queued(), group.reservedCapacity.operations(),
+            group.reservedCapacity.scanners(), group.reservedCapacity.cleanup(),
+            group.reservedCapacity.queuedBytes(), RequestScope.ResourceScope.GROUP);
+      } else {
+        failure = regularWorkCapacityFailure(work, global, globalReservedUsage,
+            globalLimits, globalReservedCapacity, RequestScope.ResourceScope.GLOBAL);
+        if (failure != null) return failure;
+        failure = regularWorkCapacityFailure(work, group.usage, group.reservedUsage,
+            group.limits, group.reservedCapacity, RequestScope.ResourceScope.GROUP);
+      }
+      if (failure != null) return failure;
+      return workCapacityFailure(work, usage, null, requestLimits.queued(),
+          requestLimits.operations(), requestLimits.scanners(), requestLimits.cleanup(),
+          requestLimits.queuedBytes(), RequestScope.ResourceScope.REQUEST);
+    }
+
+    private ResourceFailure regularWorkCapacityFailure(Work work, Counters current,
+        Counters reservedUsage, Limits limits, ReservedCapacity reserved,
+        RequestScope.ResourceScope resourceScope) {
+      return workCapacityFailure(work, current, reservedUsage,
+          limits.queued() - reserved.queued(), limits.operations() - reserved.operations(),
+          limits.scanners() - reserved.scanners(), limits.cleanup() - reserved.cleanup(),
+          limits.queuedBytes() - reserved.queuedBytes(), resourceScope);
+    }
+
+    private ResourceFailure workCapacityFailure(Work work, Counters current,
+        Counters reservedUsage, long queuedCapacity, long operationCapacity,
+        long scannerCapacity, long cleanupCapacity, long queuedByteCapacity,
+        RequestScope.ResourceScope resourceScope) {
+      long reservedQueued = reservedUsage == null ? 0 : reservedUsage.queued;
+      long reservedOperations = reservedUsage == null ? 0 : reservedUsage.operations;
+      long reservedScanners = reservedUsage == null ? 0 : reservedUsage.scanners;
+      long reservedCleanup = reservedUsage == null ? 0 : reservedUsage.cleanup;
+      long reservedBytes = reservedUsage == null ? 0 : reservedUsage.queuedBytes;
+      ResourceFailure failure = workDimensionFailure(resourceScope,
+          RequestScope.ResourceDimension.QUEUED_TASKS, current.queued - reservedQueued,
+          queuedCapacity, work.queued());
+      if (failure != null) return failure;
+      failure = workDimensionFailure(resourceScope, RequestScope.ResourceDimension.OPERATIONS,
+          current.operations - reservedOperations, operationCapacity, work.operations());
+      if (failure != null) return failure;
+      failure = workDimensionFailure(resourceScope, RequestScope.ResourceDimension.SCANNERS,
+          current.scanners - reservedScanners, scannerCapacity, work.scanners());
+      if (failure != null) return failure;
+      failure = workDimensionFailure(resourceScope, RequestScope.ResourceDimension.CLEANUP,
+          current.cleanup - reservedCleanup, cleanupCapacity, work.cleanup());
+      if (failure != null) return failure;
+      return workDimensionFailure(resourceScope, RequestScope.ResourceDimension.QUEUED_BYTES,
+          current.queuedBytes - reservedBytes, queuedByteCapacity, work.queuedBytes());
+    }
+
+    private ResourceFailure workDimensionFailure(RequestScope.ResourceScope resourceScope,
+        RequestScope.ResourceDimension dimension, long used, long capacity, long attempted) {
+      if (attempted <= capacity - used) return null;
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_SCAN_WORK, resourceScope,
+          dimension, used, capacity, attempted);
+    }
+
+    private ResourceFailure readFailure(RequestScope.ResourceDimension dimension, long used,
+        long capacity, long attempted) {
+      return failure(RequestScope.ResourceRejectionReason.BUDGET_SCAN_READ,
+          RequestScope.ResourceScope.REQUEST, dimension, used, capacity, attempted);
+    }
+
+    private void throwIfRejected(ResourceFailure resourceFailure) throws BackendFailure {
+      if (resourceFailure == null) return;
+      scope.recordResourceRejection(resourceFailure.reason(), resourceFailure.capacity());
+      throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
     }
 
     void requireActive() throws BackendFailure {
@@ -669,43 +875,8 @@ public final class BudgetManager {
     long requests, queued, operations, scanners, cleanup, queuedBytes, reservedBytes, allocatedBytes, retiredScanners;
     long peakScanners, peakAllocatedBytes;
 
-    boolean canAdmitRegular(Limits limits, ReservedCapacity reserve, Counters reserveUsage,
-        long bytes) {
-      long regularRequests = requests - reserveUsage.requests;
-      long regularReservedBytes = reservedBytes - reserveUsage.reservedBytes;
-      return regularRequests < limits.requests() - reserve.requests()
-          && bytes <= limits.memoryBytes() - reserve.memoryBytes() - regularReservedBytes;
-    }
     void admit(long bytes) { requests++; reservedBytes += bytes; }
-    boolean canAdmitReserved(ReservedCapacity capacity, long bytes) {
-      return requests < capacity.requests() && bytes <= capacity.memoryBytes() - reservedBytes;
-    }
     void releaseAdmission(long bytes) { requests--; reservedBytes -= bytes; }
-    boolean fitsRegular(Limits limits, ReservedCapacity reserve, Counters reserveUsage, Work work) {
-      return work.queued() <= limits.queued() - reserve.queued() - (queued - reserveUsage.queued)
-          && work.operations() <= limits.operations() - reserve.operations()
-              - (operations - reserveUsage.operations)
-          && work.scanners() <= limits.scanners() - reserve.scanners()
-              - (scanners - reserveUsage.scanners)
-          && work.cleanup() <= limits.cleanup() - reserve.cleanup()
-              - (cleanup - reserveUsage.cleanup)
-          && work.queuedBytes() <= limits.queuedBytes() - reserve.queuedBytes()
-              - (queuedBytes - reserveUsage.queuedBytes);
-    }
-    boolean fitsReserved(ReservedCapacity capacity, Work work) {
-      return work.queued() <= capacity.queued() - queued
-          && work.operations() <= capacity.operations() - operations
-          && work.scanners() <= capacity.scanners() - scanners
-          && work.cleanup() <= capacity.cleanup() - cleanup
-          && work.queuedBytes() <= capacity.queuedBytes() - queuedBytes;
-    }
-    boolean fits(Limits limits, Work work) {
-      return work.queued() <= limits.queued() - queued
-          && work.operations() <= limits.operations() - operations
-          && work.scanners() <= limits.scanners() - scanners
-          && work.cleanup() <= limits.cleanup() - cleanup
-          && work.queuedBytes() <= limits.queuedBytes() - queuedBytes;
-    }
     void add(Work work, int sign) {
       queued += sign * (long) work.queued();
       operations += sign * (long) work.operations();

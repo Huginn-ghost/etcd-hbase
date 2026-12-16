@@ -98,6 +98,10 @@ class SerialMutationQueueTest {
     var firstScope = RequestScope.withoutDeadline();
     var secondScope = RequestScope.withoutDeadline();
     var rejectedScope = RequestScope.withoutDeadline();
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    rejectedScope.attachResourceRejectionObserver(
+        java.util.UUID.fromString("6e3c94fc-f3f8-4d55-bfd6-6d8983f4f75b"),
+        "KV_UNARY", rejections::add);
     var firstWork = new CompletableFuture<String>();
     var started = new CountDownLatch(1);
     try {
@@ -106,11 +110,20 @@ class SerialMutationQueueTest {
         return firstWork;
       });
       assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertEquals(2, queue.snapshot().regularCapacity());
+      assertEquals(1, queue.snapshot().regularQueued());
+      assertEquals(6, queue.snapshot().regularBytes());
+      assertEquals(10, queue.snapshot().regularByteCapacity());
       assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
           queue.submit(5, rejectedScope, ignored -> CompletableFuture.completedFuture("bad")));
       var second = queue.submit(4, secondScope, ignored -> CompletableFuture.completedFuture("second"));
       assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
           queue.submit(1, rejectedScope, ignored -> CompletableFuture.completedFuture("bad")));
+      assertEquals(2, rejections.size());
+      assertQueueRejection(rejections.get(0), RequestScope.ResourceDimension.QUEUED_BYTES,
+          6, 10, 5);
+      assertQueueRejection(rejections.get(1), RequestScope.ResourceDimension.QUEUED_TASKS,
+          2, 2, 1);
       assertEquals(10, queue.snapshot().retainedBytes());
       firstWork.complete("first");
       assertEquals("first", first.get(5, TimeUnit.SECONDS));
@@ -122,6 +135,18 @@ class SerialMutationQueueTest {
       rejectedScope.close();
       closeAndAssertDrained(queue);
     }
+  }
+
+  private static void assertQueueRejection(RequestScope.ResourceRejection rejection,
+      RequestScope.ResourceDimension dimension, long used, long capacity, long attempted) {
+    assertEquals(RequestScope.ResourceRejectionReason.MUTATION_OWNER_QUEUE_CAPACITY,
+        rejection.reason());
+    assertEquals(RequestScope.ResourceScope.MUTATION_QUEUE_REGULAR,
+        rejection.capacity().scope());
+    assertEquals(dimension, rejection.capacity().dimension());
+    assertEquals(used, rejection.capacity().used());
+    assertEquals(capacity, rejection.capacity().capacity());
+    assertEquals(attempted, rejection.capacity().attempted());
   }
 
   @Test

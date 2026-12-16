@@ -13,6 +13,31 @@ import org.junit.jupiter.api.Test;
 
 class RequestMetricsTest {
   @Test
+  void resourceRejectionsKeepBoundedCorrelatedHistoryAndCountEveryCause() {
+    var metrics = new RequestMetrics();
+    var capacity = new RequestScope.ResourceCapacitySnapshot(
+        RequestScope.ResourceScope.GLOBAL, RequestScope.ResourceDimension.MEMORY_BYTES,
+        900, 1024, 256);
+    assertEquals(0, metrics.resourceRejectionHistory().size());
+
+    for (int index = 0; index < 66; index++) {
+      metrics.recordResourceRejection(new RequestScope.ResourceRejection(
+          new java.util.UUID(0, index + 1), "KV_UNARY",
+          RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, capacity));
+    }
+
+    var history = metrics.resourceRejectionHistory();
+    assertEquals(64, history.size());
+    assertEquals(new java.util.UUID(0, 3), history.get(0).traceId());
+    assertEquals("KV_UNARY", history.get(0).methodClass());
+    assertEquals(66, metrics.resourceRejectionCounts().get(
+        RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION));
+    assertThrows(IllegalArgumentException.class, () -> metrics.recordResourceRejection(
+        new RequestScope.ResourceRejection(new java.util.UUID(0, 100), "NOT_A_METHOD",
+            RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, capacity)));
+  }
+
+  @Test
   void recordsTheLatestBoundedTableGroupSizeSampleWithItsScopeAndTime() {
     var metrics = new RequestMetrics();
     var sample = new RequestMetrics.TableGroupSizeSnapshot(

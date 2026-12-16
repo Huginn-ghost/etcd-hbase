@@ -24,6 +24,55 @@ import org.junit.jupiter.api.Test;
 
 class RequestScopeTest {
   @Test
+  void resourceRejectionCorrelationPropagatesToExistingChildrenAndDetachedContinuations() {
+    RequestScope request = RequestScope.withoutDeadline();
+    RequestScope child = request.childWithTimeoutNanos(1_000);
+    RequestScope continuation = request.forkWithTimeout(Duration.ofSeconds(1));
+    var observed = new ArrayList<RequestScope.ResourceRejection>();
+    UUID traceId = UUID.fromString("4fdd2996-6c6b-4815-b284-d6a3317a10ab");
+    var capacity = new RequestScope.ResourceCapacitySnapshot(
+        RequestScope.ResourceScope.GROUP, RequestScope.ResourceDimension.MEMORY_BYTES,
+        80, 100, 30);
+    try {
+      request.attachResourceRejectionObserver(traceId, "KV_UNARY", observed::add);
+      child.recordResourceRejection(
+          RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, capacity);
+      continuation.recordResourceRejection(
+          RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION, capacity);
+
+      assertEquals(2, observed.size());
+      assertEquals(traceId, observed.get(0).traceId());
+      assertEquals("KV_UNARY", observed.get(1).methodClass());
+      assertEquals(capacity, observed.get(0).capacity());
+    } finally {
+      continuation.close();
+      child.close();
+      request.close();
+    }
+  }
+
+  @Test
+  void resourceRejectionObservationIsOptionalAndCannotReplaceRequestFailure() {
+    RequestScope withoutCorrelation = RequestScope.withoutDeadline();
+    var capacity = new RequestScope.ResourceCapacitySnapshot(
+        RequestScope.ResourceScope.ACCOUNT, RequestScope.ResourceDimension.MEMORY_BYTES,
+        10, 10, 1);
+    withoutCorrelation.recordResourceRejection(
+        RequestScope.ResourceRejectionReason.BUDGET_MEMORY_RESERVATION, capacity);
+    withoutCorrelation.attachResourceRejectionObserver(UUID.randomUUID(), "KV_UNARY",
+        ignored -> { throw new IllegalStateException("diagnostic sink failed"); });
+
+    assertThrows(IllegalArgumentException.class,
+        () -> withoutCorrelation.recordResourceRejection(
+            RequestScope.ResourceRejectionReason.BUDGET_MEMORY_RESERVATION,
+            new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.ACCOUNT,
+                RequestScope.ResourceDimension.MEMORY_BYTES, -1, 10, 1)));
+    withoutCorrelation.recordResourceRejection(
+        RequestScope.ResourceRejectionReason.BUDGET_MEMORY_RESERVATION, capacity);
+    withoutCorrelation.close();
+  }
+
+  @Test
   void backupWriterTicketIsInheritedAndCannotBeReboundAfterClose() {
     RequestScope parent = RequestScope.withoutDeadline();
     var ticket = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000201"),
