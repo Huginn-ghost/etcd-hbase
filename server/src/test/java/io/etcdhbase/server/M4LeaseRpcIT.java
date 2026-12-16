@@ -447,11 +447,166 @@ class M4LeaseRpcIT {
 
   static OwnerTakeoverEvidence verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(
       Path testDirectory) throws Exception {
-    return verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(testDirectory, false);
+    return withDualRuntime(testDirectory, context -> {
+      var run = context.run();
+      var plan = context.plan();
+      var source = context.source();
+      var initializer = context.initializer();
+      var identity = context.identity();
+      var initialized = context.initialized();
+      var runtimeForwardingIdentity = context.runtimeForwardingIdentity();
+      var ownerACertificate = context.ownerACertificate();
+      var ownerBCertificate = context.ownerBCertificate();
+      var unregisteredPeerCertificate = context.unregisteredPeerCertificate();
+      var trustedPeers = context.trustedPeers();
+      var ownerAPort = context.ownerAPort();
+      var ownerBPort = context.ownerBPort();
+      var ownerBForwarding = context.ownerBForwarding();
+      var ownerA = context.ownerA();
+      var ownerB = context.ownerB();
+      assertTrue(ownerA.dataReady());
+      assertTrue(ownerB.dataReady());
+      assertPeerCertificateWithoutConfiguredIdentityIsRejected(
+          ownerAPort, "owner-a", trustedPeers, unregisteredPeerCertificate);
+      CommitState activeOwner = controlSnapshot(plan, initializer, identity).state();
+      assertTrue(isOwnerForPeer(activeOwner, "owner-a"));
+      long scopeProbeLease = leaseIdForPrefix(run.prefix(), "forwarding-context-probe");
+      InvocationId invalidContextInvocation = InvocationId.create();
+      var invalidContextRequest = keepAliveForwardRequest(source.tableGroupId(),
+          runtimeForwardingIdentity, Rpc.LeaseKeepAliveRequest.newBuilder()
+              .setID(scopeProbeLease).build(), invalidContextInvocation,
+          activeOwner.ownerEpoch())
+          .toBuilder()
+          .setAuthorizationContextReference(ByteString.copyFromUtf8("unresolved-context"))
+          .build();
+      ForwardMutationResponse invalidContextReply = forwardMutation(ownerAPort, "owner-a",
+          trustedPeers, ownerBCertificate, invalidContextRequest);
+      assertEquals(ForwardMutationResponse.Outcome.UNKNOWN, invalidContextReply.getOutcome());
+      assertEquals("PERMISSION", invalidContextReply.getFailureCode());
+      CommitState afterInvalidContext = controlSnapshot(plan, initializer, identity).state();
+      assertEquals(activeOwner.publishedRevision(), afterInvalidContext.publishedRevision(),
+          "an unresolved forwarded service context must not change the KV revision");
+      try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+        var records = HBaseSystemRecordStore.open(initializer, identity, plan.system(), scope)
+            .join();
+        assertTrue(new HBaseInvocationRepository(records)
+            .read(invalidContextInvocation, scope).join().isEmpty(),
+            "an unresolved forwarded service context must be rejected before invocation binding");
+      }
+
+      Rpc.PutResponse forwardedPut = putThrough(ownerB, "forwarded-before-takeover", 2);
+      assertEquals(initialized.clusterId(), forwardedPut.getHeader().getClusterId());
+      assertEquals(2, forwardedPut.getHeader().getMemberId());
+      assertForwardedPutsRespectZeroQueue(ownerB);
+
+      long leaseA = leaseIdForPrefix(run.prefix(), "keepalive-a");
+      long leaseB = leaseIdForPrefix(run.prefix(), "keepalive-b");
+      long missingLease = leaseIdForPrefix(run.prefix(), "keepalive-missing");
+      grantThrough(ownerB, leaseA, 30);
+      grantThrough(ownerB, leaseB, 60);
+      CommitState beforeRenewal = controlSnapshot(plan, initializer, identity).state();
+      LeaseState leaseABeforeRenewal = leaseStateAt(plan, initializer, identity, leaseA,
+          beforeRenewal.finalizedSequence());
+      LeaseState leaseBBeforeRenewal = leaseStateAt(plan, initializer, identity, leaseB,
+          beforeRenewal.finalizedSequence());
+      List<Rpc.LeaseKeepAliveResponse> renewals = keepAliveThrough(
+          ownerB, leaseA, leaseB, missingLease);
+      assertEquals(List.of(leaseA, leaseB, missingLease),
+          renewals.stream().map(Rpc.LeaseKeepAliveResponse::getID).toList());
+      assertTrue(renewals.get(0).getTTL() > 0);
+      assertTrue(renewals.get(1).getTTL() > 0);
+      assertEquals(0, renewals.get(2).getTTL());
+      for (var renewal : renewals) {
+        assertEquals(beforeRenewal.publishedRevision(), renewal.getHeader().getRevision());
+        assertEquals(initialized.clusterId(), renewal.getHeader().getClusterId());
+        assertEquals(2, renewal.getHeader().getMemberId());
+      }
+      CommitState afterRenewal = controlSnapshot(plan, initializer, identity).state();
+      assertEquals(beforeRenewal.publishedRevision(), afterRenewal.publishedRevision());
+      assertTrue(afterRenewal.publishedSequence() >= beforeRenewal.publishedSequence() + 2,
+          "both successful KeepAlive requests must select an auxiliary commit; expiry "
+              + "checkpoint maintenance may also advance the metadata-only sequence");
+      LeaseState leaseAAfterRenewal = leaseStateAt(plan, initializer, identity, leaseA,
+          afterRenewal.finalizedSequence());
+      LeaseState leaseBAfterRenewal = leaseStateAt(plan, initializer, identity, leaseB,
+          afterRenewal.finalizedSequence());
+      assertEquals(leaseABeforeRenewal.renewalGeneration() + 1,
+          leaseAAfterRenewal.renewalGeneration());
+      assertEquals(leaseBBeforeRenewal.renewalGeneration() + 1,
+          leaseBAfterRenewal.renewalGeneration());
+
+      InvocationId missingInvocation = InvocationId.create();
+      var missingKeepAlive = Rpc.LeaseKeepAliveRequest.newBuilder().setID(missingLease).build();
+      ForwardMutationRequest missingAttempt = keepAliveForwardRequest(
+          source.tableGroupId(), runtimeForwardingIdentity, missingKeepAlive, missingInvocation,
+          afterRenewal.ownerEpoch());
+      ForwardMutationResponse firstMissingReply = forwardMutation(
+          ownerAPort, "owner-a", trustedPeers, ownerBCertificate, missingAttempt);
+      assertEquals(ForwardMutationResponse.Outcome.COMPLETED, firstMissingReply.getOutcome(),
+          () -> "missing-Lease forwarding failed: " + firstMissingReply.getFailureCode());
+      assertTrue(java.util.Arrays.equals(missingInvocation.bytes(),
+          firstMissingReply.getOperationResult().toByteArray()));
+      CommitState afterMissingReply = controlSnapshot(plan, initializer, identity).state();
+      assertEquals(afterRenewal.publishedRevision(), afterMissingReply.publishedRevision());
+      assertEquals(leaseAAfterRenewal,
+          leaseStateAt(plan, initializer, identity, leaseA, afterMissingReply.finalizedSequence()),
+          "an unknown Lease KeepAlive must not change another Lease");
+      assertEquals(leaseBAfterRenewal,
+          leaseStateAt(plan, initializer, identity, leaseB, afterMissingReply.finalizedSequence()),
+          "an unknown Lease KeepAlive must not change another Lease");
+
+      ForwardMutationResponse replayedMissingReply = forwardMutation(
+          ownerAPort, "owner-a", trustedPeers, ownerBCertificate, missingAttempt);
+      assertEquals(ForwardMutationResponse.Outcome.COMPLETED, replayedMissingReply.getOutcome());
+      assertTrue(java.util.Arrays.equals(missingInvocation.bytes(),
+          replayedMissingReply.getOperationResult().toByteArray()));
+      CommitState afterMissingReplay = controlSnapshot(plan, initializer, identity).state();
+      assertEquals(afterMissingReply.publishedRevision(), afterMissingReplay.publishedRevision());
+      assertEquals(leaseAAfterRenewal,
+          leaseStateAt(plan, initializer, identity, leaseA, afterMissingReplay.finalizedSequence()),
+          "replaying an unknown Lease result must remain side-effect free");
+      assertEquals(leaseBAfterRenewal,
+          leaseStateAt(plan, initializer, identity, leaseB, afterMissingReplay.finalizedSequence()),
+          "replaying an unknown Lease result must remain side-effect free");
+
+      long oldEpoch = afterMissingReplay.ownerEpoch();
+      long takeoverStartedNanos = System.nanoTime();
+      ownerA.close();
+      M3TableGroupRuntimeIT.waitForLeaseExpiry(plan, initializer, identity);
+      CommitState newOwner = awaitOwner(plan, initializer, identity, "owner-b", oldEpoch);
+      long takeoverElapsedMillis = TimeUnit.NANOSECONDS.toMillis(
+          System.nanoTime() - takeoverStartedNanos);
+      assertTrue(newOwner.ownerEpoch() > oldEpoch);
+      assertEquals(2, putThrough(ownerB, "forwarded-after-takeover", 2)
+          .getHeader().getMemberId());
+      CommitState beforeStaleRenewal = controlSnapshot(plan, initializer, identity).state();
+      LeaseState leaseBeforeStaleRenewal = leaseStateAt(plan, initializer, identity, leaseA,
+          beforeStaleRenewal.finalizedSequence());
+      assertRejectedStaleOwner(ownerBForwarding, trustedPeers, ownerBPort, ownerACertificate,
+          source.tableGroupId(), identity, leaseA, oldEpoch);
+      CommitState afterStaleRenewal = controlSnapshot(plan, initializer, identity).state();
+      assertEquals(leaseBeforeStaleRenewal, leaseStateAt(plan, initializer, identity, leaseA,
+          afterStaleRenewal.finalizedSequence()),
+          "a stale-owner request must not change the authoritative Lease version");
+      assertEquals(beforeStaleRenewal.publishedRevision(), afterStaleRenewal.publishedRevision());
+      return new OwnerTakeoverEvidence(oldEpoch, newOwner.ownerEpoch(),
+          takeoverElapsedMillis, newOwner.ownerInstance().orElseThrow());
+    });
   }
 
-  static OwnerTakeoverEvidence verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(
-      Path testDirectory, boolean verifyCrossReplicaWatch) throws Exception {
+  static void verifyStandbyWatchReceivesWriteFromOwner(Path testDirectory) throws Exception {
+    withDualRuntime(testDirectory, context -> {
+      assertTrue(context.ownerA().dataReady());
+      assertTrue(context.ownerB().dataReady());
+      assertTrue(isOwnerForPeer(controlSnapshot(context.plan(), context.initializer(),
+          context.identity()).state(), "owner-a"));
+      verifyWatchAcrossReplicas(context.ownerA(), context.ownerB());
+      return null;
+    });
+  }
+
+  private static <T> T withDualRuntime(Path testDirectory, DualRuntimeScenario<T> scenario)
+      throws Exception {
     RunContext run = prepareRun();
     try (var cluster = TemporaryHBaseClusterProcess.start()) {
       int clientPort = cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1);
@@ -504,134 +659,10 @@ class M4LeaseRpcIT {
             try {
               ownerB = RuntimeServer.startM3(configuration,
                   ownerActivation("2", "owner-b", ownerBForwarding));
-              assertTrue(ownerA.dataReady());
-              assertTrue(ownerB.dataReady());
-              assertPeerCertificateWithoutConfiguredIdentityIsRejected(
-                  ownerAPort, "owner-a", trustedPeers, unregisteredPeerCertificate);
-              CommitState activeOwner = controlSnapshot(plan, initializer, identity).state();
-              assertTrue(isOwnerForPeer(activeOwner, "owner-a"));
-              long scopeProbeLease = leaseIdForPrefix(run.prefix(), "forwarding-context-probe");
-              InvocationId invalidContextInvocation = InvocationId.create();
-              var invalidContextRequest = keepAliveForwardRequest(source.tableGroupId(),
-                  runtimeForwardingIdentity, Rpc.LeaseKeepAliveRequest.newBuilder()
-                      .setID(scopeProbeLease).build(), invalidContextInvocation,
-                  activeOwner.ownerEpoch())
-                  .toBuilder()
-                  .setAuthorizationContextReference(ByteString.copyFromUtf8("unresolved-context"))
-                  .build();
-              ForwardMutationResponse invalidContextReply = forwardMutation(ownerAPort, "owner-a",
-                  trustedPeers, ownerBCertificate, invalidContextRequest);
-              assertEquals(ForwardMutationResponse.Outcome.UNKNOWN, invalidContextReply.getOutcome());
-              assertEquals("PERMISSION", invalidContextReply.getFailureCode());
-              CommitState afterInvalidContext = controlSnapshot(plan, initializer, identity).state();
-              assertEquals(activeOwner.publishedRevision(), afterInvalidContext.publishedRevision(),
-                  "an unresolved forwarded service context must not change the KV revision");
-              try (RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
-                var records = HBaseSystemRecordStore.open(initializer, identity, plan.system(), scope)
-                    .join();
-                assertTrue(new HBaseInvocationRepository(records)
-                    .read(invalidContextInvocation, scope).join().isEmpty(),
-                    "an unresolved forwarded service context must be rejected before invocation binding");
-              }
-
-              if (verifyCrossReplicaWatch) verifyWatchAcrossReplicas(ownerA, ownerB);
-              Rpc.PutResponse forwardedPut = putThrough(ownerB, "forwarded-before-takeover", 2);
-              assertEquals(initialized.clusterId(), forwardedPut.getHeader().getClusterId());
-              assertEquals(2, forwardedPut.getHeader().getMemberId());
-              assertForwardedPutsRespectZeroQueue(ownerB);
-
-              long leaseA = leaseIdForPrefix(run.prefix(), "keepalive-a");
-              long leaseB = leaseIdForPrefix(run.prefix(), "keepalive-b");
-              long missingLease = leaseIdForPrefix(run.prefix(), "keepalive-missing");
-              grantThrough(ownerB, leaseA, 30);
-              grantThrough(ownerB, leaseB, 60);
-              CommitState beforeRenewal = controlSnapshot(plan, initializer, identity).state();
-              LeaseState leaseABeforeRenewal = leaseStateAt(plan, initializer, identity, leaseA,
-                  beforeRenewal.finalizedSequence());
-              LeaseState leaseBBeforeRenewal = leaseStateAt(plan, initializer, identity, leaseB,
-                  beforeRenewal.finalizedSequence());
-              List<Rpc.LeaseKeepAliveResponse> renewals = keepAliveThrough(
-                  ownerB, leaseA, leaseB, missingLease);
-              assertEquals(List.of(leaseA, leaseB, missingLease),
-                  renewals.stream().map(Rpc.LeaseKeepAliveResponse::getID).toList());
-              assertTrue(renewals.get(0).getTTL() > 0);
-              assertTrue(renewals.get(1).getTTL() > 0);
-              assertEquals(0, renewals.get(2).getTTL());
-              for (var renewal : renewals) {
-                assertEquals(beforeRenewal.publishedRevision(), renewal.getHeader().getRevision());
-                assertEquals(initialized.clusterId(), renewal.getHeader().getClusterId());
-                assertEquals(2, renewal.getHeader().getMemberId());
-              }
-              CommitState afterRenewal = controlSnapshot(plan, initializer, identity).state();
-              assertEquals(beforeRenewal.publishedRevision(), afterRenewal.publishedRevision());
-              assertTrue(afterRenewal.publishedSequence() >= beforeRenewal.publishedSequence() + 2,
-                  "both successful KeepAlive requests must select an auxiliary commit; expiry "
-                      + "checkpoint maintenance may also advance the metadata-only sequence");
-              LeaseState leaseAAfterRenewal = leaseStateAt(plan, initializer, identity, leaseA,
-                  afterRenewal.finalizedSequence());
-              LeaseState leaseBAfterRenewal = leaseStateAt(plan, initializer, identity, leaseB,
-                  afterRenewal.finalizedSequence());
-              assertEquals(leaseABeforeRenewal.renewalGeneration() + 1,
-                  leaseAAfterRenewal.renewalGeneration());
-              assertEquals(leaseBBeforeRenewal.renewalGeneration() + 1,
-                  leaseBAfterRenewal.renewalGeneration());
-
-              InvocationId missingInvocation = InvocationId.create();
-              var missingKeepAlive = Rpc.LeaseKeepAliveRequest.newBuilder().setID(missingLease).build();
-              ForwardMutationRequest missingAttempt = keepAliveForwardRequest(
-                  source.tableGroupId(), runtimeForwardingIdentity, missingKeepAlive, missingInvocation,
-                  afterRenewal.ownerEpoch());
-              ForwardMutationResponse firstMissingReply = forwardMutation(
-                  ownerAPort, "owner-a", trustedPeers, ownerBCertificate, missingAttempt);
-              assertEquals(ForwardMutationResponse.Outcome.COMPLETED, firstMissingReply.getOutcome(),
-                  () -> "missing-Lease forwarding failed: " + firstMissingReply.getFailureCode());
-              assertTrue(java.util.Arrays.equals(missingInvocation.bytes(),
-                  firstMissingReply.getOperationResult().toByteArray()));
-              CommitState afterMissingReply = controlSnapshot(plan, initializer, identity).state();
-              assertEquals(afterRenewal.publishedRevision(), afterMissingReply.publishedRevision());
-              assertEquals(leaseAAfterRenewal,
-                  leaseStateAt(plan, initializer, identity, leaseA, afterMissingReply.finalizedSequence()),
-                  "an unknown Lease KeepAlive must not change another Lease");
-              assertEquals(leaseBAfterRenewal,
-                  leaseStateAt(plan, initializer, identity, leaseB, afterMissingReply.finalizedSequence()),
-                  "an unknown Lease KeepAlive must not change another Lease");
-
-              ForwardMutationResponse replayedMissingReply = forwardMutation(
-                  ownerAPort, "owner-a", trustedPeers, ownerBCertificate, missingAttempt);
-              assertEquals(ForwardMutationResponse.Outcome.COMPLETED, replayedMissingReply.getOutcome());
-              assertTrue(java.util.Arrays.equals(missingInvocation.bytes(),
-                  replayedMissingReply.getOperationResult().toByteArray()));
-              CommitState afterMissingReplay = controlSnapshot(plan, initializer, identity).state();
-              assertEquals(afterMissingReply.publishedRevision(), afterMissingReplay.publishedRevision());
-              assertEquals(leaseAAfterRenewal,
-                  leaseStateAt(plan, initializer, identity, leaseA, afterMissingReplay.finalizedSequence()),
-                  "replaying an unknown Lease result must remain side-effect free");
-              assertEquals(leaseBAfterRenewal,
-                  leaseStateAt(plan, initializer, identity, leaseB, afterMissingReplay.finalizedSequence()),
-                  "replaying an unknown Lease result must remain side-effect free");
-
-              long oldEpoch = afterMissingReplay.ownerEpoch();
-              long takeoverStartedNanos = System.nanoTime();
-              ownerA.close();
-              M3TableGroupRuntimeIT.waitForLeaseExpiry(plan, initializer, identity);
-              CommitState newOwner = awaitOwner(plan, initializer, identity, "owner-b", oldEpoch);
-              long takeoverElapsedMillis = TimeUnit.NANOSECONDS.toMillis(
-                  System.nanoTime() - takeoverStartedNanos);
-              assertTrue(newOwner.ownerEpoch() > oldEpoch);
-              assertEquals(2, putThrough(ownerB, "forwarded-after-takeover", 2)
-                  .getHeader().getMemberId());
-              CommitState beforeStaleRenewal = controlSnapshot(plan, initializer, identity).state();
-              LeaseState leaseBeforeStaleRenewal = leaseStateAt(plan, initializer, identity, leaseA,
-                  beforeStaleRenewal.finalizedSequence());
-              assertRejectedStaleOwner(ownerBForwarding, trustedPeers, ownerBPort, ownerACertificate,
-                  source.tableGroupId(), identity, leaseA, oldEpoch);
-              CommitState afterStaleRenewal = controlSnapshot(plan, initializer, identity).state();
-              assertEquals(leaseBeforeStaleRenewal, leaseStateAt(plan, initializer, identity, leaseA,
-                  afterStaleRenewal.finalizedSequence()),
-                  "a stale-owner request must not change the authoritative Lease version");
-              assertEquals(beforeStaleRenewal.publishedRevision(), afterStaleRenewal.publishedRevision());
-              return new OwnerTakeoverEvidence(oldEpoch, newOwner.ownerEpoch(),
-                  takeoverElapsedMillis, newOwner.ownerInstance().orElseThrow());
+              return scenario.run(new DualRuntimeContext(run, plan, source, initializer, identity,
+                  initialized, runtimeForwardingIdentity, ownerACertificate, ownerBCertificate,
+                  unregisteredPeerCertificate, trustedPeers, ownerAPort, ownerBPort,
+                  ownerBForwarding, ownerA, ownerB));
             } finally {
               if (ownerB != null) ownerB.close();
               ownerA.close();
@@ -640,6 +671,22 @@ class M4LeaseRpcIT {
       }
     }
   }
+
+  @FunctionalInterface
+  private interface DualRuntimeScenario<T> {
+    T run(DualRuntimeContext context) throws Exception;
+  }
+
+  private record DualRuntimeContext(RunContext run, M3TableGroupPlan plan,
+      io.etcdhbase.admin.TableGroupInitializationPlan source,
+      HBaseBackendIdentityProvider initializer,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity identity,
+      M3TableGroupInitializer.InitializationResult initialized,
+      io.etcdhbase.spi.identity.AuthorizedBackendIdentity runtimeForwardingIdentity,
+      TestTlsCertificate ownerACertificate, TestTlsCertificate ownerBCertificate,
+      TestTlsCertificate unregisteredPeerCertificate, Path trustedPeers, int ownerAPort,
+      int ownerBPort, M3RuntimeConfiguration.OwnerForwardingSettings ownerBForwarding,
+      RuntimeServer ownerA, RuntimeServer ownerB) {}
 
   static void verifyDualProcessKeepAliveSurvivesOwnerFailureAndFencesStaleEpoch(
       Path testDirectory) throws Exception {

@@ -26,7 +26,7 @@ class M4LeaseKeepAliveRpcIT {
 
   @Test
   void standbyWatchReceivesWriteFromOwner() throws Exception {
-    M4LeaseRpcIT.verifyDualRuntimeForwardsKeepAliveOverMtlsAndFencesTheOldOwner(testDirectory, true);
+    M4LeaseRpcIT.verifyStandbyWatchReceivesWriteFromOwner(testDirectory);
   }
 
   @Test
