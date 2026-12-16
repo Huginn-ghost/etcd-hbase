@@ -310,9 +310,12 @@ public final class IdentityProviderTck {
     try (BackendCredentials credentials = account.credentials()) {
       CompletionStage<?> stage = provider.authenticate(credentials, scope);
       Throwable failure = failure(stage, timeout);
+      String actualReason = failure instanceof BackendIdentityException identityFailure
+          ? identityFailure.reason().name() : "NON_IDENTITY_FAILURE";
       check(failure instanceof BackendIdentityException identityFailure
               && identityFailure.reason() == reason,
-          "provider returned the wrong credential error category");
+          "provider returned the wrong credential error category: expected=" + reason.name()
+              + " actual=" + actualReason);
       String diagnostic = failure.getMessage();
       check(diagnostic == null || !diagnostic.contains(account.principal()),
           "provider error diagnostics must not expose credential principals");

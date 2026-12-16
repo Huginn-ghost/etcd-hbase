@@ -1,5 +1,7 @@
 package io.etcdhbase.testkit.identity;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.spi.identity.AuthenticationScope;
@@ -33,6 +35,18 @@ class IdentityProviderTckTest {
     assertTrue(fixture.pendingResourceClosed());
   }
 
+  @Test
+  void reportsCredentialCategoriesWithoutAccountDetails() {
+    var fixture = new TestFixture();
+    fixture.rejectWithWrongReason = true;
+
+    AssertionError failure = assertThrows(AssertionError.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(5)));
+    assertTrue(failure.getMessage().contains("expected=INVALID_CREDENTIALS actual=RESOURCE_LIMIT"));
+    assertFalse(failure.getMessage().contains("alice"));
+    assertFalse(failure.getMessage().contains("rejected-password"));
+  }
+
   private static final class TestFixture implements IdentityProviderTck.Fixture {
     private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
     private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");
@@ -40,6 +54,7 @@ class IdentityProviderTckTest {
     private final AtomicBoolean pendingClosed = new AtomicBoolean();
     private final CopyOnWriteArrayList<char[]> providerSecrets = new CopyOnWriteArrayList<>();
     private volatile TestProvider pendingProvider;
+    private boolean rejectWithWrongReason;
 
     @Override public String providerId() { return "tck"; }
     @Override public AuthenticationScope scope() { return scope; }
@@ -165,7 +180,7 @@ class IdentityProviderTckTest {
       }
       if (!matches(credentials.principal(), secret)) {
         Arrays.fill(secret, '\0');
-        return rejected(Reason.INVALID_CREDENTIALS);
+        return rejected(fixture.rejectWithWrongReason ? Reason.RESOURCE_LIMIT : Reason.INVALID_CREDENTIALS);
       }
       Arrays.fill(secret, '\0');
       if ("denied".equals(credentials.principal())) {
