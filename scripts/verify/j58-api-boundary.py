@@ -12,6 +12,7 @@ import subprocess
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +57,15 @@ CLASS_REFERENCE_RE = re.compile(
 
 class BoundaryError(ValueError):
     """A public boundary or artifact invariant failed."""
+
+
+@dataclass(frozen=True)
+class SourceTypeDeclaration:
+    start: int
+    opening: int
+    closing: int
+    name: str
+    public: bool
 
 
 def parse_pom(path: Path, description: str) -> ET.Element:
@@ -320,9 +330,7 @@ def matching_closing_brace(code: str, opening: int) -> int | None:
     return None
 
 
-def source_public_types(
-    module_root: Path, package: str, allowed_imports: tuple[str, ...]
-) -> tuple[list[Path], set[str]]:
+def public_java_source_files(module_root: Path, package: str) -> list[Path]:
     module_source_root = module_root / "src" / "main" / "java"
     source_root = (
         module_source_root
@@ -336,6 +344,93 @@ def source_public_types(
     )
     if not source_files:
         raise BoundaryError("public source package {} is missing".format(package))
+    return source_files
+
+
+def validate_source_package(code: str, package: str) -> str:
+    package_match = PACKAGE_RE.search(code)
+    source_package = package_match.group(1) if package_match else ""
+    if package == "io.etcdhbase.spi":
+        if source_package != package and not source_package.startswith(package + "."):
+            raise BoundaryError("SPI source is outside the public SPI package")
+    elif source_package != package:
+        raise BoundaryError("HBase API source is outside the dedicated API package")
+    return source_package
+
+
+def validate_source_references(
+    code: str, package: str, allowed_imports: tuple[str, ...]
+) -> None:
+    for imported in IMPORT_RE.findall(code):
+        if not reference_is_allowed(imported, allowed_imports):
+            raise BoundaryError(
+                "{} source imports a type outside its public boundary".format(package)
+            )
+
+    reference_prefixes = list(allowed_imports)
+    if package != "io.etcdhbase.spi":
+        reference_prefixes.append(package + ".")
+    for reference in QUALIFIED_REFERENCE_RE.findall(code):
+        if reference == package or any(
+            reference_is_allowed(reference, (prefix,))
+            for prefix in reference_prefixes
+        ):
+            continue
+        raise BoundaryError(
+            "{} source references a type outside its public boundary".format(package)
+        )
+
+
+def source_type_declarations(
+    code: str, source_file: Path
+) -> list[SourceTypeDeclaration]:
+    declarations = []
+    for match in TYPE_DECLARATION_RE.finditer(code):
+        opening = type_body_opening(code, match.end())
+        closing = matching_closing_brace(code, opening) if opening is not None else None
+        if closing is None:
+            raise BoundaryError(
+                "cannot resolve a declared type body in {}".format(source_file.name)
+            )
+        declarations.append(
+            SourceTypeDeclaration(
+                start=match.start(),
+                opening=opening,
+                closing=closing,
+                name=match.group(2),
+                public=match.group(1) == "public",
+            )
+        )
+    return declarations
+
+
+def public_types_in_source(
+    declarations: list[SourceTypeDeclaration], source_package: str
+) -> set[str]:
+    binary_names: dict[int, str] = {}
+    public_types = set()
+    for declaration in declarations:
+        parents = [
+            candidate
+            for candidate in declarations
+            if candidate.opening < declaration.start < candidate.closing
+        ]
+        parent = max(parents, key=lambda item: item.opening) if parents else None
+        binary_name = (
+            binary_names[parent.start] + "$" + declaration.name
+            if parent
+            else source_package + "." + declaration.name
+        )
+        binary_names[declaration.start] = binary_name
+        if declaration.public:
+            public_types.add(binary_name)
+    return public_types
+
+
+def source_public_types(
+    module_root: Path, package: str, allowed_imports: tuple[str, ...]
+) -> tuple[list[Path], set[str]]:
+    source_files = public_java_source_files(module_root, package)
 
     declared_types: set[str] = set()
     for source_file in source_files:
@@ -344,64 +439,10 @@ def source_public_types(
         except OSError:
             raise BoundaryError("cannot read public source in {}".format(package)) from None
         code = source_without_comments_and_literals(contents)
-        package_match = PACKAGE_RE.search(code)
-        source_package = package_match.group(1) if package_match else ""
-        if package == "io.etcdhbase.spi":
-            if source_package != package and not source_package.startswith(package + "."):
-                raise BoundaryError("SPI source is outside the public SPI package")
-        elif source_package != package:
-            raise BoundaryError("HBase API source is outside the dedicated API package")
-
-        for imported in IMPORT_RE.findall(code):
-            if not reference_is_allowed(imported, allowed_imports):
-                raise BoundaryError(
-                    "{} source imports a type outside its public boundary".format(package)
-                )
-        reference_prefixes = list(allowed_imports)
-        if package != "io.etcdhbase.spi":
-            reference_prefixes.append(package + ".")
-        for reference in QUALIFIED_REFERENCE_RE.findall(code):
-            if reference == package or any(
-                reference_is_allowed(reference, (prefix,))
-                for prefix in reference_prefixes
-            ):
-                continue
-            raise BoundaryError(
-                "{} source references a type outside its public boundary".format(package)
-            )
-
-        source_declarations = []
-        for match in TYPE_DECLARATION_RE.finditer(code):
-            opening = type_body_opening(code, match.end())
-            closing = matching_closing_brace(code, opening) if opening is not None else None
-            if closing is None:
-                raise BoundaryError(
-                    "cannot resolve a declared type body in {}".format(source_file.name)
-                )
-            source_declarations.append(
-                {
-                    "start": match.start(),
-                    "opening": opening,
-                    "closing": closing,
-                    "name": match.group(2),
-                    "public": match.group(1) == "public",
-                }
-            )
-        for declaration in source_declarations:
-            parents = [
-                candidate
-                for candidate in source_declarations
-                if candidate["opening"] < declaration["start"] < candidate["closing"]
-            ]
-            parent = max(parents, key=lambda item: item["opening"]) if parents else None
-            binary_name = (
-                parent["binary_name"] + "$" + declaration["name"]
-                if parent
-                else source_package + "." + declaration["name"]
-            )
-            declaration["binary_name"] = binary_name
-            if declaration["public"]:
-                declared_types.add(binary_name)
+        source_package = validate_source_package(code, package)
+        validate_source_references(code, package, allowed_imports)
+        declarations = source_type_declarations(code, source_file)
+        declared_types.update(public_types_in_source(declarations, source_package))
     if not declared_types:
         raise BoundaryError("public source package {} declares no public types".format(package))
     return source_files, declared_types
@@ -491,106 +532,137 @@ def binary_reference_allowed(module: str, reference: str) -> bool:
     return reference_is_allowed(normalized, tuple(prefixes))
 
 
-def inspect_artifact(
-    root: Path,
-    root_model: ET.Element,
-    module: str,
-    jar_path: Path,
-    java_home: Path,
-) -> dict[str, object]:
-    spec = API_MODULES[module]
-    package = spec["package"]
-    module_root = root / module
-    source_pom = parse_pom(module_root / "pom.xml", module)
-    expected_coordinates = coordinates(source_pom)
-    source_dependencies = dependency_fingerprint(source_pom)
+def compiler_release(root_model: ET.Element) -> str:
     properties = property_values(root_model)
-    release = resolve_value(properties.get("maven.compiler.release", ""), root_model, properties)
+    release = resolve_value(
+        properties.get("maven.compiler.release", ""), root_model, properties
+    )
     if release != "21":
         raise BoundaryError("project compiler release differs from the JDK 21 contract")
+    return release
 
-    try:
-        with zipfile.ZipFile(jar_path) as jar:
-            corrupt_entry = jar.testzip()
-            if corrupt_entry:
-                raise BoundaryError("packaged {} JAR failed its CRC check".format(module))
-            entries = set(jar.namelist())
-            coordinate_prefix = "META-INF/maven/{}/{}/".format(
-                expected_coordinates["groupId"], expected_coordinates["artifactId"]
-            )
-            embedded_pom_name = coordinate_prefix + "pom.xml"
-            properties_name = coordinate_prefix + "pom.properties"
-            if embedded_pom_name not in entries or properties_name not in entries:
-                raise BoundaryError("packaged {} JAR lacks embedded Maven metadata".format(module))
-            embedded_pom = parse_pom_bytes(jar.read(embedded_pom_name), module)
-            embedded_coordinates = coordinates(embedded_pom)
-            if embedded_coordinates != expected_coordinates:
-                raise BoundaryError("packaged {} JAR coordinates differ from its source POM".format(module))
-            if dependency_fingerprint(embedded_pom) != source_dependencies:
-                raise BoundaryError("packaged {} JAR dependency metadata differs from its source POM".format(module))
-            embedded_properties = read_properties(jar.read(properties_name))
-            for key, value in expected_coordinates.items():
-                if embedded_properties.get(key) != value:
-                    raise BoundaryError("packaged {} JAR coordinate metadata is inconsistent".format(module))
-            class_entries = class_names_in_jar(jar, package)
-            classes_root = module_root / "target" / "classes"
-            if module == "spi":
-                packaged_all_classes = {
-                    name for name in entries if name.endswith(".class")
-                }
-                spi_prefix = package.replace(".", "/") + "/"
-                unexpected_classes = sorted(
-                    name
-                    for name in packaged_all_classes
-                    if not name.startswith(spi_prefix) and name != "module-info.class"
-                )
-                if unexpected_classes:
-                    raise BoundaryError(
-                        "SPI JAR contains classes outside its public package: {}".format(
-                            unexpected_classes
-                        )
-                    )
-                compiled_all_classes = set(all_class_names_in_classes(classes_root))
-                if compiled_all_classes != packaged_all_classes:
-                    raise BoundaryError(
-                        "packaged SPI JAR class inventory differs from Maven output"
-                    )
-                class_entries_to_compare = sorted(packaged_all_classes)
-            else:
-                compiled_entries = set(class_names_in_classes(classes_root, package))
-                packaged_entries = {name for name, _ in class_entries}
-                if compiled_entries != packaged_entries:
-                    raise BoundaryError(
-                        "packaged {} JAR class inventory differs from Maven output".format(
-                            module
-                        )
-                    )
-                class_entries_to_compare = sorted(packaged_entries)
-            for class_entry in class_entries_to_compare:
-                try:
-                    compiled_bytes = (classes_root / Path(class_entry)).read_bytes()
-                    packaged_bytes = jar.read(class_entry)
-                except OSError:
-                    raise BoundaryError(
-                        "cannot read packaged or compiled {} class bytes".format(module)
-                    ) from None
-                if compiled_bytes != packaged_bytes:
-                    raise BoundaryError(
-                        "packaged {} class bytes differ from Maven output".format(module)
-                    )
-    except zipfile.BadZipFile:
-        raise BoundaryError("cannot read packaged {} JAR".format(module)) from None
 
-    source_files, source_types = source_public_types(
-        module_root, package, spec["allowed_imports"]
+def validate_embedded_maven_metadata(
+    jar: zipfile.ZipFile,
+    module: str,
+    expected_coordinates: dict[str, str],
+    source_dependencies: list[tuple[str, ...]],
+) -> set[str]:
+    entries = set(jar.namelist())
+    coordinate_prefix = "META-INF/maven/{}/{}/".format(
+        expected_coordinates["groupId"], expected_coordinates["artifactId"]
     )
-    binary_types: set[str] = set()
-    signatures = {}
+    embedded_pom_name = coordinate_prefix + "pom.xml"
+    properties_name = coordinate_prefix + "pom.properties"
+    if embedded_pom_name not in entries or properties_name not in entries:
+        raise BoundaryError("packaged {} JAR lacks embedded Maven metadata".format(module))
+
+    embedded_pom = parse_pom_bytes(jar.read(embedded_pom_name), module)
+    if coordinates(embedded_pom) != expected_coordinates:
+        raise BoundaryError("packaged {} JAR coordinates differ from its source POM".format(module))
+    if dependency_fingerprint(embedded_pom) != source_dependencies:
+        raise BoundaryError("packaged {} JAR dependency metadata differs from its source POM".format(module))
+
+    embedded_properties = read_properties(jar.read(properties_name))
+    for key, value in expected_coordinates.items():
+        if embedded_properties.get(key) != value:
+            raise BoundaryError("packaged {} JAR coordinate metadata is inconsistent".format(module))
+    return entries
+
+
+def validate_class_inventory(
+    module: str,
+    package: str,
+    jar: zipfile.ZipFile,
+    entries: set[str],
+    classes_root: Path,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    class_entries = class_names_in_jar(jar, package)
+    if module == "spi":
+        packaged_classes = {name for name in entries if name.endswith(".class")}
+        spi_prefix = package.replace(".", "/") + "/"
+        unexpected_classes = sorted(
+            name
+            for name in packaged_classes
+            if not name.startswith(spi_prefix) and name != "module-info.class"
+        )
+        if unexpected_classes:
+            raise BoundaryError(
+                "SPI JAR contains classes outside its public package: {}".format(
+                    unexpected_classes
+                )
+            )
+        compiled_classes = set(all_class_names_in_classes(classes_root))
+        if compiled_classes != packaged_classes:
+            raise BoundaryError("packaged SPI JAR class inventory differs from Maven output")
+        return class_entries, sorted(packaged_classes)
+
+    compiled_entries = set(class_names_in_classes(classes_root, package))
+    packaged_entries = {name for name, _ in class_entries}
+    if compiled_entries != packaged_entries:
+        raise BoundaryError(
+            "packaged {} JAR class inventory differs from Maven output".format(module)
+        )
+    return class_entries, sorted(packaged_entries)
+
+
+def validate_packaged_class_bytes(
+    jar: zipfile.ZipFile,
+    module: str,
+    classes_root: Path,
+    class_entries: list[str],
+) -> None:
+    for class_entry in class_entries:
+        try:
+            compiled_bytes = (classes_root / Path(class_entry)).read_bytes()
+            packaged_bytes = jar.read(class_entry)
+        except OSError:
+            raise BoundaryError(
+                "cannot read packaged or compiled {} class bytes".format(module)
+            ) from None
+        if compiled_bytes != packaged_bytes:
+            raise BoundaryError(
+                "packaged {} class bytes differ from Maven output".format(module)
+            )
+
+
+def validate_public_signature_references(
+    module: str, class_name: str, signature_output: str
+) -> None:
+    for reference in QUALIFIED_REFERENCE_RE.findall(signature_output):
+        if not binary_reference_allowed(module, reference):
+            raise BoundaryError(
+                "public {} signature references a disallowed type: {}".format(
+                    class_name, reference
+                )
+            )
+
+
+def validate_bytecode_references(
+    module: str, class_name: str, verbose_output: str
+) -> None:
+    for reference in CLASS_REFERENCE_RE.findall(verbose_output):
+        if not binary_reference_allowed(module, reference):
+            raise BoundaryError(
+                "packaged {} bytecode references a disallowed type {} in {}".format(
+                    module, reference, class_name
+                )
+            )
+
+
+def inspect_public_binary_api(
+    module: str,
+    class_entries: list[tuple[str, str]],
+    jar_argument: str,
+    java_home: Path,
+) -> tuple[set[str], dict[str, str]]:
     javap = java_home / "bin" / "javap"
     if not javap.is_file():
         raise BoundaryError("locked JDK javap is missing")
-    jar_argument = str(jar_path.resolve())
-    for class_entry, class_name in class_entries:
+
+    binary_types = set()
+    signatures = {}
+    for _, class_name in class_entries:
         signature_output = run_jdk_tool(
             javap,
             ["-public", "-s", "-classpath", jar_argument, class_name],
@@ -606,56 +678,122 @@ def inspect_artifact(
             signatures[class_name] = "\n".join(
                 line.rstrip() for line in signature_output.strip().splitlines()
             )
-            for reference in QUALIFIED_REFERENCE_RE.findall(signature_output):
-                if not binary_reference_allowed(module, reference):
-                    raise BoundaryError(
-                        "public {} signature references a disallowed type: {}".format(
-                            class_name, reference
-                        )
-                    )
+            validate_public_signature_references(module, class_name, signature_output)
+        validate_bytecode_references(module, class_name, verbose_output)
+    return binary_types, signatures
 
-        for reference in CLASS_REFERENCE_RE.findall(verbose_output):
-            if not binary_reference_allowed(module, reference):
-                raise BoundaryError(
-                    "packaged {} bytecode references a disallowed type {} in {}".format(
-                        module, reference, class_name
-                    )
-                )
 
-    if source_types != binary_types:
-        missing = sorted(source_types - binary_types)
-        extra = sorted(binary_types - source_types)
-        raise BoundaryError(
-            "{} source/JAR public type inventory differs: missing={}, extra={}".format(
-                module, missing, extra
-            )
+def validate_public_type_inventory(
+    module: str, source_types: set[str], binary_types: set[str]
+) -> None:
+    if source_types == binary_types:
+        return
+    missing = sorted(source_types - binary_types)
+    extra = sorted(binary_types - source_types)
+    raise BoundaryError(
+        "{} source/JAR public type inventory differs: missing={}, extra={}".format(
+            module, missing, extra
         )
+    )
 
-    non_test_dependencies = [
+
+def production_dependencies(
+    module: str, source_pom: ET.Element, root_model: ET.Element
+) -> list[dict[str, str]]:
+    dependencies = [
         dependency
         for dependency in reported_dependencies(
             source_pom, root_model, include_profiles=True
         )
         if dependency["scope"] != "test"
     ]
-    if module == "spi" and non_test_dependencies:
+    if module == "spi" and dependencies:
         raise BoundaryError("SPI POM declares a production dependency")
     if module == "hbase":
         project_dependencies = {
             dependency["artifactId"]
-            for dependency in non_test_dependencies
+            for dependency in dependencies
             if dependency["groupId"] == PROJECT_GROUP
         }
         forbidden_projects = project_dependencies - {"core", "spi"}
         if forbidden_projects:
             raise BoundaryError("HBase module depends on an internal implementation module")
+    return dependencies
 
+
+def inspect_jdk_modules(
+    module: str, release: str, jar_argument: str, java_home: Path
+) -> list[str] | None:
+    if module != "spi":
+        return None
+    jdeps = java_home / "bin" / "jdeps"
+    if not jdeps.is_file():
+        raise BoundaryError("locked JDK jdeps is missing")
+    missing_dependencies = run_jdk_tool(
+        jdeps,
+        ["--multi-release", release, "--missing-deps", jar_argument],
+        "jdeps",
+    )
+    if missing_dependencies.strip():
+        raise BoundaryError(
+            "compiled SPI JAR has missing dependencies: {}".format(
+                "; ".join(line.strip() for line in missing_dependencies.splitlines())
+            )
+        )
+    module_output = run_jdk_tool(
+        jdeps,
+        ["--multi-release", release, "--print-module-deps", jar_argument],
+        "jdeps",
+    )
+    modules = sorted(
+        {name.strip() for name in module_output.strip().split(",") if name.strip()}
+    )
+    if not modules or any(not re.fullmatch(r"java\.[a-z0-9_.]+", name) for name in modules):
+        raise BoundaryError("compiled SPI JAR has a non-JDK module dependency")
+    return modules
+
+
+def packaged_artifact_class_entries(
+    module: str,
+    package: str,
+    module_root: Path,
+    jar_path: Path,
+    expected_coordinates: dict[str, str],
+    source_dependencies: list[tuple[str, ...]],
+) -> list[tuple[str, str]]:
+    classes_root = module_root / "target" / "classes"
+    try:
+        with zipfile.ZipFile(jar_path) as jar:
+            corrupt_entry = jar.testzip()
+            if corrupt_entry:
+                raise BoundaryError("packaged {} JAR failed its CRC check".format(module))
+            entries = validate_embedded_maven_metadata(
+                jar, module, expected_coordinates, source_dependencies
+            )
+            class_entries, class_names = validate_class_inventory(
+                module, package, jar, entries, classes_root
+            )
+            validate_packaged_class_bytes(jar, module, classes_root, class_names)
+    except zipfile.BadZipFile:
+        raise BoundaryError("cannot read packaged {} JAR".format(module)) from None
+    return class_entries
+
+
+def artifact_report(
+    package: str,
+    expected_coordinates: dict[str, str],
+    source_files: list[Path],
+    source_types: set[str],
+    signatures: dict[str, str],
+    class_entries: list[tuple[str, str]],
+    dependencies: list[dict[str, str]],
+) -> dict[str, object]:
     artifact = "{}:{}:{}".format(
         expected_coordinates["groupId"],
         expected_coordinates["artifactId"],
         expected_coordinates["version"],
     )
-    result: dict[str, object] = {
+    return {
         "artifact": artifact,
         "api_package": package,
         "source_java_files": len(source_files),
@@ -664,35 +802,54 @@ def inspect_artifact(
         "source_binary_inventory": "pass",
         "packaged_api_class_bytes_match_maven_output": "pass",
         "packaged_class_entries": len(class_entries),
-        "non_test_pom_dependencies": non_test_dependencies,
+        "non_test_pom_dependencies": dependencies,
         "public_signatures_javap_public_s": dict(sorted(signatures.items())),
     }
 
-    if module == "spi":
-        jdeps = java_home / "bin" / "jdeps"
-        if not jdeps.is_file():
-            raise BoundaryError("locked JDK jdeps is missing")
-        missing_dependencies = run_jdk_tool(
-            jdeps,
-            ["--multi-release", release, "--missing-deps", jar_argument],
-            "jdeps",
-        )
-        if missing_dependencies.strip():
-            raise BoundaryError(
-                "compiled SPI JAR has missing dependencies: {}".format(
-                    "; ".join(line.strip() for line in missing_dependencies.splitlines())
-                )
-            )
-        module_output = run_jdk_tool(
-            jdeps,
-            ["--multi-release", release, "--print-module-deps", jar_argument],
-            "jdeps",
-        )
-        modules = sorted(
-            {name.strip() for name in module_output.strip().split(",") if name.strip()}
-        )
-        if not modules or any(not re.fullmatch(r"java\.[a-z0-9_.]+", name) for name in modules):
-            raise BoundaryError("compiled SPI JAR has a non-JDK module dependency")
+
+def inspect_artifact(
+    root: Path,
+    root_model: ET.Element,
+    module: str,
+    jar_path: Path,
+    java_home: Path,
+) -> dict[str, object]:
+    spec = API_MODULES[module]
+    package = spec["package"]
+    module_root = root / module
+    source_pom = parse_pom(module_root / "pom.xml", module)
+    expected_coordinates = coordinates(source_pom)
+    source_dependencies = dependency_fingerprint(source_pom)
+    release = compiler_release(root_model)
+    jar_argument = str(jar_path.resolve())
+    class_entries = packaged_artifact_class_entries(
+        module,
+        package,
+        module_root,
+        jar_path,
+        expected_coordinates,
+        source_dependencies,
+    )
+
+    source_files, source_types = source_public_types(
+        module_root, package, spec["allowed_imports"]
+    )
+    binary_types, signatures = inspect_public_binary_api(
+        module, class_entries, jar_argument, java_home
+    )
+    validate_public_type_inventory(module, source_types, binary_types)
+    dependencies = production_dependencies(module, source_pom, root_model)
+    result = artifact_report(
+        package,
+        expected_coordinates,
+        source_files,
+        source_types,
+        signatures,
+        class_entries,
+        dependencies,
+    )
+    modules = inspect_jdk_modules(module, release, jar_argument, java_home)
+    if modules is not None:
         result["compiled_jdk_modules"] = modules
     return result
 

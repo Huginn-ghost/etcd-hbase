@@ -1,12 +1,16 @@
 # J58.1 公共 SPI/API 边界与版本矩阵
 
-本文按 M5 v8 §3.1/§3.2、§14.1–14.3 记录 J58.1a/J58.1b 的源码、二进制与版本矩阵基线。它只证明当前公开边界和构建产物一致性，不声明历史发行版兼容、provider 装配或持久格式升级已经通过。
+## 1. 目标与设计依据
 
-## 前置候选与增量边界
+本文依据 [M5 认证、GC、运维与生命周期设计 §12.1、§14](../specs/2026-11-20-m5-auth-gc-lifecycle-design.md)，记录 J58.1a/J58.1b 的源码、二进制与版本矩阵基线。它只证明当前公开边界和构建产物一致性，不声明历史发行版兼容、provider 装配或持久格式升级已经通过。
 
-本候选以 [PR #103](https://github.com/Reidddddd/etcd-hbase/pull/103) 发布的 head <code>0950173cd4257ba54b62fef8568281cc2b8cbc3b</code> 为起点；该 PR 的 base 是 <code>main</code>，当时的 base SHA 为 <code>df9bcbd17b85fecd5cb6022415367522f77af063</code>。截至本候选复核时，PR #103 仍 open，作为 J57.6 候选。J58.1 的独立增量只有本文、<code>scripts/verify/j58-api-boundary.py</code> 和 <code>scripts/verify/test_j58_api_boundary.py</code>；继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
+## 2. 当前前置与增量边界
 
-## 1. 公共边界
+PR #103 已于 2026-12-15 合入 <code>main</code>，合并提交为 <code>9669a00288f3f752e9c36c952fb988cffdd2e461</code>。当前 PR #105 以该提交为 base；PR Files 中的 J58.1 独立增量只有本文、<code>scripts/verify/j58-api-boundary.py</code> 和 <code>scripts/verify/test_j58_api_boundary.py</code>。继承的 J57.6 历史不计为 J58.1 功能，也不作为 J55/J57 格式兼容结论。
+
+## 3. 公共边界
+
+**表 1 当前公开边界与检查结果**
 
 | 边界 | 位置 | 约束与当前检查结果 |
 |---|---|---|
@@ -36,7 +40,7 @@ Maven POM 的项目内依赖方向（箭头从消费者指向依赖）为 <code>
 - <code>HBaseCredentialAuthenticator</code>
 - <code>HBaseUserContext</code>
 
-## 2. 当前签名基线
+## 4. 当前签名基线
 
 先从源码执行干净 Maven 编译，再由检查器对实际 JAR 运行锁定 JDK 的 <code>javap -public -s</code>，保存每个公开类型的声明和 JVM descriptor；同时核对源码与二进制类型清单，并要求 API 包内 JAR class 字节与本次 Maven 编译输出逐项一致。SPI artifact 的全部 class 文件也必须与该输出一致，且不能带入 SPI 包之外的 class。检查器读取 JDK 自带的 <code>release</code> 元数据并拒绝非 JDK 21，也用 <code>jdeps --missing-deps</code> 拒绝未解析的 SPI 依赖。
 
@@ -45,6 +49,8 @@ Maven POM 的项目内依赖方向（箭头从消费者指向依赖）为 <code>
 本轮检查的 JAR 坐标为 <code>io.etcdhbase:spi:0.1.0-SNAPSHOT</code> 与 <code>io.etcdhbase:hbase:0.1.0-SNAPSHOT</code>；检查器核对嵌入坐标、POM 依赖元数据与源码 POM 一致。SPI 没有非测试依赖；HBase 直接生产依赖的解析版本为 <code>core:0.1.0-SNAPSHOT</code>、<code>spi:0.1.0-SNAPSHOT</code>、<code>protobuf-java:4.36.2</code>、<code>hadoop-common:3.4.3</code> 和 <code>hbase-shaded-client-byo-hadoop:2.6.6-hadoop3</code>。
 
 签名基线使用 Java 21 compiler release。当前候选签名清单包含以下公开成员：
+
+**表 2 当前公开成员摘要**
 
 | 类型 | 当前公开成员摘要 |
 |---|---|
@@ -65,9 +71,11 @@ Maven POM 的项目内依赖方向（箭头从消费者指向依赖）为 <code>
 
 没有可用于对比的前一正式公共 artifact，因此“前版 source/binary 比较”记为 <code>not-applicable</code>；这不是兼容通过。当前两个 JAR 和完整 <code>javap</code> 输出构成本轮可重建的签名基线。尚无正式发行决定，版本仍为 <code>0.1.0-SNAPSHOT</code>。
 
-## 3. 版本与持久格式矩阵
+## 5. 版本与持久格式矩阵
 
 J08 的公开 SPI 契约已通过 PR #12 合并。当前主计划仍将 J19 标为未开始；本轮检查现存 SPI 与 HBase API，但不声称 J19 的 provider 装配/示例 artifact 已存在。J55/J57 实际格式证据未提供给本候选，对应矩阵行保持 <code>pending</code>；这不会把未知格式推断为兼容。
+
+**表 3 应用、API 与持久格式版本矩阵**
 
 | 维度 | 当前基线 | 本轮证据与状态依据 | 兼容状态 |
 |---|---|---|---|
@@ -78,14 +86,14 @@ J08 的公开 SPI 契约已通过 PR #12 合并。当前主计划仍将 J19 标�
 | Hadoop | <code>3.4.3</code>，当前直接依赖含 <code>hadoop-common</code> | <code>Configuration</code> 只经 <code>hbase.api</code> 暴露；本任务未执行 Hadoop/HBase 读写 | <code>pending</code>：当前版本读写及其他版本的读写/降级兼容未验证 |
 | JDK | Eclipse Temurin <code>21.0.12.1+1-LTS</code>，compiler release <code>21</code> | 该 JDK 完成 Maven 构建、<code>javap</code> 和 <code>jdeps</code> 检查 | 当前工具链 <code>verified</code>；跨 JDK 运行/二进制兼容 <code>pending</code>；数据格式读写不适用 |
 | HBase 持久 schema | <code>docs/storage-format.md</code> 中的 M1 HISTORY/NATIVE 仍标为原型 | 当前没有可独立核验且绑定到本候选的 J55.3 组收据；未以 J57.6 累计 CI 代替格式读写证据 | <code>pending</code>：schema 标识、实际 KV 读写、旧读写者与降级/回退行为均未验证 |
-| 外部备份清单格式 | J57.1 候选方案描述 versioned canonical JSON manifest v1 | 当前没有可独立核验且绑定到本候选的 J57.1 收据；PR #103 的 J57.6 head 仅作依赖起点 | <code>pending</code>：实际 manifest、旧版兼容/降级、snapshot/export、artifact digest、restore/import 与一致切点均未验证 |
+| 外部备份清单格式 | J57.1 候选方案描述 versioned canonical JSON manifest v1 | 当前没有可独立核验且绑定到本候选的 J57.1 收据；PR #103 已合入 main，但合并和累计 CI 不替代 J57.1 实际备份收据 | <code>pending</code>：实际 manifest、旧版兼容/降级、snapshot/export、artifact digest、restore/import 与一致切点均未验证 |
 | Salt/profile | 源码候选 <code>crc32-bucket-v1</code>，encoding version <code>1</code>、16 桶、2 字节大端前缀 | <code>HashSaltStrategy.PUBLIC_PROFILE</code> 的 8 个 CRC32 向量和 15 个 split key fixture 通过；目标 B01 与真实表组绑定未确认 | <code>pending</code>：fixture 不证明持久读写、表组绑定或降级兼容 |
 
-未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。PR #103 的累计状态、计划文本和候选摘要都不能替代同一候选上的 J55/J57 实际格式与读写收据。缺少精确版本、组收据或实际读写/降级/备份恢复演练的矩阵格继续标为 <code>pending</code>。
+未知 schema 或 profile 不因此获得兼容结论。本任务没有增加格式识别、回退或在线迁移行为。PR #103 的合并状态、累计 CI、计划文本和候选摘要都不能替代同一候选上的 J55/J57 实际格式与读写收据。缺少精确版本、组收据或实际读写/降级/备份恢复演练的矩阵格继续标为 <code>pending</code>。
 
 HBase 持久格式结论仍需 J55.3 descriptor/准入证据绑定到精确 HEAD 的组收据、salt/profile 与目标表组的绑定，以及对应格式的读取、写入和降级/回退验证。J57.1 尚无可核验收据；snapshot/export、artifact digest、restore/import 和真实备份一致切点须由实际备份与恢复结果另行证明。仅有枚举、源码默认值或计划文档不构成持久格式兼容证据。软件版本维度则需提供所声明版本组合对应的实际 artifact 与编译/加载/运行结果。
 
-## 4. 验证命令与限制
+## 6. 验证命令与限制
 
 在 shell 中将 <code>ETCD_HBASE_JDK21_HOME</code> 指向 Temurin JDK 21，然后运行：
 
@@ -97,7 +105,7 @@ HBase 持久格式结论仍需 J55.3 descriptor/准入证据绑定到精确 HEAD
       --hbase-jar hbase/target/hbase-0.1.0-SNAPSHOT.jar \
       --java-home "$ETCD_HBASE_JDK21_HOME"
 
-本轮 J58.1 边界夹具 17/17 通过；独立 salt fixture 的 8 个向量和 15 个 split key 通过。Temurin 21 clean package 成功，Maven wrapper 的 20 个 lock 测试、8 个本地仓库参数用例、56 个已缓存依赖摘要核对也通过；<code>maven.test.skip=true</code> 表示未编译或运行 Java 单测/集成测试。检查器基于本次新构建的两个 JAR，确认 SPI 的源码/二进制类型清单一致、JAR class 与 Maven 输出逐字节一致、SPI 无生产依赖且模块依赖只有 <code>java.base</code>。J58.1 直接检查通过；J58 总体验收门禁未运行，当前共享 <code>m5.sh</code> 尚未登记 J58 任务，且不属于本 PR 的允许文件窗口。
+本轮 J58.1 边界夹具 18/18 通过；独立 salt fixture 的 8 个向量和 15 个 split key 通过。Temurin 21 clean package 成功，Maven wrapper 的 20 个 lock 测试、8 个本地仓库参数用例、59 个已缓存依赖摘要核对也通过；<code>maven.test.skip=true</code> 表示未编译或运行 Java 单测/集成测试。检查器基于本次新构建的两个 JAR，确认 SPI 的源码/二进制类型清单一致、JAR class 与 Maven 输出逐字节一致、SPI 无生产依赖且模块依赖只有 <code>java.base</code>；与重构前检查器对同一产物生成的 JSON 完全一致。J58.1 直接检查通过；J58 总体验收门禁未运行，当前共享 <code>m5.sh</code> 尚未登记 J58 任务，且不属于本 PR 的允许文件窗口。
 
 独立公开盐 profile fixture 通过 8 个向量和 15 个 split key 检查；它只验证已记录的 CRC32 与大端编码向量，不证明目标 B01/表组绑定或持久读写、降级兼容。
 

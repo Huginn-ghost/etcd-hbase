@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -14,6 +15,7 @@ SPEC = importlib.util.spec_from_file_location(
     "j58_api_boundary", Path(__file__).with_name("j58-api-boundary.py")
 )
 boundary = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = boundary
 SPEC.loader.exec_module(boundary)
 
 MAVEN_NS = "http://maven.apache.org/POM/4.0.0"
