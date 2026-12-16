@@ -150,7 +150,8 @@ final class BackendIdentityProviderFactories {
     }
   }
 
-  static final class RejectedProviderException extends IllegalStateException {
+  static final class RejectedProviderException extends IllegalStateException
+      implements io.etcdhbase.server.auth.RejectedProviderCleanup {
     private final CompletionStage<Void> cleanup;
 
     RejectedProviderException(IllegalStateException failure, CompletionStage<Void> cleanup) {
@@ -159,23 +160,34 @@ final class BackendIdentityProviderFactories {
       this.cleanup = cleanup;
     }
 
-    CompletionStage<Void> cleanup() { return cleanup; }
+    @Override public CompletionStage<Void> cleanup() { return cleanup; }
   }
 
   private static IllegalStateException closeAndFail(BackendIdentityProvider provider,
       IllegalStateException failure) {
+    Throwable closeFailure = null;
     try {
       provider.close();
     } catch (RuntimeException | Error cleanup) {
       if (cleanup != failure) failure.addSuppressed(cleanup);
+      closeFailure = cleanup;
     }
     CompletionStage<Void> drained;
     try {
       drained = Objects.requireNonNull(provider.drained(), "provider drain stage");
     } catch (RuntimeException | Error cleanup) {
       if (cleanup != failure) failure.addSuppressed(cleanup);
-      drained = CompletableFuture.completedFuture(null);
+      drained = CompletableFuture.failedFuture(cleanup);
     }
-    return new RejectedProviderException(failure, drained);
+    Throwable closeResult = closeFailure;
+    CompletionStage<Void> cleanup = drained.handle((ignored, drainFailure) -> {
+      if (closeResult != null) {
+        if (drainFailure != null && drainFailure != closeResult) closeResult.addSuppressed(drainFailure);
+        throw new java.util.concurrent.CompletionException(closeResult);
+      }
+      if (drainFailure != null) throw new java.util.concurrent.CompletionException(drainFailure);
+      return null;
+    });
+    return new RejectedProviderException(failure, cleanup);
   }
 }

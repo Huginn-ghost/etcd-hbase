@@ -42,6 +42,8 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   private final int maximumContainers;
   private final Set<BackendIdentityProvider> containers =
       Collections.newSetFromMap(new IdentityHashMap<>());
+  private final Set<CompletableFuture<Void>> rejectedProviderDrains =
+      Collections.newSetFromMap(new IdentityHashMap<>());
   private final Map<BackendIdentityProvider, CompletableFuture<Void>> closingProviders =
       new IdentityHashMap<>();
   private final Map<String, OwnedIdentity> unpublished = new java.util.HashMap<>();
@@ -203,10 +205,12 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   public void close() {
     ArrayList<BackendIdentityProvider> snapshot;
     ArrayList<OwnedIdentity> ownedIdentities;
+    ArrayList<CompletableFuture<Void>> rejectedDrains;
     synchronized (gate) {
       closed = true;
       snapshot = new ArrayList<>(containers);
       ownedIdentities = new ArrayList<>(active.values());
+      rejectedDrains = new ArrayList<>(rejectedProviderDrains);
     }
     Set<OwnedIdentity> unrouted = Collections.newSetFromMap(new IdentityHashMap<>());
     Throwable first = null;
@@ -250,6 +254,10 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
         entry.activation.completeExceptionally(new BackendIdentityException(Reason.CANCELLED));
       }
     }
+    for (CompletableFuture<Void> rejected : rejectedDrains) {
+      try { rejected.join(); }
+      catch (RuntimeException | Error failure) { first = appendFailure(first, unwrap(failure)); }
+    }
     if (first instanceof Error fatal) throw fatal;
     if (first instanceof RuntimeException failure) throw failure;
   }
@@ -261,15 +269,39 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private BackendIdentityProvider acquireContainerLocked() {
-    if (closed || containers.size() >= maximumContainers) return null;
-    BackendIdentityProvider provider = Objects.requireNonNull(
-        providerFactory.get(), "identity provider factory result");
+    if (closed || containers.size() + rejectedProviderDrains.size() >= maximumContainers) return null;
+    BackendIdentityProvider provider;
+    try {
+      provider = Objects.requireNonNull(providerFactory.get(), "identity provider factory result");
+    } catch (RuntimeException failure) {
+      if (failure instanceof RejectedProviderCleanup rejected) trackRejectedProvider(rejected);
+      throw failure;
+    }
     if (!(provider instanceof HBaseConnectionFactory)) {
       provider.close();
       throw new IllegalStateException("backend identity provider lacks HBase connection support");
     }
     containers.add(provider);
     return provider;
+  }
+
+  /** Called with gate held; retain a distinct slot until the rejected instance really drains. */
+  private void trackRejectedProvider(RejectedProviderCleanup rejected) {
+    var drain = new CompletableFuture<Void>();
+    rejectedProviderDrains.add(drain);
+    try {
+      Objects.requireNonNull(rejected.cleanup(), "rejected provider cleanup")
+          .whenComplete((ignored, failure) -> {
+            if (failure == null) {
+              synchronized (gate) { rejectedProviderDrains.remove(drain); }
+              drain.complete(null);
+            } else {
+              drain.completeExceptionally(failure);
+            }
+          });
+    } catch (RuntimeException | Error failure) {
+      drain.completeExceptionally(failure);
+    }
   }
 
   private void startActivation(ActivationEntry entry, BackendCredentials credentials) {
