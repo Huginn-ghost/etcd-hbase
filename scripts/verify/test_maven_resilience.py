@@ -48,7 +48,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertEqual(1, result["maven_preparation_calls"])
         self.assertEqual(17, result["maven_consumer_workflows"])
         self.assertEqual(40, result["maven_validation_jobs"])
-        self.assertEqual(42, result["locked_jdk_archive_jobs"])
+        self.assertEqual(43, result["locked_jdk_archive_jobs"])
         self.assertTrue(result["stable_summary_gate"])
         self.assertTrue(result["j09_independent"])
 
@@ -268,6 +268,16 @@ class MavenCachePolicyTest(unittest.TestCase):
             content.replace(
                 "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'",
                 "needs.plan.outputs.unit_test_provider == 'j09'",
+                1,
+            ),
+            content.replace(
+                "        if: needs.plan.outputs.focused_tests != '[]'\n",
+                "        if: false\n",
+                1,
+            ),
+            content.replace(
+                "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n",
+                "        if: false\n",
                 1,
             ),
             content.replace(

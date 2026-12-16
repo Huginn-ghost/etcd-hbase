@@ -138,6 +138,10 @@ def require_ci_status_summary(block, job_ids):
         "PLAN_RESULT": dollar + "{{ needs.plan.result }}",
         "SELECTED_GROUPS": dollar + "{{ needs.plan.outputs.groups }}",
         "RUN_MAVEN": dollar + "{{ needs.plan.outputs.maven }}",
+        "FOCUSED_TESTS": dollar + "{{ needs.plan.outputs.focused_tests }}",
+        "FOCUSED_CHECKOUT": dollar + "{{ needs.plan.outputs.focused_checkout }}",
+        "FOCUSED_VERIFIED_CHECKOUT": dollar + "{{ needs.shared-unit-tests.outputs.focused_checkout }}",
+        "WORKFLOW_CHECKOUT_SHA": dollar + "{{ github.sha }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
         "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
@@ -390,11 +394,22 @@ def ci_orchestration_policy(root, content=None):
             or f"    uses: ./{MAVEN_PREPARATION}\n" not in preparation):
         raise ValueError("CI must call Maven preparation once when a selected check needs it")
     shared_tests = jobs["shared-unit-tests"]
+    job_condition = (
+        "    if: >-\n"
+        "      ${{ !cancelled() && needs.plan.result == 'success' &&\n"
+        "          (needs.plan.outputs.unit_test_provider == 'shared-unit-tests' ||\n"
+        "           needs.plan.outputs.focused_tests != '[]') &&\n"
+        "          needs.maven-dependencies.result == 'success' }}\n"
+    )
+    focused_step = shared_tests.partition("      - name: 执行并核对定向 Maven 测试\n")[2].partition("      - name:")[0]
+    shared_step = shared_tests.partition("      - name: 执行与任务门禁共用映射的单元测试\n")[2]
     if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
-            or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in shared_tests
-            or "needs.maven-dependencies.result == 'success'" not in shared_tests
-            or "--run-shared-unit-tests" not in shared_tests):
-        raise ValueError("shared unit tests must run selected modules only after successful Maven preparation")
+            or job_condition not in shared_tests.partition("    steps:\n")[0]
+            or "        if: needs.plan.outputs.focused_tests != '[]'\n" not in focused_step
+            or "--run-focused-tests" not in focused_step
+            or "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n" not in shared_step
+            or "--run-shared-unit-tests" not in shared_step):
+        raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]
         required = (
@@ -485,7 +500,7 @@ def static_policy(root=ROOT):
                 raise ValueError("checkout credentials must not persist")
     if preparation_jobs != 1 or consumer_jobs != MAVEN_VALIDATION_JOB_COUNT:
         raise ValueError(f"CI must keep one Maven preparation job and all {MAVEN_VALIDATION_JOB_COUNT} Maven validation jobs")
-    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 2:
+    if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 3:
         raise ValueError("every Java validation job must restore the locked JDK archive")
     orchestration = ci_orchestration_policy(root)
     return {"workflows": len(workflows), "immutable_action_pins": len(action_pins),
