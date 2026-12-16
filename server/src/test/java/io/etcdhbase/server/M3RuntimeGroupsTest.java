@@ -70,12 +70,18 @@ class M3RuntimeGroupsTest {
   void groupCleanupReportsProviderDrainFailure() throws Exception {
     var resources = new M3RuntimeGroups.GroupResources();
     var provider = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var background = org.mockito.Mockito.mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
     var drain = new CompletableFuture<Void>();
+    var backgroundDrain = new CompletableFuture<Void>();
     org.mockito.Mockito.when(provider.drained()).thenReturn(drain);
+    org.mockito.Mockito.when(background.drained()).thenReturn(backgroundDrain);
     setProvider(resources, "authControlProvider", provider);
+    setProvider(resources, "backendProvider", background);
     var cleanup = M3RuntimeGroups.closeAfter(CompletableFuture.completedFuture(null), resources,
         CompletableFuture.completedFuture(null));
     drain.completeExceptionally(new IllegalStateException("provider drain failed"));
+    assertFalse(cleanup.isDone(), "one failure must not skip the other provider drain");
+    backgroundDrain.complete(null);
     var failure = assertThrows(ExecutionException.class, () -> cleanup.get(2, TimeUnit.SECONDS));
     assertTrue(failure.getCause().getMessage().contains("provider drain failed"));
   }

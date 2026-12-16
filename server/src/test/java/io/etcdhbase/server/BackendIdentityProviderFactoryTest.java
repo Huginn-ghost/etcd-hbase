@@ -79,8 +79,18 @@ class BackendIdentityProviderFactoryTest {
             Map.of(), Map.of(), Set.of(Capability.AUTHENTICATE))));
     assertEquals("backend identity provider instance ID does not match selection: selected", failure.getMessage());
     assertTrue(closed.get());
-    var cleanup = M3RuntimeGroups.closeAfter(failure.cleanup(), new M3RuntimeGroups.GroupResources(),
+    var resources = new M3RuntimeGroups.GroupResources();
+    var background = org.mockito.Mockito.mock(BackendIdentityProvider.class);
+    var backgroundClosed = new java.util.concurrent.CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(call -> { backgroundClosed.countDown(); return null; })
+        .when(background).close();
+    org.mockito.Mockito.when(background.drained()).thenReturn(CompletableFuture.completedFuture(null));
+    var field = M3RuntimeGroups.GroupResources.class.getDeclaredField("backendProvider");
+    field.setAccessible(true);
+    field.set(resources, background);
+    var cleanup = M3RuntimeGroups.closeAfterRejectedProvider(failure.cleanup(), resources,
         CompletableFuture.completedFuture(null));
+    assertTrue(backgroundClosed.await(2, java.util.concurrent.TimeUnit.SECONDS));
     assertFalse(cleanup.isDone());
     M3RuntimeGroups.awaitCleanup(cleanup, RuntimeShutdownDeadline.afterMillis(0), failure);
     assertTrue(java.util.Arrays.stream(failure.getSuppressed())

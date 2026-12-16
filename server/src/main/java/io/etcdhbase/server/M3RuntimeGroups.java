@@ -417,6 +417,12 @@ final class M3RuntimeGroups implements AutoCloseable {
   static BackendIdentityProviderFactories discoverProviderFactories(
       RuntimeConfiguration configuration, M3RuntimeConfiguration activation) {
     BackendIdentityProviderFactories factories = BackendIdentityProviderFactories.discover();
+    requireProviderFactories(configuration, activation, factories);
+    return factories;
+  }
+
+  static void requireProviderFactories(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, BackendIdentityProviderFactories factories) {
     Map<String, Set<Capability>> requirements = new LinkedHashMap<>();
     for (String group : configuration.listeners().stream()
         .map(RuntimeConfiguration.Listener::tableGroupId).distinct().toList()) {
@@ -448,7 +454,6 @@ final class M3RuntimeGroups implements AutoCloseable {
           auth.authControl().identity().source() != CredentialSource.CREDENTIAL_REFERENCE, false));
     }
     requirements.forEach(factories::require);
-    return factories;
   }
 
   private static void mergeCapabilities(Map<String, Set<Capability>> requirements,

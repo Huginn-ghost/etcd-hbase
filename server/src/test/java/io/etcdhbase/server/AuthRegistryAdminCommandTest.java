@@ -62,6 +62,56 @@ class AuthRegistryAdminCommandTest {
   private final ObjectMapper json = new ObjectMapper();
 
   @Test
+  void startupRejectsEndpointFactoryWithoutCurrentAccessVerification() throws Exception {
+    RuntimeConfiguration config;
+    try (var input = Files.newInputStream(configuration("local", 60_000))) {
+      config = new RuntimeConfigurationLoader().load(input);
+    }
+    M3RuntimeConfiguration activation;
+    try (var input = Files.newInputStream(WireProcesses.repositoryRoot()
+        .resolve("config/examples/m3/activation.json"))) {
+      activation = new M3RuntimeConfigurationLoader().load(input);
+    }
+    var endpointCapabilities = java.util.EnumSet.allOf(
+        io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.class);
+    endpointCapabilities.remove(
+        io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.CURRENT_ACCESS_VERIFICATION);
+    var factories = BackendIdentityProviderFactories.fromFactories(java.util.List.of(
+        new BackendIdentityProviderCapabilitiesTest.TestFactory("provider", endpointCapabilities),
+        new BackendIdentityProviderCapabilitiesTest.TestFactory("control", java.util.EnumSet.allOf(
+            io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability.class))));
+    var failure = assertThrows(IllegalStateException.class,
+        () -> M3RuntimeGroups.requireProviderFactories(config, activation, factories));
+    assertTrue(failure.getMessage().contains("CURRENT_ACCESS_VERIFICATION"));
+  }
+
+  @Test
+  void commandCleanupWaitsForAuthControlProviderDrain() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var provider = mock(io.etcdhbase.spi.identity.BackendIdentityProvider.class);
+    var providerDrain = new CompletableFuture<Void>();
+    var closed = new java.util.concurrent.CountDownLatch(1);
+    doAnswer(call -> { closed.countDown(); return null; }).when(provider).close();
+    when(provider.drained()).thenReturn(providerDrain);
+    var field = M3RuntimeGroups.GroupResources.class.getDeclaredField("authControlProvider");
+    field.setAccessible(true);
+    field.set(resources, provider);
+    var scope = RequestScope.withoutDeadline();
+    var cleanup = CompletableFuture.runAsync(() -> {
+      try {
+        new AuthRegistryAdminCommand.DrainingClose(scope,
+            () -> AuthRegistryAdminCommand.closeResources(resources), 5_000).close();
+      } catch (Exception failure) {
+        throw new java.util.concurrent.CompletionException(failure);
+      }
+    });
+    assertTrue(closed.await(2, TimeUnit.SECONDS));
+    assertFalse(cleanup.isDone());
+    providerDrain.complete(null);
+    cleanup.get(2, TimeUnit.SECONDS);
+  }
+
+  @Test
   void productionLeaseRequiresVersionedSecureIdentityAndIsolatedRecovery() throws Exception {
     Path configFile = configuration("local", 60_000);
     M3RuntimeConfiguration activation;
