@@ -130,13 +130,15 @@ class AggregateEvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_reproducible(self.root, {"checkout": "another-candidate"})
 
-    def test_restored_lease_integration_cannot_disappear_or_be_replaced_by_another_case(self):
+    def test_required_cases_cannot_disappear_or_be_replaced(self):
         self.build_reports()
         source = {"checkout": "fixture"}
         for name in M0_REQUIRED_CASES:
             with self.subTest(suite=name):
-                report = (self.root / "reproducible/run-1/reports/server/target"
-                          / f"failsafe-reports/TEST-{name}.xml")
+                module = name.split(".")[2]
+                kind = "failsafe-reports" if name.endswith("IT") else "surefire-reports"
+                report = (self.root / f"reproducible/run-1/reports/{module}/target"
+                          / f"{kind}/TEST-{name}.xml")
                 original = report.read_bytes()
                 suite = ET.fromstring(original)
                 suite.find("testcase").set("name", "unrelatedPassingCase")

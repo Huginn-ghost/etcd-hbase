@@ -111,6 +111,12 @@ def require_unchanged_source(root, source):
 
 M0_JAVA_MODULES = (*JAVA_MODULES, "testkit")
 M0_REQUIRED_CASES = {
+    "io.etcdhbase.testkit.identity.IdentityProviderTckTest": {
+        "verifiesTheReusableIdentityProviderContract",
+    },
+    "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
+        "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",
+    },
     "io.etcdhbase.server.BackupRestoreLeaseIT": {
         "runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted",
     },
