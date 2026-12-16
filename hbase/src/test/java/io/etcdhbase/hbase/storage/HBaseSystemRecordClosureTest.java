@@ -581,13 +581,15 @@ class HBaseSystemRecordClosureTest {
   void retainsResultReferencedByManifestRoot() {
     var transaction = TransactionId.create();
     var identity = new ResultIdentity(InvocationId.create(), transaction, DIGEST, DIGEST, 1, 0, 1);
-    var result = ResultDirectory.create(identity,
-        List.of(ResultPageReference.from(new ResultPage(identity, 0, new byte[] {1}))));
+    var resultPage = new ResultPage(identity, 0, new byte[] {1});
+    var result = ResultDirectory.create(identity, List.of(ResultPageReference.from(resultPage)));
     var root = ManifestRoot.createWithResult(transaction, 1, 0, 1, 0, 0, Optional.empty(),
         0, 0, Optional.empty(), result.reference());
+    var rootEntry = new SystemRecordEntry(root.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(root)));
+    assertTrue(SystemRecordReferences.manifestReferences(rootEntry, SystemRecordType.RESULT, result.systemIdentity()));
+    assertFalse(SystemRecordReferences.manifestReferences(rootEntry, SystemRecordType.RESULT, resultPage.systemIdentity()));
     assertReferenced(SystemRecordClosure.Domain.RESULT,
-        new SystemRecordEntry(result.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(result))),
-        new SystemRecordEntry(root.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(root))));
+        new SystemRecordEntry(result.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(result))), rootEntry);
   }
 
   @Test
@@ -973,6 +975,8 @@ class HBaseSystemRecordClosureTest {
         }
         org.mockito.Mockito.verify(records, org.mockito.Mockito.never()).scanBucket(
             eq(SystemRecordType.RESULT), anyInt(), any(), eq(1024), anyLong(), any());
+        org.mockito.Mockito.verify(records, org.mockito.Mockito.never()).scanBucket(
+            eq(SystemRecordType.MANIFEST), anyInt(), any(), anyInt(), anyLong(), any());
       }
     }
   }

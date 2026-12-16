@@ -191,14 +191,14 @@ final class ClosureReferenceProof {
 
   private CompletableFuture<Boolean> manifestEdges(Domain domain, RequestScope scope) {
     if (domain == Domain.DECISION || domain == Domain.EVENT_INDEX) return auxiliaryEdges(domain, scope);
+    // Manifest roots refer to result directories, whose kind differs from result pages. Pages
+    // can only be referenced by their exact result directory, so no manifest scan is needed.
+    if (domain == Domain.RESULT && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
+      return resultDirectoryReferences(scope);
+    }
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
-        entry, domain.recordType(), target.identity()), scope).thenCompose(found -> {
-          if (found) return yes();
-          boolean resultPage = domain == Domain.RESULT
-              && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE;
-          var results = resultPage ? resultDirectoryReferences(scope) : CompletableFuture.completedFuture(false);
-          return results.thenCompose(referenced -> referenced ? yes() : auxiliaryEdges(domain, scope));
-        });
+        entry, domain.recordType(), target.identity()), scope)
+        .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
   }
 
   private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
