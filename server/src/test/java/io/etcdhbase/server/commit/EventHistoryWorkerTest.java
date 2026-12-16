@@ -24,6 +24,74 @@ class EventHistoryWorkerTest {
   private static final CommitOwnerService.OwnerToken OWNER = new CommitOwnerService.OwnerToken("owner", 1);
 
   @Test
+  void tailerDiagnosticsDistinguishPublicationAndProgressStages() {
+    var empty = tailerSnapshot(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    var active = tailerSnapshot(4, 2, 1, 10, 30, 10, 0, 0, 0);
+    var lagging = tailerSnapshot(5, 2, 1, 10, 30, 13, 3, 0, 0);
+    var sequenceAdvanced = tailerSnapshot(5, 3, 1, 11, 30, 11, 0, 0, 0);
+    var revisionAdvanced = tailerSnapshot(5, 3, 1, 10, 31, 10, 0, 0, 0);
+
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.NO_CYCLE_RECORDED,
+        EventHistoryWorker.diagnosticStage(empty, empty));
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.NO_ACTIVE_SUBSCRIPTIONS,
+        EventHistoryWorker.diagnosticStage(active,
+            tailerSnapshot(5, 2, 0, 10, 30, 10, 0, 0, 0)));
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.PUBLISHED_SEQUENCE_PENDING,
+        EventHistoryWorker.diagnosticStage(active, lagging));
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.SEQUENCE_ADVANCED,
+        EventHistoryWorker.diagnosticStage(active, sequenceAdvanced));
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.REVISION_ADVANCED,
+        EventHistoryWorker.diagnosticStage(active, revisionAdvanced));
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.WAITING_FOR_NEW_PUBLISHED_SEQUENCE,
+        EventHistoryWorker.diagnosticStage(active, active));
+  }
+
+  @Test
+  void diagnosticOutputContainsOnlyBoundedMetricsAndFailureCategory() {
+    var tailer = tailerSnapshot(8, 3, 2, 21, 45, 23, 2, 1, 1);
+    String message = EventHistoryWorker.diagnosticMessage(30_000,
+        EventHistoryWorker.TailerDiagnosticStage.PUBLISHED_SEQUENCE_PENDING,
+        tailer, Optional.of(BackendFailure.Category.RESOURCE_LIMIT));
+
+    assertTrue(message.contains("retryCategory=RESOURCE_LIMIT"));
+    assertTrue(message.contains("sequenceLag=2"));
+    assertFalse(message.contains("sensitive-key-marker"));
+    assertFalse(message.contains("backend-message-marker"));
+  }
+
+  @Test
+  void diagnosticsReadTheLastCompletedTailerSnapshotAndFailureCategory() {
+    var metrics = new RequestMetrics();
+    metrics.recordEventTailerCycle(true, 2, 11,
+        new RequestScope.StorageCostSnapshot(3, 4), 21, 45, 23, 2);
+    metrics.recordEventTailerFailure(BackendFailure.Category.RESOURCE_LIMIT);
+
+    var snapshot = metrics.eventTailer();
+
+    assertEquals(1, snapshot.cycles());
+    assertEquals(1, snapshot.progressCycles());
+    assertEquals(21, snapshot.sequence());
+    assertEquals(45, snapshot.revision());
+    assertEquals(23, snapshot.observedPublishedSequence());
+    assertEquals(2, snapshot.sequenceLag());
+    assertEquals(2, snapshot.subscriptions());
+    assertEquals(1, snapshot.failures());
+    assertEquals(1, snapshot.resourceFailures());
+    assertEquals(EventHistoryWorker.TailerDiagnosticStage.PUBLISHED_SEQUENCE_PENDING,
+        EventHistoryWorker.diagnosticStage(snapshot, snapshot));
+  }
+
+  @Test
+  void diagnosticRateLimiterCapsOutputIndependentlyOfCycleRate() {
+    var limiter = new EventHistoryWorker.DiagnosticRateLimiter();
+
+    assertTrue(limiter.tryAcquire(0));
+    assertFalse(limiter.tryAcquire(1));
+    assertFalse(limiter.tryAcquire(29_999_999_999L));
+    assertTrue(limiter.tryAcquire(30_000_000_000L));
+  }
+
+  @Test
   void rejectedSchedulingStopsAndReportsTheFailure() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     timer.shutdown();
@@ -181,6 +249,46 @@ class EventHistoryWorkerTest {
       timer.shutdownNow();
       assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
     }
+  }
+
+  @Test
+  void stoppingWorkerCancelsItsStallDiagnosticsTask() throws Exception {
+    var timer = new ScheduledThreadPoolExecutor(1);
+    timer.setRemoveOnCancelPolicy(true);
+    var started = new CountDownLatch(1);
+    var cycle = new CompletableFuture<EventHistoryWorker.CycleResult>();
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(OWNER), (owner, scope) -> {
+      started.countDown();
+      return cycle;
+    }, new RequestMetrics());
+    try {
+      worker.start();
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (timer.getQueue().isEmpty() && System.nanoTime() < deadline) {
+        TimeUnit.MILLISECONDS.sleep(1);
+      }
+      assertEquals(1, timer.getQueue().size(), "one bounded watchdog is scheduled per worker cycle");
+
+      worker.stop();
+
+      assertTrue(timer.getQueue().isEmpty(), "stopping cancels and removes the watchdog task");
+      cycle.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.drained().get(5, TimeUnit.SECONDS);
+    } finally {
+      cycle.complete(new EventHistoryWorker.CycleResult(false, false));
+      worker.stop();
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  private static RequestMetrics.EventTailerSnapshot tailerSnapshot(long cycles,
+      long progressCycles, long subscriptions, long sequence, long revision,
+      long observedPublishedSequence, long sequenceLag, long failures, long resourceFailures) {
+    return new RequestMetrics.EventTailerSnapshot(cycles, progressCycles,
+        cycles - progressCycles, failures, resourceFailures, progressCycles,
+        0, 0, 0, 0, sequence, revision, observedPublishedSequence, sequenceLag, subscriptions);
   }
 
   @Test

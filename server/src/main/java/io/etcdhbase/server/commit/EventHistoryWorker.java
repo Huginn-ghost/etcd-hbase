@@ -30,6 +30,9 @@ final class EventHistoryWorker {
   private static final long PROGRESS_DELAY_MILLIS = 20;
   private static final long IDLE_DELAY_MILLIS = 250;
   private static final long RETRY_DELAY_MILLIS = 1000;
+  private static final long DIAGNOSTIC_INTERVAL_MILLIS = 30_000;
+  private static final long DIAGNOSTIC_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(
+      DIAGNOSTIC_INTERVAL_MILLIS);
   private static final java.util.concurrent.Executor CLEANUP =
       task -> Thread.ofVirtual().name("event-history-cleanup").start(task);
   private final Object lock = new Object();
@@ -44,7 +47,9 @@ final class EventHistoryWorker {
   private final CompletableFuture<Void> initiallyReady = new CompletableFuture<>();
   private CompletableFuture<Void> nextSuccessfulCycle = new CompletableFuture<>();
   private final AtomicBoolean drainStarted = new AtomicBoolean();
+  private final DiagnosticRateLimiter diagnosticRateLimiter = new DiagnosticRateLimiter();
   private ScheduledFuture<?> scheduled;
+  private ScheduledFuture<?> diagnostics;
   private RequestScope service;
   private State state = State.WAITING;
   private Optional<BackendFailure.Category> lastFailure = Optional.empty();
@@ -110,6 +115,7 @@ final class EventHistoryWorker {
       state = State.STOPPED;
       if (scheduled != null) scheduled.cancel(false);
       scheduled = null;
+      cancelCycleDiagnostics();
       cancel = service;
       idle = !outstanding;
       waitingForCycle = nextSuccessfulCycle;
@@ -151,8 +157,11 @@ final class EventHistoryWorker {
       request = RequestScope.withoutDeadline();
       service = request;
     }
+    RequestMetrics.EventTailerSnapshot tailerAtStart = metrics.eventTailer();
+    long cycleStartedNanos = System.nanoTime();
     try {
       cycles.execute(() -> runCycle(request));
+      scheduleCycleDiagnostics(request, tailerAtStart, cycleStartedNanos);
     } catch (RuntimeException | Error failure) {
       settle(request, null, new BackendFailure(BackendFailure.Category.UNAVAILABLE, failure));
       if (failure instanceof Error fatal) throw fatal;
@@ -222,6 +231,7 @@ final class EventHistoryWorker {
       if (service != request || !outstanding) return;
       service = null;
       outstanding = false;
+      cancelCycleDiagnostics();
       if (!running) {
         stopped = true;
         this.drainFailure = appendFailure(this.drainFailure, drainFailure);
@@ -289,6 +299,90 @@ final class EventHistoryWorker {
       }
     }
     return "unavailable";
+  }
+
+  private void scheduleCycleDiagnostics(RequestScope request,
+      RequestMetrics.EventTailerSnapshot tailerAtStart, long cycleStartedNanos) {
+    synchronized (lock) {
+      if (!running || !outstanding || service != request) return;
+      try {
+        diagnostics = timer.scheduleAtFixedRate(
+            () -> reportCycleDiagnostics(request, tailerAtStart, cycleStartedNanos),
+            DIAGNOSTIC_INTERVAL_MILLIS, DIAGNOSTIC_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+      } catch (java.util.concurrent.RejectedExecutionException rejected) {
+        // Diagnostics must not affect the already-dispatched event-history cycle.
+        diagnostics = null;
+      }
+    }
+  }
+
+  private void reportCycleDiagnostics(RequestScope request,
+      RequestMetrics.EventTailerSnapshot tailerAtStart, long cycleStartedNanos) {
+    RequestMetrics.EventTailerSnapshot tailer = metrics.eventTailer();
+    if (!diagnosticRateLimiter.tryAcquire(System.nanoTime())) return;
+
+    Optional<BackendFailure.Category> retryCategory;
+    synchronized (lock) {
+      if (!running || !outstanding || service != request) return;
+      retryCategory = lastFailure;
+    }
+    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cycleStartedNanos);
+    LOG.warn("{}", diagnosticMessage(elapsedMillis, diagnosticStage(tailerAtStart, tailer),
+        tailer, retryCategory));
+  }
+
+  private void cancelCycleDiagnostics() {
+    if (diagnostics == null) return;
+    diagnostics.cancel(false);
+    diagnostics = null;
+  }
+
+  static TailerDiagnosticStage diagnosticStage(RequestMetrics.EventTailerSnapshot before,
+      RequestMetrics.EventTailerSnapshot after) {
+    if (after.cycles() == 0) return TailerDiagnosticStage.NO_CYCLE_RECORDED;
+    if (after.subscriptions() == 0) return TailerDiagnosticStage.NO_ACTIVE_SUBSCRIPTIONS;
+    if (after.sequenceLag() > 0) return TailerDiagnosticStage.PUBLISHED_SEQUENCE_PENDING;
+    if (after.sequence() > before.sequence()) return TailerDiagnosticStage.SEQUENCE_ADVANCED;
+    if (after.revision() > before.revision()) return TailerDiagnosticStage.REVISION_ADVANCED;
+    return TailerDiagnosticStage.WAITING_FOR_NEW_PUBLISHED_SEQUENCE;
+  }
+
+  enum TailerDiagnosticStage {
+    NO_CYCLE_RECORDED,
+    NO_ACTIVE_SUBSCRIPTIONS,
+    PUBLISHED_SEQUENCE_PENDING,
+    SEQUENCE_ADVANCED,
+    REVISION_ADVANCED,
+    WAITING_FOR_NEW_PUBLISHED_SEQUENCE
+  }
+
+  static String diagnosticMessage(long elapsedMillis, TailerDiagnosticStage stage,
+      RequestMetrics.EventTailerSnapshot tailer,
+      Optional<BackendFailure.Category> retryCategory) {
+    return "event history cycle still running elapsedMillis=" + elapsedMillis
+        + " lastCompletedTailerStage=" + stage
+        + " subscriptions=" + tailer.subscriptions()
+        + " sequence=" + tailer.sequence()
+        + " revision=" + tailer.revision()
+        + " observedPublishedSequence=" + tailer.observedPublishedSequence()
+        + " sequenceLag=" + tailer.sequenceLag()
+        + " tailerCycles=" + tailer.cycles()
+        + " progressCycles=" + tailer.progressCycles()
+        + " failures=" + tailer.failures()
+        + " resourceFailures=" + tailer.resourceFailures()
+        + " retryCategory=" + retryCategory.map(Enum::name).orElse("NONE");
+  }
+
+  static final class DiagnosticRateLimiter {
+    private long lastEmissionNanos;
+    private boolean emitted;
+
+    synchronized boolean tryAcquire(long nowNanos) {
+      if (emitted && nowNanos - lastEmissionNanos < DIAGNOSTIC_INTERVAL_NANOS) return false;
+      lastEmissionNanos = nowNanos;
+      emitted = true;
+      return true;
+    }
   }
 
   private void drainAfterExecutorStops() {
