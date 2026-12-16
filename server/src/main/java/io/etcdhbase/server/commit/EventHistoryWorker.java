@@ -31,6 +31,7 @@ final class EventHistoryWorker {
   private static final long IDLE_DELAY_MILLIS = 250;
   private static final long RETRY_DELAY_MILLIS = 1000;
   private static final long DIAGNOSTIC_INTERVAL_MILLIS = 30_000;
+  private static final long DIAGNOSTIC_CHECK_INTERVAL_MILLIS = 5_000;
   private static final long DIAGNOSTIC_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(
       DIAGNOSTIC_INTERVAL_MILLIS);
   private static final java.util.concurrent.Executor CLEANUP =
@@ -51,6 +52,8 @@ final class EventHistoryWorker {
   private ScheduledFuture<?> scheduled;
   private ScheduledFuture<?> diagnostics;
   private RequestScope service;
+  private RequestMetrics.EventTailerSnapshot tailerAtCycleStart;
+  private long cycleStartedNanos;
   private State state = State.WAITING;
   private Optional<BackendFailure.Category> lastFailure = Optional.empty();
   private Optional<String> lastFailureOrigin = Optional.empty();
@@ -79,6 +82,7 @@ final class EventHistoryWorker {
       if (started) throw new IllegalStateException("event history worker already started");
       started = true;
       running = true;
+      scheduleCycleDiagnostics();
       schedule(0);
     }
   }
@@ -156,12 +160,11 @@ final class EventHistoryWorker {
       state = State.RUNNING;
       request = RequestScope.withoutDeadline();
       service = request;
+      tailerAtCycleStart = metrics.eventTailer();
+      cycleStartedNanos = System.nanoTime();
     }
-    RequestMetrics.EventTailerSnapshot tailerAtStart = metrics.eventTailer();
-    long cycleStartedNanos = System.nanoTime();
     try {
       cycles.execute(() -> runCycle(request));
-      scheduleCycleDiagnostics(request, tailerAtStart, cycleStartedNanos);
     } catch (RuntimeException | Error failure) {
       settle(request, null, new BackendFailure(BackendFailure.Category.UNAVAILABLE, failure));
       if (failure instanceof Error fatal) throw fatal;
@@ -231,7 +234,8 @@ final class EventHistoryWorker {
       if (service != request || !outstanding) return;
       service = null;
       outstanding = false;
-      cancelCycleDiagnostics();
+      tailerAtCycleStart = null;
+      cycleStartedNanos = 0;
       if (!running) {
         stopped = true;
         this.drainFailure = appendFailure(this.drainFailure, drainFailure);
@@ -249,6 +253,7 @@ final class EventHistoryWorker {
         state = State.RETRYING;
         schedule(RETRY_DELAY_MILLIS);
       } else if (result.finished()) {
+        cancelCycleDiagnostics();
         lastFailure = Optional.empty();
         lastFailureOrigin = Optional.empty();
         state = State.COMPLETE;
@@ -301,32 +306,32 @@ final class EventHistoryWorker {
     return "unavailable";
   }
 
-  private void scheduleCycleDiagnostics(RequestScope request,
-      RequestMetrics.EventTailerSnapshot tailerAtStart, long cycleStartedNanos) {
-    synchronized (lock) {
-      if (!running || !outstanding || service != request) return;
-      try {
-        diagnostics = timer.scheduleAtFixedRate(
-            () -> reportCycleDiagnostics(request, tailerAtStart, cycleStartedNanos),
-            DIAGNOSTIC_INTERVAL_MILLIS, DIAGNOSTIC_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
-      } catch (java.util.concurrent.RejectedExecutionException rejected) {
-        // Diagnostics must not affect the already-dispatched event-history cycle.
-        diagnostics = null;
-      }
+  private void scheduleCycleDiagnostics() {
+    try {
+      diagnostics = timer.scheduleAtFixedRate(this::reportCycleDiagnostics,
+          DIAGNOSTIC_CHECK_INTERVAL_MILLIS, DIAGNOSTIC_CHECK_INTERVAL_MILLIS,
+          TimeUnit.MILLISECONDS);
+    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+      // Diagnostics must not affect event-history scheduling or retry behavior.
+      diagnostics = null;
     }
   }
 
-  private void reportCycleDiagnostics(RequestScope request,
-      RequestMetrics.EventTailerSnapshot tailerAtStart, long cycleStartedNanos) {
-    RequestMetrics.EventTailerSnapshot tailer = metrics.eventTailer();
-    if (!diagnosticRateLimiter.tryAcquire(System.nanoTime())) return;
-
+  private void reportCycleDiagnostics() {
+    RequestMetrics.EventTailerSnapshot tailerAtStart;
     Optional<BackendFailure.Category> retryCategory;
+    long cycleStartNanos;
+    long nowNanos = System.nanoTime();
     synchronized (lock) {
-      if (!running || !outstanding || service != request) return;
+      if (!running || !outstanding || service == null) return;
+      if (nowNanos - cycleStartedNanos < DIAGNOSTIC_INTERVAL_NANOS) return;
+      if (!diagnosticRateLimiter.tryAcquire(nowNanos)) return;
+      tailerAtStart = tailerAtCycleStart;
+      cycleStartNanos = cycleStartedNanos;
       retryCategory = lastFailure;
     }
-    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cycleStartedNanos);
+    RequestMetrics.EventTailerSnapshot tailer = metrics.eventTailer();
+    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(nowNanos - cycleStartNanos);
     LOG.warn("{}", diagnosticMessage(elapsedMillis, diagnosticStage(tailerAtStart, tailer),
         tailer, retryCategory));
   }

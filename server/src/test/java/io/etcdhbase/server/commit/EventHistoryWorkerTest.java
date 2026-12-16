@@ -92,6 +92,30 @@ class EventHistoryWorkerTest {
   }
 
   @Test
+  void schedulesOneDiagnosticWatchdogAcrossRepeatedCycles() throws Exception {
+    var timer = new CountingScheduledExecutor();
+    timer.setRemoveOnCancelPolicy(true);
+    var calls = new AtomicInteger();
+    var threeCycles = new CountDownLatch(3);
+    var worker = new EventHistoryWorker(timer, () -> Optional.of(OWNER), (owner, scope) -> {
+      if (calls.incrementAndGet() <= 3) threeCycles.countDown();
+      return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+    }, new RequestMetrics());
+    try {
+      worker.start();
+
+      assertTrue(threeCycles.await(5, TimeUnit.SECONDS));
+      assertEquals(1, timer.fixedRateSchedules.get(),
+          "diagnostics schedule once per worker instead of once per idle cycle");
+    } finally {
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+      timer.shutdownNow();
+      assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void rejectedSchedulingStopsAndReportsTheFailure() throws Exception {
     var timer = new ScheduledThreadPoolExecutor(1);
     timer.shutdown();
@@ -289,6 +313,19 @@ class EventHistoryWorkerTest {
     return new RequestMetrics.EventTailerSnapshot(cycles, progressCycles,
         cycles - progressCycles, failures, resourceFailures, progressCycles,
         0, 0, 0, 0, sequence, revision, observedPublishedSequence, sequenceLag, subscriptions);
+  }
+
+  private static final class CountingScheduledExecutor extends ScheduledThreadPoolExecutor {
+    private final AtomicInteger fixedRateSchedules = new AtomicInteger();
+
+    private CountingScheduledExecutor() { super(1); }
+
+    @Override
+    public java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable command,
+        long initialDelay, long period, TimeUnit unit) {
+      fixedRateSchedules.incrementAndGet();
+      return super.scheduleAtFixedRate(command, initialDelay, period, unit);
+    }
   }
 
   @Test
