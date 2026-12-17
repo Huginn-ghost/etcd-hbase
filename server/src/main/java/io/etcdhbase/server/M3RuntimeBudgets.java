@@ -35,7 +35,10 @@ final class M3RuntimeBudgets {
         .distinct().toList();
     if (groups.isEmpty() || groups.size() > 64 || resources.maxConcurrentRequests() < 1
         || resources.maxConcurrentRequests() > 100_000 || resources.maxScannersPerTable() < 1
-        || resources.maxScannersPerTable() > 1024 || resources.maxQueuedRequests() != 0) {
+        || resources.maxScannersPerTable() > 1024 || resources.maxQueuedRequests() != 0
+        || resources.maxQueuedOwnerMutations() < 0
+        || resources.maxQueuedOwnerMutations()
+            > RuntimeConfiguration.ResourceBudgets.MAX_QUEUED_OWNER_MUTATIONS) {
       throw new IllegalArgumentException("invalid M3 group or admission limits");
     }
     BudgetManager.ReservedCapacity perGroupReserve = activation.m4LeaseApiEnabled()

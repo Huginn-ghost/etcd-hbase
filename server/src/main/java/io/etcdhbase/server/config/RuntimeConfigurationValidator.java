@@ -84,6 +84,11 @@ public final class RuntimeConfigurationValidator {
         budget.maxScannersPerTable() >= 1 && budget.maxScannersPerTable() <= 1024,
         "invalid scanner budget");
     require(budget.maxQueuedRequests() == 0, "this skeleton requires zero queued requests");
+    require(
+        budget.maxQueuedOwnerMutations() >= 0
+            && budget.maxQueuedOwnerMutations()
+                <= RuntimeConfiguration.ResourceBudgets.MAX_QUEUED_OWNER_MUTATIONS,
+        "invalid Owner mutation queue budget");
   }
 
   private static void require(boolean condition, String message) {
