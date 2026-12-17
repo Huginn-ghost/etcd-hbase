@@ -134,6 +134,41 @@ class IdentityProviderTckTest {
     assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.drainCalls > 0));
   }
 
+  @Test
+  void capacityBodyFailureSurvivesCloseFailureAndStillDrains() {
+    var fixture = new TestFixture();
+    fixture.wrongCapacityAt = 4;
+    fixture.failCloseAt = 4;
+    var failure = assertThrows(AssertionError.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertTrue(failure.getMessage().contains("expected=RESOURCE_LIMIT"));
+    assertSame(fixture.closeFailure, failure.getSuppressed()[0]);
+    assertTrue(fixture.createdProviders.get(3).drainCalls > 0);
+  }
+
+  @Test
+  void cancellationCloseFailureReleasesPendingResourceAndDrains() {
+    var fixture = new TestFixture();
+    fixture.failCloseAt = 5;
+    var failure = assertThrows(IllegalStateException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertSame(fixture.closeFailure, failure);
+    assertTrue(fixture.pendingResourceClosed());
+    assertTrue(fixture.createdProviders.get(4).drainCalls > 0);
+  }
+
+  @Test
+  void pendingReleaseFailureDoesNotSkipProviderCleanup() {
+    var fixture = new TestFixture();
+    fixture.failCloseAt = 5;
+    fixture.failPendingRelease = true;
+    var failure = assertThrows(IllegalStateException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertSame(fixture.closeFailure, failure);
+    assertSame(fixture.releaseFailure, failure.getSuppressed()[0]);
+    assertTrue(fixture.createdProviders.get(4).drainCalls > 0);
+  }
+
   private static final class TestFixture implements IdentityProviderTck.Fixture {
     private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
     private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");
@@ -143,6 +178,7 @@ class IdentityProviderTckTest {
     private final CopyOnWriteArrayList<TestProvider> createdProviders = new CopyOnWriteArrayList<>();
     private final IllegalStateException creationFailure = new IllegalStateException("creation failed");
     private final IllegalStateException closeFailure = new IllegalStateException("close failed");
+    private final IllegalStateException releaseFailure = new IllegalStateException("release failed");
     private volatile TestProvider pendingProvider;
     private boolean rejectWithWrongReason;
     private boolean invalidateExistingIdentityOnRejectedCredentials;
@@ -151,6 +187,8 @@ class IdentityProviderTckTest {
     private int creationAttempts;
     private int failCreationAt;
     private int failCloseAt;
+    private int wrongCapacityAt;
+    private boolean failPendingRelease;
     private int hangDrainAt;
 
     @Override public String providerId() { return "tck"; }
@@ -216,6 +254,7 @@ class IdentityProviderTckTest {
     public void releasePendingResource() {
       TestProvider provider = pendingProvider;
       if (provider != null) provider.completePending();
+      if (failPendingRelease) throw releaseFailure;
     }
 
     @Override
@@ -303,7 +342,10 @@ class IdentityProviderTckTest {
             && transientNegativeRejections.add("denied")
                 ? Reason.RESOURCE_LIMIT : Reason.INSUFFICIENT_PERMISSION);
       }
-      if (identities.size() >= MAXIMUM_IDENTITIES) return rejected(Reason.RESOURCE_LIMIT);
+      if (identities.size() >= MAXIMUM_IDENTITIES) {
+        return rejected(ordinal == fixture.wrongCapacityAt
+            ? Reason.INVALID_CREDENTIALS : Reason.RESOURCE_LIMIT);
+      }
       AuthorizedBackendIdentity identity = issue(credentials.principal());
       authenticated = true;
       return CompletableFuture.completedFuture(identity);

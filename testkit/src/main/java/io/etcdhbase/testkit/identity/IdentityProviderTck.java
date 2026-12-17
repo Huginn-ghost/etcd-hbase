@@ -281,71 +281,94 @@ public final class IdentityProviderTck {
   private static void verifyCapacityAndRetirement(Fixture fixture, Duration timeout)
       throws Exception {
     AuthenticationScope scope = fixture.scope();
-    BackendIdentityProvider provider = fixture.createProvider(scope);
-    try (Account firstAccount = fixture.primaryAccount();
-         Account secondAccount = fixture.secondAccount();
-         Account thirdAccount = fixture.thirdAccount()) {
-      AuthorizedBackendIdentity first = authenticate(provider, firstAccount, scope, timeout);
-      AuthorizedBackendIdentity second = authenticate(provider, secondAccount, scope, timeout);
-      expectCredentialFailure(provider, thirdAccount, scope, Reason.RESOURCE_LIMIT, timeout);
+    withProvider(fixture, scope, timeout, provider -> {
+      try (Account firstAccount = fixture.primaryAccount();
+           Account secondAccount = fixture.secondAccount();
+           Account thirdAccount = fixture.thirdAccount()) {
+        AuthorizedBackendIdentity first = authenticate(provider, firstAccount, scope, timeout);
+        AuthorizedBackendIdentity second = authenticate(provider, secondAccount, scope, timeout);
+        expectCredentialFailure(provider, thirdAccount, scope, Reason.RESOURCE_LIMIT, timeout);
 
-      BackendIdentityBorrow borrow = provider.borrow(first);
-      try {
-        CompletionStage<Void> retirement = provider.retire(first);
-        check(!retirement.toCompletableFuture().isDone(),
-            "retirement must wait for an outstanding identity borrow");
+        BackendIdentityBorrow borrow = provider.borrow(first);
+        try {
+          CompletionStage<Void> retirement = provider.retire(first);
+          check(!retirement.toCompletableFuture().isDone(),
+              "retirement must wait for an outstanding identity borrow");
+          expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
+          await(borrow.release(), timeout);
+          await(borrow.release(), timeout);
+          await(retirement, timeout);
+          expectReason(provider.verifyCurrentAccess(first),
+              Reason.INSUFFICIENT_PERMISSION, timeout);
+          await(provider.verifyCurrentAccess(second), timeout);
+        } finally {
+          await(borrow.release(), timeout);
+        }
+
+        AuthorizedBackendIdentity third = authenticateAfterRetirement(provider, thirdAccount, scope, timeout);
         expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
-        await(borrow.release(), timeout);
-        await(borrow.release(), timeout);
-        await(retirement, timeout);
-        expectReason(provider.verifyCurrentAccess(first),
-            Reason.INSUFFICIENT_PERMISSION, timeout);
-        await(provider.verifyCurrentAccess(second), timeout);
-      } finally {
-        await(borrow.release(), timeout);
+        expectReason(provider.verifyCurrentAccess(first), Reason.INSUFFICIENT_PERMISSION, timeout);
+        check(!third.contextRef().equals(second.contextRef()),
+            "separate active accounts must not share a provider context reference");
+        await(provider.retire(second), timeout);
+        await(provider.retire(third), timeout);
+        await(provider.drained(), timeout);
       }
-
-      AuthorizedBackendIdentity third = authenticateAfterRetirement(provider, thirdAccount, scope, timeout);
-      expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
-      expectReason(provider.verifyCurrentAccess(first), Reason.INSUFFICIENT_PERMISSION, timeout);
-      check(!third.contextRef().equals(second.contextRef()),
-          "separate active accounts must not share a provider context reference");
-      await(provider.retire(second), timeout);
-      await(provider.retire(third), timeout);
-      await(provider.drained(), timeout);
-    } finally {
-      closeAndDrain(provider, timeout);
-    }
+    });
   }
 
   private static void verifyCancellationAndLateResourceCleanup(Fixture fixture, Duration timeout)
       throws Exception {
-    BackendIdentityProvider provider = fixture.createProvider(fixture.scope());
-    try (Account pendingAccount = fixture.pendingAccount();
-         BackendCredentials credentials = pendingAccount.credentials()) {
-      var pending = provider.authenticate(credentials, fixture.scope()).toCompletableFuture();
-      fixture.awaitPendingResource();
-      check(pending.cancel(true), "pending authentication must accept cancellation");
-      provider.close();
-      fixture.releasePendingResource();
-      await(provider.drained(), timeout);
-      check(pending.isCancelled(), "cancelled authentication must not publish an identity");
-      check(fixture.pendingResourceClosed(),
-          "a resource arriving after cancellation must be closed before drain completes");
-      expectReason(provider.authenticate(credentials, fixture.scope()),
-          Reason.BACKEND_UNAVAILABLE, timeout);
-    } finally {
-      fixture.releasePendingResource();
-      closeAndDrain(provider, timeout);
-    }
+    withProvider(fixture, fixture.scope(), timeout, provider -> {
+      Throwable primaryFailure = null;
+      try (Account pendingAccount = fixture.pendingAccount();
+           BackendCredentials credentials = pendingAccount.credentials()) {
+        var pending = provider.authenticate(credentials, fixture.scope()).toCompletableFuture();
+        fixture.awaitPendingResource();
+        check(pending.cancel(true), "pending authentication must accept cancellation");
+        provider.close();
+        fixture.releasePendingResource();
+        await(provider.drained(), timeout);
+        check(pending.isCancelled(), "cancelled authentication must not publish an identity");
+        check(fixture.pendingResourceClosed(),
+            "a resource arriving after cancellation must be closed before drain completes");
+        expectReason(provider.authenticate(credentials, fixture.scope()),
+            Reason.BACKEND_UNAVAILABLE, timeout);
+      } catch (Exception | Error failure) {
+        primaryFailure = failure;
+        throw failure;
+      } finally {
+        try {
+          fixture.releasePendingResource();
+        } catch (RuntimeException | Error releaseFailure) {
+          if (primaryFailure == null) throw releaseFailure;
+          if (primaryFailure != releaseFailure) primaryFailure.addSuppressed(releaseFailure);
+        }
+      }
+    });
   }
 
   private static void verifyProviderClose(Fixture fixture, Duration timeout) throws Exception {
-    BackendIdentityProvider provider = fixture.createProvider(fixture.scope());
+    withProvider(fixture, fixture.scope(), timeout,
+        provider -> verifyClosedProviderWithBorrow(provider, fixture, timeout));
+  }
+
+  @FunctionalInterface
+  private interface ProviderScenario {
+    void run(BackendIdentityProvider provider) throws Exception;
+  }
+
+  private static void withProvider(Fixture fixture, AuthenticationScope scope, Duration timeout,
+      ProviderScenario scenario) throws Exception {
+    var providers = new ProviderResources(timeout);
+    Throwable primaryFailure = null;
     try {
-      verifyClosedProviderWithBorrow(provider, fixture, timeout);
+      scenario.run(providers.add(fixture.createProvider(scope)));
+    } catch (Exception | Error failure) {
+      primaryFailure = failure;
+      throw failure;
     } finally {
-      closeAndDrain(provider, timeout);
+      providers.close(primaryFailure);
     }
   }
 
@@ -516,12 +539,6 @@ public final class IdentityProviderTck {
     } catch (CancellationException cancelled) {
       throw cancelled;
     }
-  }
-
-  private static void closeAndDrain(BackendIdentityProvider provider, Duration timeout)
-      throws Exception {
-    provider.close();
-    await(provider.drained(), timeout);
   }
 
   private static void check(boolean condition, String message) {

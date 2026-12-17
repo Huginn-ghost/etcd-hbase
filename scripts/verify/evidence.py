@@ -114,6 +114,9 @@ M0_REQUIRED_CASES = {
     "io.etcdhbase.testkit.identity.IdentityProviderTckTest": {
         "verifiesTheReusableIdentityProviderContract",
         "closesCreatedProviderWhenSecondCreationFails",
+        "capacityBodyFailureSurvivesCloseFailureAndStillDrains",
+        "cancellationCloseFailureReleasesPendingResourceAndDrains",
+        "pendingReleaseFailureDoesNotSkipProviderCleanup",
         "cleanupFailureDoesNotHideBodyFailureOrSkipOtherProviders",
         "drainTimeoutDoesNotHideBodyFailureOrSkipOtherProviders",
         "cleanupFailureFailsAnOtherwiseSuccessfulCase",
