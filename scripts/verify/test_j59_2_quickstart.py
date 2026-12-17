@@ -36,6 +36,20 @@ def parse_json(path: Path) -> Any:
 SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
 
 
+def _json_identity(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    if isinstance(value, list):
+        return ("array", tuple(_json_identity(item) for item in value))
+    if isinstance(value, dict):
+        return ("object", tuple(
+            (key, _json_identity(item)) for key, item in sorted(value.items())
+        ))
+    raise TypeError(f"unsupported JSON value: {type(value).__name__}")
+
+
 def _validate_scalar_constraints(value: Any, schema: dict[str, Any], path: str) -> None:
     kind = schema.get("type")
     expected = SCHEMA_TYPES.get(kind)
@@ -63,6 +77,11 @@ def _validate_scalar_constraints(value: Any, schema: dict[str, Any], path: str) 
             raise SchemaMismatch(f"{path} has too few items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             raise SchemaMismatch(f"{path} has too many items")
+        if (
+            schema.get("uniqueItems")
+            and len({_json_identity(item) for item in value}) != len(value)
+        ):
+            raise SchemaMismatch(f"{path} has duplicate items")
 
 
 
@@ -97,16 +116,21 @@ def _validate_combinations(
 ) -> None:
     for child in schema.get("allOf", ()):
         validate_shape(value, child, root_schema, path)
+    if "anyOf" in schema:
+        matches = any(
+            _matches(value, child, root_schema, path) for child in schema["anyOf"]
+        )
+        if not matches:
+            raise SchemaMismatch(f"{path} must match at least one anyOf branch")
     if "oneOf" in schema:
         matches = sum(
             _matches(value, child, root_schema, path) for child in schema["oneOf"]
         )
         if matches != 1:
             raise SchemaMismatch(f"{path} must match exactly one oneOf branch; found {matches}")
-    negative = schema.get("not", {})
-    if isinstance(value, dict) and "required" in negative \
-            and all(key in value for key in negative["required"]):
-        raise SchemaMismatch(f"{path} matches a forbidden property combination")
+    negative = schema.get("not")
+    if negative is not None and _matches(value, negative, root_schema, path):
+        raise SchemaMismatch(f"{path} matches a forbidden schema")
     condition = schema.get("if")
     if condition is not None:
         try:
@@ -166,6 +190,20 @@ class J59QuickstartTest(unittest.TestCase):
                       {"count": 1, "extra": 1}):
             with self.subTest(value=value), self.assertRaises(SchemaMismatch):
                 validate_shape(value, schema, root, "sample")
+        alternatives = {"anyOf": [{"const": "ready"}, {"const": "active"}]}
+        validate_shape("ready", alternatives, root, "state")
+        with self.assertRaises(SchemaMismatch):
+            validate_shape("unknown", alternatives, root, "state")
+        forbidden = {"not": {"anyOf": [{"const": "blocked"}, {"const": "retired"}]}}
+        validate_shape("active", forbidden, root, "state")
+        for value in ("blocked", "retired"):
+            with self.subTest(value=value), self.assertRaises(SchemaMismatch):
+                validate_shape(value, forbidden, root, "state")
+        unique_items = {"type": "array", "uniqueItems": True}
+        validate_shape([1, True], unique_items, root, "items")
+        for value in (["same", "same"], [1, 1.0]):
+            with self.subTest(value=value), self.assertRaises(SchemaMismatch):
+                validate_shape(value, unique_items, root, "items")
 
     def test_samples_match_repository_schemas(self) -> None:
         for name in ("development-server.json", "secure-server.json"):
@@ -212,9 +250,15 @@ class J59QuickstartTest(unittest.TestCase):
         self.assertRegex(development, r"(?i)无认证")
         self.assertIn("127.0.0.1", development)
         self.assertIn("Ctrl-C", development)
+        self.assertIn("替换单引号内的整个占位符（包括 `sha256:` 前缀）", development)
+        self.assertIn("--confirm-plan 'sha256:<64位小写十六进制摘要>'", development)
         self.assertIn("UNIMPLEMENTED", development)
         self.assertIn("kerberos-password", secure)
         self.assertIn("secret://", secure)
+        self.assertIn(
+            "`KERBEROS_KEYTAB` 引用指向原始 keytab 文件，不采用此文本格式", secure
+        )
+        self.assertIn("恰好 32 个随机字节的原始 key", secure)
         self.assertIn("UNIMPLEMENTED", secure)
         self.assertIn("不宣称真实 KDC/HBase 验收", secure)
         for command in ("m3-admin.sh", "runtime-server.sh"):

@@ -9,7 +9,7 @@
 - HBase 以 Kerberos/SASL 运行；服务端 `hbase-site.xml` 及其信任材料由部署方提供。`kerberos-password` 适配器向实际 Kerberos 后端认证，不表示标准 HBase 原生接受任意用户名/密码 DIGEST。服务端不会启用 SIMPLE fallback。
 - 业务表组和 `auth-control` 表已由有权限的部署流程创建，表描述、盐配置及实际 HBase ACL 与 [`secure-server.json`](../../../config/examples/j59/secure-server.json) 一致。J50 的 `HBaseAuthControlInitializer.initializeFresh` 只创建全新控制表，拒绝接管已有表；普通 `m3-admin init apply` 的公开开发入口不能代替安全 bootstrap。
 - 持久认证部署状态已按 J50 配置。其 auth-control 服务身份与后台身份只拥有完成对应任务所需的表权限。
-- server TLS 证书、私钥、HBase client 配置、Kerberos keytab、用户凭据和 credential-encryption key 通过部署方 secret mount 提供。配置中的 `secret://` 只是相对于 `secret_directory` 的引用；文件内容不进仓库。凭据材料采用第一行完整 principal、换行后凭据的格式；引用文件需只对 owner 可读。credential-encryption key 为 32 个随机字节。
+- server TLS 证书、私钥、HBase client 配置、Kerberos keytab、用户凭据和 credential-encryption key 通过部署方 secret mount 提供。配置中的 `secret://` 只是相对于 `secret_directory` 的引用；文件内容不进仓库。`CREDENTIAL_REFERENCE` 的密码凭据文件采用第一行完整 principal、换行后密码的格式；`KERBEROS_KEYTAB` 引用指向原始 keytab 文件，不采用此文本格式。credential-encryption key 是恰好 32 个随机字节的原始 key。引用文件需只对 owner 可读。
 - listener 证书包含 `127.0.0.1` 的 IP SAN；客户端信任对应 CA。安全配置的 host、端口、namespace、cluster ID、principal、realm、文件路径和 ACL 均须替换为实际隔离环境中的值。
 
 [`secure-server.json`](../../../config/examples/j59/secure-server.json) 是配置模板，不是可直接启动的环境清单。[`secure-inventory.json`](../../../config/examples/j59/secure-inventory.json) 也是模板；将它的 `configuration_file` 改成服务配置的绝对路径，并把 `cluster_id` 改为与 endpoint client profile 相同的实际 HBase cluster ID。`EXAMPLE.INVALID` 和 `replace-with-actual-hbase-cluster-id` 都是必须替换的占位值。模板没有任何真实口令、keytab、私钥或加密 key。认证字段遵循当前服务配置 schema；不要添加 `advertise`、`auth_mode` 或其他不存在的路由字段。

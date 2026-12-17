@@ -20,12 +20,12 @@ scripts/dev/m3-admin.sh init plan \
   --table-group local --pin-registry 2:16:60000
 ```
 
-确认目标是空的本地开发 namespace 后，把本次计划输出的指纹原样传给 apply：
+确认目标是空的本地开发 namespace 后，将计划输出中 `confirmation_fingerprint:` 后的完整值复制到下方命令，替换单引号内的整个占位符（包括 `sha256:` 前缀）：
 
 ```bash
 scripts/dev/m3-admin.sh init apply \
   --config config/examples/j59/development-initialize.json \
-  --confirm-table-group local --confirm-plan 'sha256:<本次计划指纹>' \
+  --confirm-table-group local --confirm-plan 'sha256:<64位小写十六进制摘要>' \
   --pin-registry 2:16:60000
 ```
 
