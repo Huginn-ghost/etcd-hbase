@@ -56,17 +56,19 @@ jobs:
           printf 'JAVA_HOME=%s\n' "${java_home}" >> "${GITHUB_ENV}"
           printf '%s/bin\n' "${java_home}" >> "${GITHUB_PATH}"
 
-      - name: 校验固定 J59.1 run、artifact 与发行包
+      - name: 校验当前 J59.1 来源、artifact 与发行包
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/j59-3"
           python3 -B scripts/verify/j59_3_e2e.py fetch \
             --repository "${GITHUB_REPOSITORY}" \
-            --output "${RUNNER_TEMP}/j59-3/input"
+            --output "${RUNNER_TEMP}/j59-3/input" \
+            --candidate-sha "${GITHUB_SHA}"
 
       - name: 验证实际发行包与镜像上的安全 etcd API 链路
         env:
@@ -82,6 +84,8 @@ jobs:
       - name: 验证脱敏报告与 artifact provenance
         if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
@@ -90,9 +94,10 @@ jobs:
           mkdir -p "${task_root}"
           report="${task_root}/report.json"
           if [[ ! -f "${report}" ]]; then
-            cat > "${report}" <<EOF
-          {"candidate_sha":"${GITHUB_SHA}","j591_pr":93,"j591_head":"e2edb0a300ad55fcdf66656f46fa5b857e88f251","workflow_run_id":48540973738,"artifact_name":"j59-1-public-build-48540973738-1","artifact_digest":"sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0","j592_head":"1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0","status":"failed","failure_stage":"workflow-fallback","failure_class":"not-run","failure_detail":null}
-          EOF
+            python3 -B scripts/verify/j59_3_e2e.py failure-report \
+              --report "${report}" \
+              --workspace "${task_root}/input" \
+              --candidate-sha "${GITHUB_SHA}"
           fi
           if [[ -f "${RUNNER_TEMP}/j59-3/input/provenance.json" ]]; then
             python3 -B -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); p.write_text(json.dumps(d, sort_keys=True, indent=2)+"\n")' \
@@ -102,6 +107,8 @@ jobs:
           python3 -B scripts/verify/j59_3_e2e.py validate-report \
             --report "${report}" \
             --provenance "${RUNNER_TEMP}/j59-3/provenance.json" \
+            --workspace "${RUNNER_TEMP}/j59-3/input" \
+            --repository "${GITHUB_REPOSITORY}" \
             --candidate-sha "${GITHUB_SHA}"
 
       - name: 准备只含脱敏结果的 CI artifact

@@ -16,41 +16,103 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from unittest import mock
 
 import j59_3_e2e as verify
 
 
 class ArtifactBindingTest(unittest.TestCase):
-    def test_run_requires_exact_id_head_and_success(self):
-        run = {"id": verify.J591_RUN_ID, "head_sha": verify.J591_HEAD,
-               "status": "completed", "conclusion": "success"}
-        verify.validate_run(run, verify.J591_RUN_ID, verify.J591_HEAD)
+    def test_public_metadata_requests_do_not_send_the_workflow_token(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"{}"
+        opener = mock.Mock()
+        opener.open.return_value = response
+
+        with mock.patch.object(verify, "_secure_opener", return_value=opener):
+            verify._api_value("https://api.github.com/repos/Reidddddd/etcd-hbase/pulls/93", None)
+            anonymous_request = opener.open.call_args.args[0]
+            self.assertIsNone(anonymous_request.get_header("Authorization"))
+
+            verify._api_value(
+                "https://api.github.com/repos/Reidddddd/etcd-hbase/actions/runs/70001",
+                "read-token",
+            )
+            authenticated_request = opener.open.call_args.args[0]
+            self.assertEqual("Bearer read-token", authenticated_request.get_header("Authorization"))
+
+    def test_new_successful_run_attempt_is_bound_to_the_current_pr_head(self):
+        source = _trusted_source()
+        run = {
+            "id": 70001,
+            "head_sha": source.j591.head_sha,
+            "path": verify.J591_WORKFLOW_PATH,
+            "event": "pull_request",
+            "run_attempt": 3,
+            "status": "completed",
+            "conclusion": "success",
+            "pull_requests": [{
+                "number": source.j591.number,
+                "head": {"sha": source.j591.head_sha},
+                "base": {"sha": TEST_BASE_SHA},
+            }],
+        }
+        self.assertEqual(
+            TEST_BASE_SHA,
+            verify.validate_run(
+                run, run_id=70001, attempt=3, source=source.j591,
+            ),
+        )
         for changed in (
-            {**run, "id": verify.J591_RUN_ID + 1},
+            {**run, "id": 70002},
             {**run, "head_sha": "0" * 40},
             {**run, "conclusion": "failure"},
+            {**run, "run_attempt": 2},
+            {**run, "path": "another-workflow.yml"},
+            {
+                **run,
+                "pull_requests": [{
+                    "number": source.j591.number,
+                    "head": {"sha": source.j591.head_sha},
+                    "base": {"sha": "5" * 40},
+                }],
+            },
+            {**run, "pull_requests": []},
         ):
             with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
-                verify.validate_run(changed, verify.J591_RUN_ID, verify.J591_HEAD)
+                verify.validate_run(
+                    changed, run_id=70001, attempt=3, source=source.j591,
+                )
 
-    def test_artifact_requires_pinned_run_name_and_archive_digest(self):
-        artifact = {"id": 12, "name": verify.J591_ARTIFACT, "run_id": verify.J591_RUN_ID,
-                    "expired": False, "digest": f"sha256:{verify.J591_ARCHIVE_SHA256}"}
-        verify.validate_artifact_metadata(
-            artifact, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
-            digest=verify.J591_ARCHIVE_SHA256,
+    def test_new_artifact_attempt_requires_its_run_head_name_and_digest(self):
+        source = _trusted_source()
+        artifact = {
+            "id": 12,
+            "name": "j59-1-public-build-70001-3",
+            "run_id": 70001,
+            "expired": False,
+            "digest": f"sha256:{TEST_ARCHIVE_DIGEST}",
+            "workflow_run": {"id": 70001, "head_sha": source.j591.head_sha},
+        }
+        self.assertEqual(
+            (12, TEST_ARCHIVE_DIGEST),
+            verify.validate_artifact_metadata(
+                artifact, run_id=70001, head_sha=source.j591.head_sha,
+                name="j59-1-public-build-70001-3",
+            ),
         )
         for changed in (
             {**artifact, "name": "same-label-different-artifact"},
-            {**artifact, "run_id": verify.J591_RUN_ID + 1},
+            {**artifact, "run_id": 70002},
+            {**artifact, "workflow_run": {"id": 70002, "head_sha": source.j591.head_sha}},
             {**artifact, "digest": "sha256:" + "0" * 64},
             {**artifact, "expired": True},
+            {**artifact, "workflow_run": {"id": 70001, "head_sha": "0" * 40}},
         ):
             with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
                 verify.validate_artifact_metadata(
-                    changed, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
-                    digest=verify.J591_ARCHIVE_SHA256,
+                    changed, run_id=70001, head_sha=source.j591.head_sha,
+                    name="j59-1-public-build-70001-3",
                 )
 
     def test_archive_bytes_are_bound_to_the_pinned_digest(self):
@@ -61,6 +123,154 @@ class ArtifactBindingTest(unittest.TestCase):
             verify.verify_archive_digest(archive, digest)
             with self.assertRaises(verify.E2EError):
                 verify.verify_archive_digest(archive, "0" * 64)
+
+    def test_current_successful_job_selects_its_new_run_attempt_artifact(self):
+        source = _trusted_source()
+        run_id, attempt, job_id, artifact_id = 70001, 3, 90001, 12
+        check_run = {
+            "id": 80001,
+            "name": verify.J591_CHECK_NAME,
+            "head_sha": source.j591.head_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"slug": "github-actions"},
+            "details_url": (
+                f"https://github.com/{source.repository}/actions/runs/{run_id}/job/{job_id}"
+            ),
+        }
+        run = {
+            "id": run_id,
+            "head_sha": source.j591.head_sha,
+            "path": verify.J591_WORKFLOW_PATH,
+            "event": "pull_request",
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": "success",
+            "pull_requests": [{
+                "number": source.j591.number,
+                "head": {"sha": source.j591.head_sha},
+                "base": {"sha": source.j591.base_sha},
+            }],
+        }
+        artifact = {
+            "id": artifact_id,
+            "name": f"j59-1-public-build-{run_id}-{attempt}",
+            "run_id": run_id,
+            "expired": False,
+            "digest": f"sha256:{TEST_ARCHIVE_DIGEST}",
+            "workflow_run": {"id": run_id, "head_sha": source.j591.head_sha},
+            "archive_download_url": (
+                f"https://api.github.com/repos/{source.repository}/actions/artifacts/{artifact_id}/zip"
+            ),
+        }
+
+        def api_response(url, _token):
+            if url.endswith("/check-runs?check_name=J59.1a%20Public%20Runtime%20Package%20and%20Image&per_page=100"):
+                return {"check_runs": [check_run]}
+            if url.endswith(f"/actions/runs/{run_id}"):
+                return run
+            if url.endswith(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
+                return {"jobs": [{"id": job_id, "name": verify.J591_CHECK_NAME,
+                                  "status": "completed", "conclusion": "success"}]}
+            if url.endswith(f"/actions/runs/{run_id}/artifacts?per_page=100"):
+                return {"artifacts": [artifact]}
+            self.fail(f"unexpected GitHub API request: {url}")
+
+        with mock.patch.object(verify, "_api_json", side_effect=api_response):
+            selected = verify._find_verified_artifact(source.repository, source, "read-token")
+
+        self.assertEqual(run_id, selected.run_id)
+        self.assertEqual(attempt, selected.run_attempt)
+        self.assertEqual(artifact_id, selected.artifact_id)
+        self.assertEqual(TEST_ARCHIVE_DIGEST, selected.artifact_digest)
+
+    def test_saved_artifact_rejects_a_cross_candidate_provenance(self):
+        source = _trusted_source()
+        package = {
+            "package_files": {"runtime/etcd-hbase": "a" * 64},
+            "jars": {"server.jar": "b" * 64},
+            "j591_image_id": "sha256:" + "c" * 64,
+            "source_checkout": TEST_J591_HEAD,
+            "source_tree": TEST_SOURCE_TREE,
+            "build_base_sha": TEST_BASE_SHA,
+        }
+        artifact = _test_artifact()
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            archive = output / "j59-1-artifact.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("public-build/runtime/runtime-dependencies.json", "{}")
+            artifact = verify.VerifiedArtifact(
+                source, artifact.run_id, artifact.run_attempt, artifact.run_base_sha,
+                artifact.artifact_id, artifact.artifact_name, hashlib.sha256(
+                    archive.read_bytes()
+                ).hexdigest(), artifact.archive_url,
+            )
+            provenance = {
+                **artifact.report_identity(TEST_CANDIDATE_SHA, TEST_CANDIDATE_TREE),
+                "workflow_run_base_sha": TEST_BASE_SHA,
+                "runtime_root": "artifact/public-build",
+                "runtime_package": package,
+                "status": "provenance-verified",
+            }
+            provenance["candidate_sha"] = "0" * 40
+            with (
+                mock.patch.object(verify, "_resolve_trusted_source",
+                                  return_value=(source, TEST_CANDIDATE_TREE)),
+                mock.patch.object(verify, "_find_verified_artifact", return_value=artifact),
+                mock.patch.object(verify, "validate_runtime_package", return_value=package),
+            ):
+                with self.assertRaisesRegex(verify.E2EError, "current GitHub candidate_sha"):
+                    verify.verify_saved_artifact(
+                        source.repository, output, "read-token", TEST_CANDIDATE_SHA,
+                        provenance, Path("."),
+                    )
+
+    def test_j592_file_inventory_must_match_the_resolved_head_and_base(self):
+        source = _trusted_source()
+        with (
+            mock.patch.object(
+                verify, "_api_json",
+                return_value={
+                    "changed_files": 1,
+                    "head": {"sha": "0" * 40},
+                    "base": {"sha": source.j592.base_sha},
+                },
+            ),
+            mock.patch.object(verify, "_api_array", return_value=[]),
+        ):
+            with self.assertRaisesRegex(verify.E2EError, "changed while its file inventory"):
+                verify._pull_request_files(
+                    source.repository, source.j592,
+                )
+
+    def test_j592_file_inventory_rejects_a_head_change_during_listing(self):
+        source = _trusted_source()
+        initial = {
+            "number": source.j592.number,
+            "changed_files": 1,
+            "head": {"sha": source.j592.head_sha},
+            "base": {"sha": source.j592.base_sha, "ref": "main"},
+        }
+        changed = {
+            **initial,
+            "head": {"sha": "0" * 40},
+        }
+        with (
+            mock.patch.object(verify, "_api_json", side_effect=[initial, changed]),
+            mock.patch.object(
+                verify, "_api_array",
+                return_value=[{
+                    "filename": "config/examples/j59/secure-server.json",
+                    "status": "modified",
+                    "sha": "c" * 40,
+                }],
+            ),
+        ):
+            with self.assertRaisesRegex(verify.E2EError, "changed while its file inventory"):
+                verify._pull_request_files(
+                    source.repository, source.j592,
+                )
 
 
 class RuntimePackageTest(unittest.TestCase):
@@ -92,11 +302,11 @@ class RuntimePackageTest(unittest.TestCase):
                 "status": "passed", "image_test_passed": True,
                 "image_id": "sha256:" + "a" * 64,
             }))
-            result = verify.validate_runtime_package(root)
+            result = verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
             self.assertEqual(7, len(result["jars"]))
             (runtime / "lib" / "protocol-0.1.0-SNAPSHOT.jar").write_bytes(b"changed")
             with self.assertRaises(verify.E2EError):
-                verify.validate_runtime_package(root)
+                verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
 
     def test_package_accepts_pinned_pull_request_merge_checkout(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -106,18 +316,18 @@ class RuntimePackageTest(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            result = verify.validate_runtime_package(root)
+            result = verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
             self.assertEqual(7, len(result["jars"]))
             manifest.update({"source_checkout": "0" * 40, "source_tree": "0" * 40})
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaises(verify.E2EError):
-                verify.validate_runtime_package(root)
+                verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
             manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             source["pr_head"] = "0" * 40
             (root / "reproducible" / "summary.json").write_text(json.dumps(source), encoding="utf-8")
             with self.assertRaises(verify.E2EError):
-                verify.validate_runtime_package(root)
+                verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
 
     def test_package_rejects_unpacked_classpath_entries(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -125,7 +335,7 @@ class RuntimePackageTest(unittest.TestCase):
             classpath = root / "runtime" / "classpath.txt"
             classpath.write_text(classpath.read_text() + ":server/target/classes")
             with self.assertRaisesRegex(verify.E2EError, "unpacked classes"):
-                verify.validate_runtime_package(root)
+                verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
 
 
 class ScenarioReportTest(unittest.TestCase):
@@ -172,7 +382,7 @@ class ScenarioReportTest(unittest.TestCase):
         )
         for stage in stages:
             with self.subTest(stage=stage):
-                report = verify.failure_report("f" * 40, stage, "io")
+                report = _failure_report("f" * 40, stage, "io")
                 with self.assertRaisesRegex(
                         verify.E2EError, f"failed at {stage} \\(io\\)"):
                     verify.validate_report(report, "f" * 40, _provenance())
@@ -209,12 +419,15 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved evidence fields"):
             verify.validate_report(unexpected, "f" * 40, provenance)
 
-    def test_failure_report_preserves_pinned_pr_identity(self):
-        report = verify.failure_report(
+    def test_failure_report_preserves_verified_dynamic_source_identity(self):
+        report = _failure_report(
             "f" * 40, "table-initialization-command-execution", "java-no-such-field",
             "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
         )
         self.assertEqual(verify.J591_PR, report["j591_pr"])
+        self.assertEqual(TEST_J591_HEAD, report["j591_head"])
+        self.assertEqual(70001, report["workflow_run_id"])
+        self.assertEqual(3, report["workflow_run_attempt"])
         self.assertEqual("failed", report["status"])
         self.assertEqual("table-initialization-command-execution", report["failure_stage"])
         self.assertEqual("java-no-such-field", report["failure_class"])
@@ -246,7 +459,7 @@ class ScenarioReportTest(unittest.TestCase):
         )
         for stage in details:
             detail = f"j59-3-fixture:InitializeFixture#await.timeout.{stage}"
-            report = verify.failure_report(
+            report = _failure_report(
                 "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
             )
             self.assertEqual("failed", report["status"])
@@ -261,7 +474,7 @@ class ScenarioReportTest(unittest.TestCase):
                     + re.escape(detail) + r"\] \[cause=unknown\]"):
                 verify.validate_report(report, "f" * 40, _provenance())
 
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -290,7 +503,7 @@ class ScenarioReportTest(unittest.TestCase):
 
     def test_timeout_report_requires_allowlisted_cause_category(self):
         category = "hbase-regionserver-unavailable"
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "table-initialization-command-execution", "java-timeout",
             failure_cause_category=category,
             failure_java_exception="org.apache.hadoop.hbase.NotServingRegionException",
@@ -311,7 +524,7 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
-        sanitized = verify.failure_report(
+        sanitized = _failure_report(
             "f" * 40, "table-initialization-command-execution", "java-timeout",
             failure_cause_category="principal=/private/keytab",
             failure_java_exception="org.example.SecretException",
@@ -330,7 +543,7 @@ class ScenarioReportTest(unittest.TestCase):
     def test_timeout_report_exposes_only_an_allowlisted_missing_java_class(self):
         exception_class = "java.lang.NoClassDefFoundError"
         missing_class = "org.apache.hadoop.hbase.client.MissingClientClass"
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -351,7 +564,7 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
-        sanitized = verify.failure_report(
+        sanitized = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -361,7 +574,7 @@ class ScenarioReportTest(unittest.TestCase):
         self.assertNotIn("failure_missing_java_class", sanitized)
         self.assertNotIn("/secret/path", json.dumps(sanitized))
 
-        wrong_exception = verify.failure_report(
+        wrong_exception = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -372,7 +585,7 @@ class ScenarioReportTest(unittest.TestCase):
 
     def test_timeout_report_requires_allowlisted_hbase_state_snapshot(self):
         state = "one-live-regionserver-no-hosted-regions"
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -387,7 +600,7 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
-        sanitized = verify.failure_report(
+        sanitized = _failure_report(
             "f" * 40,
             "table-initialization-command-execution",
             "java-timeout",
@@ -402,7 +615,7 @@ class ScenarioReportTest(unittest.TestCase):
             "no-live-regionservers-no-dead-entry",
         ):
             with self.subTest(state=no_live_state):
-                report = verify.failure_report(
+                report = _failure_report(
                     "f" * 40,
                     "table-initialization-command-execution",
                     "java-timeout",
@@ -413,18 +626,30 @@ class ScenarioReportTest(unittest.TestCase):
                 with self.assertRaisesRegex(verify.E2EError, r"\[hbase-state=" + no_live_state + r"\]"):
                     verify.validate_report(report, "f" * 40, _provenance())
 
-    def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
+    def test_report_validation_cli_rechecks_the_current_artifact_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             report = directory / "report.json"
             provenance = directory / "provenance.json"
             report.write_text(json.dumps(_candidate_report()), encoding="utf-8")
             provenance.write_text(json.dumps(_provenance()), encoding="utf-8")
-            result = verify.main([
-                "validate-report", "--report", str(report), "--provenance", str(provenance),
-                "--candidate-sha", "f" * 40,
-            ])
+            with mock.patch.dict(os.environ, {"GH_TOKEN": "read-token"}):
+                with mock.patch.object(
+                    verify, "verify_saved_artifact", return_value=_test_artifact().report_identity(
+                        TEST_CANDIDATE_SHA, TEST_CANDIDATE_TREE,
+                    ),
+                ) as verify_artifact:
+                    result = verify.main([
+                        "validate-report", "--report", str(report),
+                        "--provenance", str(provenance), "--workspace", str(directory),
+                        "--repository", TEST_REPOSITORY,
+                        "--candidate-sha", TEST_CANDIDATE_SHA,
+                    ])
             self.assertEqual(0, result)
+            verify_artifact.assert_called_once_with(
+                TEST_REPOSITORY, directory, "read-token", TEST_CANDIDATE_SHA,
+                _provenance(), Path(verify.__file__).resolve().parents[2],
+            )
 
 
 class RuntimeFixtureSetupTest(unittest.TestCase):
@@ -766,7 +991,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "maven-central-rate-limited", captured.exception.failure_command_category,
         )
         self.assertEqual("command-exit", captured.exception.failure_class)
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "fixture-dependencies", "command-exit",
             failure_command_category=captured.exception.failure_command_category,
         )
@@ -802,7 +1027,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                     expected_category, runner["_maven_failure_category"](diagnostics),
                 )
 
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "fixture-dependencies", "command-exit",
             failure_command_category="repository=https://private.invalid/token",
         )
@@ -859,11 +1084,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             ),
         )
 
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "auth-registry", "command-exit",
             failure_command_category="auth-registry-hbase-permission-denied",
         )
-        plan_report = verify.failure_report(
+        plan_report = _failure_report(
             "f" * 40, "auth-registry", "command-exit",
             failure_command_category="auth-registry-plan-failed",
         )
@@ -887,7 +1112,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
             verify.validate_report(wrong_stage, "f" * 40, _provenance())
 
-        wrong_category = verify.failure_report(
+        wrong_category = _failure_report(
             "f" * 40, "auth-registry", "command-exit",
             failure_command_category="maven-build-failure",
         )
@@ -994,7 +1219,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             captured.exception.failure_command_category,
         )
         self.assertNotIn("private-marker", str(captured.exception))
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "auth-registry", "command-exit",
             failure_command_category=captured.exception.failure_command_category,
         )
@@ -1026,7 +1251,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
         run_command.assert_not_called()
         self.assertEqual("command-error", runner["_failure_class"](captured.exception))
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "table-initialization-command-execution", "command-error",
         )
         self.assertNotIn("private", json.dumps(report))
@@ -1053,7 +1278,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 fixture._run_private(["java"], "private command", timeout=1)
 
         self.assertEqual("command-error", runner["_failure_class"](captured.exception))
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "table-initialization-command-execution", "command-error",
         )
         self.assertNotIn("private", json.dumps(report))
@@ -1068,7 +1293,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertEqual("io-permission", failure_class)
         self.assertEqual("io-other", runner["_failure_class"](OSError(9999, "private")))
 
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "table-initialization-command-execution", failure_class,
         )
         report_text = json.dumps(report)
@@ -1100,7 +1325,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
                 runner["_safe_failure_detail"](exit_failure),
             )
-            report = verify.failure_report("f" * 40, "table-initialization-command-execution",
+            report = _failure_report("f" * 40, "table-initialization-command-execution",
                                            failure_class, failure_detail)
             self.assertEqual("failed", report["status"])
             report_text = json.dumps(report)
@@ -1201,7 +1426,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             self.assertEqual("command-exit", fallback_class)
             self.assertIsNone(fallback_detail)
             self.assertIsNone(fallback_state)
-            fallback_report = verify.failure_report(
+            fallback_report = _failure_report(
                 "f" * 40, "table-initialization-command-execution", fallback_class,
             )
             fallback_text = json.dumps(fallback_report)
@@ -1247,7 +1472,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             category, exception_class, _ = (
                 runner["_hbase_log_failure_diagnostics"](log, 0)
             )
-            report = verify.failure_report(
+            report = _failure_report(
                 "f" * 40,
                 "table-initialization-command-execution",
                 "java-timeout",
@@ -1281,7 +1506,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             category, exception_class, missing_class = (
                 runner["_hbase_log_failure_diagnostics"](log, 0)
             )
-            report = verify.failure_report(
+            report = _failure_report(
                 "f" * 40,
                 "table-initialization-command-execution",
                 "java-timeout",
@@ -1376,7 +1601,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             captured.exception.failure_missing_java_class,
         )
         diagnostics.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
-        safe_report = verify.failure_report(
+        safe_report = _failure_report(
             "f" * 40,
             fixture.failure_stage,
             captured.exception.failure_class,
@@ -1540,7 +1765,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 )
 
         self.assertEqual(expected_class, runner["_failure_class"](captured.exception))
-        report = verify.failure_report(
+        report = _failure_report(
             "f" * 40, "secure-hbase-fixture-compile", expected_class,
         )
         report_text = json.dumps(report)
@@ -1562,6 +1787,9 @@ class WorkflowContractTest(unittest.TestCase):
         workflow = (root / ".github" / "workflows" / "j59-3-e2e.yml").read_text(encoding="utf-8")
         self.assertIn("actions: read", workflow)
         self.assertNotIn("actions: write", workflow)
+        self.assertIn("\npermissions:\n  contents: read\n  actions: read\n", workflow)
+        self.assertNotIn("checks: read", workflow)
+        self.assertNotIn("pull-requests: read", workflow)
         self.assertNotIn("after_ci", workflow)
         self.assertNotIn("cache: maven", workflow)
         self.assertNotIn("distribution: jdkfile", workflow)
@@ -1570,8 +1798,44 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("${GITHUB_PATH}", workflow)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", workflow)
         self.assertIn("j59_3_e2e.py fetch", workflow)
+        self.assertIn("j59_3_e2e.py failure-report", workflow)
+        self.assertIn("--workspace", workflow)
         verifier = (root / "scripts" / "verify" / "j59_3_e2e.py").read_text(encoding="utf-8")
-        self.assertIn('J591_ARTIFACT = "j59-1-public-build-48540973738-1"', verifier)
+        self.assertIn("/pulls/{number}", verifier)
+        self.assertIn("/pulls/{pull_request.number}/files?per_page=100", verifier)
+        self.assertIn("/check-runs", verifier)
+        self.assertNotIn("48540973738", verifier)
+
+    def test_current_j592_contract_and_candidate_tree_must_match(self):
+        source_file = verify.PullRequestFile(
+            "config/examples/j59/secure-server.json", "modified", "c" * 40, None,
+        )
+        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
+              mock.patch.object(verify, "_candidate_blob_sha", return_value="c" * 40)):
+            self.assertEqual(
+                "d" * 40,
+                verify.validate_candidate_contract("f" * 40, (source_file,), Path(".")),
+            )
+        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
+              mock.patch.object(verify, "_candidate_blob_sha", return_value="e" * 40)):
+            with self.assertRaisesRegex(verify.E2EError, "does not contain the verified J59.2"):
+                verify.validate_candidate_contract("f" * 40, (source_file,), Path("."))
+        renamed_file = verify.PullRequestFile(
+            "config/examples/j59/secure-server-v2.json", "renamed", "c" * 40,
+            "config/examples/j59/secure-server.json",
+        )
+        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
+              mock.patch.object(
+                  verify, "_candidate_blob_sha",
+                  side_effect=lambda _candidate, path, _root: "c" * 40
+                  if path.endswith("secure-server-v2.json") else "b" * 40,
+              )):
+            with self.assertRaisesRegex(verify.E2EError, "verified J59.2 rename"):
+                verify.validate_candidate_contract("f" * 40, (renamed_file,), Path("."))
+        unsafe_file = verify.PullRequestFile("../outside", "added", "c" * 40, None)
+        with mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40):
+            with self.assertRaisesRegex(verify.E2EError, "unsafe repository path"):
+                verify.validate_candidate_contract("f" * 40, (unsafe_file,), Path("."))
 
 
 def _runtime_package(root: Path) -> Path:
@@ -1606,17 +1870,17 @@ def _runtime_package(root: Path) -> Path:
     return root
 
 
-def _write_build_summary(root: Path, *, checkout: str = verify.J591_HEAD,
+def _write_build_summary(root: Path, *, checkout: str = TEST_J591_HEAD,
                           checkout_kind: str = "pr-head") -> dict[str, object]:
-    source_tree = "c" * 40
-    base = "b" * 40
-    parents = [base, verify.J591_HEAD] if checkout_kind == "pr-merge" else [base]
+    source_tree = TEST_SOURCE_TREE
+    base = TEST_BASE_SHA
+    parents = [base, TEST_J591_HEAD] if checkout_kind == "pr-merge" else [base]
     summary = {
         "phase": "J09-reproducible",
         "checkout": checkout,
         "head": checkout,
         "source_tree": source_tree,
-        "pr_head": verify.J591_HEAD,
+        "pr_head": TEST_J591_HEAD,
         "base": base,
         "checkout_kind": checkout_kind,
         "parents": parents,
@@ -1642,13 +1906,7 @@ def _complete_evidence() -> dict[str, object]:
 def _candidate_report() -> dict[str, object]:
     return {
         **_complete_evidence(),
-        "candidate_sha": "f" * 40,
-        "j591_pr": verify.J591_PR,
-        "j591_head": verify.J591_HEAD,
-        "workflow_run_id": verify.J591_RUN_ID,
-        "artifact_name": verify.J591_ARTIFACT,
-        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
-        "j592_head": verify.J592_HEAD,
+        **_test_artifact().report_identity(TEST_CANDIDATE_SHA, TEST_CANDIDATE_TREE),
         "status": "passed",
         "endpoints": list(_endpoints()),
         "runtime_package": _provenance()["runtime_package"],
@@ -1663,20 +1921,56 @@ def _endpoints() -> tuple[str, str]:
 
 def _provenance() -> dict[str, object]:
     return {
-        "j591_pr": verify.J591_PR,
-        "j591_head": verify.J591_HEAD,
-        "workflow_run_id": verify.J591_RUN_ID,
-        "artifact_name": verify.J591_ARTIFACT,
-        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
-        "j592_head": verify.J592_HEAD,
+        **_test_artifact().report_identity(TEST_CANDIDATE_SHA, TEST_CANDIDATE_TREE),
+        "workflow_run_base_sha": TEST_BASE_SHA,
         "runtime_root": "artifact/public-build",
         "runtime_package": {
             "package_files": {"runtime/etcd-hbase": "a" * 64},
             "jars": {"server-0.1.0.jar": "b" * 64},
             "j591_image_id": "sha256:" + "a" * 64,
+            "source_checkout": TEST_J591_HEAD,
+            "source_tree": TEST_SOURCE_TREE,
+            "build_base_sha": TEST_BASE_SHA,
         },
         "status": "provenance-verified",
     }
+
+
+TEST_REPOSITORY = "Reidddddd/etcd-hbase"
+TEST_J591_HEAD = "1" * 40
+TEST_J592_HEAD = "2" * 40
+TEST_BASE_SHA = "3" * 40
+TEST_SOURCE_TREE = "4" * 40
+TEST_CANDIDATE_SHA = "f" * 40
+TEST_CANDIDATE_TREE = "e" * 40
+TEST_ARCHIVE_DIGEST = "a" * 64
+
+
+def _trusted_source() -> verify.TrustedSource:
+    return verify.TrustedSource(
+        TEST_REPOSITORY,
+        verify.PullRequestSource(
+            verify.J591_PR, TEST_J591_HEAD, "codex/j59.1", "Huginn-ghost/etcd-hbase",
+            TEST_BASE_SHA,
+        ),
+        verify.PullRequestSource(
+            verify.J592_PR, TEST_J592_HEAD, "codex/j59.2", TEST_REPOSITORY, TEST_BASE_SHA,
+        ),
+        (),
+    )
+
+
+def _test_artifact() -> verify.VerifiedArtifact:
+    return verify.VerifiedArtifact(
+        _trusted_source(), 70001, 3, TEST_BASE_SHA, 12,
+        "j59-1-public-build-70001-3", TEST_ARCHIVE_DIGEST,
+        "https://api.github.com/repos/Reidddddd/etcd-hbase/actions/artifacts/12/zip",
+    )
+
+
+def _failure_report(*args, **kwargs):
+    kwargs["verified_identity"] = _provenance()
+    return verify.failure_report(*args, **kwargs)
 
 
 if __name__ == "__main__":

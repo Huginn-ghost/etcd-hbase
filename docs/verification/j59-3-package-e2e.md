@@ -2,15 +2,16 @@
 
 J59.3a 使用已经发布的 J59.1a artifact 执行安全端到端验收。验证不从当前 checkout 构建或启动被测 Java 服务；只把 artifact 中 `runtime/` 的 launcher、依赖清单和 JAR 作为服务输入。临时 Java fixture 负责准备真实 HBase 与 Kerberos 环境，服务端仍由发布包启动。
 
-## 固定输入与 CI
+## 动态来源绑定与 CI
 
-`.github/workflows/j59-3-e2e.yml` 是单独的只读 workflow，触发于 PR、`main`、`merge_group` 和手动调度。它没有配置伪造的 `after_ci` 队列条件。workflow 通过 `actions: read` 查询并下载下列唯一 artifact，再独立核对 GitHub run 元数据、head、artifact 名称、API digest 和下载字节的 SHA-256：
+`.github/workflows/j59-3-e2e.yml` 是单独的只读 workflow，触发于 PR、`main`、`merge_group` 和手动调度。它没有配置伪造的 `after_ci` 队列条件。每次执行都通过 GitHub 公开 API 元数据解析当前 J59.1/J59.2 PR 和成功检查，并用 `actions: read` 查询 run、job 与 artifact；不会把某次 run 或 artifact ID 固化为永久输入：
 
-- J59.1 PR #93 head：`e2edb0a300ad55fcdf66656f46fa5b857e88f251`
-- Workflow run：`48540973738`
-- Artifact：`j59-1-public-build-48540973738-1`
-- Archive SHA-256：`522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0`
-- J59.2 安全配置 head：`1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0`
+- J59.1 PR #93 的当前 head/base 必须与精确的公开构建 workflow、成功的 GitHub Actions job 和 `pull_request` run 相符；run 中记录的 PR base 必须仍是当前 base。
+- Artifact 名由已验证的 run ID 与 attempt 构成。下载前校验来源 run/head、未过期状态和 GitHub archive digest，下载后再核对 archive 字节的 SHA-256。
+- J59.2 PR #107 必须以 `main` 为 base，并基于当前 J59.1 head。验证器将 GitHub 返回的完整文件/blob 清单与当前候选 commit tree 比较；候选 checkout SHA 还必须等于本次 workflow 的 `GITHUB_SHA`。
+- 生成报告和最终校验报告时都会解析实时来源；最终步骤重新核验 PR、成功 run/job、attempt、artifact 摘要及发行包清单，避免只信任先前生成的 provenance JSON。
+
+最初交付验证使用的 run `48540973738`、artifact `j59-1-public-build-48540973738-1` 及 archive digest `522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0` 是历史证据，不是后续 workflow 的固定输入。新成功 run/attempt 可按相同来源、摘要和候选树约束继续验证。
 
 验证器拒绝过期、重命名、来源 run/head 不符或摘要不符的 artifact；拒绝危险 ZIP 路径、符号链接、超限压缩包、JAR 清单与实际文件摘要不符、源码/测试 classpath 和非预期镜像证据。报告必须与本次 workflow checkout SHA 和已核验 provenance 一致。
 
@@ -45,7 +46,7 @@ CI 只上传 `report.json` 与 `provenance.json`。成功报告绑定候选 SHA�
 
 字段名即使来自较短的 JVM 错误消息，也必须是单个 Java 标识符。只有依赖族在固定集合内且所有标识符符合受限语法时才接受。诊断字段不转发异常消息、完整堆栈、路径、参数或凭据，且失败报告仍被拒绝。链接错误细分为类缺失、方法/字段缺失、不兼容类变更、验证或格式错误、版本不兼容、初始化、bootstrap 和 native link 错误；其他链接错误使用 `java-linkage`，原始 stderr 仍被丢弃。镜像密钥目录供容器读取时会转为服务 UID 所有；服务停止后，编排器先恢复临时目录的 runner 所有权和目录写权限，再由 `TemporaryDirectory` 删除，避免清理异常覆盖原始运行错误。凭据、原始异常、stderr、命令参数、配置中的私有路径、HBase/KDC 原始日志和完整 runtime 包不进入证据 artifact。缺字段、未批准诊断值、重复场景、失败/跳过场景或身份不一致都会使报告验证失败。
 
-workflow 的 J59.3 检查只证明本切片针对固定 J59.1 发布工件的安全服务路径。它不替代计划中的完整 M5 同候选验收，也不修改共享 M5 workflow 或 J59.4 runner。
+workflow 的 J59.3 检查只证明本切片针对本次实时解析并核验的 J59.1 发布工件的安全服务路径。它不替代计划中的完整 M5 同候选验收，也不修改共享 M5 workflow 或 J59.4 runner。
 
 作者与调度器的验证入口：
 
