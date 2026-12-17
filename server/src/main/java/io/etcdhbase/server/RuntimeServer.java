@@ -15,6 +15,7 @@ import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfigurationValidator;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.observability.RequestMetrics;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -516,8 +517,15 @@ public final class RuntimeServer implements AutoCloseable {
     Class<?> deepestClass = causes.isEmpty() ? null : causes.getLast().getClass();
     String causeName = deepestClass != null && classes.contains(deepestClass.getName())
         ? deepestClass.getSimpleName() : "unknown";
+    String identityReason = causes.stream()
+        .filter(BackendIdentityException.class::isInstance)
+        .map(BackendIdentityException.class::cast)
+        .map(BackendIdentityException::reason)
+        .findFirst()
+        .map(reason -> " identity_reason=" + reason.name())
+        .orElse("");
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + " category=" + failureCategory(failure, causes);
+        + identityReason + " category=" + failureCategory(failure, causes);
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {

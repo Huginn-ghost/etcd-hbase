@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -245,6 +246,24 @@ class RuntimeServerTest {
     assertEquals("runtime server failed classes=[java.io.IOException] cause=unknown category=io",
         RuntimeServer.failureDiagnostic(
             new IOException("private wrapper", new Throwable("private cause"))));
+  }
+
+  @Test
+  void reportsOnlyTheStableBackendIdentityReasonFromTheBoundedChain() {
+    var identityFailure = new BackendIdentityException(
+        BackendIdentityException.Reason.INSUFFICIENT_PERMISSION);
+    identityFailure.initCause(new IOException("private backend address"));
+    var failure = new IOException("private wrapper", new ExecutionException(identityFailure));
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "java.util.concurrent.ExecutionException,io.etcdhbase.spi.identity.BackendIdentityException,"
+        + "java.io.IOException] cause=IOException identity_reason=INSUFFICIENT_PERMISSION"
+        + " category=completion", RuntimeServer.failureDiagnostic(failure));
+
+    Throwable outsideBudget = identityFailure;
+    for (int index = 0; index < 8; index++) {
+      outsideBudget = new IOException("private wrapper", outsideBudget);
+    }
+    assertFalse(RuntimeServer.failureDiagnostic(outsideBudget).contains("identity_reason="));
   }
 
   private ObjectNode example() throws Exception {
