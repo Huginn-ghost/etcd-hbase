@@ -51,13 +51,14 @@ class AggregateEvidenceTest(unittest.TestCase):
                 kind = "failsafe-reports" if name.endswith("IT") else "surefire-reports"
                 path = directory / f"reports/{module}/target/{kind}/TEST-{name}.xml"
                 path.parent.mkdir(parents=True, exist_ok=True)
-                counts = {"tests": 1, "failures": 0, "errors": 0, "skipped": 0}
+                cases = M0_REQUIRED_CASES.get(name, {"contract"})
+                counts = {"tests": len(cases), "failures": 0, "errors": 0, "skipped": 0}
                 suite = ET.Element("testsuite", name=name, **{key: str(value) for key, value in counts.items()})
-                for case in M0_REQUIRED_CASES.get(name, {"contract"}):
+                for case in cases:
                     ET.SubElement(suite, "testcase", name=case)
                 ET.ElementTree(suite).write(path)
                 suites[name] = counts
-            summary = {"run": run, "test_execution": "passed", "tests": len(suites),
+            summary = {"run": run, "test_execution": "passed", "tests": sum(value["tests"] for value in suites.values()),
                        "failures": 0, "errors": 0, "skipped": 0, "suites": suites, "jars": jars}
             (directory / "summary.json").write_text(json.dumps(summary))
             builds.append({key: summary[key] for key in (
@@ -150,6 +151,19 @@ class AggregateEvidenceTest(unittest.TestCase):
                     validate_reproducible(self.root, source)
                 report.write_bytes(original)
         validate_reproducible(self.root, source)
+
+    def test_each_tck_cleanup_regression_is_required(self):
+        self.build_reports()
+        name = "io.etcdhbase.testkit.identity.IdentityProviderTckTest"
+        report = (self.root / f"reproducible/run-1/reports/testkit/target/surefire-reports/TEST-{name}.xml")
+        original = report.read_bytes()
+        for case in M0_REQUIRED_CASES[name]:
+            suite = ET.fromstring(original)
+            next(item for item in suite.findall("testcase") if item.get("name") == case).set("name", "missingCase")
+            ET.ElementTree(suite).write(report)
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "required Java testcase"):
+                validate_reproducible(self.root, {"checkout": "fixture"})
+        report.write_bytes(original)
 
     def test_index_rejects_tampered_unindexed_and_symlinked_files(self):
         (self.root / "summary.json").write_text('{"status":"failed"}')

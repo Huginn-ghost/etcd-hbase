@@ -1,6 +1,8 @@
 package io.etcdhbase.testkit.identity;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -63,17 +65,81 @@ class IdentityProviderTckTest {
     assertFalse(failure.getMessage().contains("rejected-password"));
   }
 
+  @Test
+  void closesCreatedProviderWhenSecondCreationFails() {
+    var fixture = new TestFixture();
+    fixture.failCreationAt = 2;
+    var failure = assertThrows(IllegalStateException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertSame(fixture.creationFailure, failure);
+    assertEquals(1, fixture.createdProviders.size());
+    assertTrue(fixture.createdProviders.get(0).closed);
+    assertTrue(fixture.createdProviders.get(0).drainCalls > 0);
+  }
+
+  @Test
+  void cleanupFailureDoesNotHideBodyFailureOrSkipOtherProviders() {
+    var fixture = new TestFixture();
+    fixture.rejectWithWrongReason = true;
+    fixture.failCloseAt = 1;
+    var failure = assertThrows(AssertionError.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofMillis(100)));
+    assertTrue(failure.getMessage().contains("expected=INVALID_CREDENTIALS"));
+    assertEquals(3, fixture.createdProviders.size());
+    for (var provider : fixture.createdProviders) {
+      assertTrue(provider.closed);
+      assertTrue(provider.drainCalls > 0);
+    }
+    assertEquals(1, failure.getSuppressed().length);
+    assertSame(fixture.closeFailure, failure.getSuppressed()[0]);
+  }
+
+  @Test
+  void drainTimeoutDoesNotHideBodyFailureOrSkipOtherProviders() {
+    var fixture = new TestFixture();
+    fixture.rejectWithWrongReason = true;
+    fixture.hangDrainAt = 1;
+    var failure = assertThrows(AssertionError.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofMillis(100)));
+    assertTrue(failure.getMessage().contains("expected=INVALID_CREDENTIALS"));
+    assertEquals(3, fixture.createdProviders.size());
+    for (var provider : fixture.createdProviders) {
+      assertTrue(provider.closed);
+      assertTrue(provider.drainCalls > 0);
+    }
+    assertEquals(1, failure.getSuppressed().length);
+    assertTrue(failure.getSuppressed()[0] instanceof java.util.concurrent.TimeoutException);
+  }
+
+  @Test
+  void cleanupFailureFailsAnOtherwiseSuccessfulCase() {
+    var fixture = new TestFixture();
+    fixture.failCloseAt = 1;
+    var failure = assertThrows(IllegalStateException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertSame(fixture.closeFailure, failure);
+    assertEquals(3, fixture.createdProviders.size());
+    assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.closed));
+  }
+
   private static final class TestFixture implements IdentityProviderTck.Fixture {
     private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
     private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");
     private final CountDownLatch pendingStarted = new CountDownLatch(1);
     private final AtomicBoolean pendingClosed = new AtomicBoolean();
     private final CopyOnWriteArrayList<char[]> providerSecrets = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<TestProvider> createdProviders = new CopyOnWriteArrayList<>();
+    private final IllegalStateException creationFailure = new IllegalStateException("creation failed");
+    private final IllegalStateException closeFailure = new IllegalStateException("close failed");
     private volatile TestProvider pendingProvider;
     private boolean rejectWithWrongReason;
     private boolean invalidateExistingIdentityOnRejectedCredentials;
     private boolean reserveCapacityAfterSuccessfulAuthentication;
     private boolean rejectFirstAuthenticationAfterRetirement;
+    private int creationAttempts;
+    private int failCreationAt;
+    private int failCloseAt;
+    private int hangDrainAt;
 
     @Override public String providerId() { return "tck"; }
     @Override public AuthenticationScope scope() { return scope; }
@@ -120,7 +186,11 @@ class IdentityProviderTckTest {
 
     @Override
     public BackendIdentityProvider createProvider(AuthenticationScope requestedScope) {
-      return new TestProvider(this, requestedScope);
+      int ordinal = ++creationAttempts;
+      if (ordinal == failCreationAt) throw creationFailure;
+      var provider = new TestProvider(this, requestedScope, ordinal);
+      createdProviders.add(provider);
+      return provider;
     }
 
     @Override
@@ -161,6 +231,7 @@ class IdentityProviderTckTest {
     private static final int MAXIMUM_IDENTITIES = 2;
     private final TestFixture fixture;
     private final AuthenticationScope scope;
+    private final int ordinal;
     private final Map<String, IdentityEntry> identities = new HashMap<>();
     private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private CompletableFuture<AuthorizedBackendIdentity> pending;
@@ -170,10 +241,12 @@ class IdentityProviderTckTest {
     private final Set<String> transientNegativeRejections = new java.util.HashSet<>();
     private boolean retirementNotificationPending;
     private boolean closed;
+    private int drainCalls;
 
-    TestProvider(TestFixture fixture, AuthenticationScope scope) {
+    TestProvider(TestFixture fixture, AuthenticationScope scope, int ordinal) {
       this.fixture = fixture;
       this.scope = scope;
+      this.ordinal = ordinal;
     }
 
     @Override public String providerId() { return "tck"; }
@@ -302,8 +375,9 @@ class IdentityProviderTckTest {
 
     @Override
     public synchronized CompletionStage<Void> drained() {
+      drainCalls++;
       completeDrainIfReady();
-      return drained;
+      return ordinal == fixture.hangDrainAt ? new CompletableFuture<>() : drained;
     }
 
     @Override
@@ -317,6 +391,7 @@ class IdentityProviderTckTest {
         pending.completeExceptionally(new BackendIdentityException(Reason.CANCELLED));
       }
       completeDrainIfReady();
+      if (ordinal == fixture.failCloseAt) throw fixture.closeFailure;
     }
 
     private synchronized void release(IdentityEntry entry) {

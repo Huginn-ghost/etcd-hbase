@@ -13,7 +13,8 @@ two accepted users, a third capacity probe, a rejected credential, and a control
 authentication. It also provides two configured scopes and a probe that can wait for and release a
 provider-owned resource from the pending attempt.
 
-The provider must be configured with at least two retained identity slots. The fixture's accepted
+The fixture must configure each provider with exactly two retained identity slots, so the third
+account exercises capacity exhaustion. The fixture's accepted
 accounts must make `AuthorizedBackendIdentity.subject()` equal the backend-attested account name.
 For a real backend fixture, successful authentication must execute the provider's actual backend
 identity and access verification before publishing the identity. Do not use a hand-built identity

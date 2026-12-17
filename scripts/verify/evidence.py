@@ -113,6 +113,10 @@ M0_JAVA_MODULES = (*JAVA_MODULES, "testkit")
 M0_REQUIRED_CASES = {
     "io.etcdhbase.testkit.identity.IdentityProviderTckTest": {
         "verifiesTheReusableIdentityProviderContract",
+        "closesCreatedProviderWhenSecondCreationFails",
+        "cleanupFailureDoesNotHideBodyFailureOrSkipOtherProviders",
+        "drainTimeoutDoesNotHideBodyFailureOrSkipOtherProviders",
+        "cleanupFailureFailsAnOtherwiseSuccessfulCase",
     },
     "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
         "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",

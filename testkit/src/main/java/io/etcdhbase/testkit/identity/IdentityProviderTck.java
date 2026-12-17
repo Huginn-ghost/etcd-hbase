@@ -8,6 +8,7 @@ import io.etcdhbase.spi.identity.BackendIdentityException;
 import io.etcdhbase.spi.identity.BackendIdentityException.Reason;
 import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
@@ -23,7 +24,7 @@ public final class IdentityProviderTck {
 
   private IdentityProviderTck() {}
 
-  /** Creates providers through the implementation's supported registration or discovery path. */
+  /** Creates providers through the supported path, configured with exactly two retained identity slots. */
   public interface Fixture {
     String providerId();
 
@@ -140,9 +141,17 @@ public final class IdentityProviderTck {
   private static void verifyIdentityAndIsolation(Fixture fixture, Duration timeout)
       throws Exception {
     AuthenticationScope scope = Objects.requireNonNull(fixture.scope(), "scope");
-    BackendIdentityProvider primary = fixture.createProvider(scope);
-    BackendIdentityProvider replica = fixture.createProvider(scope);
-    BackendIdentityProvider isolated = fixture.createProvider(fixture.otherScope());
+    try (var providers = new ProviderResources(timeout)) {
+      BackendIdentityProvider primary = providers.add(fixture.createProvider(scope));
+      BackendIdentityProvider replica = providers.add(fixture.createProvider(scope));
+      BackendIdentityProvider isolated = providers.add(fixture.createProvider(fixture.otherScope()));
+      verifyIdentityAndIsolation(fixture, timeout, scope, primary, replica, isolated);
+    }
+  }
+
+  private static void verifyIdentityAndIsolation(Fixture fixture, Duration timeout,
+      AuthenticationScope scope, BackendIdentityProvider primary, BackendIdentityProvider replica,
+      BackendIdentityProvider isolated) throws Exception {
     try (Account firstAccount = fixture.primaryAccount();
          Account secondAccount = fixture.secondAccount();
          Account rejectedAccount = fixture.rejectedAccount();
@@ -159,14 +168,8 @@ public final class IdentityProviderTck {
       AuthorizedBackendIdentity replicaIdentity =
           authenticate(replica, firstAccount, scope, timeout);
       verifyIdentity(replicaIdentity, firstAccount, fixture.providerId(), scope);
-      expectBorrowFailure(replica, first, Reason.INSUFFICIENT_PERMISSION);
-      expectBorrowFailure(replica, copyIdentity(replicaIdentity, first.contextRef()),
-          Reason.INSUFFICIENT_PERMISSION);
-      expectForgedIdentityRejected(primary, first, Reason.INSUFFICIENT_PERMISSION, timeout);
-      expectReason(primary.authenticate(firstCredentials, fixture.otherScope()),
-          Reason.INSUFFICIENT_PERMISSION, timeout);
-      expectReason(isolated.authenticate(firstCredentials, scope),
-          Reason.INSUFFICIENT_PERMISSION, timeout);
+      verifyProviderLocalReferences(primary, replica, first, replicaIdentity, timeout);
+      verifyScopeIsolation(fixture, primary, isolated, firstCredentials, scope, timeout);
 
       AuthorizedBackendIdentity second = authenticate(primary, secondAccount, scope, timeout);
       check(fixture.providerOwnedCredentialsCleared(),
@@ -178,9 +181,7 @@ public final class IdentityProviderTck {
       await(primary.retire(second), timeout);
       // A completed result or retirement need not release an outstanding notification slot.
       // Retry only transient capacity rejections while keeping the original identity active.
-      expectCredentialFailure(primary, rejectedAccount, scope, Reason.INVALID_CREDENTIALS, timeout);
-      expectCredentialFailure(primary, deniedAccount, scope,
-          Reason.INSUFFICIENT_PERMISSION, timeout);
+      verifyRejectedCredentials(primary, rejectedAccount, deniedAccount, scope, timeout);
       await(replica.retire(replicaIdentity), timeout);
       await(primary.verifyCurrentAccess(first), timeout);
       BackendIdentityBorrow stillActive = primary.borrow(first);
@@ -192,10 +193,77 @@ public final class IdentityProviderTck {
       isolated.close();
       await(isolated.drained(), timeout);
       await(primary.retire(first), timeout);
-    } finally {
-      closeAndDrain(replica, timeout);
-      closeAndDrain(isolated, timeout);
-      closeAndDrain(primary, timeout);
+    }
+  }
+
+  private static void verifyProviderLocalReferences(BackendIdentityProvider primary,
+      BackendIdentityProvider replica, AuthorizedBackendIdentity first,
+      AuthorizedBackendIdentity replicaIdentity, Duration timeout) {
+    expectBorrowFailure(replica, first, Reason.INSUFFICIENT_PERMISSION);
+    expectBorrowFailure(replica, copyIdentity(replicaIdentity, first.contextRef()),
+        Reason.INSUFFICIENT_PERMISSION);
+    expectForgedIdentityRejected(primary, first, Reason.INSUFFICIENT_PERMISSION, timeout);
+  }
+
+  private static void verifyScopeIsolation(Fixture fixture, BackendIdentityProvider primary,
+      BackendIdentityProvider isolated, BackendCredentials credentials, AuthenticationScope scope,
+      Duration timeout) {
+    expectReason(primary.authenticate(credentials, fixture.otherScope()), Reason.INSUFFICIENT_PERMISSION, timeout);
+    expectReason(isolated.authenticate(credentials, scope), Reason.INSUFFICIENT_PERMISSION, timeout);
+  }
+
+  private static void verifyRejectedCredentials(BackendIdentityProvider provider, Account rejected,
+      Account denied, AuthenticationScope scope, Duration timeout) throws Exception {
+    expectCredentialFailure(provider, rejected, scope, Reason.INVALID_CREDENTIALS, timeout);
+    expectCredentialFailure(provider, denied, scope, Reason.INSUFFICIENT_PERMISSION, timeout);
+  }
+
+  /** Owns every provider as soon as creation succeeds, including partial fixture assembly. */
+  private static final class ProviderResources implements AutoCloseable {
+    private final Duration timeout;
+    private final ArrayList<BackendIdentityProvider> providers = new ArrayList<>();
+
+    private ProviderResources(Duration timeout) { this.timeout = timeout; }
+
+    private BackendIdentityProvider add(BackendIdentityProvider provider) {
+      providers.add(Objects.requireNonNull(provider, "fixture returned a null provider"));
+      return provider;
+    }
+
+    @Override
+    public void close() throws Exception {
+      Throwable failure = null;
+      boolean interrupted = false;
+      var drains = new ArrayList<CompletionStage<Void>>();
+      for (var provider : providers) {
+        try { provider.close(); }
+        catch (Throwable closeFailure) {
+          if (closeFailure instanceof InterruptedException) interrupted = true;
+          failure = append(failure, closeFailure);
+        }
+        try { drains.add(Objects.requireNonNull(provider.drained(), "provider returned a null drain")); }
+        catch (Throwable drainFailure) {
+          if (drainFailure instanceof InterruptedException) interrupted = true;
+          failure = append(failure, drainFailure);
+        }
+      }
+      for (var drain : drains) {
+        try { await(drain, timeout); }
+        catch (Throwable drainFailure) {
+          if (drainFailure instanceof InterruptedException) interrupted = true;
+          failure = append(failure, drainFailure);
+        }
+      }
+      if (interrupted) Thread.currentThread().interrupt();
+      if (failure instanceof Exception exception) throw exception;
+      if (failure instanceof Error error) throw error;
+      if (failure != null) throw new AssertionError("provider cleanup failed", failure);
+    }
+
+    private static Throwable append(Throwable primary, Throwable additional) {
+      if (primary == null) return additional;
+      if (primary != additional) primary.addSuppressed(additional);
+      return primary;
     }
   }
 
