@@ -1,0 +1,14 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J60.1",
+  "scenario_ids": ["J60.1-smoke"],
+  "operations": ["CreateCollection", "Insert", "Flush", "CreateIndex", "Load", "Search", "DropCollection"],
+  "not_covered": [
+    "multi-replica failover",
+    "HA leader transition",
+    "CDC replication",
+    "TSO failure and recovery",
+    "read cache enablement and invalidation",
+    "full Milvus catalog and metadata consumer coverage"
+  ]
+}

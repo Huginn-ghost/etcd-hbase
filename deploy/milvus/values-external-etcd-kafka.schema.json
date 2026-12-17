@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "etcd-hbase-milvus-external-etcd-kafka/v1",
+  "title": "Milvus v3.0.1 external etcd and Kafka smoke values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["etcd", "mq", "kafka", "milvus"],
+  "$defs": {
+    "etcdEndpoint": {
+      "type": "string",
+      "pattern": "^(?:https://)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*:[1-9][0-9]{0,4}$"
+    },
+    "kafkaBroker": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*:[1-9][0-9]{0,4}(?:,[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*:[1-9][0-9]{0,4})*$"
+    }
+  },
+  "properties": {
+    "etcd": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["use", "endpoints", "auth", "rootPath", "metaSubPath", "kvSubPath", "configSubPath", "requestTimeoutMs", "paginationSize"],
+      "properties": {
+        "use": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["embed"],
+          "properties": {"embed": {"const": false}}
+        },
+        "endpoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/etcdEndpoint"}
+        },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "secretName"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "secretName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"}
+          }
+        },
+        "rootPath": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._/-]+$"},
+        "metaSubPath": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._/-]+$"},
+        "kvSubPath": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._/-]+$"},
+        "configSubPath": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._/-]+$"},
+        "requestTimeoutMs": {"type": "integer", "minimum": 1, "maximum": 600000},
+        "paginationSize": {"type": "integer", "minimum": 1, "maximum": 1000000}
+      }
+    },
+    "mq": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {"type": {"const": "kafka"}}
+    },
+    "kafka": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address"],
+          "properties": {"address": {"$ref": "#/$defs/kafkaBroker"}}
+    },
+    "milvus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "auth", "topology", "components"],
+      "properties": {
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {"enabled": {"type": "boolean"}}
+        },
+        "topology": {"const": "smoke-minimal"},
+        "components": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rootCoordinator", "queryCoordinator", "dataCoordinator", "indexCoordinator", "proxy", "queryNode", "dataNode", "indexNode"],
+          "properties": {
+            "rootCoordinator": {"const": 1},
+            "queryCoordinator": {"const": 1},
+            "dataCoordinator": {"const": 1},
+            "indexCoordinator": {"const": 1},
+            "proxy": {"const": 1},
+            "queryNode": {"const": 1},
+            "dataNode": {"const": 1},
+            "indexNode": {"const": 1}
+          }
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tag", "digest"],
+          "properties": {
+            "tag": {"const": "v3.0.1"},
+            "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+          }
+        }
+      }
+    }
+  }
+}
