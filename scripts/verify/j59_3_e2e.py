@@ -307,7 +307,10 @@ def validate_artifact_metadata(
         raise E2EError("J59.1 artifact is not bound to the verified workflow run and head")
     artifact_id = artifact.get("id")
     digest_value = artifact.get("digest")
-    digest_match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest_value or "")
+    digest_match = (
+        re.fullmatch(r"sha256:([0-9a-f]{64})", digest_value)
+        if isinstance(digest_value, str) else None
+    )
     if type(artifact_id) is not int or artifact_id <= 0 or digest_match is None:
         raise E2EError("J59.1 artifact ID or archive digest is invalid")
     return artifact_id, digest_match.group(1)
@@ -937,7 +940,7 @@ def _validated_report_identity(value: dict[str, object]) -> dict[str, object]:
     )
     if value.get("artifact_name") != expected_name:
         raise E2EError("J59.3 artifact name does not match its run and attempt")
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", value["artifact_digest"]):
+    if not SHA256.fullmatch(value["artifact_digest"]):
         raise E2EError("J59.3 artifact digest is invalid")
     return {field: value[field] for field in REPORT_IDENTITY_FIELDS}
 

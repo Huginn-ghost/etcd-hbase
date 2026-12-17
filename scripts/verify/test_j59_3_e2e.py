@@ -115,7 +115,8 @@ class ArtifactBindingTest(unittest.TestCase):
             {**artifact, "name": "same-label-different-artifact"},
             {**artifact, "run_id": 70002},
             {**artifact, "workflow_run": {"id": 70002, "head_sha": source.j591.head_sha}},
-            {**artifact, "digest": "sha256:" + "0" * 64},
+            {**artifact, "digest": "sha256:not-a-digest"},
+            {**artifact, "digest": 123},
             {**artifact, "expired": True},
             {**artifact, "workflow_run": {"id": 70001, "head_sha": "0" * 40}},
         ):
