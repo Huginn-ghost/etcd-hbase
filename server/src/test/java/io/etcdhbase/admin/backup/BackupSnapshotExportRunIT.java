@@ -90,7 +90,7 @@ public final class BackupSnapshotExportRunIT {
   private static final SnapshotPinConfiguration PINS =
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
-      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0);
+      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
 
   private static final long EXPIRING_LEASE = 57_501;
   private static final long LIVE_LEASE = 57_502;

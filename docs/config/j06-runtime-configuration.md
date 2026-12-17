@@ -15,7 +15,7 @@ scripts/dev/runtime-server.sh --config config/examples/j06/server.json
 
 每个 listener 独立限制并发请求数、单条入站 RPC 字节及一次调用累计 protobuf 请求字节。没有排队实现，因此 `max_queued_requests` 必须为 0；超额立即返回 RESOURCE_EXHAUSTED。scanner 上限在当前配置中预留给存储 adapter，尚无生产业务 scanner 路径，不能将此字段视为生产表级配额已实现。排队、提交等待、连接池等业务指标随实际 owner 实现，不填虚假测量值。
 
-每个 table group 的 Owner mutation 使用独立串行队列：一个 active 加最多 `max_queued_owner_mutations` 个 waiting，缺省为 7，允许显式设为 0..7。该配置只影响 Owner mutation 登记路径，不改变单 worker 串行提交，也不增加 RPC 入口排队；既有 mutation 队列字节预算继续独立限制总保留字节。
+每个 table group 的 Owner mutation 使用独立串行队列：普通 lane 总占用上限为 `max_queued_owner_mutations + 1`，包含该 lane 的 active 项；当其他 lane 占据 active 时，所有普通槽位都可能处于等待状态。配置缺省为 7，允许显式设为 0..7。该配置只影响 Owner mutation 登记路径，不改变单 worker 串行提交，也不增加 RPC 入口排队；既有 mutation 队列字节预算继续独立限制总保留字节。
 
 RequestScope 使用 monotonic deadline；gRPC 采用客户端和服务端预算中较早的 deadline，超时会终止调用。取消、异常和正常完成首先停止接收新工作；有界清理执行器接管释放工作，scope 和 gRPC context 清理均完成后才归还一次准入额度并记录 cleanup 结果。资源清理或 future 的同步完成回调不在共享 deadline 线程执行；取消后取得的资源立即关闭。清理失败按数量记录，继续清理其他资源；致命 Error 在清理后传播。观测失败单独计数，不能改变业务结果或泄漏额度。handler 异常在协议边界映射为安全状态，原始异常/metadata/请求内容不进入请求日志。
 

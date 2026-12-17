@@ -180,7 +180,7 @@ class RuntimeConfigurationSchemaTest {
       assertEquals(expectedValues, schemaValues, path + " enum values");
     } else if (javaType == String.class) {
       assertEquals("string", resolve(root, fieldSchema).path("type").asText(), path);
-    } else if (javaType == int.class || javaType == long.class || javaType == Integer.class) {
+    } else if (javaType == int.class || javaType == long.class) {
       assertEquals("integer", resolve(root, fieldSchema).path("type").asText(), path);
     } else {
       throw new AssertionError("Unsupported runtime type at " + path + ": " + fieldType);

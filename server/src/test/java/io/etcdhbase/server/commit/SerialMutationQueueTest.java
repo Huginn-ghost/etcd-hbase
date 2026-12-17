@@ -24,6 +24,43 @@ import org.junit.jupiter.api.Test;
 
 class SerialMutationQueueTest {
   @Test
+  void reservedActiveAllowsAllRegularSlotsToWait() throws Exception {
+    for (int configured : new int[] {0, 7}) {
+      var queue = new SerialMutationQueue(configured, 100, 1, 100, Duration.ofSeconds(10));
+      var scopes = new ArrayList<RequestScope>();
+      var work = new CompletableFuture<String>();
+      var started = new CountDownLatch(1);
+      try {
+        var reservedScope = RequestScope.withoutDeadline();
+        scopes.add(reservedScope);
+        var reserved = queue.submitReserved(1, reservedScope, ignored -> {
+          started.countDown();
+          return work;
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        var accepted = new ArrayList<CompletableFuture<String>>();
+        for (int slot = 0; slot < configured + 1; slot++) {
+          var scope = RequestScope.withoutDeadline();
+          scopes.add(scope);
+          accepted.add(queue.submit(1, scope, ignored -> CompletableFuture.completedFuture("regular")));
+        }
+        assertEquals(configured + 1, queue.snapshot().waiting());
+        var rejectedScope = RequestScope.withoutDeadline();
+        scopes.add(rejectedScope);
+        assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
+            queue.submit(1, rejectedScope, ignored -> CompletableFuture.completedFuture("unexpected")));
+        work.complete("reserved");
+        assertEquals("reserved", reserved.get(5, TimeUnit.SECONDS));
+        for (var result : accepted) assertEquals("regular", result.get(5, TimeUnit.SECONDS));
+      } finally {
+        work.complete("finish");
+        scopes.forEach(RequestScope::close);
+        closeAndAssertDrained(queue);
+      }
+    }
+  }
+
+  @Test
   void elapsedQueuedDeadlinePreventsDispatchBeforeCancellationCallback() throws Exception {
     var queue = new SerialMutationQueue(1, 100, Duration.ofSeconds(10));
     var firstScope = RequestScope.withoutDeadline();

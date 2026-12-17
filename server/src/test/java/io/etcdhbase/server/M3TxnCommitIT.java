@@ -274,7 +274,7 @@ class M3TxnCommitIT {
     private void assertFailedReadPinReturnsError() throws Exception {
       var evidence = new CancellationEvidence(new AtomicInteger(), new AtomicInteger(), new AtomicReference<>());
       var harness = new PinFailureHarness(new AtomicBoolean(), new CountDownLatch(1), new CompletableFuture<>());
-      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 4, 0);
+      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
       try (var server = Bootstrap.startConfigured(new RuntimeConfiguration.Listener(
           "m3-read-pin-failure", "127.0.0.1", 0, environment.system().tableGroupId()), resources,
           pinFailureService(harness))) {
@@ -878,7 +878,7 @@ class M3TxnCommitIT {
           stores.clusterId(), 1, 1_572_864, stores.control(), relay, stores.invocationResults(),
           readOnly, budgets, reservation(), worker, new RequestMetrics());
       var service = new KvService((request, observer) -> observer.onError(Status.UNIMPLEMENTED.asRuntimeException()), gateway);
-      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 4, 0);
+      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
       try {
         runDroppedReplyServer(service, resources, dropReply, lastRequest);
       } finally {

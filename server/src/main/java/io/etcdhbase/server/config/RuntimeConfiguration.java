@@ -104,11 +104,5 @@ public record RuntimeConfiguration(
               : maxQueuedOwnerMutations);
     }
 
-    /** Source-compatible constructor for configurations created before the Owner wait queue. */
-    public ResourceBudgets(int maxConfigBytes, int maxConcurrentRequests, int requestDeadlineMs,
-        int maxRpcBytes, int maxRequestBytes, int maxScannersPerTable, int maxQueuedRequests) {
-      this(maxConfigBytes, maxConcurrentRequests, requestDeadlineMs, maxRpcBytes, maxRequestBytes,
-          maxScannersPerTable, maxQueuedRequests, DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
-    }
   }
 }

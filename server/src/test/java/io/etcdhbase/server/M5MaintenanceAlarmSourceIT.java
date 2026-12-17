@@ -501,7 +501,7 @@ class M5MaintenanceAlarmSourceIT {
         List.of(new RuntimeConfiguration.Listener("m5-alarm", "127.0.0.1", 0, "local")),
         initial.hbaseProfiles(), initial.saltProfiles(), initial.tableGroups(),
         new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-            4 << 20, 4 << 20, 4, 0));
+            4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS));
   }
 
   private static M3RuntimeConfiguration activation(String memberId) {

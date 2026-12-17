@@ -52,7 +52,7 @@ class BootstrapTest {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
         "startup", "127.0.0.1", 0, "group");
     var limits = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
-        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
     var physical = new CompletableFuture<Void>();
     var auth = new AuthService((request, observer) -> {
@@ -93,7 +93,7 @@ class BootstrapTest {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
         "startup", "127.0.0.1", 0, "group");
     var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
-        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var lifecycle = new RuntimeLifecycle(java.util.Set.of("group"));
     var cluster = new ClusterService((request, observer) -> {
       observer.onNext(Rpc.MemberListResponse.getDefaultInstance());
@@ -217,7 +217,7 @@ class BootstrapTest {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
         "j50-auth", "127.0.0.1", 0, "group");
     var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
-        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var auth = new AuthService((request, observer) -> {
       observer.onNext(Rpc.AuthenticateResponse.newBuilder().setToken("opaque-token").build());
       observer.onCompleted();
@@ -245,7 +245,7 @@ class BootstrapTest {
     var listener = new io.etcdhbase.server.config.RuntimeConfiguration.Listener(
         "member-list", "127.0.0.1", 0, "group");
     var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
-        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+        65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var cluster = new ClusterService((request, observer) -> {
       observer.onNext(Rpc.MemberListResponse.newBuilder()
           .addMembers(Rpc.Member.newBuilder().setID(17)).build());
@@ -280,7 +280,7 @@ class BootstrapTest {
           new io.etcdhbase.server.config.RuntimeConfiguration.Tls(
               certificate.certificate().toString(), certificate.privateKey().toString()));
       var resources = new io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets(
-          65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+          65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, io.etcdhbase.server.config.RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
       var auth = new AuthService((request, observer) -> {
         observer.onNext(Rpc.AuthenticateResponse.newBuilder().setToken("tls-token").build());
         observer.onCompleted();

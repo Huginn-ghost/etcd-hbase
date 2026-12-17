@@ -35,7 +35,7 @@ import org.junit.jupiter.api.io.TempDir;
 class M3CacheRuntimeIT {
   @TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temporaryDirectory;
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
-      new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0);
+      new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
 
   @Test
   void serviceOwnsCacheAndPreservesCurrentBarriersOnBothLayouts() throws Exception {

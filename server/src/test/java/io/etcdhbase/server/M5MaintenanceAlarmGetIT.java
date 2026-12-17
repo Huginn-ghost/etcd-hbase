@@ -65,7 +65,7 @@ class M5MaintenanceAlarmGetIT {
   private static final SnapshotPinConfiguration PINS =
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
-      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0);
+      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
   private static final Duration RPC_TIMEOUT = Duration.ofSeconds(15);
 
   @Test

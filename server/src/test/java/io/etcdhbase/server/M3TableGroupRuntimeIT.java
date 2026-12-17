@@ -83,7 +83,7 @@ class M3TableGroupRuntimeIT {
   private static final ByteKey SNAPSHOT_PIN_INITIALIZATION_ID = ByteKey.copyOf(
       new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x01});
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
-      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0);
+      new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
 
   @Test
   void realRuntimeRecoversAndRetainsHeaderIdentityOnBothLayouts() throws Exception {

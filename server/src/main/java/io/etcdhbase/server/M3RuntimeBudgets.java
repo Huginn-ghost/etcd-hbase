@@ -80,7 +80,7 @@ final class M3RuntimeBudgets {
       }
     }
     // This queue belongs to finite-page scans within already admitted requests. It does not
-    // enable an external mutation request queue (which remains disabled for this runtime).
+    // enable RPC admission queuing; the Owner mutation lane has its own independent capacity.
     long scanQueueBytes = Math.min(memory, Math.multiplyExact((long) requests,
         Math.addExact(256L, Math.multiplyExact(3L, resources.maxRequestBytes()))));
     var global = new BudgetManager.Limits(requests, requests, operations, scanners, cleanup, scanQueueBytes, memory);

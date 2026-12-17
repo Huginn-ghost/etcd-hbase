@@ -332,7 +332,7 @@ class AuthRegistryAdminCommandTest {
 
   private Rpc.AuthStatusResponse authStatus(AuthSessionService sessions) throws Exception {
     var listener = new RuntimeConfiguration.Listener("test", "127.0.0.1", 0, "local");
-    var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0);
+    var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 3_000, 1_048_576, 2_097_152, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var handler = new AuthStatusRpcHandler(sessions::readAuthConfiguration,
         scope -> CompletableFuture.completedFuture(Rpc.ResponseHeader.getDefaultInstance()));
     try (var server = Bootstrap.startConfigured(listener, budgets, new KvService(), new LeaseService(),

@@ -64,7 +64,7 @@ class M3RuntimeIT {
         var config = new RuntimeConfiguration(initialization.schemaVersion(),
             List.of(new RuntimeConfiguration.Listener("m3-local", "127.0.0.1", 0, "local")),
             initialization.hbaseProfiles(), initialization.saltProfiles(), initialization.tableGroups(),
-            new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0));
+            new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000, 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS));
         RuntimeObservation firstRun = startConfiguredRuntime(config, firstActivation, initialized.clusterId());
         verifyPutMetrics(firstRun.metrics());
         verifyEmbeddedRestart(plan, initializer, identity, config, firstRun.response());
@@ -97,7 +97,7 @@ class M3RuntimeIT {
             List.of(new RuntimeConfiguration.Listener("long-result", "127.0.0.1", 0, "local")),
             initialization.hbaseProfiles(), initialization.saltProfiles(), initialization.tableGroups(),
             new RuntimeConfiguration.ResourceBudgets(65_536, 2,
-                Math.toIntExact(LONG_QUERY_DEADLINE.toMillis()), 4 << 20, 4 << 20, 4, 0));
+                Math.toIntExact(LONG_QUERY_DEADLINE.toMillis()), 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS));
         try (var server = RuntimeServer.startM3(configuration, activation)) {
           verifyLongDeadlineWrites(server.boundListeners().getFirst().port());
         }
