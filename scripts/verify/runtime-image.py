@@ -105,6 +105,14 @@ def _prepare_image_probe(output):
     return lock, dockerfile, probe_directory
 
 
+def _append_anonymous_retry_log(log, retry_log):
+    if not retry_log.is_file():
+        return
+    with log.open("ab") as combined, retry_log.open("rb") as retry:
+        combined.write(b"\n--- anonymous public registry retry ---\n")
+        shutil.copyfileobj(retry, combined)
+
+
 def _build_image(docker, runtime, lock, dockerfile, image, token):
     command = [*docker.prefix, "build", "--platform", lock["platform"], "--network", "none", "--pull",
                "--force-rm", "--label", "etcd-hbase.m0.verify=" + token, "--file", str(dockerfile),
@@ -127,11 +135,7 @@ def _build_image(docker, runtime, lock, dockerfile, image, token):
         try:
             result = run_logged(command, retry_log, ROOT, timeout=remaining, environment=environment)
         finally:
-            if retry_log.is_file():
-                with log.open("ab") as combined:
-                    combined.write(b"\n--- anonymous public registry retry ---\n")
-                    with retry_log.open("rb") as retry:
-                        shutil.copyfileobj(retry, combined)
+            _append_anonymous_retry_log(log, retry_log)
     if result:
         raise ValueError("runtime image build failed")
 
