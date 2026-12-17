@@ -122,6 +122,18 @@ class IdentityProviderTckTest {
     assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.closed));
   }
 
+  @Test
+  void repeatedCleanupExceptionDoesNotReplaceTheSameBodyFailure() {
+    var fixture = new TestFixture();
+    fixture.failCloseAt = 3;
+    var failure = assertThrows(IllegalStateException.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertSame(fixture.closeFailure, failure);
+    assertEquals(3, fixture.createdProviders.size());
+    assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.closed));
+    assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.drainCalls > 0));
+  }
+
   private static final class TestFixture implements IdentityProviderTck.Fixture {
     private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
     private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");

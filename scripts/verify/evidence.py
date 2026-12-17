@@ -117,6 +117,7 @@ M0_REQUIRED_CASES = {
         "cleanupFailureDoesNotHideBodyFailureOrSkipOtherProviders",
         "drainTimeoutDoesNotHideBodyFailureOrSkipOtherProviders",
         "cleanupFailureFailsAnOtherwiseSuccessfulCase",
+        "repeatedCleanupExceptionDoesNotReplaceTheSameBodyFailure",
     },
     "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
         "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",

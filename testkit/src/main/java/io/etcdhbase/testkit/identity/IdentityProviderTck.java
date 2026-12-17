@@ -141,11 +141,18 @@ public final class IdentityProviderTck {
   private static void verifyIdentityAndIsolation(Fixture fixture, Duration timeout)
       throws Exception {
     AuthenticationScope scope = Objects.requireNonNull(fixture.scope(), "scope");
-    try (var providers = new ProviderResources(timeout)) {
+    var providers = new ProviderResources(timeout);
+    Throwable primaryFailure = null;
+    try {
       BackendIdentityProvider primary = providers.add(fixture.createProvider(scope));
       BackendIdentityProvider replica = providers.add(fixture.createProvider(scope));
       BackendIdentityProvider isolated = providers.add(fixture.createProvider(fixture.otherScope()));
       verifyIdentityAndIsolation(fixture, timeout, scope, primary, replica, isolated);
+    } catch (Exception | Error failure) {
+      primaryFailure = failure;
+      throw failure;
+    } finally {
+      providers.close(primaryFailure);
     }
   }
 
@@ -219,7 +226,7 @@ public final class IdentityProviderTck {
   }
 
   /** Owns every provider as soon as creation succeeds, including partial fixture assembly. */
-  private static final class ProviderResources implements AutoCloseable {
+  private static final class ProviderResources {
     private final Duration timeout;
     private final ArrayList<BackendIdentityProvider> providers = new ArrayList<>();
 
@@ -230,8 +237,7 @@ public final class IdentityProviderTck {
       return provider;
     }
 
-    @Override
-    public void close() throws Exception {
+    private void close(Throwable primaryFailure) throws Exception {
       Throwable failure = null;
       boolean interrupted = false;
       var drains = new ArrayList<CompletionStage<Void>>();
@@ -239,28 +245,33 @@ public final class IdentityProviderTck {
         try { provider.close(); }
         catch (Throwable closeFailure) {
           if (closeFailure instanceof InterruptedException) interrupted = true;
-          failure = append(failure, closeFailure);
+          failure = append(failure, closeFailure, primaryFailure);
         }
         try { drains.add(Objects.requireNonNull(provider.drained(), "provider returned a null drain")); }
         catch (Throwable drainFailure) {
           if (drainFailure instanceof InterruptedException) interrupted = true;
-          failure = append(failure, drainFailure);
+          failure = append(failure, drainFailure, primaryFailure);
         }
       }
       for (var drain : drains) {
         try { await(drain, timeout); }
         catch (Throwable drainFailure) {
           if (drainFailure instanceof InterruptedException) interrupted = true;
-          failure = append(failure, drainFailure);
+          failure = append(failure, drainFailure, primaryFailure);
         }
       }
       if (interrupted) Thread.currentThread().interrupt();
+      if (primaryFailure != null) {
+        if (failure != null) primaryFailure.addSuppressed(failure);
+        return;
+      }
       if (failure instanceof Exception exception) throw exception;
       if (failure instanceof Error error) throw error;
       if (failure != null) throw new AssertionError("provider cleanup failed", failure);
     }
 
-    private static Throwable append(Throwable primary, Throwable additional) {
+    private static Throwable append(Throwable primary, Throwable additional, Throwable bodyFailure) {
+      if (additional == bodyFailure) return primary;
       if (primary == null) return additional;
       if (primary != additional) primary.addSuppressed(additional);
       return primary;
