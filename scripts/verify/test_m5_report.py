@@ -1663,11 +1663,13 @@ class M5J52ReportTest(unittest.TestCase):
             original = (Path(__file__).parents[2] / "server/pom.xml").read_text(encoding="utf-8")
             pom.write_text(original, encoding="utf-8")
             m5_report._validate_maven_profile(repo, "server", "m5-j52-public")
+            forks = "<forkCount>1</forkCount>\n              <reuseForks>false</reuseForks>\n              <runOrder>alphabetical</runOrder>"
+            self.assertEqual(1, original.count(forks))
             for invalid in (
                     original.replace("**/J52PhysicalCompactIT.java", "**/MissingIT.java"),
                     original.replace("**/J52PhysicalCompactRecoveryIT.java", "**/MissingRecoveryIT.java"),
-                    original.replace("<forkCount>2</forkCount>", "<forkCount>1</forkCount>"),
-                    original.replace("<forkCount>2</forkCount>", "<forkCount>3</forkCount>"),
+                    original.replace(forks, forks.replace("<forkCount>1</forkCount>", "<forkCount>2</forkCount>")),
+                    original.replace(forks, forks.replace("<forkCount>1</forkCount>", "<forkCount>3</forkCount>")),
                     original.replace("**/M5AuthenticateGatewayProcessIT.java", "**/MissingAuthIT.java"),
                     original.replace("<reuseForks>false</reuseForks>", "")):
                 pom.write_text(invalid, encoding="utf-8")

@@ -139,7 +139,7 @@ scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52
 
 这 8 个场景分为两个类入口：原 `J52PhysicalCompactIT` 保留 6 个协议、零 revision 和读保护边界场景；`J52PhysicalCompactRecoveryIT` 执行 2 个跨副本接管、取消与进程恢复场景。共同的真实操作与断言放在 `J52PhysicalCompactScenario`，每个入口为当前用例创建独立 scenario，不以继承共享可变状态。各用例继续覆盖原有两种 layout、独立临时目录、UUID namespace 和资源排空。
 
-J52 server 的 Failsafe profile 固定两个 worker JVM，按类分配且 `reuseForks=false`；不在同一个 JVM 内并行这些方法，避免 Kerberos/Hadoop 全局状态交叉。HBase 模块仍为一个 fork。两个 worker 的限制不包含它们各自启动并负责关闭的临时 HBase 和运行时子进程，并发后内存、端口与耗时须由当前候选 CI 核实，不承诺固定加速比例。
+J52 server 的 Failsafe profile 固定一个 worker JVM，且 `reuseForks=false`；测试类依次执行，每类使用独立 JVM，避免多个临时 HBase 和运行时子进程同时竞争同一 runner，并隔离 Kerberos/Hadoop 全局状态。HBase 模块也使用一个 fork。串行后的实际耗时和检查结果以当前候选 CI 为准。
 
 任务登记表、精确 Maven selector、profile include 及必选报告集合同时登记两组。任一恢复场景或入口被遗漏、profile 丢失入口、fork 数偏离上述约定或 JVM 被复用，门禁均拒绝通过；最终报告必须包含全部原有 8 个方法，不能以只运行较快分片代替完整 J52 验证。运行命令和原生 oracle 不变。
 
