@@ -11,11 +11,6 @@
   <dependencies>
     <dependency>
       <groupId>io.etcdhbase</groupId>
-      <artifactId>protocol</artifactId>
-      <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>io.etcdhbase</groupId>
       <artifactId>spi</artifactId>
       <version>${project.version}</version>
     </dependency>

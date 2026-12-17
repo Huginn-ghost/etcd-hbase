@@ -74,6 +74,7 @@ public final class HBaseBackendIdentityProvider
   private final Map<String, Attempt> contexts = new HashMap<>();
   private final LinkedHashMap<String, AuthorizedBackendIdentity> retiredIdentities =
       new LinkedHashMap<>();
+  private CompletableFuture<Void> contextsDrained = CompletableFuture.completedFuture(null);
   private final ThreadPoolExecutor workers;
   private final ThreadPoolExecutor completions;
   private final ThreadPoolExecutor notifications;
@@ -175,11 +176,13 @@ public final class HBaseBackendIdentityProvider
 
   @Override
   public CompletionStage<Void> drained() {
-    return accessChecksDrained().thenRun(() -> {
-      if (!isFullyDrained()) {
-        throw new IllegalStateException("backend identity provider cleanup remains outstanding");
-      }
-    });
+    CompletableFuture<Void> contextDrain;
+    CompletableFuture<Void> accessCheckDrain;
+    synchronized (gate) {
+      contextDrain = contextsDrained;
+      accessCheckDrain = accessChecksDrained;
+    }
+    return CompletableFuture.allOf(contextDrain, accessCheckDrain).minimalCompletionStage();
   }
 
   @Override
@@ -261,6 +264,9 @@ public final class HBaseBackendIdentityProvider
 
   /** Called while holding gate, so accepted work is submitted before shutdown can start. */
   private CompletionStage<AuthorizedBackendIdentity> start(Attempt attempt) {
+    if (contexts.isEmpty()) {
+      contextsDrained = new CompletableFuture<>();
+    }
     contexts.put(attempt.reference, attempt);
     pendingNotifications++;
     attempt.deadline =
@@ -383,8 +389,9 @@ public final class HBaseBackendIdentityProvider
   }
 
   private void retire(Attempt attempt, AuthorizedBackendIdentity identity) {
+    CompletableFuture<Void> completedDrain = null;
     synchronized (gate) {
-      contexts.remove(attempt.reference, attempt);
+      boolean removed = contexts.remove(attempt.reference, attempt);
       if (identity != null) {
         retiredIdentities.put(identity.contextRef(), identity);
         while (retiredIdentities.size() > maximumContexts) {
@@ -392,6 +399,12 @@ public final class HBaseBackendIdentityProvider
           retiredIdentities.remove(eldest);
         }
       }
+      if (removed && contexts.isEmpty()) {
+        completedDrain = contextsDrained;
+      }
+    }
+    if (completedDrain != null) {
+      completedDrain.complete(null);
     }
     shutdownWhenEmpty();
   }

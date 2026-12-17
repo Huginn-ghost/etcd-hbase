@@ -111,6 +111,23 @@ def require_unchanged_source(root, source):
 
 M0_JAVA_MODULES = (*JAVA_MODULES, "testkit")
 M0_REQUIRED_CASES = {
+    "io.etcdhbase.testkit.identity.IdentityProviderTckTest": {
+        "verifiesTheReusableIdentityProviderContract",
+        "closesCreatedProviderWhenSecondCreationFails",
+        "foreignBorrowWithHangingReleaseFailsWithinBudgetAndCleansProviders",
+        "prematureRetirementAssertionSurvivesBorrowReleaseFailure",
+        "capacityBodyFailureSurvivesCloseFailureAndStillDrains",
+        "cancellationCloseFailureReleasesPendingResourceAndDrains",
+        "pendingReleaseFailureDoesNotSkipProviderCleanup",
+        "cleanupFailureDoesNotHideBodyFailureOrSkipOtherProviders",
+        "drainTimeoutDoesNotHideBodyFailureOrSkipOtherProviders",
+        "cleanupFailureFailsAnOtherwiseSuccessfulCase",
+        "repeatedCleanupExceptionDoesNotReplaceTheSameBodyFailure",
+    },
+    "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
+        "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",
+        "fixtureCleanupPreservesBodyAndAllCleanupFailures",
+    },
     "io.etcdhbase.server.BackupRestoreLeaseIT": {
         "runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted",
     },
