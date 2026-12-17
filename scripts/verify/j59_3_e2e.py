@@ -865,7 +865,8 @@ def validate_report(
     if report.get("status") != "passed":
         raise E2EError("J59.3 report has invalid or stale status")
     allowed_fields = set(REPORT_IDENTITY_FIELDS) | {
-        "client_version", "image_digest", "endpoints", "runs", "runtime_package", "lifecycle",
+        "status", "client_version", "image_digest", "endpoints", "runs", "runtime_package",
+        "lifecycle",
     }
     if set(report) != allowed_fields:
         raise E2EError("J59.3 report has missing or unapproved evidence fields")
@@ -1078,7 +1079,9 @@ def _valid_timeout_missing_java_class(value: object) -> bool:
 
 
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
-    allowed_fields = set(expected_identity) | {"failure_stage", "failure_class", "failure_detail"}
+    allowed_fields = set(expected_identity) | {
+        "status", "failure_stage", "failure_class", "failure_detail",
+    }
     failure_class = report.get("failure_class")
     if failure_class == "java-timeout":
         allowed_fields.add("failure_cause_category")
