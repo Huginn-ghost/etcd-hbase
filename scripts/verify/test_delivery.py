@@ -485,9 +485,10 @@ class ProcessGroupTimingTest(unittest.TestCase):
         error = PermissionError(errno.EPERM, "fixture cleanup was refused")
         with mock.patch("build_process.subprocess.Popen", return_value=process):
             with mock.patch("build_process.stop_group", side_effect=error) as cleanup:
-                with self.assertRaises(PermissionError) as denied:
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
                     run_logged(["fixture"], self.root / "build.log", ROOT)
-        self.assertIs(error, denied.exception)
+        self.assertEqual(7, failed.exception.returncode)
+        self.assertIs(error, failed.exception.__cause__)
         cleanup.assert_called_once_with(process, grace=5)
 
     def test_recovered_transition_preserves_the_original_timeout(self):
@@ -504,7 +505,7 @@ class ProcessGroupTimingTest(unittest.TestCase):
         self.assertIs(original, expired.exception)
         self.assertAlmostEqual(0.15, self.elapsed)
 
-    def test_persistent_cleanup_denial_keeps_the_timeout_as_context(self):
+    def test_persistent_cleanup_denial_keeps_the_timeout_as_primary_failure(self):
         process = mock.Mock(pid=43210)
         original = subprocess.TimeoutExpired("fixture build", 1)
         process.wait.side_effect = original
@@ -512,10 +513,10 @@ class ProcessGroupTimingTest(unittest.TestCase):
         error = PermissionError(errno.EPERM, "fixture permission remains denied")
         with mock.patch("build_process.subprocess.Popen", return_value=process):
             with mock.patch("build_process.os.killpg", side_effect=error):
-                with self.assertRaises(PermissionError) as denied:
+                with self.assertRaises(subprocess.TimeoutExpired) as expired:
                     run_logged(["fixture"], self.root / "build.log", ROOT, timeout=1, termination_grace=0.2)
-        self.assertIs(error, denied.exception)
-        self.assertIs(original, denied.exception.__context__)
+        self.assertIs(original, expired.exception)
+        self.assertIs(error, expired.exception.__cause__)
         self.assertAlmostEqual(5.2, self.elapsed)
 
 

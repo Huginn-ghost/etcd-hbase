@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,8 @@ from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
 from urllib.error import URLError
+
+import build_process
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,6 +57,15 @@ class _BytesResponse:
 
     def geturl(self) -> str:
         return self._url
+
+
+def _kill_process_group_from_file(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    try:
+        os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _write_lock(path: Path, content: bytes) -> None:
@@ -315,6 +327,264 @@ class J591PublicBuildTest(unittest.TestCase):
             self.assertEqual(3, len(calls))
             self.assertEqual([1, 2], delays)
 
+    def test_owned_maven_phases_have_separate_budgets_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="j59-1-phase-budget-") as temporary:
+            repository = Path(temporary) / "repository"
+            log_directory = Path(temporary) / "logs"
+            with (
+                mock.patch.object(j59_1_public_build, "run_logged", side_effect=[17, 0, 0]) as run,
+                mock.patch.object(j59_1_public_build, "verify_public_maven_settings"),
+                mock.patch.object(j59_1_public_build, "verify_locked_maven_entrypoint"),
+            ):
+                j59_1_public_build.prepare_maven_dependencies(
+                    repository,
+                    log_directory=log_directory,
+                    sleep=lambda _: None,
+                )
+
+            self.assertEqual(3, run.call_count)
+            calls = run.call_args_list
+            self.assertEqual(
+                [
+                    "maven-dependencies-attempt-1.stdout.log",
+                    "maven-dependencies-attempt-2.stdout.log",
+                    "maven-artifact-digests.stdout.log",
+                ],
+                [Path(call.args[1]).name for call in calls],
+            )
+            self.assertEqual(
+                [
+                    "maven-dependencies-attempt-1.stderr.log",
+                    "maven-dependencies-attempt-2.stderr.log",
+                    "maven-artifact-digests.stderr.log",
+                ],
+                [Path(call.kwargs["stderr_path"]).name for call in calls],
+            )
+            self.assertEqual(
+                [
+                    j59_1_public_build.MAVEN_PREPARATION_ATTEMPT_TIMEOUT_SECONDS,
+                    j59_1_public_build.MAVEN_PREPARATION_ATTEMPT_TIMEOUT_SECONDS,
+                    j59_1_public_build.MAVEN_ARTIFACT_VERIFICATION_TIMEOUT_SECONDS,
+                ],
+                [call.kwargs["timeout"] for call in calls],
+            )
+            self.assertTrue(all(call.kwargs["termination_grace"] == 45 for call in calls))
+
+    def test_public_delivery_gives_each_j09_phase_a_budget_and_log(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="j59-1-j09-budgets-") as temporary:
+            root = Path(temporary)
+            (root / ".artifacts" / "m5").mkdir(parents=True)
+            repository = root / "maven-repository"
+            artifact_root = root / ".artifacts" / "m5" / "j59-budget"
+            jdk_home = root / "temurin21"
+            (jdk_home / "bin").mkdir(parents=True)
+            (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
+            scripts = {
+                "MAVEN_REPRODUCIBLE_BUILD": root / "maven-reproducible-build.py",
+                "PACKAGE_RUNTIME_SCRIPT": root / "package-runtime.py",
+                "PACKAGED_RUNTIME_SCRIPT": root / "packaged-runtime.py",
+                "RUNTIME_IMAGE_SCRIPT": root / "runtime-image.py",
+            }
+            with (
+                mock.patch.object(j59_1_public_build, "ROOT", root),
+                mock.patch.multiple(j59_1_public_build, **scripts),
+                mock.patch.object(j59_1_public_build, "run_logged", side_effect=[0] * 6) as run,
+                mock.patch.dict(
+                    os.environ,
+                    {"ETCD_HBASE_JDK21_HOME": str(jdk_home)},
+                ),
+            ):
+                j59_1_public_build.build_public_delivery(repository, artifact_root)
+
+            calls = run.call_args_list
+            self.assertEqual(6, len(calls))
+            self.assertEqual(
+                [1200, 600, 3600, 1200, 900, 1800],
+                [call.kwargs["timeout"] for call in calls],
+            )
+            self.assertEqual(
+                [
+                    "maven-dependencies-attempt-1.stdout.log",
+                    "maven-artifact-digests.stdout.log",
+                    "reproducible-maven-build.stdout.log",
+                    "runtime-package-staging.stdout.log",
+                    "packaged-runtime-probe.stdout.log",
+                    "runtime-image-verification.stdout.log",
+                ],
+                [Path(call.args[1]).name for call in calls],
+            )
+            self.assertTrue(all(call.kwargs["termination_grace"] == 45 for call in calls))
+
+    def test_process_cleanup_failure_does_not_replace_phase_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="j59-1-cleanup-failure-") as temporary:
+            timeout = subprocess.TimeoutExpired(["fixture"], 1)
+            cleanup = PermissionError("fixture process group cleanup denied")
+            process = mock.Mock()
+            process.wait.side_effect = timeout
+            with (
+                mock.patch("build_process.subprocess.Popen", return_value=process),
+                mock.patch("build_process.stop_group", side_effect=cleanup),
+                self.assertRaises(subprocess.TimeoutExpired) as caught,
+            ):
+                build_process.run_logged(
+                    ["fixture"],
+                    Path(temporary) / "stdout.log",
+                    Path(temporary),
+                    timeout=1,
+                )
+
+            self.assertIs(timeout, caught.exception)
+            self.assertIs(cleanup, caught.exception.__cause__)
+
+            process.wait.side_effect = None
+            process.wait.return_value = 17
+            with (
+                mock.patch("build_process.subprocess.Popen", return_value=process),
+                mock.patch("build_process.stop_group", side_effect=cleanup),
+                self.assertRaises(subprocess.CalledProcessError) as failed,
+            ):
+                build_process.run_logged(
+                    ["fixture"],
+                    Path(temporary) / "failed-stdout.log",
+                    Path(temporary),
+                )
+
+            self.assertEqual(17, failed.exception.returncode)
+            self.assertIs(cleanup, failed.exception.__cause__)
+
+            process.wait.side_effect = SystemExit(128 + signal.SIGTERM)
+            with (
+                mock.patch("build_process.subprocess.Popen", return_value=process),
+                mock.patch("build_process.stop_group", side_effect=cleanup),
+                self.assertRaises(SystemExit) as cancelled,
+            ):
+                build_process.run_logged(
+                    ["fixture"],
+                    Path(temporary) / "cancelled-stdout.log",
+                    Path(temporary),
+                )
+
+            self.assertEqual(128 + signal.SIGTERM, cancelled.exception.code)
+            self.assertIs(cleanup, cancelled.exception.__cause__)
+
+            timeout = subprocess.TimeoutExpired(["fixture"], 1)
+            timeout.__cause__ = cleanup
+            log_directory = Path(temporary) / "phase-logs"
+            with (
+                mock.patch.object(j59_1_public_build, "run_logged", side_effect=timeout),
+                self.assertRaises(j59_1_public_build.PublicBuildError) as failed_phase,
+            ):
+                j59_1_public_build._run_phase_command(
+                    ["fixture"],
+                    phase="fixture phase",
+                    log_directory=log_directory,
+                    log_name="fixture-phase",
+                    cwd=Path(temporary),
+                    environment={},
+                    timeout=1,
+                )
+
+            self.assertIn("fixture phase timed out after 1s", str(failed_phase.exception))
+            self.assertIn("process-group cleanup also failed", str(failed_phase.exception))
+            self.assertIs(timeout, failed_phase.exception.__cause__)
+            self.assertIn(
+                "process-group cleanup also failed",
+                (log_directory / "fixture-phase.stderr.log").read_text(),
+            )
+
+    def test_public_delivery_timeout_stops_child_group_and_skips_later_phases(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="j59-1-phase-timeout-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / ".artifacts" / "m5").mkdir(parents=True)
+        repository = root / "maven-repository"
+        repository.mkdir()
+        isolated_home = root / "maven-repository-home"
+        isolated_home.mkdir()
+        artifact_root = root / ".artifacts" / "m5" / "j59-timeout"
+        jdk_home = root / "temurin21"
+        (jdk_home / "bin").mkdir(parents=True)
+        (jdk_home / "bin" / "java").write_text("locked JDK fixture\n", encoding="utf-8")
+        child_pid = root / "child.pid"
+        leader_pid = root / "leader.pid"
+        self.addCleanup(_kill_process_group_from_file, leader_pid)
+        package_marker = root / "package-stage-started"
+        reproducible_build = root / "maven-reproducible-build.py"
+        child_program = (
+            "import os, signal, sys, time; from pathlib import Path; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+        )
+        phase_script = "\n".join(
+            (
+                "import os, signal, subprocess, sys, time",
+                "from pathlib import Path",
+                "Path(os.environ['J59_TEST_LEADER_PID']).write_text(str(os.getpid()))",
+                "child = " + repr(child_program),
+                "subprocess.Popen([sys.executable, '-c', child, os.environ['J59_TEST_CHILD_PID']])",
+                "print('phase still running', flush=True)",
+                "time.sleep(60)",
+            )
+        )
+        reproducible_build.write_text(phase_script + "\n", encoding="utf-8")
+        package_runtime = root / "package-runtime.py"
+        package_runtime.write_text(
+            "from pathlib import Path; Path(" + repr(str(package_marker)) + ").touch()\n",
+            encoding="utf-8",
+        )
+        packaged_runtime = root / "packaged-runtime.py"
+        packaged_runtime.write_text("raise SystemExit(91)\n", encoding="utf-8")
+        runtime_image = root / "runtime-image.py"
+        runtime_image.write_text("raise SystemExit(92)\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(j59_1_public_build, "ROOT", root),
+            mock.patch.object(
+                j59_1_public_build,
+                "prepare_maven_dependencies",
+                return_value=(repository, isolated_home),
+            ),
+            mock.patch.object(
+                j59_1_public_build, "MAVEN_REPRODUCIBLE_BUILD", reproducible_build
+            ),
+            mock.patch.object(j59_1_public_build, "PACKAGE_RUNTIME_SCRIPT", package_runtime),
+            mock.patch.object(j59_1_public_build, "PACKAGED_RUNTIME_SCRIPT", packaged_runtime),
+            mock.patch.object(j59_1_public_build, "RUNTIME_IMAGE_SCRIPT", runtime_image),
+            mock.patch.object(j59_1_public_build, "REPRODUCIBLE_BUILD_TIMEOUT_SECONDS", 3),
+            mock.patch.object(j59_1_public_build, "PROCESS_TERMINATION_GRACE_SECONDS", 0.1),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ETCD_HBASE_JDK21_HOME": str(jdk_home),
+                    "J59_TEST_CHILD_PID": str(child_pid),
+                    "J59_TEST_LEADER_PID": str(leader_pid),
+                },
+            ),
+        ):
+            with self.assertRaisesRegex(
+                j59_1_public_build.PublicBuildError,
+                "locked J09 reproducible Maven build timed out after 3s",
+            ) as timed_out:
+                j59_1_public_build.build_public_delivery(repository, artifact_root)
+
+        self.assertIsInstance(timed_out.exception.__cause__, subprocess.TimeoutExpired)
+        self.assertTrue(child_pid.is_file())
+        log_directory = artifact_root / "logs"
+        self.assertIn(
+            "phase still running",
+            (log_directory / "reproducible-maven-build.stdout.log").read_text(),
+        )
+        self.assertTrue((log_directory / "reproducible-maven-build.stderr.log").is_file())
+        self.assertFalse(package_marker.exists())
+        self.assertFalse((log_directory / "runtime-package-staging.stdout.log").exists())
+        state = subprocess.run(
+            ["ps", "-p", child_pid.read_text(), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout.strip()
+        self.assertTrue(not state or state.startswith("Z"))
+
     def test_artifact_digest_verification_failure_is_fatal(self) -> None:
         calls: list[list[str]] = []
         verifier_errors: list[str] = []
@@ -550,7 +820,7 @@ class J591PublicBuildTest(unittest.TestCase):
             expected_calls = 3 if failing_stage == "reproducible" else 6
             self.assertEqual(expected_calls, len(calls))
             self.assertEqual(str(failing_script), calls[-1][2])
-            self.assertFalse(artifact_root.exists())
+            self.assertTrue(artifact_root.is_dir())
 
     def test_public_delivery_fails_closed_for_build_and_image_failures(self) -> None:
         for failing_stage in ("reproducible", "image"):

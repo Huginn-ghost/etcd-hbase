@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from http.client import HTTPException
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import BinaryIO, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
+from build_process import run_logged
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +39,14 @@ PUBLIC_JDK_PATH_PREFIX = "/adoptium/temurin21-binaries/releases/download/"
 DOWNLOAD_TIMEOUT_SECONDS = 30
 RETRY_DELAYS_SECONDS = (1, 2)
 MAX_ATTEMPTS = len(RETRY_DELAYS_SECONDS) + 1
+MAVEN_PREPARATION_ATTEMPT_TIMEOUT_SECONDS = 1200
+MAVEN_PREPARATION_TIMEOUT_SECONDS = 3600
+MAVEN_ARTIFACT_VERIFICATION_TIMEOUT_SECONDS = 600
+REPRODUCIBLE_BUILD_TIMEOUT_SECONDS = 3600
+RUNTIME_PACKAGE_TIMEOUT_SECONDS = 1200
+PACKAGED_RUNTIME_TIMEOUT_SECONDS = 900
+RUNTIME_IMAGE_TIMEOUT_SECONDS = 1800
+PROCESS_TERMINATION_GRACE_SECONDS = 45
 CHUNK_SIZE = 1024 * 1024
 POM_NAMESPACE = "http://maven.apache.org/SETTINGS/1.2.0"
 XML_NAMESPACES = {"m": POM_NAMESPACE}
@@ -45,6 +55,92 @@ SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 class PublicBuildError(RuntimeError):
     """Raised when a public build prerequisite cannot be verified."""
+
+
+def _phase_log_names(log_name: str) -> tuple[str, str]:
+    return f"{log_name}.stdout.log", f"{log_name}.stderr.log"
+
+
+def _log_suffix(stdout_log: Path | None, stderr_log: Path | None) -> str:
+    if stdout_log is None or stderr_log is None:
+        return ""
+    return f"; logs: {stdout_log.name}, {stderr_log.name}"
+
+
+def _cleanup_failure_suffix(failure: BaseException) -> str:
+    cleanup_failure = failure.__cause__
+    if cleanup_failure is None:
+        return ""
+    return f"; process-group cleanup also failed: {cleanup_failure!r}"
+
+
+def _persist_cleanup_failure(stderr_log: Path, failure: BaseException) -> None:
+    cleanup_failure = failure.__cause__
+    if cleanup_failure is None:
+        return
+    try:
+        with stderr_log.open("a", encoding="utf-8") as errors:
+            errors.write(f"process-group cleanup also failed: {cleanup_failure!r}\n")
+    except OSError:
+        pass
+
+
+def _run_phase_command(
+    command: list[str],
+    *,
+    phase: str,
+    log_directory: Path,
+    log_name: str,
+    cwd: Path,
+    environment: dict[str, str],
+    timeout: float,
+    command_runner: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> tuple[int, Path | None, Path | None]:
+    if command_runner is not None:
+        try:
+            completed = command_runner(command, cwd=cwd, env=environment, check=False)
+        except OSError as exc:
+            raise PublicBuildError(f"could not start {phase}: {exc}") from exc
+        return completed.returncode, None, None
+
+    log_directory.mkdir(parents=True, exist_ok=True)
+    stdout_name, stderr_name = _phase_log_names(log_name)
+    stdout_log = log_directory / stdout_name
+    stderr_log = log_directory / stderr_name
+    try:
+        returncode = run_logged(
+            command,
+            stdout_log,
+            cwd,
+            timeout=timeout,
+            environment=environment,
+            stderr_path=stderr_log,
+            termination_grace=PROCESS_TERMINATION_GRACE_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _persist_cleanup_failure(stderr_log, exc)
+        raise PublicBuildError(
+            f"{phase} timed out after {timeout:g}s"
+            f"{_cleanup_failure_suffix(exc)}{_log_suffix(stdout_log, stderr_log)}"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        _persist_cleanup_failure(stderr_log, exc)
+        raise PublicBuildError(
+            f"{phase} failed with exit code {exc.returncode}"
+            f"{_cleanup_failure_suffix(exc)}{_log_suffix(stdout_log, stderr_log)}"
+        ) from exc
+    except OSError as exc:
+        raise PublicBuildError(
+            f"could not start {phase}: {exc}{_log_suffix(stdout_log, stderr_log)}"
+        ) from exc
+    except BaseException as exc:
+        _persist_cleanup_failure(stderr_log, exc)
+        raise
+    return returncode, stdout_log, stderr_log
+
+
+def _new_prepare_log_directory(repository: Path) -> Path:
+    return repository.parent / f"{repository.name}-j59-logs-{uuid.uuid4().hex}"
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -381,8 +477,9 @@ def _require_locked_jdk_home() -> Path:
 def prepare_maven_dependencies(
     repository: Path,
     *,
-    command_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    command_runner: Callable[..., subprocess.CompletedProcess] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    log_directory: Path | None = None,
 ) -> tuple[Path, Path]:
     verify_public_maven_settings()
     verify_locked_maven_entrypoint()
@@ -397,36 +494,45 @@ def prepare_maven_dependencies(
         "-am",
         "dependency:go-offline",
     ]
+    phase_logs = log_directory or _new_prepare_log_directory(isolated_repository)
+    deadline = time.monotonic() + MAVEN_PREPARATION_TIMEOUT_SECONDS
 
-    completed: subprocess.CompletedProcess | None = None
+    preparation_succeeded = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            completed = command_runner(
-                prepare_command,
-                cwd=ROOT,
-                env=environment,
-                check=False,
-            )
-        except OSError as exc:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise PublicBuildError(
-                f"could not start locked Maven dependency preparation: {exc}"
-            ) from exc
-        if completed.returncode == 0:
+                "Maven dependency preparation exhausted its "
+                f"{MAVEN_PREPARATION_TIMEOUT_SECONDS}s phase budget"
+            )
+        attempt_timeout = min(MAVEN_PREPARATION_ATTEMPT_TIMEOUT_SECONDS, remaining)
+        returncode, stdout_log, stderr_log = _run_phase_command(
+            prepare_command,
+            phase="locked Maven dependency preparation",
+            log_directory=phase_logs,
+            log_name=f"maven-dependencies-attempt-{attempt}",
+            cwd=ROOT,
+            environment=environment,
+            timeout=attempt_timeout,
+            command_runner=command_runner,
+        )
+        if returncode == 0:
+            preparation_succeeded = True
             break
         if attempt == MAX_ATTEMPTS:
             raise PublicBuildError(
                 f"Maven dependency preparation failed after {attempt} attempts "
-                f"(exit code {completed.returncode})"
+                f"(exit code {returncode}){_log_suffix(stdout_log, stderr_log)}"
             )
         delay = RETRY_DELAYS_SECONDS[attempt - 1]
         print(
             f"Maven dependency preparation attempt {attempt}/{MAX_ATTEMPTS} failed "
-            f"(exit code {completed.returncode}); retrying in {delay}s",
+            f"(exit code {returncode}); retrying in {delay}s",
             file=sys.stderr,
         )
         sleep(delay)
 
-    if completed is None or completed.returncode != 0:
+    if not preparation_succeeded:
         raise PublicBuildError("Maven dependency preparation did not complete")
 
     verify_command = [
@@ -438,21 +544,20 @@ def prepare_maven_dependencies(
         "--repository",
         str(isolated_repository),
     ]
-    try:
-        verification = command_runner(
-            verify_command,
-            cwd=ROOT,
-            env=environment,
-            check=False,
-        )
-    except OSError as exc:
-        raise PublicBuildError(
-            f"could not start locked Maven artifact digest verifier: {exc}"
-        ) from exc
-    if verification.returncode != 0:
+    verification_code, stdout_log, stderr_log = _run_phase_command(
+        verify_command,
+        phase="locked Maven artifact digest verification",
+        log_directory=phase_logs,
+        log_name="maven-artifact-digests",
+        cwd=ROOT,
+        environment=environment,
+        timeout=MAVEN_ARTIFACT_VERIFICATION_TIMEOUT_SECONDS,
+        command_runner=command_runner,
+    )
+    if verification_code != 0:
         raise PublicBuildError(
             "locked Maven artifact digest verification failed "
-            f"(exit code {verification.returncode})"
+            f"(exit code {verification_code}){_log_suffix(stdout_log, stderr_log)}"
         )
     print(
         "J59.1a public dependency preparation completed; "
@@ -465,16 +570,23 @@ def build_public_delivery(
     repository: Path,
     artifact_root: Path,
     *,
-    command_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    command_runner: Callable[..., subprocess.CompletedProcess] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     """Prepare locked public dependencies, then run the J09 package and image pipeline."""
     resolved_artifact_root = _resolve_m5_artifact_root(artifact_root)
     _require_locked_jdk_home()
+    try:
+        resolved_artifact_root.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise PublicBuildError(
+            "M5 artifact root already exists; use a fresh run ID"
+        ) from exc
     isolated_repository, isolated_home = prepare_maven_dependencies(
         repository,
         command_runner=command_runner,
         sleep=sleep,
+        log_directory=resolved_artifact_root / "logs",
     )
     environment = _isolated_maven_environment(isolated_repository, isolated_home)
     reproducible_output = resolved_artifact_root / "reproducible"
@@ -484,6 +596,8 @@ def build_public_delivery(
     commands = (
         (
             "reproducible Maven build",
+            "reproducible-maven-build",
+            REPRODUCIBLE_BUILD_TIMEOUT_SECONDS,
             [
                 sys.executable,
                 "-B",
@@ -496,6 +610,8 @@ def build_public_delivery(
         ),
         (
             "runtime package staging",
+            "runtime-package-staging",
+            RUNTIME_PACKAGE_TIMEOUT_SECONDS,
             [
                 sys.executable,
                 "-B",
@@ -508,6 +624,8 @@ def build_public_delivery(
         ),
         (
             "packaged runtime startup probe",
+            "packaged-runtime-probe",
+            PACKAGED_RUNTIME_TIMEOUT_SECONDS,
             [
                 sys.executable,
                 "-B",
@@ -520,6 +638,8 @@ def build_public_delivery(
         ),
         (
             "runtime image verification",
+            "runtime-image-verification",
+            RUNTIME_IMAGE_TIMEOUT_SECONDS,
             [
                 sys.executable,
                 "-B",
@@ -531,15 +651,22 @@ def build_public_delivery(
             ],
         ),
     )
-    for step, command in commands:
-        try:
-            completed = command_runner(command, cwd=ROOT, env=environment, check=False)
-        except OSError as exc:
-            raise PublicBuildError(f"could not start the locked J09 {step}: {exc}") from exc
-        if completed.returncode != 0:
+    for step, log_name, timeout, command in commands:
+        returncode, stdout_log, stderr_log = _run_phase_command(
+            command,
+            phase=f"locked J09 {step}",
+            log_directory=resolved_artifact_root / "logs",
+            log_name=log_name,
+            cwd=ROOT,
+            environment=environment,
+            timeout=timeout,
+            command_runner=command_runner,
+        )
+        if returncode != 0:
             raise PublicBuildError(
-                f"locked J09 {step} failed (exit code {completed.returncode}); "
+                f"locked J09 {step} failed (exit code {returncode}); "
                 "no existing JAR fallback is permitted"
+                f"{_log_suffix(stdout_log, stderr_log)}"
             )
     print(f"J59.1 public runtime package and image verification passed: {resolved_artifact_root}")
     return resolved_artifact_root
