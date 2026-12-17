@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -93,6 +94,28 @@ class RuntimeConfigurationLoaderTest {
                         .path("system_table")
                         .path("record_categories"))
                 .set(0, mapper.getNodeFactory().numberNode(1)));
+  }
+
+  @Test
+  void loadsJ54MemberDirectoryCategoriesFromRuntimeConfiguration() throws Exception {
+    var tree = mapper.readTree(example());
+    var categories =
+        (com.fasterxml.jackson.databind.node.ArrayNode)
+            tree.path("table_groups")
+                .path(0)
+                .path("system_table")
+                .path("record_categories");
+    categories.add("DEPLOYMENT_BINDING");
+    categories.add("MEMBER_DIRECTORY_ROOT");
+    categories.add("MEMBER_DIRECTORY_PAGE");
+    var loaded = load(mapper.writeValueAsBytes(tree));
+    var system = loaded.initialization().tableGroups().getFirst().systemTable();
+    assertTrue(system.recordCategories().contains(
+        io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.DEPLOYMENT_BINDING));
+    assertTrue(system.recordCategories().contains(
+        io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_ROOT));
+    assertTrue(system.recordCategories().contains(
+        io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_PAGE));
   }
 
   @Test
