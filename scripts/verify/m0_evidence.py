@@ -41,8 +41,8 @@ def validate_steps(steps):
 def validate_reproducible(output, source):
     directory = output / "reproducible"
     summary = read_json(directory / "summary.json")
-    command = ["-B", "-ntp", "-Pm0-public", "clean", "install"]
-    comparison = command[:3] + list(ARTIFACT_ONLY_SKIP_ARGUMENTS) + command[3:]
+    command = ["-B", "-ntp", "-U", "-Pm0-public", "clean", "install"]
+    comparison = command[:4] + list(ARTIFACT_ONLY_SKIP_ARGUMENTS) + command[4:]
     if (summary.get("phase") != "J09-tested-build-pair"
             or summary["checkout"] != source["checkout"] or summary["tracked_dirty"]
             or summary["identical_jars"] is not True or summary["command"] != command

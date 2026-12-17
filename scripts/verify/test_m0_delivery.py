@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reject missing, skipped, contradictory or tampered aggregate delivery evidence."""
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -65,10 +66,29 @@ class AggregateEvidenceTest(unittest.TestCase):
                 "run", "test_execution", "tests", "failures", "errors", "skipped")})
         summary = {"phase": "J09-tested-build-pair", "checkout": "fixture",
                    "tracked_dirty": False, "identical_jars": True,
-                   "command": ["-B", "-ntp", "-Pm0-public", "clean", "install"], "builds": builds, "jars": jars}
-        summary["comparison_command"] = (summary["command"][:3]
+                   "command": ["-B", "-ntp", "-U", "-Pm0-public", "clean", "install"], "builds": builds, "jars": jars}
+        summary["comparison_command"] = (summary["command"][:4]
                                          + list(ARTIFACT_ONLY_SKIP_ARGUMENTS) + ["clean", "install"])
         (self.root / "reproducible/summary.json").write_text(json.dumps(summary))
+
+    def test_generated_build_commands_match_the_evidence_validator(self):
+        self.build_reports()
+        path = self.root / "reproducible/summary.json"
+        summary = json.loads(path.read_text())
+        spec = importlib.util.spec_from_file_location(
+            "maven_reproducible", Path(__file__).with_name("maven-reproducible-build.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        summary["command"] = module.maven_command(["m0-public"], "install")[1:]
+        summary["comparison_command"] = module.maven_command(
+            ["m0-public"], "install", artifact_only=True)[1:]
+        path.write_text(json.dumps(summary))
+        validate_reproducible(self.root, {"checkout": "fixture"})
+        for key in ("command", "comparison_command"):
+            altered = dict(summary, **{key: [value for value in summary[key] if value != "-U"]})
+            path.write_text(json.dumps(altered))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_reproducible(self.root, {"checkout": "fixture"})
 
     def test_build_summary_needs_actual_xml_and_identical_artifact_inventories(self):
         self.build_reports()

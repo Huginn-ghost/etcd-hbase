@@ -51,7 +51,7 @@ def compare_jars(first, second):
 
 
 def maven_command(profiles, phase, artifact_only=False):
-    command = [str(ROOT / "scripts/dev/mvn21.sh"), "-B", "-ntp", "-P" + ",".join(profiles),
+    command = [str(ROOT / "scripts/dev/mvn21.sh"), "-B", "-ntp", "-U", "-P" + ",".join(profiles),
                "clean", phase]
     if artifact_only:
         command[-2:-2] = ARTIFACT_ONLY_SKIP_ARGUMENTS

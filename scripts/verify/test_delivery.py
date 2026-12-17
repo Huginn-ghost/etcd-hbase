@@ -148,7 +148,7 @@ class DeliveryTest(unittest.TestCase):
 
     def test_artifact_only_build_skips_test_collection_and_records_that_status(self):
         command = repro.maven_command(["m0-public"], "install", artifact_only=True)
-        self.assertEqual(["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+        self.assertEqual(["-B", "-ntp", "-U", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
                           "-Dj03.skipWire=true", "clean", "install"], command[1:])
         normal_command = repro.maven_command(["m0-public"], "install")
         for argument in repro.ARTIFACT_ONLY_SKIP_ARGUMENTS:

@@ -175,54 +175,89 @@ def multi_job_summary_policy(workflow, content, validation_job_ids):
     require_status_summary(summary, validation_job_ids, workflow.name)
 
 
-def maven_cache_policy(workflow, content):
-    jobs = workflow_job_blocks(content)
-    cache_jobs = [
-        (job_id, block)
-        for job_id, block in jobs.items()
-        if "          cache: maven\n" in block
-    ]
-    if not cache_jobs:
-        return 0
+MAVEN_CONSUMER_CHECK = ('      - name: 验证当前 runner 的 Maven 缓存\n'
+                        '        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh\n')
 
-    if workflow.name == Path(MAVEN_PREPARATION).name:
-        if len(cache_jobs) != 1 or cache_jobs[0][0] != "prepare":
-            raise ValueError("Maven cache must have exactly one preparation job")
-        block = cache_jobs[0][1]
-        if ("run: python3 scripts/verify/test_maven_resilience.py" not in block
-                or "run: python3 scripts/dev/prepare-maven-dependencies.py" not in block
-                or "if: steps.java-cache.outputs.cache-hit != 'true'" not in block
-                or "cache-read-only: true" in block):
-            raise ValueError("Maven cache must be tested and populated before it is saved")
-        return 1
 
-    if workflow.name == "java-test-index.yml":
-        blocks = [block for job, block in cache_jobs if job == "index"]
-        if (len(cache_jobs) != 1 or len(blocks) != 1
-                or "if: github.ref == 'refs/heads/main'" not in blocks[0]
-                or "cache-read-only: true" not in blocks[0]
-                or "-DskipTests test-compile" not in blocks[0]):
-            raise ValueError("the Java index compiler must use read-only Maven caching on main")
-        return 0
+def _maven_preparation_policy(cache_jobs):
+    if len(cache_jobs) != 1 or cache_jobs[0][0] != "prepare":
+        raise ValueError("Maven cache must have exactly one preparation job")
+    block = cache_jobs[0][1]
+    if ("run: python3 scripts/verify/test_maven_resilience.py" not in block
+            or 'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh' not in block
+            or "cache-read-only: true" in block):
+        raise ValueError("Maven cache must be validated and repaired before it is saved")
+    return 1
 
-    if workflow.name == Path(MAVEN_ORCHESTRATION).name:
-        if len(cache_jobs) != 1 or cache_jobs[0][0] != "shared-unit-tests":
-            raise ValueError("CI orchestration must have exactly one shared Maven unit-test consumer")
-        block = cache_jobs[0][1]
-        match = re.search(
-            r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
-            block,
-            re.MULTILINE,
-        )
-        if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
-                or "    needs: [plan, maven-dependencies]\n" not in block
-                or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in block
-                or "needs.maven-dependencies.result == 'success'" not in block
-                or "          cache-read-only: true\n" not in block
-                or "--run-shared-unit-tests" not in block):
-            raise ValueError("shared unit tests must use the locked Maven cache after successful preparation")
-        return 1
 
+def _maven_j09_policy(cache_jobs):
+    if len(cache_jobs) != 1 or cache_jobs[0][0] != "public-delivery":
+        raise ValueError("J09 must use one isolated public-delivery repository")
+    block = cache_jobs[0][1]
+    match = re.search(r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+                      block, re.MULTILINE)
+    seed = 'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"'
+    validate = 'scripts/dev/ensure-maven-dependencies.sh'
+    build = 'scripts/verify/m0.sh --scope public'
+    if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+            or "          cache-read-only: true\n" not in block
+            or "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository" not in block
+            or any(text not in block for text in (seed, validate, build))
+            or not block.index("cache: maven") < block.index(seed) < block.index(validate) < block.index(build)):
+        raise ValueError("J09 must seed and validate its isolated repository before the public build")
+    return 0
+
+
+def _maven_consumer_validation(cache_jobs):
+    for _, block in cache_jobs:
+        if MAVEN_CONSUMER_CHECK not in block or block.index(MAVEN_CONSUMER_CHECK) < block.index("cache: maven"):
+            raise ValueError("each Maven cache consumer must validate and repair its own repository")
+
+
+def _maven_focused_policy(cache_jobs):
+    if len(cache_jobs) != 1 or cache_jobs[0][0] != "focused-regression":
+        raise ValueError("focused regression must use one validated Maven cache")
+    block = cache_jobs[0][1]
+    match = re.search(r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+                      block, re.MULTILINE)
+    if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+            or "          cache-read-only: true\n" not in block
+            or "      - name: 验证普通单测定向执行链\n" not in block
+            or block.index(MAVEN_CONSUMER_CHECK) > block.index("      - name: 验证普通单测定向执行链\n")):
+        raise ValueError("focused regression must validate its read-only Maven cache before tests")
+    return 0
+
+
+def _maven_index_policy(cache_jobs):
+    blocks = [block for job, block in cache_jobs if job == "index"]
+    if (len(cache_jobs) != 1 or len(blocks) != 1
+            or "if: github.ref == 'refs/heads/main'" not in blocks[0]
+            or "cache-read-only: true" not in blocks[0]
+            or "-DskipTests test-compile" not in blocks[0]):
+        raise ValueError("the Java index compiler must use read-only Maven caching on main")
+    return 0
+
+
+def _maven_orchestration_policy(cache_jobs):
+    if len(cache_jobs) != 1 or cache_jobs[0][0] != "shared-unit-tests":
+        raise ValueError("CI orchestration must have exactly one shared Maven unit-test consumer")
+    block = cache_jobs[0][1]
+    match = re.search(
+        r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+        block,
+        re.MULTILINE,
+    )
+    if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+            or "    needs: [plan, maven-dependencies]\n" not in block
+            or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in block
+            or "needs.maven-dependencies.result == 'success'" not in block
+            or "          cache-read-only: true\n" not in block
+            or "--run-shared-unit-tests" not in block):
+        raise ValueError("shared unit tests must use the locked Maven cache after successful preparation")
+    return 1
+
+
+def _maven_group_policy(workflow, content, cache_jobs):
     group = Path(workflow).stem
     if group not in MAVEN_CONSUMER_JOB_COUNTS:
         raise ValueError("unexpected Maven cache consumer workflow")
@@ -300,6 +335,29 @@ def maven_cache_policy(workflow, content):
         raise ValueError(f"{group} Maven validation job count changed")
     multi_job_summary_policy(workflow, content, validation_job_ids)
     return len(cache_jobs)
+
+
+def maven_cache_policy(workflow, content):
+    """Return counted preparation/shared jobs or validation jobs; independent jobs count as zero."""
+    jobs = workflow_job_blocks(content)
+    cache_jobs = [(job_id, block) for job_id, block in jobs.items()
+                  if "          cache: maven\n" in block]
+    if not cache_jobs and workflow.name in ("j09.yml", "ci-focused-regression.yml"):
+        raise ValueError("independent verification must restore its read-only Maven cache")
+    if not cache_jobs:
+        return 0
+    if workflow.name == Path(MAVEN_PREPARATION).name:
+        return _maven_preparation_policy(cache_jobs)
+    if workflow.name == "j09.yml":
+        return _maven_j09_policy(cache_jobs)
+    _maven_consumer_validation(cache_jobs)
+    if workflow.name == "ci-focused-regression.yml":
+        return _maven_focused_policy(cache_jobs)
+    if workflow.name == "java-test-index.yml":
+        return _maven_index_policy(cache_jobs)
+    if workflow.name == Path(MAVEN_ORCHESTRATION).name:
+        return _maven_orchestration_policy(cache_jobs)
+    return _maven_group_policy(workflow, content, cache_jobs)
 
 
 def locked_jdk_archive_policy(workflow, content):

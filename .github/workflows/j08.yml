@@ -57,6 +57,8 @@ jobs:
             scripts/dev/maven-repository.sh
             scripts/dev/prepare-maven-dependencies.py
             .github/workflows/maven-dependencies.yml
+      - name: 验证当前 runner 的 Maven 缓存
+        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
       - name: 验证 J08 契约及已编译 SPI 边界
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/j08.sh
       - name: 验证 J58.1 公共 API 边界检查器

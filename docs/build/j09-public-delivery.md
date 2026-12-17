@@ -49,7 +49,11 @@ Maven SNAPSHOT 依赖安装到本工作树专用的 `.artifacts/m0/j09/maven-rep
 
 `.mvn/maven.config` 将普通制品下载并发降为 2；缓存准备进一步降为 1。Resolver 对 429/503 等传输失败最多重试 4 次，无服务端等待提示时从 15 秒开始递增等待，间隔上限 60 秒，并保留其 `Retry-After` 处理。不会重新执行失败的测试来制造通过。跨工作流的冷缓存准备仍可能并发，GitHub 托管 runner 的出口及 Central 的服务端策略也不受本项目控制，因此这些措施不承诺永久消除 429。
 
-J09 另将 Maven Wrapper 发行包缓存到 `~/.m2/wrapper/dists`，缓存键绑定 runner OS 和 `.mvn/wrapper/maven-wrapper.properties` 摘要；这与 Maven 制品仓库缓存分开，且 CI Action pin 放在 `build/ci-action-lock.json`，不改变 Maven 依赖缓存键。Wrapper 启动最多尝试 4 次，仅对明确记录的 HTTP 408、425、429、500、502、503、504 退避重试 2/4/8 秒；依赖解析、构建和测试失败仍立即按原流程失败。J09 job 失败时上传有限诊断文件，保留 7 天。
+J09 独立调度，并只读恢复同键的外部 Maven 制品缓存。它将外部 release 制品复制到上述工作树专用仓库，排除 `io.etcdhbase`、所有 SNAPSHOT、失败下载标记和符号链接，不覆盖已有文件；随后在该专用仓库验证、按需补齐依赖。缓存缺失或不完整仍需访问 Central，持续下载失败会使检查失败，不能保证消除限流。两轮构建仍使用专用仓库，不引入共享 SNAPSHOT。
+
+J09 另将 Maven Wrapper 发行包缓存到 `~/.m2/wrapper/dists`，缓存键绑定 runner OS 和 `.mvn/wrapper/maven-wrapper.properties` 摘要；这与 Maven 制品仓库缓存分开，且 CI Action pin 放在 `build/ci-action-lock.json`，不改变 Maven 依赖缓存键。Wrapper 启动最多尝试 4 次，仅对明确记录的 HTTP 408、425、429、500、502、503、504 退避重试 2/4/8 秒；依赖解析、构建和测试失败仍按原流程失败。J09 job 失败时上传有限诊断文件，保留 7 天。
+
+独立的定向测试执行链回归同样只读恢复 Maven 制品缓存，并在执行真实定向测试前验证、按需补齐本 runner 的仓库；它不依赖主 CI 的准备任务，缓存未命中时仍可能受 Central 可用性影响。
 
 `python3 scripts/verify/test_maven_resilience.py` 使用锁定 Maven 和本地 HTTP 制品仓库验证 Maven Resolver 连续 429 后恢复、持续 429 的终止边界及 404 不重试；还通过实际 Maven Wrapper 和本地 HTTP 429/404 响应验证 Wrapper 的有界重试、硬错误快速失败与启动日志留存，并检查 Action pin、缓存键和准备失败门禁。它需要 `ETCD_HBASE_JDK21_HOME` 或 `JAVA_HOME` 指向锁定 JDK，不访问真实业务数据。
 
