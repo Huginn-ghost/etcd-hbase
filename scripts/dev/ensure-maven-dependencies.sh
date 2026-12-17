@@ -12,5 +12,9 @@ complete() {
 if ! complete; then
   echo 'Maven cache incomplete; repairing this runner repository' >&2
   python3 scripts/dev/prepare-maven-dependencies.py
-  complete
+  if ! complete; then
+    echo 'Consumer offline check still incomplete; repairing its exact dependency graph' >&2
+    python3 scripts/dev/prepare-maven-dependencies.py --repair-consumer-offline
+    complete
+  fi
 fi

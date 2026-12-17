@@ -52,8 +52,10 @@ def missing_transfer_coordinates(output):
     return sorted(coordinates)
 
 
-def ensure_offline_cache():
-    command = maven_command("-o", GOAL + "go-offline", "-DexcludeReactor=true")
+def ensure_offline_cache(*, consumer=False):
+    command = ([str(ROOT / "scripts/dev/mvn21.sh"), "-o", GOAL + "go-offline",
+                "-DexcludeReactor=true"] if consumer else
+               maven_command("-o", GOAL + "go-offline", "-DexcludeReactor=true"))
     # go-offline may leave normal transitive artifacts absent. Repair only those named by the
     # offline Resolver, at most three rounds; no test or build lifecycle is retried here.
     for attempt in range(4):
@@ -108,7 +110,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:] == ["--repair-consumer-offline"]:
+            ensure_offline_cache(consumer=True)
+        elif sys.argv[1:]:
+            raise ValueError("unsupported Maven preparation arguments")
+        else:
+            main()
     except (LOCK.LockError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Maven dependency preparation failed: {error}", file=sys.stderr)
         sys.exit(1)

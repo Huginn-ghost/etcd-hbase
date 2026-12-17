@@ -522,6 +522,38 @@ class MavenConsumerRepairTest(unittest.TestCase):
         self.assertNotEqual(0, code)
         self.assertEqual(["repair"], repairs)
 
+    def test_post_preparation_consumer_gap_is_repaired_and_rechecked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/dev").mkdir(parents=True)
+            (root / "scripts/verify").mkdir(parents=True)
+            (root / "bin").mkdir()
+            script = root / "scripts/dev/ensure-maven-dependencies.sh"
+            shutil.copyfile(ROOT / "scripts/dev/ensure-maven-dependencies.sh", script)
+            python = root / "bin/python3"
+            python.write_text(
+                '#!/bin/sh\n'
+                'case "$1:$2" in\n'
+                '  scripts/verify/maven-lock.py:*) test -f "$TASK_PREPARED" ;;\n'
+                '  scripts/dev/prepare-maven-dependencies.py:--repair-consumer-offline) '
+                'echo consumer >> "$TASK_LOG"; touch "$TASK_GRAPH" ;;\n'
+                '  scripts/dev/prepare-maven-dependencies.py:*) '
+                'echo prepare >> "$TASK_LOG"; touch "$TASK_PREPARED" ;;\n'
+                '  *) exit 3 ;;\n'
+                'esac\n')
+            python.chmod(0o755)
+            maven = root / "scripts/dev/mvn21.sh"
+            maven.write_text('#!/bin/sh\ncase "$*" in *go-offline*) test -f "$TASK_GRAPH";; esac\n')
+            maven.chmod(0o755)
+            log = root / "log"
+            env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                       TASK_PREPARED=str(root / "prepared"), TASK_GRAPH=str(root / "graph"),
+                       TASK_LOG=str(log))
+            result = subprocess.run(["bash", str(script)], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["prepare", "consumer"], log.read_text().splitlines())
+
 
 class MavenOfflineCacheRepairTest(unittest.TestCase):
     def test_cache_repair_revalidates_negative_repository_results(self):
@@ -538,6 +570,19 @@ class MavenOfflineCacheRepairTest(unittest.TestCase):
         ], PREPARATION.missing_transfer_coordinates(diagnostic))
         with self.assertRaisesRegex(ValueError, "reactor SNAPSHOTs"):
             PREPARATION.missing_transfer_coordinates("io.etcdhbase:core:jar:0.1.0-SNAPSHOT (absent)")
+
+    def test_consumer_graph_is_repaired_with_the_same_offline_command(self):
+        missing = subprocess.CompletedProcess([], 1,
+            "net.bytebuddy:byte-buddy:jar:1.18.3 (absent)")
+        success = subprocess.CompletedProcess([], 0, "success")
+        with patch.object(PREPARATION.subprocess, "run", side_effect=[missing, success]) as probe:
+            with patch.object(PREPARATION, "run_maven") as fetch:
+                PREPARATION.ensure_offline_cache(consumer=True)
+        self.assertEqual([str(PREPARATION.ROOT / "scripts/dev/mvn21.sh"), "-o",
+                          PREPARATION.GOAL + "go-offline", "-DexcludeReactor=true"],
+                         probe.call_args_list[0].args[0])
+        fetch.assert_called_once_with("-N", PREPARATION.GOAL + "get",
+                                      "-Dartifact=net.bytebuddy:byte-buddy:1.18.3:jar")
 
     def test_non_transfer_failure_is_not_retried_or_ignored(self):
         result = subprocess.CompletedProcess([], 1, "unrelated offline resolution failure")
