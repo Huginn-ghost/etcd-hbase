@@ -1,0 +1,113 @@
+name: J58.5 默认包隔离与兼容性
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/j58-5-default-isolation.yml'
+      - 'docs/spi/j58-extension-compatibility.md'
+      - 'scripts/verify/j58-default-isolation.py'
+      - 'scripts/verify/test_j58_default_isolation.py'
+      - 'pom.xml'
+      - '**/pom.xml'
+      - 'build/dependency-lock.json'
+      - 'build/maven-settings-public.xml'
+      - '.mvn/**'
+      - 'config/examples/j06/**'
+      - 'config/examples/m3/**'
+      - 'examples/extensions/minimal-provider/**'
+      - 'mvnw'
+      - 'scripts/dev/**'
+      - 'scripts/verify/j58-example.py'
+      - 'scripts/verify/build_process.py'
+      - 'scripts/verify/evidence.py'
+      - 'scripts/verify/j09-locked.py'
+      - 'scripts/verify/j06-source.py'
+      - 'scripts/verify/maven-lock.py'
+      - 'scripts/verify/maven-reproducible-build.py'
+      - 'scripts/verify/package-runtime.py'
+      - 'scripts/verify/packaged-runtime.py'
+      - 'scripts/verify/runtime_probe.py'
+      - 'scripts/verify/release-readiness.py'
+      - 'scripts/verify/test_maven_lock.py'
+      - 'scripts/verify/test_mvn21_args.sh'
+      - 'protocol/src/**'
+      - 'core/src/**'
+      - 'server/src/**'
+      - 'hbase/src/**'
+      - 'spi/src/**'
+      - 'grpc/src/**'
+      - 'admin/src/**'
+      - 'testkit/src/**'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  default-isolation:
+    name: J58.5 默认包隔离与兼容性
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore the locked Temurin JDK archive
+        id: jdk-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+          key: locked-jdk21-${{ runner.os }}-${{ hashFiles('build/dependency-lock.json') }}
+      - name: 下载锁定的 Java 21
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/dev/download-locked-jdk.py --output "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - name: Verify the locked Temurin JDK archive checksum
+        run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - name: Install the locked Temurin JDK without restoring Maven cache
+        run: |
+          jdk_home="$RUNNER_TEMP/locked-temurin-jdk"
+          mkdir -p "$jdk_home"
+          tar -xzf "$RUNNER_TEMP/locked-temurin-jdk.tar.gz" --directory "$jdk_home" --strip-components=1
+          test -x "$jdk_home/bin/java"
+          "$jdk_home/bin/java" -version
+          echo "JAVA_HOME=$jdk_home" >> "$GITHUB_ENV"
+          echo "ETCD_HBASE_JDK21_HOME=$jdk_home" >> "$GITHUB_ENV"
+          echo "$jdk_home/bin" >> "$GITHUB_PATH"
+      - name: 检查 J58.5 验证器策略
+        run: python3 -B scripts/verify/test_j58_default_isolation.py
+      - name: 下载并验证固定的 J59.1 发行包与镜像工件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact_dir="$RUNNER_TEMP/j59-1-public-build-48540973738-1"
+          mkdir -p "$artifact_dir"
+          gh api repos/Reidddddd/etcd-hbase/actions/artifacts/16405211714 > "$artifact_dir/artifact.json"
+          gh api repos/Reidddddd/etcd-hbase/actions/runs/48540973738 > "$artifact_dir/run.json"
+          gh api repos/Reidddddd/etcd-hbase/actions/runs/48540973738/jobs \
+            --jq '[.jobs[] | {name, conclusion, run_id, head_sha, check_run_url}]' > "$artifact_dir/jobs.json"
+          gh api repos/Reidddddd/etcd-hbase/pulls/93 > "$artifact_dir/pull-request.json"
+          gh api repos/Reidddddd/etcd-hbase/check-runs/149132730694 > "$artifact_dir/check-run.json"
+          curl --fail --silent --show-error --location \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/Reidddddd/etcd-hbase/actions/artifacts/16405211714/zip' \
+            --output "$artifact_dir/artifact.zip"
+      - name: 验证默认发行包运行链和外置扩展选择错误
+        run: |
+          : "${JAVA_HOME:?the workflow did not install the locked Java 21 archive}"
+          ETCD_HBASE_JDK21_HOME="$JAVA_HOME" python3 -B scripts/verify/j58-default-isolation.py \
+            --mode full \
+            --release-artifact-dir "$RUNNER_TEMP/j59-1-public-build-48540973738-1" \
+            --artifact-root ".artifacts/m5/j58-default-isolation-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: 保存默认包隔离诊断日志
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: j58-5-default-isolation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/m5/j58-default-isolation-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 14
