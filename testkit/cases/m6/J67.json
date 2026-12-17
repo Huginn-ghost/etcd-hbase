@@ -1,0 +1,78 @@
+{
+  "schema": "j67-ops-matrix/v1",
+  "task": "J67",
+  "etcdctl_version": "v3.5.23",
+  "healthcheck": {
+    "member_list_timeout_seconds": 3,
+    "member_probe_timeout_seconds": 3,
+    "ordered_calls": [
+      "MemberList",
+      "NewClient",
+      "Get(health)",
+      "AlarmList"
+    ],
+    "get_health": {
+      "key_absent_with_OK": "pass",
+      "key_present_with_OK": "pass",
+      "PERMISSION_DENIED": "pass",
+      "UNAUTHENTICATED": "fail",
+      "other_error": "fail"
+    },
+    "alarm_list": {
+      "empty": "pass",
+      "NOSPACE": "fail",
+      "CORRUPT": "fail",
+      "unavailable": "fail",
+      "empty_catalog": "fail"
+    },
+    "client": {
+      "client_urls_required": true,
+      "tls_scheme_must_match": true,
+      "authenticate_when_credentials_configured": true
+    }
+  },
+  "etcdctl": {
+    "supported": [
+      "endpoint health",
+      "endpoint status -w json",
+      "member list -w json",
+      "alarm list -w json",
+      "put",
+      "get",
+      "del",
+      "watch",
+      "lease grant",
+      "lease list",
+      "lease timetolive",
+      "lease revoke",
+      "compact"
+    ],
+    "must_return_unimplemented": [
+      "member add",
+      "member remove",
+      "member update",
+      "member promote",
+      "alarm disarm",
+      "snapshot save",
+      "defrag",
+      "check hash",
+      "move-leader"
+    ]
+  },
+  "required_scenarios": [
+    "healthcheck-order-and-per-member-timeouts",
+    "health-get-missing-key",
+    "health-get-existing-key",
+    "health-get-permission-denied",
+    "health-get-unauthenticated",
+    "alarm-list-empty",
+    "alarm-list-empty-catalog-fails",
+    "alarm-list-nospace",
+    "alarm-list-corrupt",
+    "endpoint-status-non-raft-fields",
+    "endpoint-status-unknown-error-fails-closed",
+    "member-list-client-url-tls-scheme",
+    "etcdctl-supported-command-matrix",
+    "etcdctl-unimplemented-command-matrix"
+  ]
+}
