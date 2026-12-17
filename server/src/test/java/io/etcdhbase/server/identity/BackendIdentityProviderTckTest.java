@@ -1,6 +1,9 @@
 package io.etcdhbase.server.identity;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.hbase.api.HBaseConnectionFactory;
@@ -68,7 +71,7 @@ class BackendIdentityProviderTckTest {
                .get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
         TableName table = TableName.valueOf("default", "j58_tck_"
             + UUID.randomUUID().toString().replace("-", ""));
-        try {
+        runWithCleanup(() -> {
           createPermissionFixture(adminConnection, table);
           BackendIdentityProviderFactory factory = discoverDefaultFactory();
           var verifier = HBaseAccessVerifiers.tablePermissions(
@@ -80,9 +83,7 @@ class BackendIdentityProviderTckTest {
           assertTrue(fixture.pendingConnectionClosed(),
               "the connection held by cancelled authentication must close before provider drain");
           verifySessionRuntimeLifecycle(fixture);
-        } finally {
-          deleteTableIfPresent(adminConnection, table);
-        }
+        }, () -> deleteTableIfPresent(adminConnection, table));
       }
     }
   }
@@ -134,29 +135,67 @@ class BackendIdentityProviderTckTest {
     var router = new HBaseConnectionRouter((HBaseConnectionFactory) base);
     var manager = new ProviderSessionIdentityManager(
         () -> fixture.createProvider(SCOPE, construction), router, SCOPE, PROVIDER_ID, 2);
-    try (var account = fixture.primaryAccount();
-         BackendCredentials credentials = account.credentials()) {
-      var identity = manager.authenticate(credentials, SCOPE)
-          .toCompletableFuture().get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-      manager.discardUnpublished(identity)
-          .toCompletableFuture().get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+    runWithCleanup(() -> {
+      try (var account = fixture.primaryAccount();
+           BackendCredentials credentials = account.credentials()) {
+        var identity = manager.authenticate(credentials, SCOPE)
+            .toCompletableFuture().get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        manager.discardUnpublished(identity)
+            .toCompletableFuture().get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+      }
+    }, manager::close, router::close, base::close,
+        () -> base.drained().toCompletableFuture()
+            .get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS));
+  }
+
+  @FunctionalInterface
+  private interface CleanupAction {
+    void run() throws Exception;
+  }
+
+  private static void runWithCleanup(CleanupAction body, CleanupAction... cleanup)
+      throws Exception {
+    Throwable primary = null;
+    try {
+      body.run();
+    } catch (Exception | Error failure) {
+      primary = failure;
+      throw failure;
     } finally {
-      closeRuntimeIdentityResources(manager, router, base);
+      Throwable combined = null;
+      for (var action : cleanup) {
+        try {
+          action.run();
+        } catch (Throwable failure) {
+          if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+          if (failure == primary) continue;
+          if (combined == null) combined = failure;
+          else if (combined != failure) combined.addSuppressed(failure);
+        }
+      }
+      if (combined != null) {
+        if (primary != null) primary.addSuppressed(combined);
+        else if (combined instanceof Exception exception) throw exception;
+        else if (combined instanceof Error error) throw error;
+        else throw new AssertionError("fixture cleanup failed", combined);
+      }
     }
   }
 
-  private static void closeRuntimeIdentityResources(ProviderSessionIdentityManager manager,
-      HBaseConnectionRouter router, BackendIdentityProvider base) throws Exception {
-    try {
-      manager.close();
-    } finally {
-      try {
-        router.close();
-      } finally {
-        base.close();
-        base.drained().toCompletableFuture().get(PROVIDER_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-      }
-    }
+  @Test
+  void fixtureCleanupPreservesBodyAndAllCleanupFailures() {
+    var body = new AssertionError("body");
+    var first = new IllegalStateException("first cleanup");
+    var second = new IllegalArgumentException("second cleanup");
+    var completed = new AtomicBoolean();
+    var result = assertThrows(AssertionError.class, () -> runWithCleanup(
+        () -> { throw body; }, () -> { throw first; }, () -> { throw second; },
+        () -> completed.set(true)));
+    assertSame(body, result);
+    assertEquals(1, result.getSuppressed().length);
+    assertSame(first, result.getSuppressed()[0]);
+    assertSame(second, first.getSuppressed()[0]);
+    assertTrue(completed.get());
   }
 
   private static final class HBaseFixture implements IdentityProviderTck.Fixture {

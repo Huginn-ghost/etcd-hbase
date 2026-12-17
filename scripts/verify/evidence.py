@@ -114,6 +114,8 @@ M0_REQUIRED_CASES = {
     "io.etcdhbase.testkit.identity.IdentityProviderTckTest": {
         "verifiesTheReusableIdentityProviderContract",
         "closesCreatedProviderWhenSecondCreationFails",
+        "foreignBorrowWithHangingReleaseFailsWithinBudgetAndCleansProviders",
+        "prematureRetirementAssertionSurvivesBorrowReleaseFailure",
         "capacityBodyFailureSurvivesCloseFailureAndStillDrains",
         "cancellationCloseFailureReleasesPendingResourceAndDrains",
         "pendingReleaseFailureDoesNotSkipProviderCleanup",
@@ -124,6 +126,7 @@ M0_REQUIRED_CASES = {
     },
     "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
         "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",
+        "fixtureCleanupPreservesBodyAndAllCleanupFailures",
     },
     "io.etcdhbase.server.BackupRestoreLeaseIT": {
         "runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted",

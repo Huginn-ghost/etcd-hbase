@@ -1,11 +1,11 @@
-# J58 provider TCK
+# J58 Provider TCK
 
 `io.etcdhbase.testkit.identity.IdentityProviderTck` is the reusable executable contract for
 `BackendIdentityProvider` implementations. Its main source depends only on the JDK and the JDK-only
 `spi` artifact. JUnit and provider-specific test fixtures remain in test scope; the TCK does not
 expose HBase connections, session state, commit state, or fencing rules as extension APIs.
 
-## Running the contract
+## Running the Contract
 
 An implementation test supplies an `IdentityProviderTck.Fixture`. The fixture creates providers
 through the implementation's supported registration path and returns fresh test accounts for
@@ -30,7 +30,7 @@ runtime ServiceLoader descriptor and create the provider from that factory. It m
 the runtime session identity manager's authenticate, discard/retire, drain, and close path; directly
 constructing `HBaseBackendIdentityProvider` is not evidence of default startup assembly.
 
-## Contract cases
+## Contract Cases
 
 - Credentials defensively copy caller arrays. The provider leaves caller credentials open until
   their owner closes them, erases its own copies when finished, and never includes secrets in safe

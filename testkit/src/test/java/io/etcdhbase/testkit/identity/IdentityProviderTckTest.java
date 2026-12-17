@@ -169,6 +169,34 @@ class IdentityProviderTckTest {
     assertTrue(fixture.createdProviders.get(4).drainCalls > 0);
   }
 
+  @Test
+  void foreignBorrowWithHangingReleaseFailsWithinBudgetAndCleansProviders() {
+    var fixture = new TestFixture();
+    fixture.acceptForeignBorrow = true;
+    try {
+      var failure = assertThrows(AssertionError.class,
+          () -> IdentityProviderTck.verify(fixture, Duration.ofMillis(100)));
+      assertTrue(failure.getMessage().contains("provider accepted an identity reference"));
+      assertTrue(failure.getSuppressed()[0] instanceof java.util.concurrent.TimeoutException);
+      assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.closed));
+      assertTrue(fixture.createdProviders.stream().allMatch(provider -> provider.drainCalls > 0));
+    } finally {
+      fixture.foreignRelease.complete(null);
+    }
+  }
+
+  @Test
+  void prematureRetirementAssertionSurvivesBorrowReleaseFailure() {
+    var fixture = new TestFixture();
+    fixture.failRetirementAndBorrowRelease = true;
+    var failure = assertThrows(AssertionError.class,
+        () -> IdentityProviderTck.verify(fixture, Duration.ofSeconds(1)));
+    assertTrue(failure.getMessage().contains("retirement must wait"));
+    assertSame(fixture.borrowReleaseFailure, failure.getSuppressed()[0]);
+    assertTrue(fixture.createdProviders.get(3).closed);
+    assertTrue(fixture.createdProviders.get(3).drainCalls > 0);
+  }
+
   private static final class TestFixture implements IdentityProviderTck.Fixture {
     private final AuthenticationScope scope = new AuthenticationScope("group", "profile");
     private final AuthenticationScope otherScope = new AuthenticationScope("other", "profile");
@@ -179,6 +207,7 @@ class IdentityProviderTckTest {
     private final IllegalStateException creationFailure = new IllegalStateException("creation failed");
     private final IllegalStateException closeFailure = new IllegalStateException("close failed");
     private final IllegalStateException releaseFailure = new IllegalStateException("release failed");
+    private final IllegalStateException borrowReleaseFailure = new IllegalStateException("borrow release failed");
     private volatile TestProvider pendingProvider;
     private boolean rejectWithWrongReason;
     private boolean invalidateExistingIdentityOnRejectedCredentials;
@@ -189,6 +218,9 @@ class IdentityProviderTckTest {
     private int failCloseAt;
     private int wrongCapacityAt;
     private boolean failPendingRelease;
+    private boolean acceptForeignBorrow;
+    private boolean failRetirementAndBorrowRelease;
+    private final CompletableFuture<Void> foreignRelease = new CompletableFuture<>();
     private int hangDrainAt;
 
     @Override public String providerId() { return "tck"; }
@@ -398,6 +430,12 @@ class IdentityProviderTckTest {
     public synchronized BackendIdentityBorrow borrow(AuthorizedBackendIdentity identity)
         throws BackendIdentityException {
       IdentityEntry entry = identities.get(identity.contextRef());
+      if (entry == null && ordinal == 2 && fixture.acceptForeignBorrow) {
+        return new BackendIdentityBorrow() {
+          @Override public AuthorizedBackendIdentity identity() { return identity; }
+          @Override public CompletionStage<Void> release() { return fixture.foreignRelease; }
+        };
+      }
       if (closed || entry == null || entry.identity != identity || entry.retiring) {
         throw new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION);
       }
@@ -414,6 +452,9 @@ class IdentityProviderTckTest {
       entry.retiring = true;
       if (fixture.rejectFirstAuthenticationAfterRetirement) retirementNotificationPending = true;
       if (entry.borrowers == 0) remove(entry);
+      if (ordinal == 4 && fixture.failRetirementAndBorrowRelease && entry.borrowers > 0) {
+        return CompletableFuture.completedFuture(null);
+      }
       return entry.retired;
     }
 
@@ -497,6 +538,9 @@ class IdentityProviderTckTest {
       @Override
       public CompletionStage<Void> release() {
         if (released.compareAndSet(false, true)) TestProvider.this.release(entry);
+        if (ordinal == 4 && fixture.failRetirementAndBorrowRelease) {
+          return CompletableFuture.failedFuture(fixture.borrowReleaseFailure);
+        }
         return CompletableFuture.completedFuture(null);
       }
     }

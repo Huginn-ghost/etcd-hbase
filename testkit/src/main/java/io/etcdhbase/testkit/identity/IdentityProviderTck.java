@@ -192,11 +192,10 @@ public final class IdentityProviderTck {
       await(replica.retire(replicaIdentity), timeout);
       await(primary.verifyCurrentAccess(first), timeout);
       BackendIdentityBorrow stillActive = primary.borrow(first);
-      try {
+      withBorrow(stillActive, timeout, 1, () -> {
         await(stillActive.release(), timeout);
-      } finally {
-        await(stillActive.release(), timeout);
-      }
+        return null;
+      });
       isolated.close();
       await(isolated.drained(), timeout);
       await(primary.retire(first), timeout);
@@ -206,9 +205,9 @@ public final class IdentityProviderTck {
   private static void verifyProviderLocalReferences(BackendIdentityProvider primary,
       BackendIdentityProvider replica, AuthorizedBackendIdentity first,
       AuthorizedBackendIdentity replicaIdentity, Duration timeout) {
-    expectBorrowFailure(replica, first, Reason.INSUFFICIENT_PERMISSION);
+    expectBorrowFailure(replica, first, Reason.INSUFFICIENT_PERMISSION, timeout);
     expectBorrowFailure(replica, copyIdentity(replicaIdentity, first.contextRef()),
-        Reason.INSUFFICIENT_PERMISSION);
+        Reason.INSUFFICIENT_PERMISSION, timeout);
     expectForgedIdentityRejected(primary, first, Reason.INSUFFICIENT_PERMISSION, timeout);
   }
 
@@ -290,23 +289,22 @@ public final class IdentityProviderTck {
         expectCredentialFailure(provider, thirdAccount, scope, Reason.RESOURCE_LIMIT, timeout);
 
         BackendIdentityBorrow borrow = provider.borrow(first);
-        try {
+        withBorrow(borrow, timeout, 1, () -> {
           CompletionStage<Void> retirement = provider.retire(first);
           check(!retirement.toCompletableFuture().isDone(),
               "retirement must wait for an outstanding identity borrow");
-          expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
+          expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION, timeout);
           await(borrow.release(), timeout);
           await(borrow.release(), timeout);
           await(retirement, timeout);
           expectReason(provider.verifyCurrentAccess(first),
               Reason.INSUFFICIENT_PERMISSION, timeout);
           await(provider.verifyCurrentAccess(second), timeout);
-        } finally {
-          await(borrow.release(), timeout);
-        }
+          return null;
+        });
 
         AuthorizedBackendIdentity third = authenticateAfterRetirement(provider, thirdAccount, scope, timeout);
-        expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION);
+        expectBorrowFailure(provider, first, Reason.INSUFFICIENT_PERMISSION, timeout);
         expectReason(provider.verifyCurrentAccess(first), Reason.INSUFFICIENT_PERMISSION, timeout);
         check(!third.contextRef().equals(second.contextRef()),
             "separate active accounts must not share a provider context reference");
@@ -378,20 +376,49 @@ public final class IdentityProviderTck {
       AuthorizedBackendIdentity identity =
           authenticate(provider, account, fixture.scope(), timeout);
       BackendIdentityBorrow borrow = provider.borrow(identity);
-      CompletionStage<Void> retirement;
-      try {
-        retirement = provider.retire(identity);
+      CompletionStage<Void> retirement = withBorrow(borrow, timeout, 2, () -> {
+        CompletionStage<Void> pendingRetirement = provider.retire(identity);
         provider.close();
         provider.close();
-        check(!retirement.toCompletableFuture().isDone(),
+        check(!pendingRetirement.toCompletableFuture().isDone(),
             "provider close must retain identities until outstanding borrows are released");
         expectClosedProviderRejectsAuthentication(provider, account, fixture.scope(), timeout);
-      } finally {
-        await(borrow.release(), timeout);
-        await(borrow.release(), timeout);
-      }
+        return pendingRetirement;
+      });
       await(retirement, timeout);
       await(provider.drained(), timeout);
+    }
+  }
+
+  @FunctionalInterface
+  private interface BorrowScenario<T> {
+    T run() throws Exception;
+  }
+
+  private static <T> T withBorrow(BackendIdentityBorrow borrow, Duration timeout,
+      int cleanupReleases, BorrowScenario<T> scenario) throws Exception {
+    Throwable primary = null;
+    try {
+      return scenario.run();
+    } catch (Exception | Error failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      Throwable cleanup = null;
+      for (int i = 0; i < cleanupReleases; i++) {
+        try {
+          await(borrow.release(), timeout);
+        } catch (Throwable failure) {
+          if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+          cleanup = ProviderResources.append(cleanup, failure, primary);
+        }
+      }
+      if (cleanup != null) {
+        if (primary != null) primary.addSuppressed(cleanup);
+        else if (cleanup instanceof Exception exception) throw exception;
+        else if (cleanup instanceof Error error) throw error;
+        else throw new AssertionError("borrow cleanup failed", cleanup);
+      }
     }
   }
 
@@ -479,7 +506,7 @@ public final class IdentityProviderTck {
   private static void expectForgedIdentityRejected(BackendIdentityProvider provider,
       AuthorizedBackendIdentity identity, Reason expected, Duration timeout) {
     AuthorizedBackendIdentity forged = copyIdentity(identity, identity.contextRef());
-    expectBorrowFailure(provider, forged, expected);
+    expectBorrowFailure(provider, forged, expected, timeout);
     expectReason(provider.retire(forged), expected, timeout);
   }
 
@@ -495,14 +522,22 @@ public final class IdentityProviderTck {
   }
 
   private static void expectBorrowFailure(BackendIdentityProvider provider,
-      AuthorizedBackendIdentity identity, Reason expected) {
+      AuthorizedBackendIdentity identity, Reason expected, Duration timeout) {
+    BackendIdentityBorrow borrow;
     try {
-      BackendIdentityBorrow borrow = provider.borrow(identity);
-      borrow.release().toCompletableFuture().join();
-      throw new AssertionError("provider accepted an identity reference it does not own");
+      borrow = provider.borrow(identity);
     } catch (BackendIdentityException failure) {
       check(failure.reason() == expected, "provider returned the wrong identity error category");
+      return;
     }
+    var failure = new AssertionError("provider accepted an identity reference it does not own");
+    try {
+      await(borrow.release(), timeout);
+    } catch (Throwable cleanupFailure) {
+      if (cleanupFailure instanceof InterruptedException) Thread.currentThread().interrupt();
+      if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+    }
+    throw failure;
   }
 
   private static void expectReason(CompletionStage<?> stage, Reason expected, Duration timeout) {
