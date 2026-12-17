@@ -307,6 +307,8 @@ class MavenCachePolicyTest(unittest.TestCase):
              "          J56_RESULT: ${{ needs.j56.result }}\n"),
             (".github/workflows/m5.yml", "      - j57\n",
              "          J57_RESULT: ${{ needs.j57.result }}\n"),
+            (".github/workflows/m5.yml", "      - j58_4\n",
+             "          J58_4_RESULT: ${{ needs.j58_4.result }}\n"),
         )
         for workflow_path, missing_need, missing_result in cases:
             workflow = ROOT / workflow_path
