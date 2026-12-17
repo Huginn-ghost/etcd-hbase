@@ -33,6 +33,10 @@ REPRO_SPEC = importlib.util.spec_from_file_location(
     "maven_reproducible_build", ROOT / "scripts/verify/maven-reproducible-build.py")
 REPRO = importlib.util.module_from_spec(REPRO_SPEC)
 REPRO_SPEC.loader.exec_module(REPRO)
+SEED_SPEC = importlib.util.spec_from_file_location(
+    "j09_maven_seed", ROOT / "scripts/dev/seed-j09-maven-cache.py")
+SEED = importlib.util.module_from_spec(SEED_SPEC)
+SEED_SPEC.loader.exec_module(SEED)
 
 PARENT = b"""<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion><groupId>resilience.fixture</groupId>
@@ -41,6 +45,31 @@ PARENT = b"""<project xmlns="http://maven.apache.org/POM/4.0.0">
 
 
 class MavenCachePolicyTest(unittest.TestCase):
+    def test_j09_seed_copies_only_external_releases_without_replacing_local_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / "shared", root / "isolated"
+            for name in ("io/grpc/grpc-bom/1/grpc-bom-1.pom", "org/example/b/1/b.pom",
+                         "io/etcdhbase/core/1/core.jar",
+                         "org/example/a/1-SNAPSHOT/a.jar", "org/example/b/1/b.pom.lastUpdated"):
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("cached")
+            preserved = target / "io/grpc/grpc-bom/1/grpc-bom-1.pom"
+            preserved.parent.mkdir(parents=True)
+            preserved.write_text("local")
+            (source / "linked").symlink_to(root, target_is_directory=True)
+            SEED.seed(source, target)
+            self.assertEqual("local", preserved.read_text())
+            self.assertEqual("cached", (target / "org/example/b/1/b.pom").read_text())
+            self.assertFalse((target / "io/etcdhbase").exists())
+            self.assertFalse((target / "org/example/a/1-SNAPSHOT").exists())
+            self.assertFalse((target / "org/example/b/1/b.pom.lastUpdated").exists())
+            self.assertFalse((target / "linked").exists())
+            self.assertEqual(0, SEED.seed(root / "missing", root / "empty"))
+            with self.assertRaises(ValueError):
+                SEED.seed(source, source / "nested")
+
     def test_actual_workflows_keep_public_pins_and_cache_barriers(self):
         result = POLICY.static_policy()
         self.assertTrue(result["public_maven_only"])
@@ -70,6 +99,16 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertNotIn("runtime-image/docker-info.log", workflow)
         self.assertIn("retention-days: 7", workflow)
         self.assertNotIn("build/ci-action-lock.json", POLICY.MAVEN_CACHE_INPUTS)
+
+    def test_j09_cache_policy_rejects_missing_isolation_or_validation(self):
+        path = ROOT / ".github/workflows/j09.yml"
+        workflow = path.read_text()
+        for old in ("          cache: maven\n", "          cache-read-only: true\n",
+                    'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"',
+                    "scripts/dev/ensure-maven-dependencies.sh",
+                    "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository"):
+            with self.subTest(missing=old), self.assertRaises(ValueError):
+                POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
 
     def test_focused_regression_warms_locked_wrapper_before_testing(self):
         workflow = (ROOT / ".github/workflows/ci-focused-regression.yml").read_text()

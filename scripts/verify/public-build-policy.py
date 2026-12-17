@@ -182,6 +182,8 @@ def maven_cache_policy(workflow, content):
         for job_id, block in jobs.items()
         if "          cache: maven\n" in block
     ]
+    if not cache_jobs and workflow.name == "j09.yml":
+        raise ValueError("J09 must seed its isolated repository from the read-only Maven cache")
     if not cache_jobs:
         return 0
 
@@ -194,6 +196,23 @@ def maven_cache_policy(workflow, content):
                 or "cache-read-only: true" in block):
             raise ValueError("Maven cache must be validated and repaired before it is saved")
         return 1
+
+    if workflow.name == "j09.yml":
+        if len(cache_jobs) != 1 or cache_jobs[0][0] != "public-delivery":
+            raise ValueError("J09 must use one isolated public-delivery repository")
+        block = cache_jobs[0][1]
+        match = re.search(r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+                          block, re.MULTILINE)
+        seed = 'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"'
+        validate = 'scripts/dev/ensure-maven-dependencies.sh'
+        build = 'scripts/verify/m0.sh --scope public'
+        if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+                or "          cache-read-only: true\n" not in block
+                or "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository" not in block
+                or any(text not in block for text in (seed, validate, build))
+                or not block.index("cache: maven") < block.index(seed) < block.index(validate) < block.index(build)):
+            raise ValueError("J09 must seed and validate its isolated repository before the public build")
+        return 0
 
     consumer_check = ('      - name: 验证当前 runner 的 Maven 缓存\n'
                       '        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh\n')
