@@ -33,23 +33,14 @@ def parse_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicates)
 
 
-def validate_shape(value: Any, schema: dict[str, Any], root_schema: dict[str, Any], path: str) -> None:
-    if "$ref" in schema:
-        prefix, name = schema["$ref"].rsplit("/", 1)
-        if prefix != "#/$defs":
-            raise SchemaMismatch(f"unsupported schema reference at {path}: {schema['$ref']}")
-        validate_shape(value, root_schema["$defs"][name], root_schema, path)
-        return
+SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
 
+
+def _validate_scalar_constraints(value: Any, schema: dict[str, Any], path: str) -> None:
     kind = schema.get("type")
-    valid = {
-        "object": lambda item: isinstance(item, dict),
-        "array": lambda item: isinstance(item, list),
-        "string": lambda item: isinstance(item, str),
-        "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
-        "boolean": lambda item: isinstance(item, bool),
-    }
-    if kind in valid and not valid[kind](value):
+    expected = SCHEMA_TYPES.get(kind)
+    if expected is not None and (not isinstance(value, expected)
+                                 or (kind == "integer" and isinstance(value, bool))):
         raise SchemaMismatch(f"{path} must be {kind}")
     if "const" in schema and value != schema["const"]:
         raise SchemaMismatch(f"{path} must equal {schema['const']!r}")
@@ -73,6 +64,12 @@ def validate_shape(value: Any, schema: dict[str, Any], root_schema: dict[str, An
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             raise SchemaMismatch(f"{path} has too many items")
 
+
+
+def _validate_collection_constraints(
+    value: Any, schema: dict[str, Any], root_schema: dict[str, Any], path: str
+) -> None:
+    kind = schema.get("type")
     if isinstance(value, dict) and any(
         key in schema for key in ("properties", "required", "additionalProperties")
     ):
@@ -93,6 +90,11 @@ def validate_shape(value: Any, schema: dict[str, Any], root_schema: dict[str, An
             for index, item in enumerate(value):
                 validate_shape(item, item_schema, root_schema, f"{path}[{index}]")
 
+
+
+def _validate_combinations(
+    value: Any, schema: dict[str, Any], root_schema: dict[str, Any], path: str
+) -> None:
     for child in schema.get("allOf", ()):
         validate_shape(value, child, root_schema, path)
     if "oneOf" in schema:
@@ -116,6 +118,18 @@ def validate_shape(value: Any, schema: dict[str, Any], root_schema: dict[str, An
                 validate_shape(value, schema["then"], root_schema, path)
 
 
+
+def validate_shape(value: Any, schema: dict[str, Any], root_schema: dict[str, Any], path: str) -> None:
+    if "$ref" in schema:
+        prefix, name = schema["$ref"].rsplit("/", 1)
+        if prefix != "#/$defs":
+            raise SchemaMismatch(f"unsupported schema reference at {path}: {schema['$ref']}")
+        validate_shape(value, root_schema["$defs"][name], root_schema, path)
+        return
+    _validate_scalar_constraints(value, schema, path)
+    _validate_collection_constraints(value, schema, root_schema, path)
+    _validate_combinations(value, schema, root_schema, path)
+
 def _matches(value: Any, schema: dict[str, Any], root_schema: dict[str, Any], path: str) -> bool:
     try:
         validate_shape(value, schema, root_schema, path)
@@ -138,6 +152,21 @@ def validate_initialization(value: dict[str, Any]) -> None:
 
 
 class J59QuickstartTest(unittest.TestCase):
+    def test_schema_constraints_remain_fail_closed(self) -> None:
+        root = {"$defs": {"count": {"type": "integer", "minimum": 1}}}
+        schema = {
+            "type": "object", "properties": {"count": {"$ref": "#/$defs/count"}},
+            "required": ["count"], "additionalProperties": False,
+            "allOf": [{"properties": {"count": {"maximum": 3}}}],
+            "oneOf": [{"properties": {"count": {"const": 1}}},
+                      {"properties": {"count": {"const": 2}}}],
+        }
+        validate_shape({"count": 1}, schema, root, "sample")
+        for value in ({}, {"count": True}, {"count": 0}, {"count": 3},
+                      {"count": 1, "extra": 1}):
+            with self.subTest(value=value), self.assertRaises(SchemaMismatch):
+                validate_shape(value, schema, root, "sample")
+
     def test_samples_match_repository_schemas(self) -> None:
         for name in ("development-server.json", "secure-server.json"):
             with self.subTest(config=name):

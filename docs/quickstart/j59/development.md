@@ -2,7 +2,7 @@
 
 本指南只用于单机本地开发。该配置显式关闭认证，gRPC 只绑定 `127.0.0.1`，HBase quorum 也限制在 loopback。不要在共享网络、生产数据或生产凭据上使用它；它不提供 TLS 或用户认证。
 
-## 前置条件
+## 1. 前置条件
 
 - JDK 21，并按项目工具链说明设置 `ETCD_HBASE_JDK21_HOME`。
 - 本机可访问的开发 HBase/ZooKeeper，示例地址为 `127.0.0.1:2181`。
@@ -10,7 +10,7 @@
 
 示例配置位于 [`config/examples/j59/development-initialize.json`](../../../config/examples/j59/development-initialize.json)、[`development-server.json`](../../../config/examples/j59/development-server.json) 和 [`development-activation.json`](../../../config/examples/j59/development-activation.json)。它们使用独立的 `etcd_candidate` namespace 和单表组 `local`；按需调整本地 HBase 参数时，初始化与服务配置必须保持一致。
 
-## 初始化并启动
+## 2. 初始化并启动
 
 先生成初始化计划，检查 namespace、表布局和权限意图：
 
@@ -41,7 +41,7 @@ scripts/dev/runtime-server.sh \
 
 服务会绑定 `127.0.0.1:23790`。终端输出 `data_readiness=READY` 才表示本地表组完成恢复检查；监听器绑定成功本身不代表数据已就绪。运行 `scripts/dev/runtime-server.sh` 会从当前 checkout 构建开发运行时，不等于默认发行包验收。
 
-## 无认证 KV 冒烟
+## 3. 无认证 KV 冒烟
 
 在另一个终端执行：
 

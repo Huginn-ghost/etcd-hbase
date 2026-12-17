@@ -2,7 +2,7 @@
 
 本指南展示已配置安全 HBase 环境上的单实例 TLS listener 与 J50 Authenticate 路径。样例只使用仓库中已有的运行配置字段；它不创建 HBase 用户、发放 ACL、生成 token 或替代 KDC/证书验证。该运行配置将 listener 限制在 `127.0.0.1`，供本机验证客户端使用。
 
-## 需要预先准备的安全环境
+## 1. 需要预先准备的安全环境
 
 此页以现成、受控的 HBase/Kerberos 开发环境为前提：
 
@@ -36,7 +36,7 @@ scripts/dev/launch-server.sh auth-registry status \
   --m3-config config/examples/j59/secure-activation.json
 ```
 
-## 启动安全 listener
+## 2. 启动安全 listener
 
 在运行节点挂载模板引用的文件，确保 `secret_directory` 和 `hbase_site_file` 对服务进程可读，并使用 JDK 21。然后运行：
 
@@ -48,7 +48,7 @@ scripts/dev/runtime-server.sh \
 
 服务在 `https://127.0.0.1:23790` 提供 TLS gRPC。listener 的 table group 固定选择 endpoint binding；客户端不能通过请求选择另一身份或 table group。启动需成功恢复认证状态和业务组，失败时服务不报告数据就绪。
 
-## 使用 Authenticate 后访问 KV
+## 3. 使用 Authenticate 后访问 KV
 
 下面的独立客户端示例用 [`testkit/go/go.mod`](../../../testkit/go/go.mod) 中锁定的 etcd client v3 版本。它从终端读取凭据、以 TLS 连接、Put 后再 Get；密码不会出现在命令行、源文件或 shell 历史中。先把程序写入系统临时目录，再从 Go module 目录运行：
 
