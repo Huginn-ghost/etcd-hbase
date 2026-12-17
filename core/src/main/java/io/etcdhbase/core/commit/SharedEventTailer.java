@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One bounded, shared live-event reader for a single table-group authorization domain. */
 public final class SharedEventTailer implements AutoCloseable {
-  public enum Step { WAITING, METADATA, OPENED, BUFFERED, PUBLISHED }
+  public enum Step { WAITING, METADATA, WATCH_BARRIER, OPENED, BUFFERED, PUBLISHED }
   public enum Termination { CANCELLED, RESOURCE_LIMIT, TAILER_CLOSED }
 
   // Covers each subscription, queue, index registration and collection/tree nodes.
@@ -67,6 +67,8 @@ public final class SharedEventTailer implements AutoCloseable {
       this.event = event;
     }
   }
+
+  private record WatchBarrier(long sequence, long revision) {}
 
   private final SelectedSequenceReader source;
   private final ByteKey authorizationDigest;
@@ -205,6 +207,12 @@ public final class SharedEventTailer implements AutoCloseable {
       decision = activeDecision;
       expectedSequence = sequence;
       expectedRevision = revision;
+      WatchBarrier barrier = cursor == null ? soleWatchBarrier() : null;
+      if (barrier != null && barrier.sequence() > sequence && barrier.revision() >= revision) {
+        return CompletableFuture.completedFuture(proposal(sequence, revision, barrier.sequence(),
+            barrier.revision(), Step.WATCH_BARRIER, scope, Optional.empty(),
+            null, null, null, null, null));
+      }
     }
     CompletableFuture<StepProposal> work;
     try {
@@ -372,10 +380,27 @@ public final class SharedEventTailer implements AutoCloseable {
     return switch (proposal.step) {
       case WAITING -> Step.WAITING;
       case METADATA -> applyMetadata(proposal);
+      case WATCH_BARRIER -> applyWatchBarrier(proposal);
       case OPENED -> applyOpened(proposal);
       case BUFFERED -> bufferEvent(proposal);
       case PUBLISHED -> finishRevision(proposal, wakeups);
     };
+  }
+
+  private WatchBarrier soleWatchBarrier() {
+    return subscriptions.size() == 1 ? subscriptions.iterator().next().watchBarrier : null;
+  }
+
+  private Step applyWatchBarrier(StepProposal proposal) {
+    // Another Watch may have registered while this proposal was waiting for the owner lane.
+    WatchBarrier barrier = soleWatchBarrier();
+    if (barrier == null || barrier.sequence() != proposal.sequenceThrough
+        || barrier.revision() != proposal.revisionThrough) return Step.WAITING;
+    sequence = barrier.sequence();
+    revision = barrier.revision();
+    lastPublishedEventCount = 0;
+    lastPublishedEventBytes = 0;
+    return Step.WATCH_BARRIER;
   }
 
   private Step applyMetadata(StepProposal proposal) {
@@ -545,6 +570,7 @@ public final class SharedEventTailer implements AutoCloseable {
     private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
     private long minimumRevision;
     private boolean opening;
+    private WatchBarrier watchBarrier;
     private long pendingBytes;
     private Termination termination;
     private Runnable wakeup;
@@ -610,6 +636,21 @@ public final class SharedEventTailer implements AutoCloseable {
       synchronized (SharedEventTailer.this) {
         requireRevisionAtLeast(revision);
         opening = false;
+      }
+    }
+
+    /**
+     * Completes creation from the authoritative published checkpoint. Earlier revisions are
+     * outside the live delivery window and, when requested, are handled by history replay.
+     */
+    public void finishOpeningAtBarrier(CommitState state) {
+      Objects.requireNonNull(state, "state");
+      synchronized (SharedEventTailer.this) {
+        boolean wasOpening = opening;
+        finishOpening(nextRevision(state.publishedRevision()));
+        if (wasOpening && termination == null && state.publishedRevision() < Long.MAX_VALUE) {
+          watchBarrier = new WatchBarrier(state.publishedSequence(), state.publishedRevision());
+        }
       }
     }
 
