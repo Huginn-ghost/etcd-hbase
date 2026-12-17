@@ -7,6 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.core.scan.BudgetManager;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -93,11 +97,64 @@ class SerialMutationQueueTest {
   }
 
   @Test
+  void dispatchedWorkReportsBudgetRejectionAfterClientCancellation() throws Exception {
+    var queue = new SerialMutationQueue(1, 100, Duration.ofSeconds(10));
+    var request = RequestScope.withoutDeadline();
+    var heldScope = RequestScope.withoutDeadline();
+    var limits = new BudgetManager.Limits(1, 1, 1, 1, 1, 10, 10);
+    var budgets = new BudgetManager(limits, Map.of("group", limits), limits);
+    var held = budgets.admit("group", heldScope, new BudgetManager.Reservation(0, 1, 1, 0));
+    var rejections = new CopyOnWriteArrayList<RequestScope.ResourceRejection>();
+    var trace = UUID.randomUUID();
+    request.attachResourceRejectionObserver(trace, "KV_UNARY", rejections::add);
+    request.recordStorageOperation(7);
+    var started = new CountDownLatch(1);
+    var proceed = new CountDownLatch(1);
+    var attempted = new CountDownLatch(1);
+    try {
+      var result = queue.submit(1, request, service -> {
+        started.countDown();
+        try {
+          if (!proceed.await(5, TimeUnit.SECONDS)) throw new AssertionError("work not released");
+          assertFalse(service.isCancelled());
+          assertEquals(0, service.storageCostSnapshot().logicalOperations());
+          budgets.admit("group", service, new BudgetManager.Reservation(0, 1, 1, 0));
+          return CompletableFuture.failedFuture(new AssertionError("admission should fail"));
+        } catch (Exception failure) {
+          return CompletableFuture.failedFuture(failure);
+        } finally {
+          attempted.countDown();
+        }
+      });
+      assertTrue(started.await(5, TimeUnit.SECONDS));
+      request.cancel();
+      proceed.countDown();
+      assertTrue(attempted.await(5, TimeUnit.SECONDS));
+      assertCategory(BackendFailure.Category.CANCELLED, result);
+      assertEquals(1, rejections.size());
+      assertEquals(trace, rejections.get(0).traceId());
+      assertEquals("KV_UNARY", rejections.get(0).methodClass());
+      assertEquals(RequestScope.ResourceRejectionReason.BUDGET_MEMORY_ADMISSION,
+          rejections.get(0).reason());
+    } finally {
+      proceed.countDown();
+      held.close();
+      heldScope.close();
+      request.close();
+      closeAndAssertDrained(queue);
+    }
+  }
+
+  @Test
   void rejectsCountAndByteOvercommitBeforeDispatch() throws Exception {
     var queue = new SerialMutationQueue(1, 10, Duration.ofSeconds(10));
     var firstScope = RequestScope.withoutDeadline();
     var secondScope = RequestScope.withoutDeadline();
     var rejectedScope = RequestScope.withoutDeadline();
+    var rejections = new ArrayList<RequestScope.ResourceRejection>();
+    rejectedScope.attachResourceRejectionObserver(
+        java.util.UUID.fromString("6e3c94fc-f3f8-4d55-bfd6-6d8983f4f75b"),
+        "KV_UNARY", rejections::add);
     var firstWork = new CompletableFuture<String>();
     var started = new CountDownLatch(1);
     try {
@@ -106,11 +163,20 @@ class SerialMutationQueueTest {
         return firstWork;
       });
       assertTrue(started.await(5, TimeUnit.SECONDS));
+      assertEquals(2, queue.snapshot().regularSlotCapacity());
+      assertEquals(1, queue.snapshot().regularOccupied());
+      assertEquals(6, queue.snapshot().regularBytes());
+      assertEquals(10, queue.snapshot().regularByteCapacity());
       assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
           queue.submit(5, rejectedScope, ignored -> CompletableFuture.completedFuture("bad")));
       var second = queue.submit(4, secondScope, ignored -> CompletableFuture.completedFuture("second"));
       assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
           queue.submit(1, rejectedScope, ignored -> CompletableFuture.completedFuture("bad")));
+      assertEquals(2, rejections.size());
+      assertQueueRejection(rejections.get(0), RequestScope.ResourceDimension.QUEUED_BYTES,
+          6, 10, 5);
+      assertQueueRejection(rejections.get(1), RequestScope.ResourceDimension.QUEUED_TASKS,
+          2, 2, 1);
       assertEquals(10, queue.snapshot().retainedBytes());
       firstWork.complete("first");
       assertEquals("first", first.get(5, TimeUnit.SECONDS));
@@ -122,6 +188,18 @@ class SerialMutationQueueTest {
       rejectedScope.close();
       closeAndAssertDrained(queue);
     }
+  }
+
+  private static void assertQueueRejection(RequestScope.ResourceRejection rejection,
+      RequestScope.ResourceDimension dimension, long used, long capacity, long attempted) {
+    assertEquals(RequestScope.ResourceRejectionReason.MUTATION_OWNER_QUEUE_CAPACITY,
+        rejection.reason());
+    assertEquals(RequestScope.ResourceScope.MUTATION_QUEUE_REGULAR,
+        rejection.capacity().scope());
+    assertEquals(dimension, rejection.capacity().dimension());
+    assertEquals(used, rejection.capacity().used());
+    assertEquals(capacity, rejection.capacity().capacity());
+    assertEquals(attempted, rejection.capacity().attempted());
   }
 
   @Test

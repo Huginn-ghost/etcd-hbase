@@ -32,6 +32,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
   private final AtomicBoolean finished = new AtomicBoolean();
   private final AtomicBoolean transportClosed = new AtomicBoolean();
   private Status transportCloseStatus;
+  private final AtomicBoolean requestBytesRejected = new AtomicBoolean();
   private final Object transportGate = new Object();
   private boolean sending;
   private Status deferredCloseStatus;
@@ -56,6 +57,8 @@ final class RequestLifecycle<RequestT, ResponseT> {
         ? RequestScope.withoutDeadline()
         : RequestScope.withTimeout(Duration.ofNanos(
             Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS))));
+    scope.attachResourceRejectionObserver(UUID.fromString(traceId), methodClass.name(),
+        owner::recordResourceRejection);
     this.observedCall =
         new ForwardingServerCall.SimpleForwardingServerCall<>(call) {
           @Override
@@ -109,6 +112,19 @@ final class RequestLifecycle<RequestT, ResponseT> {
     this.cancellation = ignored -> observedCall.close(cancelledStatus(), new Metadata());
   }
 
+  private boolean requestExceedsByteLimit(Object message) {
+    if (!(message instanceof MessageLite wire) || wire.getSerializedSize() <= maxRequestBytes) {
+      return false;
+    }
+    if (requestBytesRejected.compareAndSet(false, true)) {
+      long attempted = Math.min((long) wire.getSerializedSize(), (long) maxRequestBytes + 1);
+      scope.recordResourceRejection(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
+          new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.RPC,
+              RequestScope.ResourceDimension.REQUEST_BYTES, 0, maxRequestBytes, attempted));
+    }
+    return true;
+  }
+
   ServerCall.Listener<RequestT> start(
       Metadata headers, ServerCallHandler<RequestT, ResponseT> next) {
     context.addListener(cancellation, Runnable::run);
@@ -137,7 +153,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
               Status.UNAVAILABLE.withDescription("runtime is draining"), new Metadata());
           return;
         }
-        if (message instanceof MessageLite wire && wire.getSerializedSize() > maxRequestBytes) {
+        if (requestExceedsByteLimit(message)) {
           observedCall.close(
               Status.RESOURCE_EXHAUSTED.withDescription("request byte budget exceeded"),
               new Metadata());
@@ -254,7 +270,7 @@ final class RequestLifecycle<RequestT, ResponseT> {
       @Override public synchronized void onMessage(RequestT message) {
         if (finished.get()) return;
         if (delegate != null) { delegate.onMessage(message); return; }
-        if (message instanceof MessageLite wire && wire.getSerializedSize() > maxRequestBytes) {
+        if (requestExceedsByteLimit(message)) {
           reject(Status.RESOURCE_EXHAUSTED.withDescription("request byte budget exceeded"));
           return;
         }

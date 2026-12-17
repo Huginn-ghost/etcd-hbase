@@ -27,7 +27,13 @@ import java.util.function.Function;
  * Enforces bounded admission and propagates client/server deadlines into request-owned resources.
  */
 public final class RequestScopeInterceptor implements ServerInterceptor, AutoCloseable {
-  private record AdmissionAttempt(Status rejection, boolean capacityExhausted) { }
+  private record AdmissionAttempt(Status rejection, boolean capacityExhausted,
+      int activeAtRejection) { }
+
+  @FunctionalInterface
+  public interface ResourceRejectionRecorder {
+    void recordResourceRejection(RequestScope.ResourceRejection rejection);
+  }
 
   static final Context.Key<RequestScope> SCOPE = Context.key("etcd-hbase-request-scope");
   static final Context.Key<String> TRACE = Context.key("etcd-hbase-trace-id");
@@ -133,12 +139,19 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         return rejectAfterFirstMessage(call, fullMethodName, methodClass, rejected);
       }
       if (attempt.capacityExhausted()) {
+        UUID traceId = UUID.randomUUID();
         try (var scope = RequestScope.withTimeout(timeout)) {
-          scope.close();
+          scope.attachResourceRejectionObserver(traceId, methodClass.name(),
+              this::recordResourceRejection);
+          scope.recordResourceRejection(
+              RequestScope.ResourceRejectionReason.GRPC_CONCURRENT_REQUEST_LIMIT,
+              new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.RPC,
+                  RequestScope.ResourceDimension.CONCURRENT_REQUESTS,
+                  attempt.activeAtRejection(), maxConcurrentRequests, 1));
           record(
               methodClass,
               RequestCompletionRecorder.Outcome.RESOURCE_EXHAUSTED,
-              UUID.randomUUID().toString(),
+              traceId.toString(),
               scope,
               0);
         }
@@ -259,20 +272,30 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
   private AdmissionAttempt acquire(String fullMethodName) {
     synchronized (gate) {
       if (closing) {
-        return new AdmissionAttempt(Status.UNAVAILABLE.withDescription("runtime is draining"), false);
+        return new AdmissionAttempt(Status.UNAVAILABLE.withDescription("runtime is draining"), false, 0);
       }
       try {
         Optional<Status> rejected = Objects.requireNonNull(
             runtimeAdmission.apply(fullMethodName), "admission result");
-        if (rejected.isPresent()) return new AdmissionAttempt(rejected.orElseThrow(), false);
+        if (rejected.isPresent()) return new AdmissionAttempt(rejected.orElseThrow(), false, 0);
       } catch (RuntimeException failure) {
         observationFailures.incrementAndGet();
         return new AdmissionAttempt(
-            Status.UNAVAILABLE.withDescription("runtime admission is unavailable"), false);
+            Status.UNAVAILABLE.withDescription("runtime admission is unavailable"), false, 0);
       }
-      return admission.tryAcquire() ? new AdmissionAttempt(null, false)
-          : new AdmissionAttempt(
-              Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), true);
+      if (admission.tryAcquire()) return new AdmissionAttempt(null, false, 0);
+      return new AdmissionAttempt(
+          Status.RESOURCE_EXHAUSTED.withDescription("request capacity exhausted"), true,
+          maxConcurrentRequests - admission.availablePermits());
+    }
+  }
+
+  void recordResourceRejection(RequestScope.ResourceRejection rejection) {
+    if (!(recorder instanceof ResourceRejectionRecorder observer)) return;
+    try {
+      observer.recordResourceRejection(rejection);
+    } catch (RuntimeException failure) {
+      observationFailures.incrementAndGet();
     }
   }
 

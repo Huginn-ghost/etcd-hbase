@@ -21,6 +21,7 @@ import io.etcdhbase.core.commit.PublicationSlot;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +43,49 @@ class MutationOwnerLaneTest {
   private static final ByteKey DIGEST = ByteKey.copyOf(new byte[32]);
   private static final ByteKey CONTEXT = ByteKey.copyOf("context".getBytes(StandardCharsets.UTF_8));
   private static final long LONG_TIMEOUT = TimeUnit.SECONDS.toNanos(30);
+
+  @Test
+  void ownerQueueRejectionRetainsRequestCorrelationAndConfiguredCapacity() throws Exception {
+    var started = new CountDownLatch(1);
+    var firstWork = new CompletableFuture<OwnerForwarding.Reply>();
+    try (Fixture fixture = new Fixture((request, binding, identity, scope) -> {
+      started.countDown();
+      return firstWork;
+    }, 0)) {
+      var firstScope = RequestScope.withoutDeadline();
+      var rejectedScope = RequestScope.withoutDeadline();
+      rejectedScope.attachResourceRejectionObserver(
+          java.util.UUID.fromString("4ab237de-8751-41f0-a589-4b833cc1bf13"),
+          "KV_UNARY", fixture.metrics::recordResourceRejection);
+      try {
+        var firstRequest = request(LONG_TIMEOUT);
+        var first = fixture.lane.receive("trusted-peer", firstRequest, firstScope);
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        var rejected = fixture.lane.receive("trusted-peer", request(LONG_TIMEOUT), rejectedScope);
+        var unknown = assertInstanceOf(OwnerForwarding.Unknown.class,
+            rejected.get(5, TimeUnit.SECONDS));
+        assertEquals(BackendFailure.Category.RESOURCE_LIMIT, unknown.category());
+
+        var event = fixture.metrics.resourceRejectionHistory().get(0);
+        assertEquals("4ab237de-8751-41f0-a589-4b833cc1bf13", event.traceId().toString());
+        assertEquals("KV_UNARY", event.methodClass());
+        assertEquals(RequestScope.ResourceRejectionReason.MUTATION_OWNER_QUEUE_CAPACITY,
+            event.reason());
+        assertEquals(RequestScope.ResourceDimension.QUEUED_TASKS,
+            event.capacity().dimension());
+        assertEquals(1, event.capacity().used());
+        assertEquals(1, event.capacity().capacity());
+        assertEquals(1, event.capacity().attempted());
+        firstWork.complete(new OwnerForwarding.Completed(
+            firstRequest.invocationId().bytes()));
+        assertInstanceOf(OwnerForwarding.Completed.class, first.get(5, TimeUnit.SECONDS));
+      } finally {
+        firstWork.complete(new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN));
+        firstScope.close();
+        rejectedScope.close();
+      }
+    }
+  }
 
   @Test
   void nextRequestBindsOnlyAfterThePreviousPublicationFinalizes() throws Exception {
@@ -326,7 +370,8 @@ class MutationOwnerLaneTest {
     private final AtomicReference<CommitState> state = new AtomicReference<>(
         CommitState.initial(DIGEST, 1).claimOwner("owner", 0, Long.MAX_VALUE));
     private final MemoryInvocations repository = new MemoryInvocations();
-    private final SerialMutationQueue queue = new SerialMutationQueue(2, 20_000, Duration.ofSeconds(30));
+    private final SerialMutationQueue queue;
+    private final RequestMetrics metrics = new RequestMetrics();
     private final MutationOwnerLane lane;
 
     private Fixture(MutationForwardReceiver.MutationProcessor processor) {
@@ -341,8 +386,18 @@ class MutationOwnerLaneTest {
       this(processor, null, backupReady);
     }
 
+    private Fixture(MutationForwardReceiver.MutationProcessor processor, int maxQueued) {
+      this(processor, null, false, maxQueued);
+    }
+
     private Fixture(MutationForwardReceiver.MutationProcessor processor, AtomicLong clock,
         boolean backupReady) {
+      this(processor, clock, backupReady, 2);
+    }
+
+    private Fixture(MutationForwardReceiver.MutationProcessor processor, AtomicLong clock,
+        boolean backupReady, int maxQueued) {
+      queue = new SerialMutationQueue(maxQueued, 20_000, Duration.ofSeconds(30));
       if (backupReady) state.set(backupReadyState());
       CommitControlStore control = new CommitControlStore() {
         @Override public Optional<String> tableGroupId() { return Optional.of(GROUP); }
@@ -364,7 +419,7 @@ class MutationOwnerLaneTest {
       var receiver = new MutationForwardReceiver(control, new InvocationService(repository),
           (peer, request, barrierGeneration, scope) -> CompletableFuture.completedFuture(
               CommitAuthorizationProofTestSupport.verified(identity, DIGEST, barrierGeneration)), processor);
-      lane = clock == null ? new MutationOwnerLane(GROUP, queue, receiver)
+      lane = clock == null ? new MutationOwnerLane(GROUP, queue, receiver, metrics)
           : new MutationOwnerLane(GROUP, queue, receiver, clock::get);
     }
 

@@ -17,7 +17,11 @@ import java.util.function.Function;
 
 /** Bounded per-table-group lane: one dispatched mutation owns the lane until physical cleanup. */
 public final class SerialMutationQueue implements AutoCloseable {
-  public record Snapshot(int waiting, boolean active, long retainedBytes, boolean closing) {}
+  public record Snapshot(int waiting, boolean active, long retainedBytes, boolean closing,
+      boolean regularActive, int regularOccupied, int regularSlotCapacity, long regularBytes,
+      long regularByteCapacity, int reservedQueued, int reservedCapacity, long reservedBytes,
+      long reservedByteCapacity, int backgroundOccupied, int backgroundCapacity,
+      long backgroundBytes, long backgroundByteCapacity) {}
 
   private final Object lock = new Object();
   private final ArrayDeque<Task<?>> waiting = new ArrayDeque<>();
@@ -101,6 +105,11 @@ public final class SerialMutationQueue implements AutoCloseable {
       case BACKGROUND -> 1;
     };
     if (requestBytes <= 0 || requestBytes > maximumBytes) {
+      if (lane != Lane.BACKGROUND && requestBytes > maximumBytes) {
+        requestScope.recordResourceRejection(
+            RequestScope.ResourceRejectionReason.MUTATION_OWNER_QUEUE_CAPACITY,
+            queueByteCapacitySnapshot(lane, requestBytes));
+      }
       return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
     }
     Task<T> task = new Task<>(requestBytes, requestScope, work, lane);
@@ -121,6 +130,7 @@ public final class SerialMutationQueue implements AutoCloseable {
         }) {
           task.state = State.REJECTED;
           task.rejection = BackendFailure.Category.RESOURCE_LIMIT;
+          task.resourceRejectionCapacity = queueCapacitySnapshotLocked(lane, requestBytes);
         } else {
           task.state = State.WAITING;
           queueFor(lane).addLast(task);
@@ -135,6 +145,12 @@ public final class SerialMutationQueue implements AutoCloseable {
       task.detach();
     }
     if (task.rejection != null) {
+      RequestScope.ResourceCapacitySnapshot capacity = task.resourceRejectionCapacity;
+      if (lane != Lane.BACKGROUND
+          && task.rejection == BackendFailure.Category.RESOURCE_LIMIT && capacity != null) {
+        requestScope.recordResourceRejection(
+            RequestScope.ResourceRejectionReason.MUTATION_OWNER_QUEUE_CAPACITY, capacity);
+      }
       task.response.completeExceptionally(new BackendFailure(task.rejection));
       task.detach();
     } else {
@@ -145,9 +161,94 @@ public final class SerialMutationQueue implements AutoCloseable {
 
   public Snapshot snapshot() {
     synchronized (lock) {
-      return new Snapshot(waiting.size() + reservedWaiting.size() + backgroundWaiting.size(),
-          active != null, retainedBytes, closing);
+      return snapshotLocked();
     }
+  }
+
+  private RequestScope.ResourceCapacitySnapshot queueByteCapacitySnapshot(Lane lane,
+      long requestBytes) {
+    synchronized (lock) {
+      Snapshot snapshot = snapshotLocked();
+      return new RequestScope.ResourceCapacitySnapshot(queueScope(lane),
+          RequestScope.ResourceDimension.QUEUED_BYTES, queueBytes(lane, snapshot),
+          queueByteCapacity(lane, snapshot), boundedAttempted(requestBytes,
+              queueByteCapacity(lane, snapshot)));
+    }
+  }
+
+  private RequestScope.ResourceCapacitySnapshot queueCapacitySnapshotLocked(Lane lane,
+      long requestBytes) {
+    Snapshot snapshot = snapshotLocked();
+    boolean taskCapacityExhausted = switch (lane) {
+      case REGULAR -> snapshot.regularOccupied() >= snapshot.regularSlotCapacity();
+      case RESERVED -> snapshot.reservedQueued() >= snapshot.reservedCapacity();
+      case BACKGROUND -> snapshot.backgroundOccupied() >= snapshot.backgroundCapacity();
+    };
+    if (taskCapacityExhausted) {
+      return new RequestScope.ResourceCapacitySnapshot(queueScope(lane),
+          RequestScope.ResourceDimension.QUEUED_TASKS, queueUsed(lane, snapshot),
+          queueCapacity(lane, snapshot), 1);
+    }
+    return new RequestScope.ResourceCapacitySnapshot(queueScope(lane),
+        RequestScope.ResourceDimension.QUEUED_BYTES, queueBytes(lane, snapshot),
+        queueByteCapacity(lane, snapshot), boundedAttempted(requestBytes,
+            queueByteCapacity(lane, snapshot)));
+  }
+
+  private Snapshot snapshotLocked() {
+    boolean regularActive = active != null && active.lane == Lane.REGULAR;
+    int regularOccupied = (regularActive ? 1 : 0) + waiting.size();
+    int backgroundOccupied = backgroundRetainedBytes == 0 ? 0 : 1;
+    return new Snapshot(waiting.size() + reservedWaiting.size() + backgroundWaiting.size(),
+        active != null, retainedBytes, closing, regularActive, regularOccupied, maxQueued + 1,
+        retainedBytes - reservedRetainedBytes - backgroundRetainedBytes, maxBytes,
+        reservedWaiting.size(), maxReservedQueued, reservedRetainedBytes, maxReservedBytes,
+        backgroundOccupied, 1, backgroundRetainedBytes, 1);
+  }
+
+  private static RequestScope.ResourceScope queueScope(Lane lane) {
+    return switch (lane) {
+      case REGULAR -> RequestScope.ResourceScope.MUTATION_QUEUE_REGULAR;
+      case RESERVED -> RequestScope.ResourceScope.MUTATION_QUEUE_RESERVED;
+      case BACKGROUND -> RequestScope.ResourceScope.MUTATION_QUEUE_BACKGROUND;
+    };
+  }
+
+  private static long queueUsed(Lane lane, Snapshot snapshot) {
+    return switch (lane) {
+      case REGULAR -> snapshot.regularOccupied();
+      case RESERVED -> snapshot.reservedQueued();
+      case BACKGROUND -> snapshot.backgroundOccupied();
+    };
+  }
+
+  private static long queueCapacity(Lane lane, Snapshot snapshot) {
+    return switch (lane) {
+      case REGULAR -> snapshot.regularSlotCapacity();
+      case RESERVED -> snapshot.reservedCapacity();
+      case BACKGROUND -> snapshot.backgroundCapacity();
+    };
+  }
+
+  private static long queueBytes(Lane lane, Snapshot snapshot) {
+    return switch (lane) {
+      case REGULAR -> snapshot.regularBytes();
+      case RESERVED -> snapshot.reservedBytes();
+      case BACKGROUND -> snapshot.backgroundBytes();
+    };
+  }
+
+  private static long queueByteCapacity(Lane lane, Snapshot snapshot) {
+    return switch (lane) {
+      case REGULAR -> snapshot.regularByteCapacity();
+      case RESERVED -> snapshot.reservedByteCapacity();
+      case BACKGROUND -> snapshot.backgroundByteCapacity();
+    };
+  }
+
+  private static long boundedAttempted(long attempted, long capacity) {
+    if (capacity == Long.MAX_VALUE) return attempted;
+    return Math.min(attempted, capacity + 1);
   }
 
   /** Completes after accepted work and its physical producers drain, once closing begins. */
@@ -299,6 +400,7 @@ public final class SerialMutationQueue implements AutoCloseable {
     private RequestScope.ScopedCleanup registration;
     private State state = State.NEW;
     private BackendFailure.Category rejection;
+    private RequestScope.ResourceCapacitySnapshot resourceRejectionCapacity;
     private boolean started;
     private final AtomicBoolean settled = new AtomicBoolean();
 
@@ -317,7 +419,7 @@ public final class SerialMutationQueue implements AutoCloseable {
       }
       RequestScope serviceScope;
       try {
-        serviceScope = RequestScope.withTimeout(serviceDeadline);
+        serviceScope = requestScope.serviceWithTimeout(serviceDeadline);
       } catch (RuntimeException | Error failure) {
         finish(this);
         response.completeExceptionally(failure);
