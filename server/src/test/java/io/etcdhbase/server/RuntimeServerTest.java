@@ -179,7 +179,8 @@ class RuntimeServerTest {
     }
     assertEquals(1, result);
     String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
-    assertTrue(diagnostic.contains("runtime server failed category=io exception=NoSuchFileException"),
+    assertTrue(diagnostic.contains("runtime server failed category=io exception=NoSuchFileException"
+            + " cause=NoSuchFileException"),
         diagnostic);
     assertFalse(diagnostic.contains(missing.toString()), diagnostic);
   }
