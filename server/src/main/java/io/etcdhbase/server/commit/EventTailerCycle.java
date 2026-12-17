@@ -18,10 +18,16 @@ import io.etcdhbase.server.observability.RequestMetrics;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Creates one table-group tailer and applies its read proposals on the owner lane. */
 final class EventTailerCycle {
+  private static final Logger LOGGER = LoggerFactory.getLogger(EventTailerCycle.class);
+  private static final long DIAGNOSTIC_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
   private static final int MAX_REVISION_EVENTS = 4096;
   private static final long MAX_REVISION_BYTES = LeaseBudgetProfile.EVENT_TAILER_MAX_REVISION_BYTES;
   private static final int MAX_PROOF_PAGES = 4096;
@@ -38,6 +44,7 @@ final class EventTailerCycle {
   private final ByteKey authorization;
   private final M3TableGroupRuntime.Pending pending;
   private final RequestMetrics metrics;
+  private final DiagnosticRateLimiter diagnosticRateLimiter = new DiagnosticRateLimiter();
 
   EventTailerCycle(String tableGroup, SerialMutationQueue ownerLane,
       Supplier<Optional<CommitOwnerService.OwnerToken>> owner, TableGroupStores stores,
@@ -61,14 +68,16 @@ final class EventTailerCycle {
       Optional<CommitOwnerService.OwnerToken> expectedOwner, RequestScope scope) {
     Objects.requireNonNull(expectedOwner, "expectedOwner");
     Objects.requireNonNull(scope, "scope");
+    long startedAtNanos = System.nanoTime();
     SharedEventTailer current = pending.eventTailer().orElse(null);
-    if (current != null) return advance(current, expectedOwner, scope);
+    if (current != null) return advance(current, expectedOwner, scope, startedAtNanos);
     return create(scope).thenCompose(seed -> {
-      if (seed.isEmpty()) return idle(scope, null);
-      return installOnOwnerLane(seed.orElseThrow(), expectedOwner, scope).thenCompose(installed ->
-          installed.subscriptionCount() == 0
-              ? idle(scope, installed)
-              : CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(true, false)));
+      if (seed.isEmpty()) return idle(scope, null, startedAtNanos);
+      return installOnOwnerLane(seed.orElseThrow(), expectedOwner, scope).thenApply(installed -> {
+        recordCycle(false, 0, 0, scope.storageCostSnapshot(), installed, startedAtNanos);
+        return new EventHistoryWorker.CycleResult(
+            installed.subscriptionCount() > 0, false);
+      });
     });
   }
 
@@ -193,8 +202,9 @@ final class EventTailerCycle {
   }
 
   private CompletableFuture<EventHistoryWorker.CycleResult> advance(SharedEventTailer tailer,
-      Optional<CommitOwnerService.OwnerToken> expectedOwner, RequestScope scope) {
-    if (tailer.subscriptionCount() == 0) return idle(scope, tailer);
+      Optional<CommitOwnerService.OwnerToken> expectedOwner, RequestScope scope,
+      long startedAtNanos) {
+    if (tailer.subscriptionCount() == 0) return idle(scope, tailer, startedAtNanos);
     BudgetManager.Account readAccount;
     try {
       readAccount = budgets.admitReserved(tableGroup, scope, LeaseBudgetProfile.EVENT_TAILER_READ_MEMORY,
@@ -207,12 +217,10 @@ final class EventTailerCycle {
     long previousRevision = tailer.completedRevision();
     return advanceOneRevision(tailer, expectedOwner, scope, budget, false).thenApply(result -> {
       boolean publishedRevision = tailer.completedRevision() > previousRevision;
-      metrics.recordEventTailerCycle(result.progressed(),
+      recordCycle(result.progressed(),
           publishedRevision ? tailer.lastPublishedEventCount() : 0,
           publishedRevision ? tailer.lastPublishedEventBytes() : 0,
-          scope.storageCostSnapshot().minus(before),
-          tailer.completedSequence(), tailer.completedRevision(), tailer.observedPublishedSequence(),
-          tailer.subscriptionCount());
+          scope.storageCostSnapshot().minus(before), tailer, startedAtNanos);
       return result;
     }).exceptionallyCompose(failure -> {
       Throwable cause = CompletionFailures.unwrapCompletionPreservingSuppressed(failure);
@@ -260,13 +268,64 @@ final class EventTailerCycle {
   }
 
   private CompletableFuture<EventHistoryWorker.CycleResult> idle(RequestScope scope,
-      SharedEventTailer tailer) {
-    var cost = scope.storageCostSnapshot();
-    metrics.recordEventTailerCycle(false, 0, 0, cost, tailer == null ? 0 : tailer.completedSequence(),
-        tailer == null ? 0 : tailer.completedRevision(),
-        tailer == null ? 0 : tailer.observedPublishedSequence(),
-        tailer == null ? 0 : tailer.subscriptionCount());
+      SharedEventTailer tailer, long startedAtNanos) {
+    recordCycle(false, 0, 0, scope.storageCostSnapshot(), tailer, startedAtNanos);
     return CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(false, false));
+  }
+
+  private void recordCycle(boolean progressed, long publishedEvents, long eventBytes,
+      RequestScope.StorageCostSnapshot storageCost, SharedEventTailer tailer,
+      long startedAtNanos) {
+    long sequence = tailer == null ? 0 : tailer.completedSequence();
+    long revision = tailer == null ? 0 : tailer.completedRevision();
+    long observedSequence = tailer == null ? 0 : tailer.observedPublishedSequence();
+    int subscriptions = tailer == null ? 0 : tailer.subscriptionCount();
+    long elapsedNanos = Math.max(0, System.nanoTime() - startedAtNanos);
+    metrics.recordEventTailerCycle(progressed, publishedEvents, eventBytes, storageCost,
+        sequence, revision, observedSequence, subscriptions, elapsedNanos);
+    logDeliverySnapshot();
+  }
+
+  private void logDeliverySnapshot() {
+    RequestMetrics.EventTailerSnapshot snapshot = metrics.eventTailer();
+    RequestMetrics.WatchDeliverySnapshot delivery = metrics.watchDelivery();
+    if (snapshot.subscriptions() == 0 && delivery.activeSubscriptions() == 0) return;
+    long now = System.nanoTime();
+    if (!diagnosticRateLimiter.tryAcquire(now)) return;
+    LOGGER.info("watch_delivery_diagnostic tailerCycles={} progressCycles={} idleCycles={}"
+            + " failures={} resourceFailures={} events={} eventBytes={} hbaseClientOperations={}"
+            + " sequence={} revision={} observedPublishedSequence={} sequenceLag={}"
+            + " tailerSubscriptions={} activeWatchSubscriptions={} watchSubscriptionsOpened={}"
+            + " watchEventsOffered={} lastWatchEventSequence={} lastWatchEventRevision={}"
+            + " lastWatchEventAgeMillis={} lastCycleElapsedMillis={} lastCycleAgeMillis={}",
+        snapshot.cycles(), snapshot.progressCycles(), snapshot.idleCycles(), snapshot.failures(),
+        snapshot.resourceFailures(), snapshot.events(), snapshot.eventBytes(),
+        snapshot.hbaseClientOperations(),
+        snapshot.sequence(), snapshot.revision(), snapshot.observedPublishedSequence(),
+        snapshot.sequenceLag(), snapshot.subscriptions(), delivery.activeSubscriptions(),
+        delivery.subscriptionsOpened(), delivery.eventsOffered(),
+        delivery.lastEventSequence(), delivery.lastEventRevision(),
+        millis(delivery.lastEventAgeNanos()), millis(snapshot.lastCycleElapsedNanos()),
+        millis(snapshot.lastCycleAgeNanos()));
+  }
+
+  private static long millis(long nanos) {
+    return nanos < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(nanos);
+  }
+
+  private static final class DiagnosticRateLimiter {
+    private static final long NEVER_EMITTED = Long.MIN_VALUE;
+    private final AtomicLong lastEmissionNanos = new AtomicLong(NEVER_EMITTED);
+
+    private boolean tryAcquire(long nowNanos) {
+      while (true) {
+        long previous = lastEmissionNanos.get();
+        if (previous != NEVER_EMITTED
+            && nowNanos - previous < DIAGNOSTIC_INTERVAL_NANOS) return false;
+        if (!lastEmissionNanos.compareAndSet(previous, nowNanos)) continue;
+        return true;
+      }
+    }
   }
 
   /** The parent observes child cleanup and physical producers without blocking their callbacks. */

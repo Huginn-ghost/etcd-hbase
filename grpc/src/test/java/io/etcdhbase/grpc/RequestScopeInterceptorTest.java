@@ -268,6 +268,42 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void deadlineStatusSurvivesSynchronousTransportCompletionCallback() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1,
+        Duration.ofSeconds(30), 1024, RequestCompletionRecorder.NOOP);
+    var call = newCall(MethodDescriptor.MethodType.UNARY);
+    var listener = new AtomicReference<ServerCall.Listener<byte[]>>();
+    var observedCall = new AtomicReference<ServerCall<byte[], byte[]>>();
+    var scope = new AtomicReference<RequestScope>();
+    var closedStatus = new AtomicReference<Status>();
+    doAnswer(invocation -> {
+      closedStatus.set(invocation.getArgument(0));
+      listener.get().onComplete();
+      return null;
+    }).when(call).close(any(), any());
+
+    try {
+      listener.set(interceptor.interceptCall(call, new Metadata(), (wrapped, headers) -> {
+        observedCall.set(wrapped);
+        scope.set(RequestScopeInterceptor.currentScope());
+        return new ServerCall.Listener<>() {};
+      }));
+
+      observedCall.get().close(Status.DEADLINE_EXCEEDED, new Metadata());
+
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, closedStatus.get().getCode());
+      assertTrue(scope.get().isCancelled());
+      interceptor.close();
+      assertEquals(0, interceptor.activeRequests());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+      assertTrue(scheduler.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void bidiStreamStillHonorsAnExplicitClientDeadline() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var interceptor = new RequestScopeInterceptor(scheduler, 1,

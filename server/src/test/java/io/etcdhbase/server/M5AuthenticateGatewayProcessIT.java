@@ -480,6 +480,7 @@ class M5AuthenticateGatewayProcessIT {
         assertTrue(ownerControl.read().ownerInstance().isEmpty(),
             "the unique test table group must have no owner before A starts");
       }
+      Throwable primaryFailure = null;
       try {
         if (scenario == Scenario.SIGTERM_OUTBOUND
             || scenario == Scenario.SIGTERM_OUTBOUND_FORCED) {
@@ -574,10 +575,11 @@ class M5AuthenticateGatewayProcessIT {
           verifyPersistedTokenOnRestartedReplica(
               processC.port(), apiCertificate.certificate(), token);
         }
+      } catch (Exception | Error failure) {
+        primaryFailure = failure;
+        throw failure;
       } finally {
-        closeProcess(processC);
-        closeProcess(processB);
-        closeProcess(processA);
+        closeProcesses(primaryFailure, processC, processB, processA);
       }
     }
   }
@@ -1958,6 +1960,26 @@ class M5AuthenticateGatewayProcessIT {
     }
   }
 
+  static void closeProcesses(Throwable primaryFailure, AutoCloseable... processes) throws Exception {
+    Throwable failure = primaryFailure;
+    boolean interrupted = false;
+    for (AutoCloseable process : processes) {
+      if (process == null) continue;
+      try {
+        process.close();
+      } catch (Exception | Error cleanup) {
+        if (cleanup instanceof InterruptedException) interrupted = true;
+        if (failure == null) failure = cleanup;
+        else if (failure != cleanup) failure.addSuppressed(cleanup);
+      }
+    }
+    if (interrupted) Thread.currentThread().interrupt();
+    if (primaryFailure == null) {
+      if (failure instanceof Exception exception) throw exception;
+      if (failure instanceof Error fatal) throw fatal;
+    }
+  }
+
   private static void closeProcess(ProcessNode process) throws Exception {
     if (process != null) process.close();
   }
@@ -1976,17 +1998,9 @@ class M5AuthenticateGatewayProcessIT {
 
     @Override
     public void close() throws Exception {
-      Throwable failure = null;
-      for (int index = processes.size() - 1; index >= 0; index--) {
-        try {
-          processes.get(index).close();
-        } catch (Exception | Error cleanupFailure) {
-          if (failure == null) failure = cleanupFailure;
-          else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
-        }
-      }
-      if (failure instanceof Exception exception) throw exception;
-      if (failure instanceof Error fatal) throw fatal;
+      var reversed = new java.util.ArrayList<AutoCloseable>(processes);
+      java.util.Collections.reverse(reversed);
+      closeProcesses(null, reversed.toArray(AutoCloseable[]::new));
     }
   }
 

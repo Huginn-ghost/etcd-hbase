@@ -86,6 +86,12 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   private final AtomicLong eventTailerObservedSequence = new AtomicLong();
   private final AtomicLong eventTailerSequenceLag = new AtomicLong();
   private final AtomicLong eventTailerSubscriptions = new AtomicLong();
+  private final AtomicReference<EventTailerCycleTiming> eventTailerLastCycle =
+      new AtomicReference<>();
+  private final AtomicLong activeWatchSubscriptions = new AtomicLong();
+  private final LongAdder watchSubscriptionsOpened = new LongAdder();
+  private final LongAdder watchEventsOffered = new LongAdder();
+  private final AtomicReference<WatchEventWatermark> lastWatchEvent = new AtomicReference<>();
   private final AtomicLong leaseExpiryOwnerEpoch = new AtomicLong();
   private final AtomicLong leaseExpiryCheckpointSequence = new AtomicLong();
   private final AtomicLong leaseExpiryWindowStopExclusive = new AtomicLong();
@@ -352,9 +358,17 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   public void recordEventTailerCycle(boolean progressed, long publishedEvents, long eventBytes,
       RequestScope.StorageCostSnapshot storageCost, long sequence, long revision,
       long observedPublishedSequence, int subscriptions) {
+    recordEventTailerCycle(progressed, publishedEvents, eventBytes, storageCost, sequence,
+        revision, observedPublishedSequence, subscriptions, 0);
+  }
+
+  /** Records one completed tailer cycle and its monotonic duration. */
+  public void recordEventTailerCycle(boolean progressed, long publishedEvents, long eventBytes,
+      RequestScope.StorageCostSnapshot storageCost, long sequence, long revision,
+      long observedPublishedSequence, int subscriptions, long elapsedNanos) {
     Objects.requireNonNull(storageCost, "storageCost");
     if (publishedEvents < 0 || eventBytes < 0 || sequence < 0 || revision < 0
-        || observedPublishedSequence < 0 || subscriptions < 0) {
+        || observedPublishedSequence < 0 || subscriptions < 0 || elapsedNanos < 0) {
       throw new IllegalArgumentException("event tailer metrics must not be negative");
     }
     eventTailerCycles.increment();
@@ -373,6 +387,27 @@ public final class RequestMetrics implements RequestCompletionRecorder {
     eventTailerObservedSequence.set(observedPublishedSequence);
     eventTailerSequenceLag.set(Math.max(0, observedPublishedSequence - sequence));
     eventTailerSubscriptions.set(subscriptions);
+    eventTailerLastCycle.set(new EventTailerCycleTiming(elapsedNanos, nanoTime.getAsLong()));
+  }
+
+  /** Records an active server-side subscription without retaining a watch or stream identifier. */
+  public void recordWatchSubscriptionOpened() {
+    watchSubscriptionsOpened.increment();
+    activeWatchSubscriptions.incrementAndGet();
+  }
+
+  /** Balances a previously recorded active subscription. */
+  public void recordWatchSubscriptionClosed() {
+    activeWatchSubscriptions.updateAndGet(active -> Math.max(0, active - 1));
+  }
+
+  /** Records an event handed from the gateway subscription to the Watch stream pump. */
+  public void recordWatchEventOffered(long sequence, long revision) {
+    if (sequence < 0 || revision < 0) {
+      throw new IllegalArgumentException("Watch event position must not be negative");
+    }
+    watchEventsOffered.increment();
+    lastWatchEvent.set(new WatchEventWatermark(sequence, revision, nanoTime.getAsLong()));
   }
 
   public void recordEventTailerFailure(BackendFailure.Category category) {
@@ -383,18 +418,48 @@ public final class RequestMetrics implements RequestCompletionRecorder {
   }
 
   public EventTailerSnapshot eventTailer() {
+    long now = nanoTime.getAsLong();
+    EventTailerCycleTiming cycleTiming = eventTailerLastCycle.get();
     return new EventTailerSnapshot(eventTailerCycles.sum(), eventTailerProgressCycles.sum(),
         eventTailerIdleCycles.sum(), eventTailerFailures.sum(), eventTailerResourceFailures.sum(),
         eventTailerSequences.sum(), eventTailerEvents.sum(), eventTailerEventBytes.sum(),
         eventTailerHBaseOperations.sum(), eventTailerLogicalRequestBytes.sum(),
         eventTailerSequence.get(), eventTailerRevision.get(), eventTailerObservedSequence.get(),
-        eventTailerSequenceLag.get(), eventTailerSubscriptions.get());
+        eventTailerSequenceLag.get(), eventTailerSubscriptions.get(),
+        cycleTiming == null ? -1 : cycleTiming.elapsedNanos(),
+        cycleTiming == null ? -1 : Math.max(0, now - cycleTiming.completedAtNanos()));
+  }
+
+  public WatchDeliverySnapshot watchDelivery() {
+    long now = nanoTime.getAsLong();
+    WatchEventWatermark watchEvent = lastWatchEvent.get();
+    return new WatchDeliverySnapshot(activeWatchSubscriptions.get(), watchSubscriptionsOpened.sum(),
+        watchEventsOffered.sum(),
+        watchEvent == null ? 0 : watchEvent.sequence(),
+        watchEvent == null ? 0 : watchEvent.revision(),
+        watchEvent == null ? -1 : Math.max(0, now - watchEvent.observedAtNanos()));
   }
 
   public record EventTailerSnapshot(long cycles, long progressCycles, long idleCycles,
       long failures, long resourceFailures, long sequences, long events, long eventBytes,
       long hbaseClientOperations, long logicalRequestPayloadBytes, long sequence,
-      long revision, long observedPublishedSequence, long sequenceLag, long subscriptions) {}
+      long revision, long observedPublishedSequence, long sequenceLag, long subscriptions,
+      long lastCycleElapsedNanos, long lastCycleAgeNanos) {
+    public EventTailerSnapshot(long cycles, long progressCycles, long idleCycles,
+        long failures, long resourceFailures, long sequences, long events, long eventBytes,
+        long hbaseClientOperations, long logicalRequestPayloadBytes, long sequence,
+        long revision, long observedPublishedSequence, long sequenceLag, long subscriptions) {
+      this(cycles, progressCycles, idleCycles, failures, resourceFailures, sequences, events,
+          eventBytes, hbaseClientOperations, logicalRequestPayloadBytes, sequence, revision,
+          observedPublishedSequence, sequenceLag, subscriptions, -1, -1);
+    }
+  }
+
+  public record WatchDeliverySnapshot(long activeSubscriptions, long subscriptionsOpened,
+      long eventsOffered, long lastEventSequence, long lastEventRevision, long lastEventAgeNanos) {}
+
+  private record EventTailerCycleTiming(long elapsedNanos, long completedAtNanos) {}
+  private record WatchEventWatermark(long sequence, long revision, long observedAtNanos) {}
 
   public void recordLeaseExpiryStaleCandidate() { leaseExpiryStaleCandidates.increment(); }
 

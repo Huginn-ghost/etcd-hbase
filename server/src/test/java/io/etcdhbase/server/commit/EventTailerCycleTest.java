@@ -124,8 +124,9 @@ class EventTailerCycleTest {
       return candidate;
     }).when(pending).installEventTailer(any());
 
+    var metrics = new RequestMetrics();
     var cycle = new EventTailerCycle(TABLE_GROUP, ownerLane, () -> Optional.of(owner), stores,
-        eventPins, budgets, AUTHORIZATION, pending, mock(RequestMetrics.class));
+        eventPins, budgets, AUTHORIZATION, pending, metrics);
     try (var scope = RequestScope.withTimeout(Duration.ofSeconds(10))) {
       cycle.run(Optional.of(owner), scope).join();
 
@@ -136,6 +137,13 @@ class EventTailerCycleTest {
       assertEquals(100, tailer.observedPublishedSequence());
       assertEquals(2, legacy.upperSequence());
       assertEquals(4, legacy.upperRevision());
+      var cycleMetrics = metrics.eventTailer();
+      assertEquals(1, cycleMetrics.cycles());
+      assertEquals(40, cycleMetrics.sequence());
+      assertEquals(30, cycleMetrics.revision());
+      assertEquals(100, cycleMetrics.observedPublishedSequence());
+      assertEquals(0, cycleMetrics.subscriptions());
+      assertTrue(cycleMetrics.lastCycleElapsedNanos() >= 0);
       tailer.close();
     } finally {
       memoryScope.close();
@@ -160,6 +168,11 @@ class EventTailerCycleTest {
       assertFalse(value.progressed());
       verify(fixture.pin).close();
       assertEquals(0, fixture.budgets.snapshot().reservedBytes());
+      var tailerMetrics = fixture.metrics.eventTailer();
+      assertEquals(1, tailerMetrics.cycles());
+      assertEquals(0, tailerMetrics.subscriptions());
+      assertTrue(tailerMetrics.lastCycleElapsedNanos() >= 0);
+      assertTrue(tailerMetrics.lastCycleAgeNanos() >= 0);
     } finally {
       fixture.physical.complete(null);
       fixture.released.complete(null);
@@ -310,6 +323,7 @@ class EventTailerCycleTest {
     final CountDownLatch started = new CountDownLatch(1);
     final ReadViewPinRegistry.Pin pin = mock(ReadViewPinRegistry.Pin.class);
     final BudgetManager budgets;
+    final RequestMetrics metrics = new RequestMetrics();
     final EventTailerCycle cycle;
 
     AsyncCheckpointFixture() {
@@ -346,7 +360,7 @@ class EventTailerCycleTest {
       var pending = mock(M3TableGroupRuntime.Pending.class);
       when(pending.eventTailer()).thenReturn(Optional.empty());
       cycle = new EventTailerCycle(TABLE_GROUP, mock(SerialMutationQueue.class), Optional::empty,
-          stores, mock(EventHistoryPinManager.class), budgets, AUTHORIZATION, pending, mock(RequestMetrics.class));
+          stores, mock(EventHistoryPinManager.class), budgets, AUTHORIZATION, pending, metrics);
     }
   }
 
