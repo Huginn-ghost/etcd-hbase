@@ -53,6 +53,8 @@ J09 独立调度，并只读恢复同键的外部 Maven 制品缓存。它将外
 
 J09 另将 Maven Wrapper 发行包缓存到 `~/.m2/wrapper/dists`，缓存键绑定 runner OS 和 `.mvn/wrapper/maven-wrapper.properties` 摘要；这与 Maven 制品仓库缓存分开，且 CI Action pin 放在 `build/ci-action-lock.json`，不改变 Maven 依赖缓存键。Wrapper 启动最多尝试 4 次，仅对明确记录的 HTTP 408、425、429、500、502、503、504 退避重试 2/4/8 秒；依赖解析、构建和测试失败仍按原流程失败。J09 job 失败时上传有限诊断文件，保留 7 天。
 
+独立的定向测试执行链回归同样只读恢复 Maven 制品缓存，并在执行真实定向测试前验证、按需补齐本 runner 的仓库；它不依赖主 CI 的准备任务，缓存未命中时仍可能受 Central 可用性影响。
+
 `python3 scripts/verify/test_maven_resilience.py` 使用锁定 Maven 和本地 HTTP 制品仓库验证 Maven Resolver 连续 429 后恢复、持续 429 的终止边界及 404 不重试；还通过实际 Maven Wrapper 和本地 HTTP 429/404 响应验证 Wrapper 的有界重试、硬错误快速失败与启动日志留存，并检查 Action pin、缓存键和准备失败门禁。它需要 `ETCD_HBASE_JDK21_HOME` 或 `JAVA_HOME` 指向锁定 JDK，不访问真实业务数据。
 
 若后续接入 Nexus/Artifactory，需要先提供 GitHub CI 可访问的实际 HTTPS 代理服务，并明确访问方式和凭据 secret 名称。当前公开验证仍强制 Central 且不使用私有凭据；代理服务尚未配置或部署，接入时需同步维护对应构建路径和策略校验。

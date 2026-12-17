@@ -120,6 +120,15 @@ class MavenCachePolicyTest(unittest.TestCase):
                         workflow.index("--run-focused-tests"))
         self.assertIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", workflow)
 
+    def test_focused_regression_requires_validated_read_only_maven_cache(self):
+        path = ROOT / ".github/workflows/ci-focused-regression.yml"
+        workflow = path.read_text()
+        POLICY.maven_cache_policy(path, workflow)
+        for old in ("          cache: maven\n", "          cache-read-only: true\n",
+                    'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh'):
+            with self.subTest(missing=old), self.assertRaises(ValueError):
+                POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
+
     def test_focused_wrapper_step_loads_its_local_modules(self):
         workflow = (ROOT / ".github/workflows/ci-focused-regression.yml").read_text()
         snippet = textwrap.dedent(workflow.split("          python3 -B - <<'PYCODE'\n", 1)[1]

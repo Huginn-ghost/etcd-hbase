@@ -182,8 +182,8 @@ def maven_cache_policy(workflow, content):
         for job_id, block in jobs.items()
         if "          cache: maven\n" in block
     ]
-    if not cache_jobs and workflow.name == "j09.yml":
-        raise ValueError("J09 must seed its isolated repository from the read-only Maven cache")
+    if not cache_jobs and workflow.name in ("j09.yml", "ci-focused-regression.yml"):
+        raise ValueError("independent verification must restore its read-only Maven cache")
     if not cache_jobs:
         return 0
 
@@ -219,6 +219,19 @@ def maven_cache_policy(workflow, content):
     for _, block in cache_jobs:
         if consumer_check not in block or block.index(consumer_check) < block.index("cache: maven"):
             raise ValueError("each Maven cache consumer must validate and repair its own repository")
+
+    if workflow.name == "ci-focused-regression.yml":
+        if len(cache_jobs) != 1 or cache_jobs[0][0] != "focused-regression":
+            raise ValueError("focused regression must use one validated Maven cache")
+        block = cache_jobs[0][1]
+        match = re.search(r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+                          block, re.MULTILINE)
+        if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+                or "          cache-read-only: true\n" not in block
+                or "      - name: 验证普通单测定向执行链\n" not in block
+                or block.index(consumer_check) > block.index("      - name: 验证普通单测定向执行链\n")):
+            raise ValueError("focused regression must validate its read-only Maven cache before tests")
+        return 0
 
     if workflow.name == "java-test-index.yml":
         blocks = [block for job, block in cache_jobs if job == "index"]
