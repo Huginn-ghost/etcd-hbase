@@ -80,7 +80,7 @@ class M3PutRpcIT {
          Bootstrap server = Bootstrap.startConfigured(
              new RuntimeConfiguration.Listener("m3-test", "127.0.0.1", 0, fixture.system().tableGroupId()),
              new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000,
-                 4 << 20, 4 << 20, 16, 0), engine.putService())) {
+                 4 << 20, 4 << 20, 16, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS), engine.putService())) {
       assertForeignTableCannotJoinGroup(fixture);
       runDriver(run.root(), run.artifacts().resolve("target-" + suffix + ".log"),
           "--endpoint", "127.0.0.1:" + server.boundListener().port(), "--scope", "target-hbase",

@@ -36,7 +36,7 @@ import org.apache.hadoop.hbase.client.ConnectionFactory;
 /** A disposable real gRPC server process for the local owner-restart history. */
 public final class M3HistoryServerMain {
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
-      new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0);
+      new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
 
   private M3HistoryServerMain() {}
 

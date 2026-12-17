@@ -35,7 +35,7 @@ public final class M3SecondReplicaProcess {
       var identity = provider.authenticate(credentials, authentication).toCompletableFuture().get(30, TimeUnit.SECONDS);
       var limit = new BudgetManager.Limits(10, 10, 16, 8, 16, 4L << 20, 512L << 20);
       var budgets = new BudgetManager(limit, Map.of(plan.source().tableGroupId(), limit), limit);
-      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0);
+      var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000, 4 << 20, 4 << 20, 8, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
       try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
            var startup = RequestScope.withTimeout(Duration.ofSeconds(30))) {
         expectOwnerRejection(() -> M3CacheRuntimeTestAccess.open(plan, M3TableGroupRuntimeIT.activation("2"),

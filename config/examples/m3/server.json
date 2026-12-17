@@ -290,6 +290,7 @@
     "max_rpc_bytes": 2097152,
     "max_request_bytes": 4194304,
     "max_scanners_per_table": 4,
-    "max_queued_requests": 0
+    "max_queued_requests": 0,
+    "max_queued_owner_mutations": 7
   }
 }

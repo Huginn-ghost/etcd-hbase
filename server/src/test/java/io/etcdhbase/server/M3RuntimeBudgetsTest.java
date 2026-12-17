@@ -21,7 +21,7 @@ class M3RuntimeBudgetsTest {
   void m4MinimumAccountsForEveryGroupAndConcurrentLeaseOwner() throws Exception {
     int maximumRequestBytes = 1_572_864;
     var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-        4 << 20, 4 << 20, 2, 0);
+        4 << 20, 4 << 20, 2, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var configuration = new RuntimeConfiguration(1, List.of(
         new RuntimeConfiguration.Listener("first", "127.0.0.1", 0, "a"),
         new RuntimeConfiguration.Listener("second", "127.0.0.1", 0, "b")),
@@ -51,7 +51,7 @@ class M3RuntimeBudgetsTest {
   void leaseActivationRejectsMemoryThatCannotAdmitACompleteBackfillCycle() {
     int maximumRequestBytes = 1_572_864;
     var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-        4 << 20, 4 << 20, 2, 0);
+        4 << 20, 4 << 20, 2, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var configuration = new RuntimeConfiguration(1, List.of(
         new RuntimeConfiguration.Listener("first", "127.0.0.1", 0, "a")),
         List.of(), List.of(), List.of(), resources);
@@ -80,7 +80,7 @@ class M3RuntimeBudgetsTest {
   void leaseActivationAllowsEveryGroupToAdmitItsNestedBackfillAccounts() throws Exception {
     int maximumRequestBytes = 1_572_864;
     var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-        4 << 20, 4 << 20, 2, 0);
+        4 << 20, 4 << 20, 2, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var configuration = new RuntimeConfiguration(1, List.of(
         new RuntimeConfiguration.Listener("first", "127.0.0.1", 0, "a"),
         new RuntimeConfiguration.Listener("second", "127.0.0.1", 0, "b")),
@@ -120,7 +120,7 @@ class M3RuntimeBudgetsTest {
   @Test
   void tableGroupsShareTheSameGlobalMemoryLimit() throws Exception {
     var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-        4 << 20, 4 << 20, 2, 0);
+        4 << 20, 4 << 20, 2, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var configuration = new RuntimeConfiguration(1, List.of(
         new RuntimeConfiguration.Listener("first", "127.0.0.1", 0, "a"),
         new RuntimeConfiguration.Listener("second", "127.0.0.1", 0, "b")),

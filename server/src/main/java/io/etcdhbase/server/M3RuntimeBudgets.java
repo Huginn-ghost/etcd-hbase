@@ -35,7 +35,10 @@ final class M3RuntimeBudgets {
         .distinct().toList();
     if (groups.isEmpty() || groups.size() > 64 || resources.maxConcurrentRequests() < 1
         || resources.maxConcurrentRequests() > 100_000 || resources.maxScannersPerTable() < 1
-        || resources.maxScannersPerTable() > 1024 || resources.maxQueuedRequests() != 0) {
+        || resources.maxScannersPerTable() > 1024 || resources.maxQueuedRequests() != 0
+        || resources.maxQueuedOwnerMutations() < 0
+        || resources.maxQueuedOwnerMutations()
+            > RuntimeConfiguration.ResourceBudgets.MAX_QUEUED_OWNER_MUTATIONS) {
       throw new IllegalArgumentException("invalid M3 group or admission limits");
     }
     BudgetManager.ReservedCapacity perGroupReserve = activation.m4LeaseApiEnabled()
@@ -77,7 +80,7 @@ final class M3RuntimeBudgets {
       }
     }
     // This queue belongs to finite-page scans within already admitted requests. It does not
-    // enable an external mutation request queue (which remains disabled for this runtime).
+    // enable RPC admission queuing; the Owner mutation lane has its own independent capacity.
     long scanQueueBytes = Math.min(memory, Math.multiplyExact((long) requests,
         Math.addExact(256L, Math.multiplyExact(3L, resources.maxRequestBytes()))));
     var global = new BudgetManager.Limits(requests, requests, operations, scanners, cleanup, scanQueueBytes, memory);

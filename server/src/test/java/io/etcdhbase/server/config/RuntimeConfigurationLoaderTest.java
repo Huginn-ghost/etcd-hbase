@@ -31,9 +31,25 @@ class RuntimeConfigurationLoaderTest {
             new ByteArrayInputStream(example()),
             Map.of("ETCD_HBASE_LISTENER_PORT", "12345", "ETCD_HBASE_JDK21_HOME", "ignored"));
     assertEquals(12345, configuration.listeners().getFirst().port());
+    assertEquals(7, configuration.resources().maxQueuedOwnerMutations());
     assertEquals(
         2, configuration.initialization().tableGroups().getFirst().historyCandidates().size());
     assertThrows(UnsupportedOperationException.class, () -> configuration.listeners().clear());
+  }
+
+  @Test
+  void ownerMutationQueueCapacityDefaultsAndAcceptsConfiguredBounds() throws Exception {
+    var zero = mapper.readTree(example());
+    ((ObjectNode) zero.path("resources")).put("max_queued_owner_mutations", 0);
+    assertEquals(0, load(mapper.writeValueAsBytes(zero)).resources().maxQueuedOwnerMutations());
+
+    var maximum = mapper.readTree(example());
+    ((ObjectNode) maximum.path("resources")).put("max_queued_owner_mutations", 7);
+    assertEquals(7, load(mapper.writeValueAsBytes(maximum)).resources().maxQueuedOwnerMutations());
+
+    rejects(tree -> ((ObjectNode) tree.path("resources")).put("max_queued_owner_mutations", -1));
+    rejects(tree -> ((ObjectNode) tree.path("resources")).put("max_queued_owner_mutations", 8));
+    rejects(tree -> ((ObjectNode) tree.path("resources")).putNull("max_queued_owner_mutations"));
   }
 
   @Test

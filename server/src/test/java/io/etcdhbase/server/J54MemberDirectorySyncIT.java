@@ -77,7 +77,7 @@ class J54MemberDirectorySyncIT {
   private static final Duration REQUEST_TIMEOUT = Duration.ofMinutes(8);
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
       new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
-          4 << 20, 4 << 20, 4, 0);
+          4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
 
   @TempDir Path directory;
 

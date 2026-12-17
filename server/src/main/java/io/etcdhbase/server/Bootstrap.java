@@ -65,7 +65,7 @@ public final class Bootstrap implements AutoCloseable {
         binding.bindHost(),
         binding.port(),
         binding.tableGroupId(),
-        new RuntimeConfiguration.ResourceBudgets(65536, 64, 5000, 1048576, 2097152, 16, 0),
+        new RuntimeConfiguration.ResourceBudgets(65536, 64, 5000, 1048576, 2097152, 16, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS),
         null,
         new KvService(), new LeaseService(), new WatchService(), new AuthService(),
         new ClusterService(), new MaintenanceService(), new RequestMetrics(), null);

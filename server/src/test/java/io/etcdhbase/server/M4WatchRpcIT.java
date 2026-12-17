@@ -299,7 +299,7 @@ class M4WatchRpcIT {
       InitializationConfiguration initialization, String tableGroupId,
       int maxConcurrentRequests) {
     var resources = new RuntimeConfiguration.ResourceBudgets(
-        65_536, maxConcurrentRequests, 30_000, WATCH_RPC_BUDGET_BYTES, MAX_REQUEST_BYTES, 8, 0);
+        65_536, maxConcurrentRequests, 30_000, WATCH_RPC_BUDGET_BYTES, MAX_REQUEST_BYTES, 8, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     return new RuntimeConfiguration(initialization.schemaVersion(),
         List.of(new RuntimeConfiguration.Listener("m4-watch", "127.0.0.1", 0, tableGroupId)),
         initialization.hbaseProfiles(), initialization.saltProfiles(), initialization.tableGroups(),

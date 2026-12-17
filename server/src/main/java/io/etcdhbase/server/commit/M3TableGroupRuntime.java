@@ -356,6 +356,9 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     if (limits.maxConcurrentRequests() < 1 || limits.maxConcurrentRequests() > 100_000
         || limits.requestDeadlineMs() < 1 || limits.requestDeadlineMs() > 600_000
         || limits.maxScannersPerTable() < 1 || limits.maxScannersPerTable() > 1024
+        || limits.maxQueuedOwnerMutations() < 0
+        || limits.maxQueuedOwnerMutations()
+            > RuntimeConfiguration.ResourceBudgets.MAX_QUEUED_OWNER_MUTATIONS
         || activation.maxEtcdRequestBytes() > limits.maxRpcBytes()
         || limits.maxRpcBytes() > limits.maxRequestBytes() || limits.maxQueuedRequests() != 0) {
       throw new IllegalArgumentException("M3 transport or queue limits are incompatible");
@@ -1591,7 +1594,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       }
       Duration deadline = Duration.ofMillis(Math.min(limits.requestDeadlineMs(), 300_000));
       long queueBytes = Math.addExact(8192L, Math.multiplyExact(8L, activation.maxEtcdRequestBytes()));
-      queue = new SerialMutationQueue(0, queueBytes, 1,
+      queue = new SerialMutationQueue(limits.maxQueuedOwnerMutations(), queueBytes, 1,
           LeaseBudgetProfile.RESERVED_OWNER_QUEUE_BYTES, deadline);
       handoff = new BoundedPublicationHandoff(1, 1, deadline);
       int queuedWorkers = (int) Math.min(1024L, Math.max(8L, (long) limits.maxConcurrentRequests() * 2));

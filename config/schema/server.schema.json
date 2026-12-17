@@ -535,6 +535,11 @@
         "max_queued_requests": {
           "type": "integer",
           "const": 0
+        },
+        "max_queued_owner_mutations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7
         }
       }
     },

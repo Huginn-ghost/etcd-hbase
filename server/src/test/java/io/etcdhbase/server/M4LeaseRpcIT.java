@@ -134,11 +134,11 @@ class M4LeaseRpcIT {
       "testkit/cases/m4-cases.json");
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
       new RuntimeConfiguration.ResourceBudgets(65_536, 4, 30_000,
-          4 << 20, 4 << 20, 16, 0);
+          4 << 20, 4 << 20, 16, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
   // Four KeepAlive streams and their independent Put RPCs must fit at the listener.
   private static final RuntimeConfiguration.ResourceBudgets MIXED_LOAD_RESOURCES =
       new RuntimeConfiguration.ResourceBudgets(65_536, 8, 30_000,
-          4 << 20, 4 << 20, 16, 0);
+          4 << 20, 4 << 20, 16, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
   @TempDir Path testDirectory;
 
   @Test

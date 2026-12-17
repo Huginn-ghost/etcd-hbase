@@ -1,5 +1,6 @@
 package io.etcdhbase.server.config;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.etcdhbase.admin.config.InitializationConfiguration;
 import io.etcdhbase.admin.config.InitializationConfiguration.HBaseProfile;
@@ -71,7 +72,7 @@ public record RuntimeConfiguration(
     }
   }
 
-  /** Queueing is disabled until a cancellable queue exists; scanner limits belong to adapters. */
+  /** Request admission remains unqueued; Owner mutation waiting has a separate bounded lane. */
   public record ResourceBudgets(
       int maxConfigBytes,
       int maxConcurrentRequests,
@@ -79,5 +80,29 @@ public record RuntimeConfiguration(
       int maxRpcBytes,
       int maxRequestBytes,
       int maxScannersPerTable,
-      int maxQueuedRequests) {}
+      int maxQueuedRequests,
+      @JsonProperty(required = false) int maxQueuedOwnerMutations) {
+    public static final int DEFAULT_MAX_QUEUED_OWNER_MUTATIONS = 7;
+    public static final int MAX_QUEUED_OWNER_MUTATIONS = 7;
+
+    /** Jackson uses this creator so a missing optional primitive receives its documented default. */
+    @JsonCreator
+    public ResourceBudgets(
+        @JsonProperty("max_config_bytes") int maxConfigBytes,
+        @JsonProperty("max_concurrent_requests") int maxConcurrentRequests,
+        @JsonProperty("request_deadline_ms") int requestDeadlineMs,
+        @JsonProperty("max_rpc_bytes") int maxRpcBytes,
+        @JsonProperty("max_request_bytes") int maxRequestBytes,
+        @JsonProperty("max_scanners_per_table") int maxScannersPerTable,
+        @JsonProperty("max_queued_requests") int maxQueuedRequests,
+        @JsonProperty(value = "max_queued_owner_mutations", required = false)
+            Integer maxQueuedOwnerMutations) {
+      this(maxConfigBytes, maxConcurrentRequests, requestDeadlineMs, maxRpcBytes, maxRequestBytes,
+          maxScannersPerTable, maxQueuedRequests,
+          maxQueuedOwnerMutations == null
+              ? DEFAULT_MAX_QUEUED_OWNER_MUTATIONS
+              : maxQueuedOwnerMutations);
+    }
+
+  }
 }

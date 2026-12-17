@@ -24,6 +24,43 @@ import org.junit.jupiter.api.Test;
 
 class SerialMutationQueueTest {
   @Test
+  void reservedActiveAllowsAllRegularSlotsToWait() throws Exception {
+    for (int configured : new int[] {0, 7}) {
+      var queue = new SerialMutationQueue(configured, 100, 1, 100, Duration.ofSeconds(10));
+      var scopes = new ArrayList<RequestScope>();
+      var work = new CompletableFuture<String>();
+      var started = new CountDownLatch(1);
+      try {
+        var reservedScope = RequestScope.withoutDeadline();
+        scopes.add(reservedScope);
+        var reserved = queue.submitReserved(1, reservedScope, ignored -> {
+          started.countDown();
+          return work;
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        var accepted = new ArrayList<CompletableFuture<String>>();
+        for (int slot = 0; slot < configured + 1; slot++) {
+          var scope = RequestScope.withoutDeadline();
+          scopes.add(scope);
+          accepted.add(queue.submit(1, scope, ignored -> CompletableFuture.completedFuture("regular")));
+        }
+        assertEquals(configured + 1, queue.snapshot().waiting());
+        var rejectedScope = RequestScope.withoutDeadline();
+        scopes.add(rejectedScope);
+        assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
+            queue.submit(1, rejectedScope, ignored -> CompletableFuture.completedFuture("unexpected")));
+        work.complete("reserved");
+        assertEquals("reserved", reserved.get(5, TimeUnit.SECONDS));
+        for (var result : accepted) assertEquals("regular", result.get(5, TimeUnit.SECONDS));
+      } finally {
+        work.complete("finish");
+        scopes.forEach(RequestScope::close);
+        closeAndAssertDrained(queue);
+      }
+    }
+  }
+
+  @Test
   void elapsedQueuedDeadlinePreventsDispatchBeforeCancellationCallback() throws Exception {
     var queue = new SerialMutationQueue(1, 100, Duration.ofSeconds(10));
     var firstScope = RequestScope.withoutDeadline();
@@ -234,6 +271,57 @@ class SerialMutationQueueTest {
       activeWork.complete("finish");
       activeScope.close();
       rejectedScope.close();
+      closeAndAssertDrained(queue);
+    }
+  }
+
+  @Test
+  void sevenWaitingMutationsDrainSeriallyInFifoOrderAndRejectTheNextRequest() throws Exception {
+    var queue = new SerialMutationQueue(7, 100, Duration.ofSeconds(10));
+    var scopes = new ArrayList<RequestScope>();
+    var activeWork = new CompletableFuture<String>();
+    var activeStarted = new CountDownLatch(1);
+    var executionOrder = java.util.Collections.synchronizedList(new ArrayList<String>());
+    try {
+      RequestScope activeScope = RequestScope.withoutDeadline();
+      scopes.add(activeScope);
+      var active = queue.submit(1, activeScope, ignored -> {
+        executionOrder.add("active");
+        activeStarted.countDown();
+        return activeWork;
+      });
+      assertTrue(activeStarted.await(5, TimeUnit.SECONDS));
+
+      var waiting = new ArrayList<CompletableFuture<String>>();
+      for (int index = 0; index < 7; index++) {
+        int sequence = index;
+        RequestScope scope = RequestScope.withoutDeadline();
+        scopes.add(scope);
+        waiting.add(queue.submit(1, scope, ignored -> {
+          executionOrder.add("waiting-" + sequence);
+          return CompletableFuture.completedFuture("waiting-" + sequence);
+        }));
+      }
+      assertTrue(queue.snapshot().active());
+      assertEquals(7, queue.snapshot().waiting());
+
+      RequestScope rejectedScope = RequestScope.withoutDeadline();
+      scopes.add(rejectedScope);
+      assertCategory(BackendFailure.Category.RESOURCE_LIMIT,
+          queue.submit(1, rejectedScope,
+              ignored -> CompletableFuture.completedFuture("must not run")));
+
+      activeWork.complete("active");
+      assertEquals("active", active.get(5, TimeUnit.SECONDS));
+      for (int index = 0; index < waiting.size(); index++) {
+        assertEquals("waiting-" + index, waiting.get(index).get(5, TimeUnit.SECONDS));
+      }
+      assertEquals(List.of("active", "waiting-0", "waiting-1", "waiting-2", "waiting-3",
+          "waiting-4", "waiting-5", "waiting-6"), executionOrder);
+      assertEquals(0, queue.snapshot().retainedBytes());
+    } finally {
+      activeWork.complete("finish");
+      scopes.forEach(RequestScope::close);
       closeAndAssertDrained(queue);
     }
   }

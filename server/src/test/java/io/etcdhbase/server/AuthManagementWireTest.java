@@ -46,7 +46,7 @@ class AuthManagementWireTest {
   void authStatusReturnsThePersistedBridgeRevisionAndUnavailableWhenMissing() throws Exception {
     var listener = new RuntimeConfiguration.Listener("j51-status", "127.0.0.1", 0, "group");
     var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 3_000, 1_048_576,
-        2_097_152, 4, 0);
+        2_097_152, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var current = new AtomicReference<>(new AuthConfigurationRecord(
         "milvus", "group", ByteKey.copyOf(new byte[32]), true, 7));
     var handler = new AuthStatusRpcHandler(scope -> current.get() == null
@@ -84,7 +84,7 @@ class AuthManagementWireTest {
     // has not released earlier permits yet.
     int maxConcurrentRequests = UNSUPPORTED_METHODS.size() * 2;
     var budgets = new RuntimeConfiguration.ResourceBudgets(65_536, maxConcurrentRequests, 3_000,
-        1_048_576, 2_097_152, 4, 0);
+        1_048_576, 2_097_152, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS);
     var authenticateCalled = new AtomicBoolean();
     var auth = new AuthService((request, observer) -> authenticateCalled.set(true));
     try (Bootstrap bootstrap = Bootstrap.startConfigured(listener, budgets, new KvService(),
