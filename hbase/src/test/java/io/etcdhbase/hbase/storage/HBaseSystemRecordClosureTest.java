@@ -1161,6 +1161,41 @@ class HBaseSystemRecordClosureTest {
   }
 
   @Test
+  void resultPageDirectoryReadUsesBudgetAndResumesAfterExhaustion() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var identity = new ResultIdentity(InvocationId.create(), TransactionId.create(), DIGEST, DIGEST, 1, 0, 1);
+      var page = new ResultPage(identity, 0, new byte[] {1});
+      var directory = ResultDirectory.create(identity, List.of(ResultPageReference.from(page)));
+      var target = new SystemRecordEntry(page.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(page)));
+      when(records.read(SystemRecordType.RESULT, directory.systemIdentity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(ResultMessages.encode(directory)))));
+      ByteKey digest = ByteKey.copyOf(java.security.MessageDigest.getInstance("SHA-256").digest(target.value().bytes()));
+      var checkpoint = new SystemRecordClosure.Proof(target.identity(), digest,
+          SystemRecordClosure.ProofStage.MANIFEST, 0, Optional.empty(), 2, 1);
+      var exhausted = new ClosureReferenceProof.Budget();
+      exhausted.charge(new SystemRecordPage(List.of(), Optional.empty(), true, (48L << 20) + 1, 0, 1));
+      var paused = new ClosureReferenceProof(records, 1, target, Optional.of(checkpoint), exhausted,
+          retirement, ignored -> CompletableFuture.completedFuture(false));
+      var failure = org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> paused.referenced(SystemRecordClosure.Domain.RESULT,
+              SystemRecordGcTarget.prepared(identity.transactionId(), 1, 0), permit(scope), scope).join());
+      assertTrue(failure.getCause() instanceof ClosureReferenceProof.Paused);
+      verify(records, never()).read(eq(SystemRecordType.RESULT), any(), eq(scope));
+      var remaining = new ClosureReferenceProof.Budget();
+      remaining.charge(new SystemRecordPage(List.of(), Optional.empty(), true, 48L << 20, 0, 1));
+      var resumed = new ClosureReferenceProof(records, 1, target,
+          Optional.of(((ClosureReferenceProof.Paused) failure.getCause()).proof()), remaining,
+          retirement, ignored -> CompletableFuture.completedFuture(false));
+      assertTrue(resumed.referenced(SystemRecordClosure.Domain.RESULT,
+          SystemRecordGcTarget.prepared(identity.transactionId(), 1, 0), permit(scope), scope).join());
+      verify(records).read(SystemRecordType.RESULT, directory.systemIdentity(), scope);
+      assertFalse(remaining.available());
+    }
+  }
+
+  @Test
   void resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations() {
     for (int state = 0; state < 4; state++) {
       try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {

@@ -237,17 +237,30 @@ final class ClosureReferenceProof {
   }
 
   private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
+    int manifestStage = ProofStage.MANIFEST.ordinal();
+    if (stage > manifestStage) return CompletableFuture.completedFuture(false);
+    stage = manifestStage;
+    bucket = 0;
+    after = Optional.empty();
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.MANIFEST, bucket, after, revision, sequence)));
     var page = ResultMessages.decodePage(target.value().bytes());
     var identity = ResultDirectory.systemIdentity(page.identity());
     // Result directories can only name ordered pages of their own exact preparation identity.
     return records.read(SystemRecordType.RESULT, identity, scope).thenApply(found -> {
-      if (found.isEmpty()) return false;
+      budget.chargePoint(identity, found);
+      if (found.isEmpty()) {
+        stage = manifestStage + 1;
+        return false;
+      }
       var directory = ResultMessages.decodeDirectory(found.orElseThrow().bytes());
       SystemRecordReferences.requireIdentity(identity, directory.systemIdentity());
       if (!directory.identity().equals(page.identity())) {
         throw new IllegalArgumentException("result directory differs from its page preparation");
       }
-      return page.index() < directory.pages().size();
+      boolean referenced = page.index() < directory.pages().size();
+      if (!referenced) stage = manifestStage + 1;
+      return referenced;
     });
   }
 
