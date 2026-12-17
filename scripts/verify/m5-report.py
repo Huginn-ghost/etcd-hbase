@@ -1272,6 +1272,9 @@ J54_REQUIRED_TESTS = {
         'durableRevocationBetweenFenceReadAndRootCasMakesStalePublicationUnreadable',
         'activeMemberRenewalRemovesAnExpiredMemberFromThePersistedDirectory',
     },
+    ('server', 'failsafe', 'io.etcdhbase.server.M3TableGroupRuntimeIT'): {
+        'configuredMemberAdvertisementUpgradesJ54CapabilitiesBeforeAssembly',
+    },
     ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.SystemTableBindingTest'): {
         'memberDirectoryCapabilityRequiresBothRecordCategoriesAndKnownFormat',
     },
@@ -1482,7 +1485,8 @@ J55_REQUIRED_TESTS = {
          "rejectsEventRegistryFormatDowngradeOnRealHBaseStore",
          "requiresDescriptorAndReopenedStoreForFencedControlUpgrade"},
     ("server", "failsafe", "io.etcdhbase.server.M3TableGroupRuntimeIT"):
-        {"activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
+        {"configuredMemberAdvertisementUpgradesJ54CapabilitiesBeforeAssembly",
+         "activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
          "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"},
     ("server", "failsafe", "io.etcdhbase.server.commit.EventBackfillPublicationIT"):
         {"publishesAndReopensLegacyBackfillOnBothLayouts",
@@ -1634,6 +1638,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
                                       "**/J54MemberDirectoryRevocationIT.java",
                                       "**/DynamicOwnerForwardingIT.java",
                                       "**/DeploymentBindingLifecycleIT.java",
+                                      "**/M3TableGroupRuntimeIT.java",
                                       "**/M5MaintenanceAlarmSourceIT.java",
                                       "**/M5MaintenanceAlarmGetIT.java",
                                       "**/M3MaintenanceNoOwnerStatusIT.java"},
