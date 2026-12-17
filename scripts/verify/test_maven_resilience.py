@@ -258,6 +258,17 @@ class MavenCachePolicyTest(unittest.TestCase):
             with self.subTest(damage=index), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(workflow, damaged)
 
+    def test_j58_4_requires_its_own_cache_validation(self):
+        path = ROOT / ".github/workflows/m5.yml"
+        content = path.read_text()
+        start = content.index("  j58_4:\n")
+        end = content.index("  summary:\n", start)
+        job = content[start:end]
+        self.assertIn(POLICY.MAVEN_CONSUMER_CHECK, job)
+        damaged = content[:start] + job.replace(POLICY.MAVEN_CONSUMER_CHECK, "", 1) + content[end:]
+        with self.assertRaisesRegex(ValueError, "each Maven cache consumer"):
+            POLICY.maven_cache_policy(path, damaged)
+
     def test_j56_passes_setup_java_home_to_the_runtime_gate(self):
         content = (ROOT / ".github/workflows/m5.yml").read_text()
         job = POLICY.workflow_job_blocks(content)["j56"]

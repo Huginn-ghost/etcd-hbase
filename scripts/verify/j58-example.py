@@ -4,15 +4,14 @@ import argparse
 import hashlib
 import json
 import os
-import signal
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import xml.etree.ElementTree as ET
 import zipfile
+from build_process import stop_group, termination_is_exception
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = ROOT / "examples/extensions/minimal-provider"
@@ -29,33 +28,17 @@ class VerificationError(RuntimeError):
 
 
 def stop_phase_group(process, failure):
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            break
-        if sig == signal.SIGTERM:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-    process.wait()
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            os.killpg(process.pid, 0)
-        except ProcessLookupError:
-            return
-        if time.monotonic() >= deadline:
-            failure.add_note("process group did not exit; isolated repository retained")
-            return
-        time.sleep(0.05)
+    try:
+        stop_group(process)
+    except Exception as cleanup_failure:
+        # Cleanup diagnostics must not replace the phase failure or cancellation.
+        failure.add_note(f"process group cleanup failed: {cleanup_failure}; isolated repository retained")
 
 
 def run_phase(name, command, log_directory, environment, timeout):
     log_file = log_directory / f"{name}.log"
     displayed = " ".join(command)
-    with log_file.open("w", encoding="utf-8") as output:
+    with termination_is_exception(), log_file.open("w", encoding="utf-8") as output:
         output.write(f"COMMAND: {displayed}\n")
         output.flush()
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=output,
@@ -65,12 +48,15 @@ def run_phase(name, command, log_directory, environment, timeout):
         except BaseException as failure:
             stop_phase_group(process, failure)
             if isinstance(failure, subprocess.TimeoutExpired):
-                raise VerificationError(f"{name} timed out; see {log_file}") from failure
+                timeout_failure = VerificationError(f"{name} timed out; see {log_file}")
+                for note in getattr(failure, "__notes__", ()):
+                    timeout_failure.add_note(note)
+                raise timeout_failure from failure
             raise
-    if returncode != 0:
-        failure = VerificationError(f"{name} failed with exit {returncode}; see {log_file}")
-        stop_phase_group(process, failure)
-        raise failure
+        if returncode != 0:
+            failure = VerificationError(f"{name} failed with exit {returncode}; see {log_file}")
+            stop_phase_group(process, failure)
+            raise failure
     print(f"PASS {name}: {log_file}", flush=True)
 
 
@@ -196,6 +182,8 @@ def run(args):
         return 0
     except (OSError, ET.ParseError, VerificationError, ValueError) as failure:
         print(f"J58.4 verification failed: {failure}", file=sys.stderr, flush=True)
+        for note in getattr(failure, "__notes__", ()):
+            print(note, file=sys.stderr, flush=True)
         print(f"J58.4 diagnostic logs: {log_directory}", file=sys.stderr, flush=True)
         return 1
     finally:

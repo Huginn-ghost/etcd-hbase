@@ -6,7 +6,10 @@ from pathlib import Path
 import sys
 import tempfile
 import os
+import signal
+import subprocess
 import time
+from unittest.mock import patch
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
@@ -117,6 +120,54 @@ class J58ExamplePolicyTest(unittest.TestCase):
                 self.assertTrue(ready.exists(), "child did not start")
                 time.sleep(3.2)
                 self.assertFalse(marker.exists(), "child survived the failed phase")
+
+    def test_sigterm_stops_started_phase(self):
+        log_directory = self.directory / "logs"
+        log_directory.mkdir()
+        ready = self.directory / "sigterm-ready"
+        marker = self.directory / "sigterm-survived"
+        child = ("import pathlib,time; pathlib.Path(%r).touch(); "
+                 "time.sleep(8); pathlib.Path(%r).touch()") % (str(ready), str(marker))
+        owner = ("import sys; sys.path.insert(0,sys.argv[1]); "
+                 "import importlib.util; s=importlib.util.spec_from_file_location('v',sys.argv[2]); "
+                 "v=importlib.util.module_from_spec(s); s.loader.exec_module(v); "
+                 "v.run_phase('phase',[sys.executable,'-c',sys.argv[4]],"
+                 "__import__('pathlib').Path(sys.argv[3]),__import__('os').environ.copy(),60)")
+        process = subprocess.Popen([sys.executable, "-c", owner, str(ROOT / "scripts/verify"),
+                                    str(ROOT / "scripts/verify/j58-example.py"),
+                                    str(log_directory), child])
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "phase did not start")
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(128 + signal.SIGTERM, process.wait(timeout=15))
+            time.sleep(8.2)
+            self.assertFalse(marker.exists(), "phase survived cancellation")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def test_cleanup_failure_does_not_replace_phase_failure(self):
+        failure = VERIFY.VerificationError("phase failed with exit 1")
+        with patch.object(VERIFY, "stop_group", side_effect=subprocess.TimeoutExpired("owned", 5)):
+            VERIFY.stop_phase_group(object(), failure)
+        self.assertIn("cleanup failed", failure.__notes__[0])
+        self.assertIn("exit 1", str(failure))
+
+    def test_final_process_wait_uses_bounded_timeout(self):
+        from unittest.mock import Mock
+        import build_process
+        process = Mock()
+        process.wait.side_effect = subprocess.TimeoutExpired("owned", 5)
+        failure = VERIFY.VerificationError("phase failed")
+        with patch.object(build_process, "_terminate_group", return_value=False), \
+             patch.object(build_process, "_signal_group"):
+            VERIFY.stop_phase_group(process, failure)
+        self.assertLessEqual(process.wait.call_args.kwargs["timeout"], 5)
+        self.assertIn("cleanup failed", failure.__notes__[0])
 
     def test_fixture_install_skips_unrelated_unit_and_integration_suites(self):
         command = VERIFY.provider_fixture_install_command("mvn", self.directory / "repository")
