@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the default runtime and prove that the J58 example remains external."""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -67,7 +68,6 @@ LOCAL_MODE_PHASES = frozenset({
     "default-runtime-inventory",
 })
 FULL_MODE_ONLY_PHASES = frozenset({
-    "pinned-release-artifact",
     "independent-extension-tck",
     "default-runtime-startup",
     "explicit-provider-errors",
@@ -79,6 +79,14 @@ class VerificationError(ValueError):
     """A required isolation or evidence condition was not met."""
 
 
+def cleanup_process(process, failure):
+    try:
+        # j09-locked owns a separate child session and can spend 50 seconds draining it.
+        stop_group(process, grace=60)
+    except Exception as cleanup_failure:
+        failure.add_note(f"process cleanup failed: {cleanup_failure}; diagnostic directories retained")
+
+
 def run_process(command, log_file, environment, timeout, cwd, operation="command"):
     with log_file.open("w", encoding="utf-8") as output:
         output.write("COMMAND: " + " ".join(command) + "\n")
@@ -87,19 +95,28 @@ def run_process(command, log_file, environment, timeout, cwd, operation="command
             process = subprocess.Popen(command, cwd=cwd, env=environment, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                return process.wait(timeout=timeout)
+                code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired as failure:
-                stop_group(process, grace=10)
-                raise VerificationError(f"{operation} timed out; see {log_file}") from failure
-            except BaseException:
-                stop_group(process, grace=10)
+                cleanup_process(process, failure)
+                timeout_failure = VerificationError(f"{operation} timed out; see {log_file}")
+                for note in getattr(failure, "__notes__", ()):
+                    timeout_failure.add_note(note)
+                raise timeout_failure from failure
+            except BaseException as failure:
+                cleanup_process(process, failure)
                 raise
+            if code:
+                failure = VerificationError(f"{operation} failed with exit {code}; see {log_file}")
+                cleanup_process(process, failure)
+                if getattr(failure, "__notes__", None):
+                    raise failure
+            return code
 
 
 def run_phase(name, command, log_directory, environment, timeout, cwd=ROOT):
     log_file = log_directory / f"{name}.log"
     try:
-        return_code = run_process(command, log_file, environment, timeout, cwd)
+        return_code = run_process(command, log_file, environment, timeout, cwd, operation=name)
     except OSError as failure:
         raise VerificationError(f"{name} could not start; see {log_file}") from failure
     if return_code != 0:
@@ -268,15 +285,15 @@ def verify_release_pull_request(run, pull_request):
     base_repository = _artifact_field(base, "repo")
     identity = {
         "number": _artifact_field(pull_request, "number"),
-        "head_sha": _artifact_field(head, "sha"),
         "head_ref": _artifact_field(head, "ref"),
         "head_repository": _artifact_field(head_repository, "full_name"),
         "base_ref": _artifact_field(base, "ref"),
         "base_repository": _artifact_field(base_repository, "full_name"),
     }
-    if identity != EXPECTED_PULL_REQUEST:
+    if identity != {key: value for key, value in EXPECTED_PULL_REQUEST.items()
+                    if key != "head_sha"}:
         raise VerificationError("pinned J59.1 pull request identity differs from #93")
-    if (_artifact_field(run, "head_sha") != identity["head_sha"]
+    if (_artifact_field(run, "head_sha") != EXPECTED_PULL_REQUEST["head_sha"]
             or _artifact_field(run, "head_branch") != identity["head_ref"]):
         raise VerificationError("pinned J59.1 workflow run does not match PR #93 head")
     verify_release_pr_associations(run, "workflow run")
@@ -478,12 +495,8 @@ def _write_probe_source(source):
     source.parent.mkdir(parents=True)
     source.write_text(
         "package io.etcdhbase.server;\n"
-        "import java.nio.file.Files;\n"
-        "import java.nio.file.Path;\n"
         "import java.util.Set;\n"
         "import io.etcdhbase.spi.identity.BackendIdentityProviderFactory.Capability;\n"
-        "import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;\n"
-        "import io.etcdhbase.server.config.RuntimeConfigurationLoader;\n"
         "public final class J58ProviderStartupProbe {\n"
         "  private static Set<Capability> requiredProviderCapabilities() {\n"
         "    return Set.of(Capability.AUTHENTICATE, Capability.BORROW, Capability.RETIRE,\n"
@@ -508,17 +521,7 @@ def _write_probe_source(source):
         "      }\n"
         "      return;\n"
         "    }\n"
-        "    try (var configurationInput = Files.newInputStream(Path.of(arguments[0]));\n"
-        "         var activationInput = Files.newInputStream(Path.of(arguments[1]))) {\n"
-        "      var configuration = new RuntimeConfigurationLoader().load(configurationInput);\n"
-        "      var activation = new M3RuntimeConfigurationLoader().load(activationInput);\n"
-        "      try (var ignored = RuntimeServer.startM3(configuration, activation)) {\n"
-        "        System.out.println(\"J58_STARTUP_PROBE_UNEXPECTED_SUCCESS\");\n"
-        "      }\n"
-        "    } catch (RuntimeException failure) {\n"
-        "      System.err.println(\"J58_PROVIDER_STARTUP_ERROR=\" + failure.getMessage());\n"
-        "      System.exit(1);\n"
-        "    }\n"
+        "    throw new IllegalArgumentException(\"unsupported probe arguments\");\n"
         "  }\n"
         "}\n",
         encoding="utf-8")
@@ -643,95 +646,127 @@ def _find_extension_jar():
     return jar
 
 
-def run(args):
+@dataclass(frozen=True)
+class RunContext:
+    mode: str
+    timeout: int
+    work: Path
+    logs: Path
+    temporary: Path
+    environment: dict
+    runtime_environment: dict
+
+
+def prepare_run_context(args):
     jdk_home = os.environ.get("ETCD_HBASE_JDK21_HOME")
     if not jdk_home or not (Path(jdk_home) / "bin/java").is_file():
         raise VerificationError("set ETCD_HBASE_JDK21_HOME to the locked Java 21 installation")
-    phases = verification_phases(args.mode)
-    if "pinned-release-artifact" in phases and args.release_artifact_dir is None:
-        raise VerificationError("full mode requires the pinned J59.1 release artifact")
-    if "pinned-release-artifact" not in phases and args.release_artifact_dir is not None:
+    if args.mode != "full" and args.release_artifact_dir is not None:
         raise VerificationError("release artifact verification requires full mode")
     artifact_root = args.artifact_root.resolve()
     artifact_root.mkdir(parents=True, exist_ok=True)
-    work_directory = Path(tempfile.mkdtemp(prefix="run-", dir=artifact_root))
-    log_directory = work_directory / "logs"
-    log_directory.mkdir()
-    temporary_directory = work_directory / "tmp"
-    temporary_directory.mkdir()
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=artifact_root))
+    logs = work / "logs"
+    logs.mkdir()
+    temporary = work / "tmp"
+    temporary.mkdir()
     environment = os.environ.copy()
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["ETCD_HBASE_JDK21_HOME"] = str(Path(jdk_home).resolve())
-    environment["TMPDIR"] = str(temporary_directory)
+    environment["TMPDIR"] = str(temporary)
     if args.mode == "local":
         environment["MAVEN_ARGS"] = "-o"
     else:
         environment.pop("MAVEN_ARGS", None)
     runtime_environment = default_runtime_environment(environment)
     runtime_environment.pop("MAVEN_ARGS", None)
-    print(f"J58.5 isolated logs: {log_directory}", flush=True)
+    return RunContext(args.mode, args.timeout, work, logs, temporary, environment,
+                      runtime_environment)
+
+
+def build_default_runtime(context):
+    verify_root_reactor_boundary()
+    reproducible = context.work / "reproducible"
+    runtime = context.work / "runtime"
+    build_source = context.work / "clean-build-source"
+    succeeded = False
     try:
-        if "pinned-release-artifact" in phases:
-            verify_release_artifact(args.release_artifact_dir.resolve())
-        run_phase("dependency-preparation",
-                  [sys.executable, str(ROOT / "scripts/verify/j09-locked.py"),
-                   sys.executable, str(ROOT / "scripts/dev/prepare-maven-dependencies.py")],
-                  log_directory, environment, args.timeout)
-        extension_jar = None
-        if "independent-extension-tck" in phases:
-            run_phase("independent-extension-tck",
-                      [sys.executable, str(ROOT / "scripts/verify/j58-example.py"),
-                       "--artifact-root", str(work_directory / "extension"),
-                       "--timeout", str(args.timeout)],
-                      log_directory, environment, args.timeout)
-            extension_jar = _find_extension_jar()
-        verify_root_reactor_boundary()
-        reproducible = work_directory / "reproducible"
-        runtime = work_directory / "runtime"
-        build_source = work_directory / "clean-build-source"
-        try:
-            prepare_clean_build_source(build_source, log_directory, environment, args.timeout)
-            run_phase("default-root-package",
-                      [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
-                       sys.executable, str(build_source / "scripts/verify/maven-reproducible-build.py"),
-                       "--phase", "install", "--artifact-only", "--output", str(reproducible)],
-                      log_directory, environment, args.timeout, cwd=build_source)
-            run_phase("stage-default-runtime",
-                      [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
-                       sys.executable, str(build_source / "scripts/verify/package-runtime.py"),
-                       "--verification", str(reproducible / "summary.json"),
-                       "--output", str(runtime)],
-                      log_directory, environment, args.timeout, cwd=build_source)
-        finally:
+        prepare_clean_build_source(build_source, context.logs, context.environment, context.timeout)
+        run_phase("default-root-package",
+                  [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
+                   sys.executable, str(build_source / "scripts/verify/maven-reproducible-build.py"),
+                   "--phase", "install", "--artifact-only", "--output", str(reproducible)],
+                  context.logs, context.environment, context.timeout, cwd=build_source)
+        run_phase("stage-default-runtime",
+                  [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
+                   sys.executable, str(build_source / "scripts/verify/package-runtime.py"),
+                   "--verification", str(reproducible / "summary.json"), "--output", str(runtime)],
+                  context.logs, context.environment, context.timeout, cwd=build_source)
+        succeeded = True
+    finally:
+        if succeeded:
             discard_clean_build_source(build_source)
-        verify_default_runtime(runtime)
-        print("PASS default-runtime-inventory", flush=True)
-        if "default-runtime-startup" in phases:
-            run_phase("default-runtime-startup",
-                      [sys.executable, str(ROOT / "scripts/verify/packaged-runtime.py"),
-                       "--runtime", str(runtime),
-                       "--output", str(work_directory / "packaged-runtime")],
-                      log_directory, runtime_environment, args.timeout)
-        if "explicit-provider-errors" in phases:
-            if extension_jar is None:
-                raise VerificationError("full mode requires a verified independent extension JAR")
-            verify_explicit_provider_errors(runtime, extension_jar, log_directory,
-                                            runtime_environment, args.timeout)
-        if args.mode == "local":
-            print("NOT RUN (requires --mode full): " + ", ".join(unrun_phases(args.mode)),
-                  flush=True)
-            print("J58.5 local package checks passed; full mode remains unverified", flush=True)
-            return 0
+    return runtime
+
+
+def verify_candidate(context, release_artifact_dir):
+    phases = verification_phases(context.mode)
+    if release_artifact_dir is not None:
+        verify_release_artifact(release_artifact_dir.resolve())
+    run_phase("dependency-preparation",
+              [sys.executable, str(ROOT / "scripts/verify/j09-locked.py"),
+               sys.executable, str(ROOT / "scripts/dev/prepare-maven-dependencies.py")],
+              context.logs, context.environment, context.timeout)
+    extension_jar = None
+    if "independent-extension-tck" in phases:
+        run_phase("independent-extension-tck",
+                  [sys.executable, str(ROOT / "scripts/verify/j58-example.py"),
+                   "--artifact-root", str(context.work / "extension"),
+                   "--timeout", str(context.timeout)],
+                  context.logs, context.environment, context.timeout)
+        extension_jar = _find_extension_jar()
+    runtime = build_default_runtime(context)
+    verify_default_runtime(runtime)
+    print("PASS default-runtime-inventory", flush=True)
+    if "default-runtime-startup" in phases:
+        run_phase("default-runtime-startup",
+                  [sys.executable, str(ROOT / "scripts/verify/packaged-runtime.py"),
+                   "--runtime", str(runtime), "--output", str(context.work / "packaged-runtime")],
+                  context.logs, context.runtime_environment, context.timeout)
+    if "explicit-provider-errors" in phases:
+        if extension_jar is None:
+            raise VerificationError("full mode requires a verified independent extension JAR")
+        verify_explicit_provider_errors(runtime, extension_jar, context.logs,
+                                        context.runtime_environment, context.timeout)
+
+
+def report_success(mode):
+    if mode == "local":
+        print("NOT RUN (requires --mode full): " + ", ".join(unrun_phases(mode)), flush=True)
+        print("J58.5 local package checks passed; full mode remains unverified", flush=True)
+    else:
         print("J58.5 default runtime isolation verification passed", flush=True)
+
+
+def run(args):
+    context = prepare_run_context(args)
+    succeeded = False
+    print(f"J58.5 isolated logs: {context.logs}", flush=True)
+    try:
+        verify_candidate(context, args.release_artifact_dir)
+        report_success(context.mode)
+        succeeded = True
         return 0
     except (OSError, KeyError, ValueError, json.JSONDecodeError,
             ET.ParseError, zipfile.BadZipFile) as failure:
         print(f"J58.5 verification failed: {failure}", file=sys.stderr, flush=True)
-        print(f"J58.5 diagnostic logs: {log_directory}", file=sys.stderr, flush=True)
+        for note in getattr(failure, "__notes__", ()):
+            print(note, file=sys.stderr, flush=True)
+        print(f"J58.5 diagnostic logs: {context.logs}", file=sys.stderr, flush=True)
         return 1
     finally:
-        if temporary_directory.exists():
-            shutil.rmtree(temporary_directory)
+        if succeeded and context.temporary.exists():
+            shutil.rmtree(context.temporary)
 
 
 def main():

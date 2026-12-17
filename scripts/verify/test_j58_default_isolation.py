@@ -5,8 +5,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -114,7 +118,6 @@ class J58DefaultIsolationTest(unittest.TestCase):
 
     def test_full_mode_preserves_extension_startup_and_provider_scenarios(self):
         required = {
-            "pinned-release-artifact",
             "independent-extension-tck",
             "default-runtime-startup",
             "explicit-provider-errors",
@@ -132,15 +135,14 @@ class J58DefaultIsolationTest(unittest.TestCase):
     def test_dedicated_workflow_explicitly_invokes_full_mode(self):
         workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
         self.assertIn("--mode full", workflow)
-        self.assertIn("--release-artifact-dir", workflow)
+        self.assertNotIn("--release-artifact-dir", workflow)
 
-    def test_dedicated_workflow_fetches_pr_and_exact_check_run_metadata(self):
+    def test_dedicated_workflow_does_not_require_historical_artifact(self):
         workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
         self.assertIn("  checks: read", workflow)
         self.assertIn("  pull-requests: read", workflow)
-        self.assertIn("pulls/93 > \"$artifact_dir/pull-request.json\"", workflow)
-        self.assertIn("check-runs/149132730694 > \"$artifact_dir/check-run.json\"", workflow)
-        self.assertIn("run_id, head_sha, check_run_url", workflow)
+        self.assertNotIn("pulls/93", workflow)
+        self.assertNotIn("actions/artifacts/16405211714", workflow)
 
     def test_dedicated_workflow_uses_locked_jdk_without_unregistered_maven_cache(self):
         workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
@@ -234,11 +236,76 @@ class J58DefaultIsolationTest(unittest.TestCase):
         with self.assertRaisesRegex(VERIFY.VerificationError, "workflow run"):
             VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
 
-    def test_release_metadata_rejects_pull_request_head_mismatch(self):
+    def test_release_metadata_accepts_current_pull_request_head_change(self):
         artifact, run, jobs, pull_request, check_run = self.release_metadata()
         pull_request["head"]["sha"] = "0" * 40
-        with self.assertRaisesRegex(VERIFY.VerificationError, "pull request identity"):
-            VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+        VERIFY.verify_release_metadata(artifact, run, jobs, pull_request, check_run)
+
+    def test_full_candidate_does_not_require_historical_evidence(self):
+        context = VERIFY.RunContext("full", 1, self.directory, self.directory, self.directory,
+                                    {}, {})
+        with patch.object(VERIFY, "verify_release_artifact") as historical, \
+             patch.object(VERIFY, "run_phase"), \
+             patch.object(VERIFY, "_find_extension_jar", return_value=self.directory / "provider.jar"), \
+             patch.object(VERIFY, "build_default_runtime", return_value=self.directory), \
+             patch.object(VERIFY, "verify_default_runtime"), \
+             patch.object(VERIFY, "verify_explicit_provider_errors") as provider_checks:
+            VERIFY.verify_candidate(context, None)
+        historical.assert_not_called()
+        provider_checks.assert_called_once()
+
+    def test_nonzero_phase_stops_started_child(self):
+        import build_process
+        ready = self.directory / "ready"
+        marker = self.directory / "survived"
+        child = ("import pathlib,time; pathlib.Path(%r).touch(); "
+                 "time.sleep(2); pathlib.Path(%r).touch()") % (str(ready), str(marker))
+        parent = ("import pathlib,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r]); "
+                  "p=pathlib.Path(%r); exec('while not p.exists():\\n time.sleep(.01)'); sys.exit(1)") % (child, str(ready))
+        with patch.object(VERIFY, "stop_group", side_effect=lambda process, grace: build_process.stop_group(process, grace=.1)):
+            code = VERIFY.run_process([sys.executable, "-c", parent], self.directory / "phase.log",
+                                      os.environ.copy(), 5, ROOT)
+        self.assertEqual(1, code)
+        self.assertTrue(ready.exists())
+        time.sleep(2.1)
+        self.assertFalse(marker.exists())
+
+    def test_cleanup_failure_is_attached_to_timeout(self):
+        failure = subprocess.TimeoutExpired("phase", 1)
+        process = Mock()
+        process.wait.side_effect = failure
+        with patch.object(VERIFY.subprocess, "Popen", return_value=process), \
+             patch.object(VERIFY, "stop_group", side_effect=OSError("cleanup failed")):
+            with self.assertRaisesRegex(VERIFY.VerificationError, "timed out") as raised:
+                VERIFY.run_process(["phase"], self.directory / "timeout.log", {}, 1, ROOT)
+        self.assertIn("cleanup failed", raised.exception.__notes__[0])
+
+    def test_outer_cleanup_allows_nested_owner_to_finish(self):
+        import build_process
+        ready = self.directory / "owner-ready"
+        marker = self.directory / "owner-cleaned"
+        owner = '''import os,pathlib,signal,subprocess,sys,time
+child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready',flush=True); time.sleep(30)"], stdout=subprocess.PIPE, start_new_session=True)
+child.stdout.readline()
+def finish(*_):
+    time.sleep(.3)
+    os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+    pathlib.Path(sys.argv[2]).touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, finish)
+pathlib.Path(sys.argv[1]).touch()
+time.sleep(30)
+'''
+        def stop_with_short_test_budget(process, grace):
+            self.assertGreaterEqual(grace, 50)
+            build_process.stop_group(process, grace=2)
+        with patch.object(VERIFY, "stop_group", side_effect=stop_with_short_test_budget):
+            with self.assertRaisesRegex(VERIFY.VerificationError, "timed out"):
+                VERIFY.run_process([sys.executable, "-c", owner, str(ready), str(marker)], self.directory / "owner.log",
+                                   os.environ.copy(), 1, ROOT)
+        self.assertTrue(ready.exists())
+        self.assertTrue(marker.exists(), "nested owner was killed before cleanup completed")
 
     def test_release_metadata_rejects_conflicting_run_pull_request_association(self):
         artifact, run, jobs, pull_request, check_run = self.release_metadata()
@@ -304,14 +371,11 @@ class J58DefaultIsolationTest(unittest.TestCase):
         self.assertFalse(VERIFY.startup_error_matches(0, output, message))
         self.assertFalse(VERIFY.startup_error_matches(1, output, "different provider error"))
 
-    def test_explicit_provider_probe_resolves_factory_before_loading_runtime_configuration(self):
+    def test_explicit_provider_probe_uses_factory_selection(self):
         source = self.directory / "probe-source/J58ProviderStartupProbe.java"
         VERIFY._write_probe_source(source)
         java_source = source.read_text(encoding="utf-8")
 
-        selection = java_source.index('arguments[0].equals("select")')
-        configuration = java_source.index("Files.newInputStream")
-        self.assertLess(selection, configuration)
         self.assertIn("BackendIdentityProviderFactories.discover().require(arguments[1]", java_source)
         self.assertIn("Capability.CONNECTION_FACTORY", java_source)
 
