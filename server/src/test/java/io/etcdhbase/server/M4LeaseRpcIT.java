@@ -653,22 +653,36 @@ class M4LeaseRpcIT {
                 "127.0.0.1", ownerBPort, ownerBCertificate.certificate().toString(),
                 ownerBCertificate.privateKey().toString(), trustedPeers.toString(), peers);
 
-            RuntimeServer ownerA = RuntimeServer.startM3(configuration,
-                ownerActivation("1", "owner-a", ownerAForwarding));
-            RuntimeServer ownerB = null;
-            try {
-              ownerB = RuntimeServer.startM3(configuration,
-                  ownerActivation("2", "owner-b", ownerBForwarding));
-              return scenario.run(new DualRuntimeContext(run, plan, source, initializer, identity,
-                  initialized, runtimeForwardingIdentity, ownerACertificate, ownerBCertificate,
-                  unregisteredPeerCertificate, trustedPeers, ownerAPort, ownerBPort,
-                  ownerBForwarding, ownerA, ownerB));
-            } finally {
-              if (ownerB != null) ownerB.close();
-              ownerA.close();
-            }
+            return withTwoResources(
+                () -> RuntimeServer.startM3(configuration,
+                    ownerActivation("1", "owner-a", ownerAForwarding)),
+                () -> RuntimeServer.startM3(configuration,
+                    ownerActivation("2", "owner-b", ownerBForwarding)),
+                (ownerA, ownerB) -> scenario.run(new DualRuntimeContext(run, plan, source,
+                    initializer, identity, initialized, runtimeForwardingIdentity,
+                    ownerACertificate, ownerBCertificate, unregisteredPeerCertificate,
+                    trustedPeers, ownerAPort, ownerBPort, ownerBForwarding, ownerA, ownerB)));
+
         }
       }
+    }
+  }
+
+  @FunctionalInterface
+  interface ResourceFactory<T extends AutoCloseable> {
+    T open() throws Exception;
+  }
+
+  @FunctionalInterface
+  interface TwoResourceScenario<A, B, T> {
+    T run(A first, B second) throws Exception;
+  }
+
+  static <A extends AutoCloseable, B extends AutoCloseable, T> T withTwoResources(
+      ResourceFactory<A> firstFactory, ResourceFactory<B> secondFactory,
+      TwoResourceScenario<A, B, T> scenario) throws Exception {
+    try (A first = firstFactory.open(); B second = secondFactory.open()) {
+      return scenario.run(first, second);
     }
   }
 
@@ -2809,7 +2823,7 @@ class M4LeaseRpcIT {
     var replies = new java.util.concurrent.LinkedBlockingQueue<Rpc.WatchResponse>();
     var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
     var key = ByteString.copyFromUtf8("cross-replica-watch-" + UUID.randomUUID());
-    try {
+    try (var cleanup = watchChannelCleanup(channel)) {
       StreamObserver<Rpc.WatchRequest> requests = etcdserverpb.WatchGrpc.newStub(channel)
           .withDeadlineAfter(90, TimeUnit.SECONDS).watch(new StreamObserver<>() {
             @Override public void onNext(Rpc.WatchResponse response) { replies.add(response); }
@@ -2828,10 +2842,19 @@ class M4LeaseRpcIT {
       assertEquals(ByteString.copyFromUtf8("m4-owner-forwarding"), delivered.getEvents(0).getKv().getValue());
       assertEquals(put.getHeader().getRevision(), delivered.getEvents(0).getKv().getModRevision());
       requests.onCompleted();
-    } finally {
-      channel.shutdownNow();
-      assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
     }
+  }
+
+  static AutoCloseable watchChannelCleanup(io.grpc.ManagedChannel channel) {
+    return () -> {
+      channel.shutdownNow();
+      try {
+        assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
+      }
+    };
   }
 
   private static Rpc.PutResponse putThrough(RuntimeServer server, String key, long expectedMemberId)

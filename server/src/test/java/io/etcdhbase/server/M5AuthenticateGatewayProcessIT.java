@@ -1962,15 +1962,18 @@ class M5AuthenticateGatewayProcessIT {
 
   static void closeProcesses(Throwable primaryFailure, AutoCloseable... processes) throws Exception {
     Throwable failure = primaryFailure;
+    boolean interrupted = false;
     for (AutoCloseable process : processes) {
       if (process == null) continue;
       try {
         process.close();
       } catch (Exception | Error cleanup) {
+        if (cleanup instanceof InterruptedException) interrupted = true;
         if (failure == null) failure = cleanup;
         else if (failure != cleanup) failure.addSuppressed(cleanup);
       }
     }
+    if (interrupted) Thread.currentThread().interrupt();
     if (primaryFailure == null) {
       if (failure instanceof Exception exception) throw exception;
       if (failure instanceof Error fatal) throw fatal;
@@ -1995,17 +1998,9 @@ class M5AuthenticateGatewayProcessIT {
 
     @Override
     public void close() throws Exception {
-      Throwable failure = null;
-      for (int index = processes.size() - 1; index >= 0; index--) {
-        try {
-          processes.get(index).close();
-        } catch (Exception | Error cleanupFailure) {
-          if (failure == null) failure = cleanupFailure;
-          else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
-        }
-      }
-      if (failure instanceof Exception exception) throw exception;
-      if (failure instanceof Error fatal) throw fatal;
+      var reversed = new java.util.ArrayList<AutoCloseable>(processes);
+      java.util.Collections.reverse(reversed);
+      closeProcesses(null, reversed.toArray(AutoCloseable[]::new));
     }
   }
 
