@@ -1,7 +1,6 @@
 """Run owned build process groups with bounded cancellation and captured diagnostics."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
-from contextlib import ExitStack
 from pathlib import Path
 import signal
 import subprocess
@@ -72,9 +71,16 @@ def run_logged(command, log_path, cwd, timeout=1200, environment=None, stderr_pa
                                    stderr=errors, start_new_session=True)
         try:
             code = process.wait(timeout=timeout)
-        except BaseException:
-            stop_group(process, grace=termination_grace)
+        except BaseException as failure:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                raise failure from cleanup_failure
             raise
         if code:
-            stop_group(process, grace=termination_grace)
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                failure = subprocess.CalledProcessError(code, command)
+                raise failure from cleanup_failure
         return code

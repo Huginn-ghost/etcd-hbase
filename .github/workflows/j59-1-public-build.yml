@@ -1,0 +1,81 @@
+name: "J59.1 Public Runtime Package"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  merge_group:
+    types:
+      - checks_requested
+
+permissions:
+  contents: read
+
+concurrency:
+  group: j59-1-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-runtime-package:
+    name: J59.1a Public Runtime Package and Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out source without persisting credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check J59.1 safeguards
+        run: python3 -B -m unittest discover -s scripts/verify -p 'test_j59_1_public_build.py' -v
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      - name: Check public dependency and CI policy
+        run: |
+          mkdir -p "${RUNNER_TEMP}/j59-1-public-build"
+          python3 -B scripts/verify/public-build-policy.py \
+            --output "${RUNNER_TEMP}/j59-1-public-build/public-build-policy.json"
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      - name: Download and verify locked Temurin JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          task_root="${RUNNER_TEMP}/j59-1-public-build"
+          archive="${task_root}/temurin-jdk.tar.gz"
+          java_home="${task_root}/temurin21"
+          mkdir -p "${java_home}"
+          python3 -B scripts/verify/j59_1_public_build.py \
+            download-jdk \
+            --platform linux-x64 \
+            --archive "${archive}"
+          tar --extract --gzip --file "${archive}" \
+            --directory "${java_home}" \
+            --strip-components=1 \
+            --no-same-owner
+          printf 'ETCD_HBASE_JDK21_HOME=%s\n' "${java_home}" >> "${GITHUB_ENV}"
+
+      - name: Build the package, probe startup, and verify the image
+        run: >-
+          python3 -B scripts/verify/j59_1_public_build.py
+          build-public-delivery
+          --repository "${RUNNER_TEMP}/j59-1-public-build/maven-repository"
+          --artifact-root
+          "${GITHUB_WORKSPACE}/.artifacts/m5/j59-1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      - name: Save J59.1 package evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: j59-1-public-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/m5/j59-1-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 14
