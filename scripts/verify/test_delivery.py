@@ -519,6 +519,106 @@ class ProcessGroupTimingTest(unittest.TestCase):
         self.assertAlmostEqual(5.2, self.elapsed)
 
 
+class PublicImageAuthRetryTest(unittest.TestCase):
+    def run_build(self, failure, retry_success):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output"
+            output.mkdir()
+            ambient = root / "ambient"
+            ambient.mkdir()
+            (ambient / "config.json").write_text('{"auths": {"fixture": {}}}')
+            calls = root / "calls"
+            fake = root / "fake-docker.py"
+            fake.write_text("""import os, pathlib, sys
+config = pathlib.Path(os.environ['DOCKER_CONFIG'])
+with open(os.environ['TASK_DOCKER_CALLS'], 'a') as output:
+    output.write(str(config) + '\\n')
+if config == pathlib.Path(os.environ['TASK_DOCKER_AMBIENT']):
+    print(os.environ['TASK_DOCKER_FAILURE'])
+    sys.exit(1)
+if list(config.iterdir()):
+    print('retry config was not empty')
+    sys.exit(2)
+print('anonymous retry executed')
+sys.exit(0 if os.environ['TASK_DOCKER_RETRY'] == 'success' else 1)
+""")
+            docker = image.Docker(output)
+            docker.prefix = [sys.executable, str(fake)]
+            environment = {"DOCKER_CONFIG": str(ambient), "TASK_DOCKER_AMBIENT": str(ambient),
+                           "TASK_DOCKER_CALLS": str(calls), "TASK_DOCKER_FAILURE": failure,
+                           "TASK_DOCKER_RETRY": "success" if retry_success else "failure"}
+            with mock.patch.dict(os.environ, environment):
+                try:
+                    image._build_image(docker, root, {"platform": "linux/amd64"},
+                                       root / "Dockerfile", "fixture:latest", "a" * 32)
+                    succeeded = True
+                except ValueError:
+                    succeeded = False
+            call_paths = calls.read_text().splitlines()
+            combined = (output / "docker-build.log").read_text()
+            return succeeded, call_paths, combined, (ambient / "config.json").read_text()
+
+    def test_docker_info_does_not_persist_login_or_proxy_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            docker = image.Docker(output)
+            response = subprocess.CompletedProcess([], 0, b"Username: synthetic-user\nHTTP Proxy: synthetic-secret\n", b"")
+            with mock.patch.object(image.subprocess, "run", return_value=response):
+                docker.call(["info"], log="docker-info.log")
+            saved = (output / "docker-info.log").read_text()
+            self.assertIn("succeeded", saved)
+            self.assertNotIn("synthetic-user", saved)
+            self.assertNotIn("synthetic-secret", saved)
+
+    def test_hub_401_retries_once_with_empty_config(self):
+        result, calls, combined, ambient = self.run_build(
+            "failed to fetch auth.docker.io/token: 401 Unauthorized", True)
+        self.assertTrue(result)
+        self.assertEqual(2, len(calls))
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertFalse(Path(calls[1]).exists(), "temporary Docker config must be removed")
+        self.assertIn("401 Unauthorized", combined)
+        self.assertIn("anonymous retry executed", combined)
+        self.assertIn('"fixture"', ambient)
+
+    def test_other_failures_are_not_retried(self):
+        result, calls, combined, _ = self.run_build(
+            "auth.docker.io/token: 429 Too Many Requests", True)
+        self.assertFalse(result)
+        self.assertEqual(1, len(calls))
+        self.assertIn("429 Too Many Requests", combined)
+
+    def test_unrelated_401_does_not_trigger_retry(self):
+        result, calls, combined, _ = self.run_build(
+            "auth.docker.io/token completed\nanother registry: 401 Unauthorized", True)
+        self.assertFalse(result)
+        self.assertEqual(1, len(calls))
+        self.assertIn("another registry: 401 Unauthorized", combined)
+
+    def test_exhausted_build_budget_does_not_start_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            docker = image.Docker(output)
+            def failed_build(_command, log, _cwd, **_options):
+                log.write_text("auth.docker.io/token: 401 Unauthorized")
+                return 1
+            with mock.patch.object(image.time, "monotonic", side_effect=[0, 601]), \
+                 mock.patch.object(image, "run_logged", side_effect=failed_build) as run:
+                with self.assertRaisesRegex(ValueError, "runtime image build failed"):
+                    image._build_image(docker, output, {"platform": "linux/amd64"},
+                                       output / "Dockerfile", "fixture:latest", "a" * 32)
+            self.assertEqual(1, run.call_count)
+
+    def test_failed_anonymous_retry_remains_failure(self):
+        result, calls, combined, _ = self.run_build(
+            "auth.docker.io/token: 401 Unauthorized", False)
+        self.assertFalse(result)
+        self.assertEqual(2, len(calls))
+        self.assertIn("anonymous retry executed", combined)
+        self.assertFalse(Path(calls[1]).exists())
+
+
 class RuntimeImageLifecycleTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
