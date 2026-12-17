@@ -72,7 +72,10 @@ final class ClosureReferenceProof {
     var transaction = decoded.transaction().orElseThrow();
     var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
         .put(ManifestRecordFormat.MANIFEST_ROOT).array());
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.TARGET, bucket, after, revision, sequence)));
     return records.read(SystemRecordType.MANIFEST, root, scope).thenCompose(found -> {
+      budget.chargePoint(root, found);
       if (found.isPresent()) return remember(SystemRecordGcTarget.decode(SystemRecordType.MANIFEST,
           new SystemRecordEntry(root, found.orElseThrow())));
       return find(ProofStage.TARGET, entry -> invocation(entry).transactionId().equals(transaction), scope)
@@ -191,28 +194,76 @@ final class ClosureReferenceProof {
 
   private CompletableFuture<Boolean> manifestEdges(Domain domain, RequestScope scope) {
     if (domain == Domain.DECISION || domain == Domain.EVENT_INDEX) return auxiliaryEdges(domain, scope);
+    // Manifest roots refer to result directories, whose kind differs from result pages. Pages
+    // can only be referenced by their exact result directory, so no manifest scan is needed.
+    if (domain == Domain.RESULT) {
+      if (target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE) {
+        return resultDirectoryReferences(scope);
+      }
+      return canonicalManifestReference(SystemRecordType.RESULT, scope);
+    }
+    // ManifestRoot validates its auxiliary reference as the canonical directory identity.
+    // Auxiliary pages and records still require the complete auxiliary-parent scan below.
+    if (domain == Domain.AUXILIARY) {
+      if (target.identity().bytes()[16] != ManifestRecordFormat.AUXILIARY_DIRECTORY) {
+        return auxiliaryEdges(domain, scope);
+      }
+      return canonicalManifestReference(SystemRecordType.AUXILIARY, scope)
+          .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
+    }
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
-        entry, domain.recordType(), target.identity()), scope).thenCompose(found -> {
-          if (found) return yes();
-          boolean resultPage = domain == Domain.RESULT
-              && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE;
-          var results = resultPage ? resultDirectoryReferences(scope) : CompletableFuture.completedFuture(false);
-          return results.thenCompose(referenced -> referenced ? yes() : auxiliaryEdges(domain, scope));
-        });
+        entry, domain.recordType(), target.identity()), scope)
+        .thenCompose(found -> found ? yes() : auxiliaryEdges(domain, scope));
+  }
+
+  private CompletableFuture<Boolean> canonicalManifestReference(SystemRecordType type, RequestScope scope) {
+    int manifestStage = ProofStage.MANIFEST.ordinal();
+    if (stage > manifestStage) return CompletableFuture.completedFuture(false);
+    stage = manifestStage;
+    bucket = 0;
+    after = Optional.empty();
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.MANIFEST, bucket, after, revision, sequence)));
+    // Result and auxiliary directories share a transaction identity with their only valid root.
+    byte[] identity = target.identity().bytes();
+    identity[16] = ManifestRecordFormat.MANIFEST_ROOT;
+    ByteKey root = ByteKey.copyOf(identity);
+    return records.read(SystemRecordType.MANIFEST, root, scope).thenApply(found -> {
+      budget.chargePoint(root, found);
+      if (found.isPresent() && SystemRecordReferences.manifestReferences(
+          new SystemRecordEntry(root, found.orElseThrow()), type, target.identity())) {
+        return true;
+      }
+      stage = manifestStage + 1;
+      return false;
+    });
   }
 
   private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
+    int manifestStage = ProofStage.MANIFEST.ordinal();
+    if (stage > manifestStage) return CompletableFuture.completedFuture(false);
+    stage = manifestStage;
+    bucket = 0;
+    after = Optional.empty();
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.MANIFEST, bucket, after, revision, sequence)));
     var page = ResultMessages.decodePage(target.value().bytes());
     var identity = ResultDirectory.systemIdentity(page.identity());
     // Result directories can only name ordered pages of their own exact preparation identity.
     return records.read(SystemRecordType.RESULT, identity, scope).thenApply(found -> {
-      if (found.isEmpty()) return false;
+      budget.chargePoint(identity, found);
+      if (found.isEmpty()) {
+        stage = manifestStage + 1;
+        return false;
+      }
       var directory = ResultMessages.decodeDirectory(found.orElseThrow().bytes());
       SystemRecordReferences.requireIdentity(identity, directory.systemIdentity());
       if (!directory.identity().equals(page.identity())) {
         throw new IllegalArgumentException("result directory differs from its page preparation");
       }
-      return page.index() < directory.pages().size();
+      boolean referenced = page.index() < directory.pages().size();
+      if (!referenced) stage = manifestStage + 1;
+      return referenced;
     });
   }
 
@@ -307,9 +358,15 @@ final class ClosureReferenceProof {
     int rows() { return 1024; }
     long bytes() { return MAX_SCAN_BYTES; }
     void charge(SystemRecordPage page) {
+      charge(page.physicalRows(), page.encodedBytes());
+    }
+    void chargePoint(ByteKey identity, Optional<ByteKey> value) {
+      charge(1, Math.addExact(identity.length(), value.map(ByteKey::length).orElse(0)));
+    }
+    private void charge(long scannedRows, long scannedBytes) {
       scans++;
-      rows = Math.addExact(rows, page.physicalRows());
-      bytes = Math.addExact(bytes, page.encodedBytes());
+      rows = Math.addExact(rows, scannedRows);
+      bytes = Math.addExact(bytes, scannedBytes);
       if (rows > MAX_ROWS || bytes > MAX_BYTES) throw new IllegalStateException("closure proof page exceeded budget");
     }
   }

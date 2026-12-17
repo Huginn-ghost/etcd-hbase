@@ -139,7 +139,7 @@ scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52
 
 这 8 个场景分为两个类入口：原 `J52PhysicalCompactIT` 保留 6 个协议、零 revision 和读保护边界场景；`J52PhysicalCompactRecoveryIT` 执行 2 个跨副本接管、取消与进程恢复场景。共同的真实操作与断言放在 `J52PhysicalCompactScenario`，每个入口为当前用例创建独立 scenario，不以继承共享可变状态。各用例继续覆盖原有两种 layout、独立临时目录、UUID namespace 和资源排空。
 
-J52 server 的 Failsafe profile 固定两个 worker JVM，按类分配且 `reuseForks=false`；不在同一个 JVM 内并行这些方法，避免 Kerberos/Hadoop 全局状态交叉。HBase 模块仍为一个 fork。两个 worker 的限制不包含它们各自启动并负责关闭的临时 HBase 和运行时子进程，并发后内存、端口与耗时须由当前候选 CI 核实，不承诺固定加速比例。
+J52 server 的 Failsafe profile 固定一个 worker JVM，且 `reuseForks=false`；测试类依次执行，每类使用独立 JVM，避免多个临时 HBase 和运行时子进程同时竞争同一 runner，并隔离 Kerberos/Hadoop 全局状态。HBase 模块也使用一个 fork。串行后的实际耗时和检查结果以当前候选 CI 为准。
 
 任务登记表、精确 Maven selector、profile include 及必选报告集合同时登记两组。任一恢复场景或入口被遗漏、profile 丢失入口、fork 数偏离上述约定或 JVM 被复用，门禁均拒绝通过；最终报告必须包含全部原有 8 个方法，不能以只运行较快分片代替完整 J52 验证。运行命令和原生 oracle 不变。
 
@@ -151,4 +151,4 @@ J52.2c 已通过 PR #73 合并，合并前 CI 的真实 RPC 回归覆盖任务�
 
 正在选择中的发布仍禁止新的退休 mutation。若它在 collection 页处理途中出现，已完整确认的前缀可返回非 EOF 页面，由原有 owner/profile/Compact 校验、producer/清理排空和精确 checkpoint CAS 持久保存；被打断的目标不越过。若当前目标已实际扫描引用源记录，发布竞争也保存该目标的证明阶段和源游标；即使尚无完整目标，也能通过原有非 EOF 证明页继续。所有阶段已结束时保守重做最后一个源域，不增加终态格式。没有已确认记录或实际源扫描进度时，发布竞争在 producer 和清理成功排空后间隔 100 毫秒重试，仍记录 GC failure；存在附带失败时按普通故障处理。owner、授权屏障、注册表和操作变化继续失败，不作为可忽略的发布竞争处理。这样辅助发布不会反复抹去已完成的整页前缀，也不能由部分进度产生完成回执。
 
-Lease 到期 worker 在不超过 16 个系统记录桶的布局中，打开下一个空闲时间窗前逐桶做有界只读探测。所有桶均无候选时仅推迟本轮，不发布空窗事务或移动持久游标；下一轮从同一持久下界重新探测。读到候选或无法从一页确认桶为空时，沿用 owner lane 的完整扫描、可见性检查和逐桶游标推进。已打开的窗口及更大桶数沿用原有处理方式。
+Lease 到期 worker 在不超过 16 个系统记录桶的布局中，打开下一个空闲时间窗前逐桶做有界只读探测。所有桶均无候选时，owner 可用本轮完整探测完成启动就绪检查。空窗口沿 owner lane 及时发布经过 fencing 的持久检查点，供 standby 验证启动就绪；探测完成后须重新确认 owner 身份。读到候选或无法从一页确认桶为空时，沿用 owner lane 的完整扫描、可见性检查和逐桶游标推进。已打开的窗口及更大桶数沿用原有处理方式。

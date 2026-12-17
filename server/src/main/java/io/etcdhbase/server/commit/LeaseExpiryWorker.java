@@ -360,18 +360,13 @@ public final class LeaseExpiryWorker {
         .map(window -> windowMayHaveCandidates(0, window, scope, account))
         .orElseGet(() -> CompletableFuture.completedFuture(true));
     return probe.thenCompose(found -> {
-      if (!found) {
-        if (status.idleWindow().isPresent()) {
-          // The durable checkpoint covers everything before this idle window. Its bounded
-          // HBase probe closed the remaining time range without finding an expiry candidate.
-          markInitialExpiryClosureComplete(token.epoch());
-          completeInitialReadinessIfReady();
-          readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
-        }
-        // Persist the empty window as well: a standby cannot observe this local probe.
-        // Continue through the normal fenced expiry step to publish the checkpoint.
-      }
       if (!sameOwner(token)) return CompletableFuture.completedFuture(StepOutcome.RETRY);
+      if (!found) {
+        // The owner may use the empty probe locally; standbys require the fenced checkpoint.
+        markInitialExpiryClosureComplete(token.epoch());
+        completeInitialReadinessIfReady();
+        readinessProgress.set("idle-window-closed-owner-epoch=" + token.epoch());
+      }
       readinessProgress.set("j53-step-pending-sequence=" + status.checkpointSequence());
       return sendStep(token, status.checkpointSequence(), scope)
           .thenApply(sent -> {
