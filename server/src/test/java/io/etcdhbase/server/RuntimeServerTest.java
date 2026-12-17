@@ -33,13 +33,14 @@ class RuntimeServerTest {
     IllegalStateException failure = new IllegalStateException("private message", root);
     assertEquals(
         "runtime server failed classes=[java.lang.IllegalStateException,java.io.IOException]"
-            + " category=runtime",
+            + " cause=IOException category=runtime",
         RuntimeServer.failureDiagnostic(failure));
-    assertEquals("runtime server failed classes=[unknown] category=runtime",
+    assertEquals("runtime server failed classes=[unknown] cause=unknown category=runtime",
         RuntimeServer.failureDiagnostic(new Throwable("private message")));
     root.initCause(new IOException("private cyclic message", root));
     assertEquals("runtime server failed classes=["
-        + String.join(",", Collections.nCopies(8, "java.io.IOException")) + "] category=io",
+        + String.join(",", Collections.nCopies(8, "java.io.IOException"))
+        + "] cause=IOException category=io",
         RuntimeServer.failureDiagnostic(root));
   }
 
@@ -47,10 +48,11 @@ class RuntimeServerTest {
   void classifiesWrappedCompletionFailures() {
     IOException inner = new IOException("private host and path");
     assertEquals("runtime server failed classes=[java.util.concurrent.CompletionException,"
-        + "java.io.IOException] category=completion",
+        + "java.io.IOException] cause=IOException category=completion",
         RuntimeServer.failureDiagnostic(new CompletionException(inner)));
     assertEquals("runtime server failed classes=[java.io.IOException,"
-        + "java.util.concurrent.ExecutionException,java.io.IOException] category=completion",
+        + "java.util.concurrent.ExecutionException,java.io.IOException]"
+        + " cause=IOException category=completion",
         RuntimeServer.failureDiagnostic(
             new IOException("private wrapper", new ExecutionException(inner))));
   }
@@ -211,7 +213,8 @@ class RuntimeServerTest {
     assertEquals(1, result);
     String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
     assertTrue(diagnostic.contains(
-        "runtime server failed classes=[java.nio.file.NoSuchFileException] category=io"), diagnostic);
+        "runtime server failed classes=[java.nio.file.NoSuchFileException]"
+            + " cause=NoSuchFileException category=io"), diagnostic);
     assertFalse(diagnostic.contains(missing.toString()), diagnostic);
   }
 

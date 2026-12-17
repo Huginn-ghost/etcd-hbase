@@ -513,8 +513,11 @@ public final class RuntimeServer implements AutoCloseable {
       }
     }
     String classNames = classes.isEmpty() ? "unknown" : String.join(",", classes);
-    return "runtime server failed classes=[" + classNames + "] category="
-        + failureCategory(failure, causes);
+    Class<?> deepestClass = causes.isEmpty() ? null : causes.getLast().getClass();
+    String causeName = deepestClass != null && classes.contains(deepestClass.getName())
+        ? deepestClass.getSimpleName() : "unknown";
+    return "runtime server failed classes=[" + classNames + "] cause=" + causeName
+        + " category=" + failureCategory(failure, causes);
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {
