@@ -96,17 +96,27 @@ class J58ExamplePolicyTest(unittest.TestCase):
             VERIFY.run_phase("phase", [sys.executable, "-c", "raise SystemExit(1)"],
                              log_directory, os.environ.copy(), 1)
 
-    def test_timeout_terminates_child_process_group(self):
+    def test_failed_phases_terminate_started_child_process_group(self):
         log_directory = self.directory / "logs"
         log_directory.mkdir()
-        marker = self.directory / "survived"
-        child = "import pathlib,time; time.sleep(2); pathlib.Path(%r).touch()" % str(marker)
-        parent = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r]); time.sleep(20)" % child
-        with self.assertRaisesRegex(VERIFY.VerificationError, "timed out"):
-            VERIFY.run_phase("phase", [sys.executable, "-c", parent], log_directory,
-                             os.environ.copy(), 0.5)
-        time.sleep(2.5)
-        self.assertFalse(marker.exists(), "child survived the timed-out phase")
+        for exit_early in (False, True):
+            with self.subTest(exit_early=exit_early):
+                ready = self.directory / f"ready-{exit_early}"
+                marker = self.directory / f"survived-{exit_early}"
+                child = ("import pathlib,time; pathlib.Path(%r).touch(); "
+                         "time.sleep(3); pathlib.Path(%r).touch()") % (str(ready), str(marker))
+                parent = ("import pathlib,subprocess,sys,time; "
+                          "subprocess.Popen([sys.executable,'-c',%r]); "
+                          "p=pathlib.Path(%r); "
+                          "exec('while not p.exists():\\n time.sleep(0.01)'); %s") % (
+                              child, str(ready), "sys.exit(1)" if exit_early else "time.sleep(20)")
+                with self.assertRaisesRegex(VERIFY.VerificationError,
+                                            "failed with exit 1" if exit_early else "timed out"):
+                    VERIFY.run_phase("phase", [sys.executable, "-c", parent], log_directory,
+                                     os.environ.copy(), 1)
+                self.assertTrue(ready.exists(), "child did not start")
+                time.sleep(3.2)
+                self.assertFalse(marker.exists(), "child survived the failed phase")
 
     def test_fixture_install_skips_unrelated_unit_and_integration_suites(self):
         command = VERIFY.provider_fixture_install_command("mvn", self.directory / "repository")

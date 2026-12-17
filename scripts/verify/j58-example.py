@@ -28,6 +28,30 @@ class VerificationError(RuntimeError):
     pass
 
 
+def stop_phase_group(process, failure):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        if sig == signal.SIGTERM:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    process.wait()
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            failure.add_note("process group did not exit; isolated repository retained")
+            return
+        time.sleep(0.05)
+
+
 def run_phase(name, command, log_directory, environment, timeout):
     log_file = log_directory / f"{name}.log"
     displayed = " ".join(command)
@@ -39,34 +63,14 @@ def run_phase(name, command, log_directory, environment, timeout):
         try:
             returncode = process.wait(timeout=timeout)
         except BaseException as failure:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    os.killpg(process.pid, 0)
-                except ProcessLookupError:
-                    break
-                if time.monotonic() >= deadline:
-                    failure.add_note("process group did not exit; isolated repository retained")
-                    break
-                time.sleep(0.05)
+            stop_phase_group(process, failure)
             if isinstance(failure, subprocess.TimeoutExpired):
                 raise VerificationError(f"{name} timed out; see {log_file}") from failure
             raise
     if returncode != 0:
-        raise VerificationError(f"{name} failed with exit {returncode}; see {log_file}")
+        failure = VerificationError(f"{name} failed with exit {returncode}; see {log_file}")
+        stop_phase_group(process, failure)
+        raise failure
     print(f"PASS {name}: {log_file}", flush=True)
 
 

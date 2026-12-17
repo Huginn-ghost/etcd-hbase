@@ -94,7 +94,9 @@ final class MinimalProvider implements BackendIdentityProvider {
       closing = closed;
     }
     CompletionStage<Void> closeGate = closing ? closeStarted : CompletableFuture.completedFuture(null);
-    return closeGate.thenCompose(ignored -> accepted).thenCompose(ignored -> delegate.drained()).thenRun(() -> {
+    CompletionStage<Void> physicalDrain = closeGate.thenCompose(ignored ->
+        accepted.handle((value, failure) -> null)).thenCompose(ignored -> delegate.drained());
+    return CompletableFuture.allOf(accepted, physicalDrain.toCompletableFuture()).thenRun(() -> {
       synchronized (identities) {
         if (closing) identities.clear();
       }
@@ -109,10 +111,8 @@ final class MinimalProvider implements BackendIdentityProvider {
     }
     try {
       delegate.close();
+    } finally {
       closeStarted.complete(null);
-    } catch (Throwable failure) {
-      closeStarted.completeExceptionally(failure);
-      throw failure;
     }
   }
 
@@ -127,9 +127,12 @@ final class MinimalProvider implements BackendIdentityProvider {
       pending.add(settled);
       try {
         source = Objects.requireNonNull(start.get(), "delegate authentication stage");
-      } catch (Throwable failure) {
+      } catch (RuntimeException failure) {
         pending.remove(settled);
         return CompletableFuture.failedFuture(failure);
+      } catch (Error fatal) {
+        pending.remove(settled);
+        throw fatal;
       }
     }
     source.whenComplete((identity, failure) -> {
@@ -139,14 +142,19 @@ final class MinimalProvider implements BackendIdentityProvider {
         return;
       }
       AuthorizedBackendIdentity wrapped = wrapIdentity(identity);
-      boolean published;
+      boolean eligible;
       synchronized (identities) {
-        published = !closed && result.complete(wrapped);
-        if (!published) identities.remove(wrapped);
+        eligible = !closed;
+        if (!eligible) identities.remove(wrapped);
       }
+      // Publication is reserved before close; completion may invoke arbitrary caller code.
+      boolean published = eligible && result.complete(wrapped);
       if (published) {
         settle(settled, null);
       } else {
+        synchronized (identities) {
+          identities.remove(wrapped);
+        }
         result.completeExceptionally(new BackendIdentityException(Reason.BACKEND_UNAVAILABLE));
         try {
           delegate.retire(identity).whenComplete((ignored, error) -> settle(settled, error));

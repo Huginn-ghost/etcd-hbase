@@ -15,6 +15,8 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class MinimalProviderTest {
@@ -77,8 +79,71 @@ class MinimalProviderTest {
     result.cancel(false);
     delegate.authentication.complete(identity("orphan"));
     delegate.retirement.completeExceptionally(new IllegalStateException("retire failed"));
+    var drained = provider.drained().toCompletableFuture();
+    assertFalse(drained.isDone());
+    delegate.drain.complete(null);
     assertThrows(java.util.concurrent.CompletionException.class,
-        () -> provider.drained().toCompletableFuture().join());
+        drained::join);
+  }
+
+  @Test
+  void blockingResultCallbackDoesNotHoldProviderLock() throws Exception {
+    Fake delegate = new Fake();
+    MinimalProvider provider = new MinimalProvider(delegate);
+    var result = provider.authenticate(null, SCOPE).toCompletableFuture();
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    result.thenAccept(identity -> {
+      entered.countDown();
+      try {
+        release.await();
+      } catch (InterruptedException failure) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(failure);
+      }
+    });
+    Thread publisher = Thread.startVirtualThread(() -> delegate.authentication.complete(identity("blocked")));
+    try {
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      var concurrent = CompletableFuture.runAsync(() -> {
+        try {
+          provider.borrow(result.join());
+          provider.authenticate(null, SCOPE);
+          provider.close();
+        } catch (Exception failure) {
+          throw new IllegalStateException(failure);
+        }
+      });
+      concurrent.get(5, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      publisher.join(5000);
+    }
+  }
+
+  @Test
+  void closeFailureDoesNotPreventPhysicalDrain() {
+    Fake delegate = new Fake();
+    delegate.closeFailure = new IllegalStateException("close failed");
+    MinimalProvider provider = new MinimalProvider(delegate);
+    assertSame(delegate.closeFailure, assertThrows(IllegalStateException.class, provider::close));
+    var drained = provider.drained().toCompletableFuture();
+    assertFalse(drained.isDone());
+    delegate.drain.complete(null);
+    drained.join();
+  }
+
+  @Test
+  void fatalSynchronousAuthenticationFailurePropagates() {
+    for (boolean trusted : new boolean[] {false, true}) {
+      Fake delegate = new Fake();
+      delegate.startFailure = new LinkageError("broken provider");
+      MinimalProvider provider = new MinimalProvider(delegate);
+      assertSame(delegate.startFailure, assertThrows(LinkageError.class, () -> {
+        if (trusted) provider.authenticateTrusted(() -> () -> {}, SCOPE);
+        else provider.authenticate(null, SCOPE);
+      }));
+    }
   }
 
   private static AuthorizedBackendIdentity identity(String ref) {
@@ -91,11 +156,17 @@ class MinimalProviderTest {
     final CompletableFuture<Void> drain = new CompletableFuture<>();
     int retired;
     boolean closed;
+    IllegalStateException closeFailure;
+    LinkageError startFailure;
     public String providerId() { return "fake"; }
     public CompletionStage<AuthorizedBackendIdentity> authenticate(BackendCredentials c,
-        AuthenticationScope scope) { return authentication; }
+        AuthenticationScope scope) {
+      if (startFailure != null) throw startFailure;
+      return authentication;
+    }
     public CompletionStage<AuthorizedBackendIdentity> authenticateTrusted(
         Callable<? extends AutoCloseable> context, AuthenticationScope scope) {
+      if (startFailure != null) throw startFailure;
       return authentication;
     }
     public CompletionStage<Void> retire(AuthorizedBackendIdentity identity) {
@@ -109,6 +180,9 @@ class MinimalProviderTest {
         public CompletionStage<Void> release() { return CompletableFuture.completedFuture(null); }
       };
     }
-    public void close() { closed = true; }
+    public void close() {
+      closed = true;
+      if (closeFailure != null) throw closeFailure;
+    }
   }
 }
