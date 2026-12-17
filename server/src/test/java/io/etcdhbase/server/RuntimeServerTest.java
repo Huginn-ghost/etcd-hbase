@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -204,6 +205,15 @@ class RuntimeServerTest {
     assertFalse(diagnostic.contains(outerMessage), diagnostic);
     assertFalse(diagnostic.contains(middleMessage), diagnostic);
     assertFalse(diagnostic.contains(innerMessage), diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableBackendIdentityReason() {
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(new BackendIdentityException(
+            BackendIdentityException.Reason.INSUFFICIENT_PERMISSION)));
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION", diagnostic);
   }
 
   private ObjectNode example() throws Exception {
