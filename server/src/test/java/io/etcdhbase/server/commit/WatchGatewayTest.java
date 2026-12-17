@@ -973,7 +973,6 @@ class WatchGatewayTest {
       when(eventAfterBarrier.event()).thenReturn(event(5));
       when(sharedSubscription.poll()).thenAnswer(ignored -> Optional.ofNullable(queued.pollFirst()));
       when(sharedSubscription.termination()).thenReturn(Optional.empty());
-      doAnswer(invocation -> null).when(sharedSubscription).finishOpening(anyLong());
       when(tailer.subscribeBeforeBarrier(any(KeyRange.class), any(BudgetManager.Account.class),
           anyInt(), anyLong(), anyLong()))
           .thenReturn(new SharedEventTailer.SubscriptionStart(sharedSubscription, 2, 3));
@@ -996,7 +995,8 @@ class WatchGatewayTest {
           eq((long) RESPONSE_BYTES), eq(startRevision));
       order.verify(control).read(scope);
 
-      barrier.complete(Optional.of(snapshot(4, 2, 4)));
+      var creationSnapshot = snapshot(4, 2, 4);
+      barrier.complete(Optional.of(creationSnapshot));
       WatchStream.OpenedWatch opened = opening.toCompletableFuture().join();
 
       assertEquals(4, opened.revision());
@@ -1004,7 +1004,8 @@ class WatchGatewayTest {
       assertEquals(4, opened.barrierSequence(), "the handoff captures the selected sequence too");
       assertEquals(1, metrics.watchDelivery().activeSubscriptions());
       assertEquals(1, metrics.watchDelivery().subscriptionsOpened());
-      verify(sharedSubscription).finishOpening(5L);
+      if (startRevision == 0) verify(sharedSubscription).finishOpeningAtBarrier(creationSnapshot.state());
+      else verify(sharedSubscription).finishOpening(5L);
       try (var delivery = opened.subscription().poll().orElseThrow()) {
         assertEquals(5, delivery.revision(), "B+1 is retained after raising the floor");
       }

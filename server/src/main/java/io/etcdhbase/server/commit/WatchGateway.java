@@ -503,7 +503,8 @@ final class WatchGateway {
                 state.publishedSequence(), metrics)));
       }
       if (request.getStartRevision() <= 0) {
-        subscription.finishOpening(nextRevision(revision));
+        if (request.getStartRevision() == 0) subscription.finishOpeningAtBarrier(state);
+        else subscription.finishOpening(nextRevision(revision));
         return CompletableFuture.completedFuture(new WatchStream.OpenedWatch(revision,
             state.publishedSequence(),
             state.compactRevision() == 0 ? -1 : state.compactRevision(),
@@ -521,7 +522,7 @@ final class WatchGateway {
                   stateMemoryCleanup, null, null,
                   state.publishedSequence(), metrics)));
         }
-        subscription.finishOpening(nextRevision(revision));
+        subscription.finishOpeningAtBarrier(state);
         var barrierSnapshot = snapshot.orElseThrow(WatchGateway::unavailable);
         CompletionStage<WatchHistoryReplay.OpenResult> replayOpen;
         try {

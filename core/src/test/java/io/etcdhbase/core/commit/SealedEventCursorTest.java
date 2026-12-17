@@ -1291,6 +1291,55 @@ class SealedEventCursorTest {
   }
 
   @Test
+  void idleTailerStartsAfterTheWatchBarrierWithoutReadingOlderRevisions() throws Exception {
+    Fixture fixture = new Fixture();
+    try (var setup = RequestScope.withoutDeadline();
+         var tailScope = RequestScope.withoutDeadline();
+         var watchScope = RequestScope.withoutDeadline();
+         var readScope = RequestScope.withoutDeadline();
+         var tailMemory = fixture.account(tailScope);
+         var watchMemory = fixture.account(watchScope);
+         var readMemory = fixture.account(readScope)) {
+      var pins = EventHistoryPinManager.initializeFresh(new MemoryRecords(),
+          new SnapshotPinConfiguration(1, 2, Duration.ofMinutes(1)), Clock.systemUTC(), setup).join();
+      var index = EventRevisionIndex.fromSelected(fixture.decision, fixture.root);
+      var source = fixture.sequenceReader(pins, fixture.finalizedState(), Optional.of(index));
+      try (var tailer = new SharedEventTailer(source, fixture.digest, tailMemory, 1, 9, 2, 4, 8192);
+           var first = tailer.subscribeBeforeBarrier(KeyRange.all(), watchMemory, 4, 8192, 0)
+               .subscription()) {
+        var barrier = CommitState.restore(CommitState.EVENT_INDEX_FORMAT_VERSION, fixture.digest,
+            Optional.of("owner"), 1, 100, 1, 2, 10, 2, 10, Optional.empty(), 0);
+        first.finishOpeningAtBarrier(barrier);
+        var budget = new ManifestCatalog.ProofReadBudget(readScope, readMemory, 32, 1024L << 20);
+        var proposal = tailer.prepareStep(readScope, budget).join();
+        try (var concurrent = tailer.subscribeBeforeBarrier(KeyRange.all(), watchMemory, 4, 8192, 10)
+            .subscription()) {
+          assertEquals(SharedEventTailer.Step.WAITING, tailer.applyStep(proposal).join());
+          assertEquals(9, tailer.completedRevision(), "a concurrent Watch can still need revision 10");
+        }
+
+        assertEquals(SharedEventTailer.Step.WATCH_BARRIER, tailer.step(readScope, budget).join());
+        assertEquals(10, tailer.completedRevision());
+        assertEquals(2, tailer.completedSequence());
+        assertEquals(0, fixture.indexReads.get(), "resuming does not read the old revision");
+        assertEquals(0, fixture.decisionReads.get());
+
+        assertEquals(SharedEventTailer.Step.OPENED, tailer.step(readScope, budget).join());
+        assertEquals(SharedEventTailer.Step.BUFFERED, tailer.step(readScope, budget).join());
+        assertEquals(SharedEventTailer.Step.BUFFERED, tailer.step(readScope, budget).join());
+        assertEquals(SharedEventTailer.Step.PUBLISHED, tailer.step(readScope, budget).join());
+        try (var firstEvent = first.poll().orElseThrow();
+             var secondEvent = first.poll().orElseThrow()) {
+          assertEquals(11, firstEvent.revision());
+          assertEquals(fixture.first, firstEvent.event());
+          assertEquals(11, secondEvent.revision());
+          assertTrue(first.poll().isEmpty());
+        }
+      }
+    }
+  }
+
+  @Test
   void sharedTailerUsesRevisionIndexToSkipMetadataBeforeTheNextEvent() throws Exception {
     Fixture fixture = new Fixture();
     var records = new MemoryRecords();

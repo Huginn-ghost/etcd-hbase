@@ -238,7 +238,7 @@ final class EventTailerCycle {
         .thenCompose(proposal -> applyOnOwnerLane(tailer, proposal, expectedOwner, scope))
         .thenCompose(step -> switch (step) {
           case WAITING -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(progressed, false));
-          case METADATA -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(true, false));
+          case METADATA, WATCH_BARRIER -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(true, false));
           case PUBLISHED -> CompletableFuture.completedFuture(new EventHistoryWorker.CycleResult(true, false));
           case OPENED, BUFFERED -> advanceOneRevision(tailer, expectedOwner, scope, budget, true);
         });
