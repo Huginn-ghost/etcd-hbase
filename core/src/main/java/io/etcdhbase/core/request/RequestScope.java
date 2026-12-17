@@ -230,6 +230,21 @@ public final class RequestScope implements AutoCloseable {
         storageOperationGate, null, resourceDiagnostics);
   }
 
+  /** Creates an independent service scope sharing only this request's diagnostic correlation. */
+  public RequestScope serviceWithTimeout(Duration timeout) {
+    Objects.requireNonNull(timeout, "timeout");
+    if (timeout.isNegative()) throw new IllegalArgumentException("timeout must not be negative");
+    long timeoutNanos;
+    try {
+      timeoutNanos = timeout.toNanos();
+    } catch (ArithmeticException overflow) {
+      timeoutNanos = Long.MAX_VALUE;
+    }
+    LongSupplier serviceClock = System::nanoTime;
+    return new RequestScope(true, deadline(timeoutNanos, serviceClock), serviceClock,
+        new StorageCostLedger(), null, null, resourceDiagnostics);
+  }
+
   RequestScope(long timeoutNanos, LongSupplier nanoTime) {
     this(true, deadline(timeoutNanos, nanoTime), nanoTime);
   }

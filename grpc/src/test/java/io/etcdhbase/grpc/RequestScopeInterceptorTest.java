@@ -393,6 +393,93 @@ class RequestScopeInterceptorTest {
   }
 
   @Test
+  void oversizedFirstKeepAliveDuringRecoveryRecordsByteRejection() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(5), 2,
+        recorder, method -> java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+            "table-group data path is not ready (RECOVERY_UNAVAILABLE)")));
+    try {
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      var call = newKeepAliveCall();
+      observeClose(call, closed, terminated);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) -> {
+        throw new AssertionError("recovery must not enter service");
+      });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(300).build());
+      assertTrue(terminated.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.RESOURCE_EXHAUSTED, closed.get().getCode());
+      assertEquals(1, recorder.rejections.size());
+      assertEquals(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
+          recorder.rejections.get(0).reason());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+    }
+  }
+
+  @Test
+  void oversizedKeepAliveAfterRecoveryRecordsByteRejection() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
+    var unavailable = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(5), 2,
+        recorder, method -> unavailable.get()
+            ? java.util.Optional.of(Status.UNAVAILABLE.withDescription(
+                "table-group data path is not ready (RECOVERY_UNAVAILABLE)"))
+            : java.util.Optional.empty());
+    try {
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      var received = new CountDownLatch(1);
+      var call = newKeepAliveCall();
+      observeClose(call, closed, terminated);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) ->
+          new ServerCall.Listener<Rpc.LeaseKeepAliveRequest>() {
+            @Override public void onMessage(Rpc.LeaseKeepAliveRequest request) {
+              received.countDown();
+            }
+          });
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(1).build());
+      unavailable.set(false);
+      assertTrue(received.await(2, TimeUnit.SECONDS));
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(300).build());
+      assertTrue(terminated.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.RESOURCE_EXHAUSTED, closed.get().getCode());
+      assertEquals(1, recorder.rejections.size());
+      assertEquals(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
+          recorder.rejections.get(0).reason());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+    }
+  }
+
+  @Test
+  void oversizedMessageAfterDrainIsNotRecordedAsByteRejection() throws Exception {
+    var scheduler = new ScheduledThreadPoolExecutor(1);
+    var recorder = new RecordingRecorder();
+    var interceptor = new RequestScopeInterceptor(scheduler, 1, Duration.ofSeconds(5), 2, recorder);
+    try {
+      var closed = new AtomicReference<Status>();
+      var terminated = new CountDownLatch(1);
+      var call = newKeepAliveCall();
+      observeClose(call, closed, terminated);
+      var listener = interceptor.interceptCall(call, new Metadata(), (unused, headers) ->
+          new ServerCall.Listener<Rpc.LeaseKeepAliveRequest>() {});
+      interceptor.stopAcceptingRequests();
+      listener.onMessage(Rpc.LeaseKeepAliveRequest.newBuilder().setID(300).build());
+      assertTrue(terminated.await(2, TimeUnit.SECONDS));
+      assertEquals(Status.Code.UNAVAILABLE, closed.get().getCode());
+      assertTrue(recorder.rejections.isEmpty());
+    } finally {
+      interceptor.close();
+      scheduler.shutdownNow();
+    }
+  }
+
+  @Test
   void runtimeAdmissionRejectsBeforeRequestResourcesOrService() throws Exception {
     var scheduler = new ScheduledThreadPoolExecutor(1);
     var recorder = new RecordingRecorder();

@@ -1,9 +1,7 @@
 package io.etcdhbase.grpc;
 
-import com.google.protobuf.MessageLite;
 import io.etcdhbase.core.request.RequestScope;
 import io.grpc.Context;
-import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -22,9 +20,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -176,9 +172,7 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
         return new ServerCall.Listener<>() {};
       }
-      var requestScope = new AtomicReference<RequestScope>();
-      var listener = lifecycle.start(headers, observedHandler(next, methodClass, requestScope));
-      return observeOversizedMessages(listener, requestScope.get());
+      return lifecycle.start(headers, next);
     } catch (RuntimeException failure) {
       if (lifecycle != null) lifecycle.fail(failure);
       else {
@@ -210,10 +204,7 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
         lifecycle.reject(Status.UNAVAILABLE.withDescription("runtime is draining"));
         return new ServerCall.Listener<>() {};
       }
-      var requestScope = new AtomicReference<RequestScope>();
-      var listener = lifecycle.awaitRecovery(headers,
-          observedHandler(next, methodClass, requestScope), scheduler, timeout);
-      return observeOversizedMessages(listener, requestScope.get());
+      return lifecycle.awaitRecovery(headers, next, scheduler, timeout);
     } catch (RuntimeException failure) {
       if (lifecycle != null) lifecycle.fail(failure);
       else {
@@ -299,44 +290,7 @@ public final class RequestScopeInterceptor implements ServerInterceptor, AutoClo
     }
   }
 
-  private <RequestT, ResponseT> ServerCallHandler<RequestT, ResponseT> observedHandler(
-      ServerCallHandler<RequestT, ResponseT> next,
-      RequestCompletionRecorder.MethodClass methodClass,
-      AtomicReference<RequestScope> requestScope) {
-    return (call, headers) -> {
-      RequestScope scope = currentScope();
-      scope.attachResourceRejectionObserver(UUID.fromString(currentTraceId()),
-          methodClass.name(), this::recordResourceRejection);
-      requestScope.set(scope);
-      return next.startCall(call, headers);
-    };
-  }
-
-  private <RequestT> ServerCall.Listener<RequestT> observeOversizedMessages(
-      ServerCall.Listener<RequestT> listener, RequestScope scope) {
-    if (scope == null) return listener;
-    var recorded = new AtomicBoolean();
-    return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(listener) {
-      @Override
-      public void onMessage(RequestT message) {
-        recordOversizedMessage(scope, message, recorded);
-        super.onMessage(message);
-      }
-    };
-  }
-
-  private void recordOversizedMessage(RequestScope scope, Object message,
-      AtomicBoolean recorded) {
-    if (!(message instanceof MessageLite wire)
-        || wire.getSerializedSize() <= maxRequestBytes
-        || !recorded.compareAndSet(false, true)) return;
-    long attemptedBytes = Math.min((long) wire.getSerializedSize(), (long) maxRequestBytes + 1);
-    scope.recordResourceRejection(RequestScope.ResourceRejectionReason.GRPC_REQUEST_BYTES_LIMIT,
-        new RequestScope.ResourceCapacitySnapshot(RequestScope.ResourceScope.RPC,
-            RequestScope.ResourceDimension.REQUEST_BYTES, 0, maxRequestBytes, attemptedBytes));
-  }
-
-  private void recordResourceRejection(RequestScope.ResourceRejection rejection) {
+  void recordResourceRejection(RequestScope.ResourceRejection rejection) {
     if (!(recorder instanceof ResourceRejectionRecorder observer)) return;
     try {
       observer.recordResourceRejection(rejection);

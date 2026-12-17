@@ -18,7 +18,7 @@ import java.util.function.Function;
 /** Bounded per-table-group lane: one dispatched mutation owns the lane until physical cleanup. */
 public final class SerialMutationQueue implements AutoCloseable {
   public record Snapshot(int waiting, boolean active, long retainedBytes, boolean closing,
-      boolean regularActive, int regularQueued, int regularCapacity, long regularBytes,
+      boolean regularActive, int regularOccupied, int regularSlotCapacity, long regularBytes,
       long regularByteCapacity, int reservedQueued, int reservedCapacity, long reservedBytes,
       long reservedByteCapacity, int backgroundOccupied, int backgroundCapacity,
       long backgroundBytes, long backgroundByteCapacity) {}
@@ -180,7 +180,7 @@ public final class SerialMutationQueue implements AutoCloseable {
       long requestBytes) {
     Snapshot snapshot = snapshotLocked();
     boolean taskCapacityExhausted = switch (lane) {
-      case REGULAR -> snapshot.regularQueued() >= snapshot.regularCapacity();
+      case REGULAR -> snapshot.regularOccupied() >= snapshot.regularSlotCapacity();
       case RESERVED -> snapshot.reservedQueued() >= snapshot.reservedCapacity();
       case BACKGROUND -> snapshot.backgroundOccupied() >= snapshot.backgroundCapacity();
     };
@@ -197,10 +197,10 @@ public final class SerialMutationQueue implements AutoCloseable {
 
   private Snapshot snapshotLocked() {
     boolean regularActive = active != null && active.lane == Lane.REGULAR;
-    int regularQueued = (regularActive ? 1 : 0) + waiting.size();
+    int regularOccupied = (regularActive ? 1 : 0) + waiting.size();
     int backgroundOccupied = backgroundRetainedBytes == 0 ? 0 : 1;
     return new Snapshot(waiting.size() + reservedWaiting.size() + backgroundWaiting.size(),
-        active != null, retainedBytes, closing, regularActive, regularQueued, maxQueued + 1,
+        active != null, retainedBytes, closing, regularActive, regularOccupied, maxQueued + 1,
         retainedBytes - reservedRetainedBytes - backgroundRetainedBytes, maxBytes,
         reservedWaiting.size(), maxReservedQueued, reservedRetainedBytes, maxReservedBytes,
         backgroundOccupied, 1, backgroundRetainedBytes, 1);
@@ -216,7 +216,7 @@ public final class SerialMutationQueue implements AutoCloseable {
 
   private static long queueUsed(Lane lane, Snapshot snapshot) {
     return switch (lane) {
-      case REGULAR -> snapshot.regularQueued();
+      case REGULAR -> snapshot.regularOccupied();
       case RESERVED -> snapshot.reservedQueued();
       case BACKGROUND -> snapshot.backgroundOccupied();
     };
@@ -224,7 +224,7 @@ public final class SerialMutationQueue implements AutoCloseable {
 
   private static long queueCapacity(Lane lane, Snapshot snapshot) {
     return switch (lane) {
-      case REGULAR -> snapshot.regularCapacity();
+      case REGULAR -> snapshot.regularSlotCapacity();
       case RESERVED -> snapshot.reservedCapacity();
       case BACKGROUND -> snapshot.backgroundCapacity();
     };
@@ -419,7 +419,7 @@ public final class SerialMutationQueue implements AutoCloseable {
       }
       RequestScope serviceScope;
       try {
-        serviceScope = RequestScope.withTimeout(serviceDeadline);
+        serviceScope = requestScope.serviceWithTimeout(serviceDeadline);
       } catch (RuntimeException | Error failure) {
         finish(this);
         response.completeExceptionally(failure);
