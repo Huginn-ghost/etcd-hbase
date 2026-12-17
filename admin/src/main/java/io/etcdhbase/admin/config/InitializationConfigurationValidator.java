@@ -41,7 +41,12 @@ public final class InitializationConfigurationValidator {
           RecordCategory.MANIFEST,
           RecordCategory.SNAPSHOT_PIN);
   private static final Set<RecordCategory> OPTIONAL_SYSTEM_CATEGORIES =
-      EnumSet.of(RecordCategory.RESULT, RecordCategory.COMPACTION);
+      EnumSet.of(
+          RecordCategory.RESULT,
+          RecordCategory.DEPLOYMENT_BINDING,
+          RecordCategory.MEMBER_DIRECTORY_ROOT,
+          RecordCategory.MEMBER_DIRECTORY_PAGE,
+          RecordCategory.COMPACTION);
 
   private InitializationConfigurationValidator() {}
 
