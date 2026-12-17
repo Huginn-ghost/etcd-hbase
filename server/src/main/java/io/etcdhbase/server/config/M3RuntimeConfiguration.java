@@ -173,6 +173,11 @@ public record M3RuntimeConfiguration(
       }
     }
 
+    @JsonProperty(value = "identity_from_assertion", required = false, defaultValue = "false")
+    public boolean identityFromAssertion() {
+      return identityFromAssertion;
+    }
+
     public MemberAdvertisement(String tableGroupId, String memberId, long incarnation,
         String instanceId, List<String> clientUrls, List<String> permissions,
         long bindingTtlMillis) {
