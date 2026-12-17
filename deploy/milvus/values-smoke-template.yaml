@@ -1,0 +1,33 @@
+{
+  "etcd": {
+    "use": {"embed": false},
+    "endpoints": ["etcd-hbase.example.invalid:2379"],
+    "auth": {"enabled": false, "secretName": "milvus-etcd-auth"},
+    "rootPath": "by-dev",
+    "metaSubPath": "meta",
+    "kvSubPath": "kv",
+    "configSubPath": "config",
+    "requestTimeoutMs": 10000,
+    "paginationSize": 100000
+  },
+  "mq": {"type": "kafka"},
+  "kafka": {"address": "kafka.example.invalid:9092"},
+  "milvus": {
+    "auth": {"enabled": false},
+    "topology": "smoke-minimal",
+    "components": {
+      "rootCoordinator": 1,
+      "queryCoordinator": 1,
+      "dataCoordinator": 1,
+      "indexCoordinator": 1,
+      "proxy": 1,
+      "queryNode": 1,
+      "dataNode": 1,
+      "indexNode": 1
+    },
+    "image": {
+      "tag": "v3.0.1",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}

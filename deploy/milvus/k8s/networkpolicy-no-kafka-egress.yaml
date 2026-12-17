@@ -1,0 +1,27 @@
+{
+  "apiVersion": "networking.k8s.io/v1",
+  "kind": "NetworkPolicy",
+  "metadata": {"name": "etcd-hbase-no-kafka-egress"},
+  "spec": {
+    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "etcd-hbase-runtime"}},
+    "policyTypes": ["Egress"],
+    "egress": [
+      {
+        "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "hbase"}}}],
+        "ports": [{"protocol": "TCP", "port": 16000}, {"protocol": "TCP", "port": 16020}, {"protocol": "TCP", "port": 2181}]
+      },
+      {
+        "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "security"}}, "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kerberos-kdc"}}}],
+        "ports": [{"protocol": "TCP", "port": 88}, {"protocol": "UDP", "port": 88}]
+      },
+      {
+        "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}, "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+        "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+      },
+      {
+        "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "etcd-hbase-runtime"}}}],
+        "ports": [{"protocol": "TCP", "port": 2379}, {"protocol": "TCP", "port": 2380}]
+      }
+    ]
+  }
+}
