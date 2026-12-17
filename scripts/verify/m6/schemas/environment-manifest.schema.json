@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "m6-environment-manifest/v1",
+  "title": "M6 environment manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "scope", "source_commit", "worktree_clean", "etcd_hbase", "milvus", "kafka", "hbase", "etcdctl_version"],
+  "properties": {
+    "schema": {"const": "m6-environment-manifest/v1"},
+    "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "scope": {"enum": ["public-temporary-l3", "target-environment"]},
+    "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "worktree_clean": {"type": "boolean"},
+    "etcd_hbase": {
+      "type": "object", "additionalProperties": false,
+      "required": ["package_or_image_digest", "replica_count", "history_layout", "salt_profile_id", "auth_mode", "tls_enabled", "read_cache_enabled", "cluster_id", "table_group_id"],
+      "properties": {
+        "package_or_image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "replica_count": {"type": "integer", "minimum": 1},
+        "history_layout": {"enum": ["SEPARATE_HISTORY_TABLE", "NATIVE_CELL_VERSIONS"]},
+        "salt_profile_id": {"type": "string", "minLength": 1},
+        "auth_mode": {"enum": ["SECURE_KERBEROS", "SECURE_PASSWORD_ADAPTER", "DEV_NO_AUTH_SMOKE_ONLY"]},
+        "tls_enabled": {"type": "boolean"},
+        "read_cache_enabled": {"type": "boolean"},
+        "cluster_id": {"type": "string", "pattern": "^[1-9][0-9]*$", "maxLength": 20},
+        "table_group_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "milvus": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "source_commit", "image_digest", "topology", "tso_patch_applied", "tso_patch_id", "etcd_client_version"],
+      "properties": {
+        "version": {"type": "string", "minLength": 1},
+        "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "topology": {"enum": ["distributed", "smoke-minimal"]},
+        "tso_patch_applied": {"type": "boolean"},
+        "tso_patch_id": {"type": "string", "pattern": "^(none|sha256:[0-9a-f]{64})$"},
+        "etcd_client_version": {"type": "string", "minLength": 1}
+      }
+    },
+    "kafka": {
+      "type": "object", "additionalProperties": false,
+      "required": ["image_digest", "mode"],
+      "properties": {
+        "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "mode": {"enum": ["kraft", "zk"]}
+      }
+    },
+    "hbase": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "version"],
+      "properties": {
+        "mode": {"enum": ["temporary-secure-hbase", "target-hbase"]},
+        "version": {"type": "string", "minLength": 1}
+      }
+    },
+    "etcdctl_version": {"type": "string", "minLength": 1},
+    "j00_reaudit_report_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"scope": {"const": "target-environment"}}, "required": ["scope"]},
+      "then": {
+        "properties": {
+          "worktree_clean": {"const": true},
+          "etcd_hbase": {
+            "properties": {
+              "replica_count": {"type": "integer", "minimum": 2},
+              "tls_enabled": {"const": true},
+              "auth_mode": {"enum": ["SECURE_KERBEROS", "SECURE_PASSWORD_ADAPTER"]}
+            }
+          },
+          "milvus": {"properties": {"topology": {"const": "distributed"}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"milvus": {"properties": {"version": {"not": {"const": "v3.0.1"}}}, "required": ["version"]}}, "required": ["milvus"]},
+      "then": {"required": ["j00_reaudit_report_sha256"]}
+    }
+  ]
+}
