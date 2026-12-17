@@ -22,6 +22,16 @@ from unittest import mock
 import j59_3_e2e as verify
 
 
+TEST_REPOSITORY = "Reidddddd/etcd-hbase"
+TEST_J591_HEAD = "1" * 40
+TEST_J592_HEAD = "2" * 40
+TEST_BASE_SHA = "3" * 40
+TEST_SOURCE_TREE = "4" * 40
+TEST_CANDIDATE_SHA = "f" * 40
+TEST_CANDIDATE_TREE = "e" * 40
+TEST_ARCHIVE_DIGEST = "a" * 64
+
+
 class ArtifactBindingTest(unittest.TestCase):
     def test_public_metadata_requests_do_not_send_the_workflow_token(self):
         response = mock.MagicMock()
@@ -1934,16 +1944,6 @@ def _provenance() -> dict[str, object]:
         },
         "status": "provenance-verified",
     }
-
-
-TEST_REPOSITORY = "Reidddddd/etcd-hbase"
-TEST_J591_HEAD = "1" * 40
-TEST_J592_HEAD = "2" * 40
-TEST_BASE_SHA = "3" * 40
-TEST_SOURCE_TREE = "4" * 40
-TEST_CANDIDATE_SHA = "f" * 40
-TEST_CANDIDATE_TREE = "e" * 40
-TEST_ARCHIVE_DIGEST = "a" * 64
 
 
 def _trusted_source() -> verify.TrustedSource:
