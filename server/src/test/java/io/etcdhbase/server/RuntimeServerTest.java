@@ -12,7 +12,9 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
@@ -161,6 +163,25 @@ class RuntimeServerTest {
         .putArray("keys").addObject().put("key_id", "key")
         .put("secret_reference", "secret://credential-key");
     return tree;
+  }
+
+  @Test
+  void reportsBoundedRuntimeFailureDiagnosticsWithoutMessages(@TempDir Path directory) throws Exception {
+    Path missing = directory.resolve("missing.json");
+    var errors = new ByteArrayOutputStream();
+    var previous = System.err;
+    int result;
+    try {
+      System.setErr(new PrintStream(errors, true, java.nio.charset.StandardCharsets.UTF_8));
+      result = RuntimeServer.run(new String[] {"--config", missing.toString()});
+    } finally {
+      System.setErr(previous);
+    }
+    assertEquals(1, result);
+    String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
+    assertTrue(diagnostic.contains("runtime server failed category=io exception=NoSuchFileException"),
+        diagnostic);
+    assertFalse(diagnostic.contains(missing.toString()), diagnostic);
   }
 
   private ObjectNode example() throws Exception {

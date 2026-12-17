@@ -492,9 +492,22 @@ public final class RuntimeServer implements AutoCloseable {
       return 2;
     } catch (IOException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-      System.err.println("runtime server failed");
+      System.err.println("runtime server failed category=" + failureCategory(failure)
+          + " exception=" + failure.getClass().getSimpleName());
       return 1;
     }
+  }
+
+  private static String failureCategory(Throwable failure) {
+    if (failure instanceof M3TableGroupRuntime.StartupException) {
+      return "startup";
+    }
+    if (failure instanceof java.util.concurrent.CompletionException
+        || failure instanceof java.util.concurrent.ExecutionException) {
+      return "completion";
+    }
+    if (failure instanceof IOException) return "io";
+    return "runtime";
   }
 
   public static void main(String[] arguments) {
