@@ -1,0 +1,32 @@
+From: J66.1 candidate patch draft
+Subject: [DRAFT] Return persisted TSO load errors instead of resetting to zero
+
+Status: DRAFT ONLY — awaiting DEC-M6-1 approval. Do not apply or claim R08 closure.
+Target: milvus-io/milvus v3.0.1, 658cbd16899bb715a17d4d6f727531a376678ca6
+
+This minimal candidate permits a zero TSO window only for the not-found sentinel
+that represents Count=0. Every other backend error propagates to initialization,
+including UNAVAILABLE, DEADLINE_EXCEEDED, UNAUTHENTICATED, PERMISSION_DENIED,
+and CANCELED. Applicability against the fixed source checkout remains unverified.
+
+diff --git a/internal/tso/tso.go b/internal/tso/tso.go
+--- a/internal/tso/tso.go
++++ b/internal/tso/tso.go
+@@ -41,6 +41,7 @@ import (
+ 	"github.com/milvus-io/milvus/pkg/v3/kv"
+ 	"github.com/milvus-io/milvus/pkg/v3/mlog"
++	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+ 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+ 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+ 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+ )
+@@ -78,5 +79,7 @@ func (t *timestampOracle) loadTimestamp() (time.Time, error) {
+ 	strData, err := t.txnKV.Load(context.TODO(), t.key)
+ 	if err != nil {
+-		// intend to return nil
+-		return typeutil.ZeroTime, nil
++		if errors.Is(err, merr.ErrIoKeyNotFound) {
++			return typeutil.ZeroTime, nil
++		}
++		return typeutil.ZeroTime, err
+ 	}
