@@ -1,6 +1,8 @@
 package io.etcdhbase.example.minimal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.hbase.api.HBaseAccessVerifier;
@@ -61,6 +63,29 @@ class MinimalProviderTckTest {
   private static final AuthenticationScope SCOPE =
       new AuthenticationScope("j58-minimal-group", "j58-minimal-profile");
   private static final Duration TIMEOUT = Duration.ofSeconds(30);
+
+  @FunctionalInterface
+  private interface CheckedAction {
+    void run() throws Exception;
+  }
+
+  private static void withCleanup(CheckedAction action, CheckedAction cleanup) throws Exception {
+    try (AutoCloseable ignored = cleanup::run) {
+      action.run();
+    }
+  }
+
+  @Test
+  void cleanupFailurePreservesPrimaryFailure() {
+    Exception primary = new Exception("primary");
+    Exception cleanup = new Exception("cleanup");
+    Exception actual = assertThrows(Exception.class, () -> withCleanup(
+        () -> { throw primary; }, () -> { throw cleanup; }));
+    assertSame(primary, actual);
+    assertSame(cleanup, actual.getSuppressed()[0]);
+    assertSame(cleanup, assertThrows(Exception.class,
+        () -> withCleanup(() -> {}, () -> { throw cleanup; })));
+  }
 
   @Test
   void packagedProviderLoadsInForkedJvmAndPassesTckWithSecureHBase() throws Exception {
@@ -153,7 +178,7 @@ class MinimalProviderTckTest {
              configuration, adminUser.user()).get(TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
       TableName table = TableName.valueOf("default", "j58_minimal_"
           + UUID.randomUUID().toString().replace("-", ""));
-      try {
+      withCleanup(() -> {
         createPermissionFixture(adminConnection, table);
         HBaseFixture fixture = new HBaseFixture(factory, configuration, table, realm);
         IdentityProviderTck.verify(fixture, TIMEOUT);
@@ -161,9 +186,7 @@ class MinimalProviderTckTest {
             "provider-owned credentials must be cleared after TCK cleanup");
         assertTrue(fixture.pendingConnectionClosed(),
             "late connection must close before provider drain completes");
-      } finally {
-        deleteTableIfPresent(adminConnection, table);
-      }
+      }, () -> deleteTableIfPresent(adminConnection, table));
     }
   }
 

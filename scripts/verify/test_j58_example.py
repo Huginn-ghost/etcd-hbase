@@ -5,11 +5,11 @@ import importlib.util
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
+import os
+import time
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("j58_example", ROOT / "scripts/verify/j58-example.py")
@@ -19,7 +19,7 @@ SPEC.loader.exec_module(VERIFY)
 
 class J58ExamplePolicyTest(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".artifacts")
+        self.temporary = tempfile.TemporaryDirectory()
         self.directory = Path(self.temporary.name)
 
     def tearDown(self):
@@ -92,9 +92,21 @@ class J58ExamplePolicyTest(unittest.TestCase):
     def test_maven_phase_failure_is_not_silently_accepted(self):
         log_directory = self.directory / "logs"
         log_directory.mkdir()
-        with patch.object(VERIFY.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
-            with self.assertRaisesRegex(VERIFY.VerificationError, "phase failed"):
-                VERIFY.run_phase("phase", ["mvn"], log_directory, {}, 1)
+        with self.assertRaisesRegex(VERIFY.VerificationError, "phase failed"):
+            VERIFY.run_phase("phase", [sys.executable, "-c", "raise SystemExit(1)"],
+                             log_directory, os.environ.copy(), 1)
+
+    def test_timeout_terminates_child_process_group(self):
+        log_directory = self.directory / "logs"
+        log_directory.mkdir()
+        marker = self.directory / "survived"
+        child = "import pathlib,time; time.sleep(2); pathlib.Path(%r).touch()" % str(marker)
+        parent = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r]); time.sleep(20)" % child
+        with self.assertRaisesRegex(VERIFY.VerificationError, "timed out"):
+            VERIFY.run_phase("phase", [sys.executable, "-c", parent], log_directory,
+                             os.environ.copy(), 0.5)
+        time.sleep(2.5)
+        self.assertFalse(marker.exists(), "child survived the timed-out phase")
 
     def test_fixture_install_skips_unrelated_unit_and_integration_suites(self):
         command = VERIFY.provider_fixture_install_command("mvn", self.directory / "repository")
@@ -140,7 +152,8 @@ class J58ExamplePolicyTest(unittest.TestCase):
         self.assertEqual("", provider_pom.findtext("m:parent/m:relativePath", namespaces=namespace))
         provider_dependencies = provider_pom.findall("m:dependencies/m:dependency", namespace)
         self.assertEqual(["spi"], [item.findtext("m:artifactId", namespaces=namespace)
-                                   for item in provider_dependencies])
+                                   for item in provider_dependencies
+                                   if item.findtext("m:scope", "compile", namespace) != "test"])
         consumer_pom = ET.parse(VERIFY.CONSUMER / "pom.xml")
         consumer_dependencies = consumer_pom.findall("m:dependencies/m:dependency", namespace)
         surefire = next(plugin for plugin in consumer_pom.findall(

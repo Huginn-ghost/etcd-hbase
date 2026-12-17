@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -32,13 +34,39 @@ def run_phase(name, command, log_directory, environment, timeout):
     with log_file.open("w", encoding="utf-8") as output:
         output.write(f"COMMAND: {displayed}\n")
         output.flush()
+        process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            result = subprocess.run(command, cwd=ROOT, env=environment, stdout=output,
-                                    stderr=subprocess.STDOUT, check=False, timeout=timeout)
-        except subprocess.TimeoutExpired as failure:
-            raise VerificationError(f"{name} timed out; see {log_file}") from failure
-    if result.returncode != 0:
-        raise VerificationError(f"{name} failed with exit {result.returncode}; see {log_file}")
+            returncode = process.wait(timeout=timeout)
+        except BaseException as failure:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= deadline:
+                    failure.add_note("process group did not exit; isolated repository retained")
+                    break
+                time.sleep(0.05)
+            if isinstance(failure, subprocess.TimeoutExpired):
+                raise VerificationError(f"{name} timed out; see {log_file}") from failure
+            raise
+    if returncode != 0:
+        raise VerificationError(f"{name} failed with exit {returncode}; see {log_file}")
     print(f"PASS {name}: {log_file}", flush=True)
 
 
@@ -128,6 +156,7 @@ def run(args):
     environment["ETCD_HBASE_MAVEN_REPOSITORY"] = str(repository)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     mvn = str(ROOT / "scripts/dev/mvn21.sh")
+    succeeded = False
 
     print(f"J58.4 isolated logs: {log_directory}", flush=True)
     try:
@@ -159,13 +188,15 @@ def run(args):
         verify_surefire_report(CONSUMER / "target/surefire-reports", digest)
         print(f"J58.4 verified provider SHA-256: {digest}", flush=True)
         print("J58.4 independent provider verification passed", flush=True)
+        succeeded = True
         return 0
     except (OSError, ET.ParseError, VerificationError, ValueError) as failure:
         print(f"J58.4 verification failed: {failure}", file=sys.stderr, flush=True)
         print(f"J58.4 diagnostic logs: {log_directory}", file=sys.stderr, flush=True)
         return 1
     finally:
-        shutil.rmtree(repository, ignore_errors=True)
+        if succeeded:
+            shutil.rmtree(repository, ignore_errors=True)
 
 
 def main():

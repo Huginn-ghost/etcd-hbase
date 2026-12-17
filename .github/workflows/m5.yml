@@ -684,6 +684,7 @@ jobs:
       - name: 验证独立扩展 JAR 与真实安全 provider TCK
         run: |
           : "${JAVA_HOME:?locked Java 21 was not installed}"
+          python3 -B scripts/verify/test_j58_example.py
           ETCD_HBASE_JDK21_HOME="$JAVA_HOME" python3 -B scripts/verify/j58-example.py
       - name: 保存独立扩展、forked TCK 与 MiniKdc 诊断日志
         if: always()

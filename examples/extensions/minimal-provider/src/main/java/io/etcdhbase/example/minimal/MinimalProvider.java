@@ -9,15 +9,22 @@ import io.etcdhbase.spi.identity.BackendIdentityException.Reason;
 import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 
 /** Delegates backend work while issuing handles owned by this extension instance. */
 final class MinimalProvider implements BackendIdentityProvider {
   private final BackendIdentityProvider delegate;
   private final Map<AuthorizedBackendIdentity, AuthorizedBackendIdentity> identities =
       new IdentityHashMap<>();
+  private final Set<CompletableFuture<Void>> pending = new HashSet<>();
+  private final CompletableFuture<Void> closeStarted = new CompletableFuture<>();
+  private boolean closed;
 
   MinimalProvider(BackendIdentityProvider delegate) {
     this.delegate = delegate;
@@ -31,13 +38,13 @@ final class MinimalProvider implements BackendIdentityProvider {
   @Override
   public CompletionStage<AuthorizedBackendIdentity> authenticate(
       BackendCredentials credentials, AuthenticationScope scope) {
-    return delegate.authenticate(credentials, scope).thenApply(this::wrapIdentity);
+    return authenticate(() -> delegate.authenticate(credentials, scope));
   }
 
   @Override
   public CompletionStage<AuthorizedBackendIdentity> authenticateTrusted(
       Callable<? extends AutoCloseable> context, AuthenticationScope scope) {
-    return delegate.authenticateTrusted(context, scope).thenApply(this::wrapIdentity);
+    return authenticate(() -> delegate.authenticateTrusted(context, scope));
   }
 
   @Override
@@ -80,12 +87,88 @@ final class MinimalProvider implements BackendIdentityProvider {
 
   @Override
   public CompletionStage<Void> drained() {
-    return delegate.drained().thenRun(this::clearIdentities);
+    CompletableFuture<Void> accepted;
+    boolean closing;
+    synchronized (identities) {
+      accepted = CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new));
+      closing = closed;
+    }
+    CompletionStage<Void> closeGate = closing ? closeStarted : CompletableFuture.completedFuture(null);
+    return closeGate.thenCompose(ignored -> accepted).thenCompose(ignored -> delegate.drained()).thenRun(() -> {
+      synchronized (identities) {
+        if (closing) identities.clear();
+      }
+    });
   }
 
   @Override
   public void close() {
-    delegate.close();
+    synchronized (identities) {
+      if (closed) return;
+      closed = true;
+    }
+    try {
+      delegate.close();
+      closeStarted.complete(null);
+    } catch (Throwable failure) {
+      closeStarted.completeExceptionally(failure);
+      throw failure;
+    }
+  }
+
+  private CompletionStage<AuthorizedBackendIdentity> authenticate(
+      Supplier<CompletionStage<AuthorizedBackendIdentity>> start) {
+    CompletableFuture<AuthorizedBackendIdentity> result = new CompletableFuture<>();
+    CompletableFuture<Void> settled = new CompletableFuture<>();
+    CompletionStage<AuthorizedBackendIdentity> source;
+    synchronized (identities) {
+      if (closed) return CompletableFuture.failedFuture(
+          new BackendIdentityException(Reason.BACKEND_UNAVAILABLE));
+      pending.add(settled);
+      try {
+        source = Objects.requireNonNull(start.get(), "delegate authentication stage");
+      } catch (Throwable failure) {
+        pending.remove(settled);
+        return CompletableFuture.failedFuture(failure);
+      }
+    }
+    source.whenComplete((identity, failure) -> {
+      if (failure != null) {
+        result.completeExceptionally(failure);
+        settle(settled, null);
+        return;
+      }
+      AuthorizedBackendIdentity wrapped = wrapIdentity(identity);
+      boolean published;
+      synchronized (identities) {
+        published = !closed && result.complete(wrapped);
+        if (!published) identities.remove(wrapped);
+      }
+      if (published) {
+        settle(settled, null);
+      } else {
+        result.completeExceptionally(new BackendIdentityException(Reason.BACKEND_UNAVAILABLE));
+        try {
+          delegate.retire(identity).whenComplete((ignored, error) -> settle(settled, error));
+        } catch (Throwable error) {
+          settle(settled, error);
+        }
+      }
+    });
+    return result;
+  }
+
+  private void settle(CompletableFuture<Void> settled, Throwable failure) {
+    synchronized (identities) {
+      if (failure == null) {
+        pending.remove(settled);
+      }
+    }
+    if (failure == null) {
+      settled.complete(null);
+    } else {
+      settled.completeExceptionally(failure);
+    }
   }
 
   private AuthorizedBackendIdentity wrapIdentity(AuthorizedBackendIdentity delegated) {
@@ -119,9 +202,4 @@ final class MinimalProvider implements BackendIdentityProvider {
     }
   }
 
-  private void clearIdentities() {
-    synchronized (identities) {
-      identities.clear();
-    }
-  }
 }
