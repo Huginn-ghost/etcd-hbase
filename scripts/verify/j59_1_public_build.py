@@ -497,7 +497,6 @@ def prepare_maven_dependencies(
     phase_logs = log_directory or _new_prepare_log_directory(isolated_repository)
     deadline = time.monotonic() + MAVEN_PREPARATION_TIMEOUT_SECONDS
 
-    preparation_succeeded = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -517,7 +516,6 @@ def prepare_maven_dependencies(
             command_runner=command_runner,
         )
         if returncode == 0:
-            preparation_succeeded = True
             break
         if attempt == MAX_ATTEMPTS:
             raise PublicBuildError(
@@ -531,9 +529,6 @@ def prepare_maven_dependencies(
             file=sys.stderr,
         )
         sleep(delay)
-
-    if not preparation_succeeded:
-        raise PublicBuildError("Maven dependency preparation did not complete")
 
     verify_command = [
         sys.executable,
