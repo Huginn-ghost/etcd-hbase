@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -214,6 +215,16 @@ class RuntimeServerTest {
             BackendIdentityException.Reason.INSUFFICIENT_PERMISSION)));
     assertEquals("category=io exception=IOException cause=BackendIdentityException"
         + " identity_reason=INSUFFICIENT_PERMISSION", diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableRuntimeStartupFailure() {
+    var startup = M3TableGroupRuntime.StartupException.forTesting(
+        new IllegalArgumentException("sensitive"));
+    assertEquals(M3TableGroupRuntime.StartupFailure.UNSPECIFIED, startup.reason());
+    assertEquals("category=io exception=IOException cause=IllegalArgumentException"
+        + " startup_failure=UNSPECIFIED",
+        RuntimeServer.failureDiagnostic(new IOException(startup)));
   }
 
   private ObjectNode example() throws Exception {

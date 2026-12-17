@@ -503,7 +503,19 @@ public final class RuntimeServer implements AutoCloseable {
     return "category=" + failureCategory(failure)
         + " exception=" + failure.getClass().getSimpleName()
         + " cause=" + cause.getClass().getSimpleName()
-        + identityReason(cause);
+        + identityReason(cause)
+        + startupFailure(failure);
+  }
+
+  private static String startupFailure(Throwable failure) {
+    for (Throwable current = failure; current != null;
+        current = current.getCause() == current ? null : current.getCause()) {
+      if (current instanceof M3TableGroupRuntime.StartupException startup) {
+        return " startup_failure=" + startup.reason();
+      }
+      if (current instanceof BackendIdentityException) return "";
+    }
+    return "";
   }
 
   private static String identityReason(Throwable failure) {
