@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the pinned J59.1 package and a local image built from that package."""
+"""Exercise the verified J59.1 package and a local image built from that package."""
 
 from __future__ import annotations
 
@@ -639,6 +639,7 @@ class SecureRuntimeFixture:
 
     def _build_report(self) -> dict[str, object]:
         provenance = verify.parse_json(self.provenance_path)
+        identity = verify._validated_report_identity(provenance)
         lifecycle = [
             {"name": "dual-instance", "status": "passed"},
             {"name": "service-recreation", "status": "passed"},
@@ -648,13 +649,7 @@ class SecureRuntimeFixture:
             {"name": "cancel-cleanup", "status": "passed"},
         ]
         report = {
-            "candidate_sha": self.candidate_sha,
-            "j591_pr": verify.J591_PR,
-            "j591_head": verify.J591_HEAD,
-            "workflow_run_id": verify.J591_RUN_ID,
-            "artifact_name": verify.J591_ARTIFACT,
-            "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
-            "j592_head": verify.J592_HEAD,
+            **identity,
             "status": "passed",
             "client_version": verify.ETCD_CLIENT_VERSION,
             "image_digest": self.image_id,
@@ -665,7 +660,7 @@ class SecureRuntimeFixture:
         }
         if not self.client_cleanup_ok:
             raise FixtureError("temporary client credential cleanup failed")
-        verify.validate_report(report, self.candidate_sha, provenance)
+        verify.validate_report(report, self.candidate_sha, provenance, identity)
         return report
 
     def _start_process(self, command: list[str], cwd: Path, environment: dict[str, str],
@@ -1317,76 +1312,132 @@ def _javac_failure_class(diagnostics: str | None) -> str:
     return "javac-error"
 
 
-def main(argv: list[str] | None = None) -> int:
+@dataclass
+class FixtureExecutionFailure(Exception):
+    stage: str
+    original: Exception
+
+
+def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--candidate-sha", default=os.environ.get("GITHUB_SHA", ""))
-    args = parser.parse_args(argv)
-    failure_stage = "artifact-input"
+    return parser
+
+
+def _verified_runtime_root(output: Path) -> Path:
+    runtime_relative = verify.parse_json(output / "provenance.json").get("runtime_root")
+    if not isinstance(runtime_relative, str):
+        raise FixtureError("verified artifact runtime root is missing")
+    relative = PurePosixPath(runtime_relative)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise FixtureError("verified artifact runtime root is unsafe")
+    runtime_root = output.joinpath(*relative.parts).resolve(strict=True)
+    runtime_root.relative_to(output)
+    return runtime_root
+
+
+def _execute_fixture(
+    output: Path, candidate_sha: str, runtime_root: Path,
+) -> dict[str, object]:
     fixture: SecureRuntimeFixture | None = None
     try:
-        output = args.workspace.resolve(strict=True)
-        candidate_sha = args.candidate_sha
-        if not output.is_dir() or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
-            raise FixtureError("artifact workspace is unavailable")
-        runtime_relative = verify.parse_json(output / "provenance.json").get("runtime_root")
-        if not isinstance(runtime_relative, str):
-            raise FixtureError("verified artifact runtime root is missing")
-        relative = PurePosixPath(runtime_relative)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise FixtureError("verified artifact runtime root is unsafe")
-        runtime_root = output.joinpath(*relative.parts).resolve(strict=True)
-        runtime_root.relative_to(output)
-        failure_stage = "fixture-initialization"
         with tempfile.TemporaryDirectory(prefix="j59-3-e2e-") as temporary:
             Path(temporary).chmod(0o755)
             work = Path(temporary) / "run"
             fixture = SecureRuntimeFixture(
                 work, runtime_root, candidate_sha, output / "provenance.json",
             )
-            report = fixture.execute()
+            return fixture.execute()
+    except Exception as failure:
+        stage = fixture.failure_stage if fixture is not None else "fixture-initialization"
+        raise FixtureExecutionFailure(stage, failure) from failure
+
+
+def _write_failure_report(
+    report_path: Path, workspace: Path, candidate_sha: str, failure_stage: str,
+    failure: Exception,
+) -> str:
+    provenance = None
+    provenance_path = workspace / "provenance.json"
+    if provenance_path.is_file() and not provenance_path.is_symlink():
+        try:
+            provenance = verify.parse_json(provenance_path)
+            verify._validated_report_identity(provenance)
+        except verify.E2EError:
+            provenance = None
+    failure_class = _failure_class(failure)
+    failure_detail = _safe_failure_detail(failure)
+    failure_cause_category = _safe_failure_cause_category(failure)
+    failure_hbase_state = _safe_failure_hbase_state(failure)
+    failure_java_exception = _safe_failure_java_exception(failure)
+    failure_missing_java_class = _safe_failure_missing_java_class(failure)
+    failure_command_category = _safe_failure_command_category(failure)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        report_path,
+        verify.failure_report(
+            candidate_sha, failure_stage, failure_class, failure_detail,
+            failure_cause_category, failure_hbase_state, failure_java_exception,
+            failure_missing_java_class, failure_command_category, provenance,
+        ),
+        0o600,
+    )
+    return _format_failure(
+        failure_stage, failure_class, failure_detail, failure_cause_category,
+        failure_hbase_state, failure_java_exception, failure_missing_java_class,
+        failure_command_category,
+    )
+
+
+def _format_failure(
+    failure_stage: str, failure_class: str, failure_detail: str | None,
+    failure_cause_category: str | None, failure_hbase_state: str | None,
+    failure_java_exception: str | None, failure_missing_java_class: str | None,
+    failure_command_category: str | None,
+) -> str:
+    detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
+    cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
+    state_suffix = f" [hbase-state={failure_hbase_state}]" if failure_hbase_state else ""
+    exception_suffix = f" [exception={failure_java_exception}]" if failure_java_exception else ""
+    missing_class_suffix = (
+        f" [missing-class={failure_missing_java_class}]" if failure_missing_java_class else ""
+    )
+    command_suffix = (
+        f" [command-category={failure_command_category}]" if failure_command_category else ""
+    )
+    return (
+        f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
+        f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
+        f"{missing_class_suffix}{command_suffix}"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _argument_parser().parse_args(argv)
+    failure_stage = "artifact-input"
+    try:
+        output = args.workspace.resolve(strict=True)
+        candidate_sha = args.candidate_sha
+        if not output.is_dir() or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+            raise FixtureError("artifact workspace is unavailable")
+        runtime_root = _verified_runtime_root(output)
+        failure_stage = "fixture-initialization"
+        report = _execute_fixture(output, candidate_sha, runtime_root)
+        failure_stage = "report-validation"
         args.report.parent.mkdir(parents=True, exist_ok=True)
         _write_json(args.report, report, 0o600)
         print("J59.3 published runtime scenarios passed")
         return 0
     except Exception as failure:
-        if fixture is not None:
-            failure_stage = fixture.failure_stage
-        failure_class = _failure_class(failure)
-        failure_detail = _safe_failure_detail(failure)
-        failure_cause_category = _safe_failure_cause_category(failure)
-        failure_hbase_state = _safe_failure_hbase_state(failure)
-        failure_java_exception = _safe_failure_java_exception(failure)
-        failure_missing_java_class = _safe_failure_missing_java_class(failure)
-        failure_command_category = _safe_failure_command_category(failure)
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        _write_json(
-            args.report,
-            verify.failure_report(
-                args.candidate_sha, failure_stage, failure_class, failure_detail,
-                failure_cause_category, failure_hbase_state, failure_java_exception,
-                failure_missing_java_class, failure_command_category,
-            ),
-            0o600,
+        if isinstance(failure, FixtureExecutionFailure):
+            failure_stage = failure.stage
+            failure = failure.original
+        diagnostic = _write_failure_report(
+            args.report, args.workspace, args.candidate_sha, failure_stage, failure,
         )
-        detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
-        cause_suffix = (f" [cause={failure_cause_category}]"
-                        if failure_cause_category is not None else "")
-        hbase_state_suffix = (f" [hbase-state={failure_hbase_state}]"
-                              if failure_hbase_state is not None else "")
-        exception_suffix = (f" [exception={failure_java_exception}]"
-                            if failure_java_exception is not None else "")
-        missing_class_suffix = (f" [missing-class={failure_missing_java_class}]"
-                                if failure_missing_java_class is not None else "")
-        command_category_suffix = (f" [command-category={failure_command_category}]"
-                                   if failure_command_category is not None else "")
-        print(
-            f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-            f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
-            f"{exception_suffix}{missing_class_suffix}{command_category_suffix}",
-            file=sys.stderr,
-        )
+        print(diagnostic, file=sys.stderr)
         return 2
 
 
