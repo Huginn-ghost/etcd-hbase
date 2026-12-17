@@ -1161,6 +1161,44 @@ class HBaseSystemRecordClosureTest {
   }
 
   @Test
+  void targetRootReadUsesBudgetAndResumesAfterExhaustion() throws Exception {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var transaction = TransactionId.create();
+      var target = candidateEntry();
+      var root = ManifestRoot.create(transaction, 1, 0, 1, 0, 0, Optional.empty());
+      when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+          CompletableFuture.completedFuture(Optional.of(ByteKey.copyOf(ManifestMessages.encode(root)))));
+      var exhausted = new ClosureReferenceProof.Budget();
+      exhausted.charge(new SystemRecordPage(List.of(), Optional.empty(), true, (48L << 20) + 1, 0, 1));
+      var paused = new ClosureReferenceProof(records, 1, target, Optional.empty(), exhausted,
+          retirement, ignored -> CompletableFuture.completedFuture(false));
+      var decoded = new SystemRecordGcTarget(transaction, 0, 0);
+      var failure = org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> paused.bounds(decoded, scope).join());
+      assertTrue(failure.getCause() instanceof ClosureReferenceProof.Paused);
+      verify(records, never()).read(eq(SystemRecordType.MANIFEST), any(), eq(scope));
+      var firstProof = ((ClosureReferenceProof.Paused) failure.getCause()).proof();
+      var priorProgress = new SystemRecordClosure.Proof(target.identity(), firstProof.digest(),
+          SystemRecordClosure.ProofStage.TARGET, 0, Optional.of(key(42)), 0, 0);
+      var pausedWithProgress = new ClosureReferenceProof(records, 1, target, Optional.of(priorProgress),
+          exhausted, retirement, ignored -> CompletableFuture.completedFuture(false));
+      var repeated = org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> pausedWithProgress.bounds(decoded, scope).join());
+      assertEquals(priorProgress, ((ClosureReferenceProof.Paused) repeated.getCause()).proof());
+      var remaining = new ClosureReferenceProof.Budget();
+      remaining.charge(new SystemRecordPage(List.of(), Optional.empty(), true, 48L << 20, 0, 1));
+      var resumed = new ClosureReferenceProof(records, 1, target,
+          Optional.of(firstProof), remaining,
+          retirement, ignored -> CompletableFuture.completedFuture(false));
+      assertEquals(SystemRecordGcTarget.prepared(transaction, 1, 0), resumed.bounds(decoded, scope).join());
+      verify(records).read(SystemRecordType.MANIFEST, root.systemIdentity(), scope);
+      assertFalse(remaining.available());
+    }
+  }
+
+  @Test
   void resultPageDirectoryReadUsesBudgetAndResumesAfterExhaustion() throws Exception {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
       var records = mock(SystemRecordStore.class);

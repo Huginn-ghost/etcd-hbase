@@ -72,7 +72,10 @@ final class ClosureReferenceProof {
     var transaction = decoded.transaction().orElseThrow();
     var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
         .put(ManifestRecordFormat.MANIFEST_ROOT).array());
+    if (!budget.available()) return CompletableFuture.failedFuture(new Paused(
+        new Proof(target.identity(), digest, ProofStage.TARGET, bucket, after, revision, sequence)));
     return records.read(SystemRecordType.MANIFEST, root, scope).thenCompose(found -> {
+      budget.chargePoint(root, found);
       if (found.isPresent()) return remember(SystemRecordGcTarget.decode(SystemRecordType.MANIFEST,
           new SystemRecordEntry(root, found.orElseThrow())));
       return find(ProofStage.TARGET, entry -> invocation(entry).transactionId().equals(transaction), scope)
