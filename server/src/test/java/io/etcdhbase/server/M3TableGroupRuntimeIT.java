@@ -183,6 +183,15 @@ class M3TableGroupRuntimeIT {
     }
   }
 
+  @Test
+  void configuredMemberAdvertisementUpgradesJ54CapabilitiesBeforeAssembly() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      for (String file : List.of("history-table.json", "native-cell-versions.json")) {
+        assertMemberDirectoryUpgradeForLayout(cluster, file);
+      }
+    }
+  }
+
   private static void assertActiveV4RuntimeUpgradeForLayout(
       TemporaryHBaseClusterProcess cluster, String file) throws Exception {
     M3TableGroupPlan plan = plan(
@@ -213,6 +222,99 @@ class M3TableGroupRuntimeIT {
       assertRuntimeUpgradesEventIndexAndRegistry(plan, cluster, provider, identity,
           v4OwnerEpoch, authControlBindingFingerprint);
     }
+  }
+
+  private static void assertMemberDirectoryUpgradeForLayout(
+      TemporaryHBaseClusterProcess cluster, String file) throws Exception {
+    M3TableGroupPlan plan = plan(
+        file, cluster.clientConfiguration().getInt("hbase.zookeeper.property.clientPort", -1));
+    AuthenticationScope authentication = new AuthenticationScope(
+        plan.source().tableGroupId(), plan.source().hbaseProfile().id());
+    try (var provider = new HBaseBackendIdentityProvider(
+            plan.source().identityProviderId(),
+            authentication,
+            cluster.clientConfiguration(),
+            HBaseAuthenticators.simpleDevelopment(),
+            (connection, ignored) ->
+                connection.getAdmin().listNamespaces().thenApply(names -> null),
+            1,
+            1,
+            Duration.ofSeconds(30));
+         var credentials = new BackendCredentials("j54-runtime-upgrade", new char[0])) {
+      var identity = provider.authenticate(credentials, authentication)
+          .toCompletableFuture().get(30, TimeUnit.SECONDS);
+      var initialized = M3TableGroupInitializer.initializeFresh(
+          plan, "sha256:" + plan.source().fingerprint(), identity, provider, PINS);
+      String authControlBindingFingerprint = assertBootstrapRuntimeAdmission(
+          plan, cluster.clientConfiguration(), provider, identity, initialized.clusterId());
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+        var legacy = HBaseSystemRecordStore.open(provider, identity, plan.system(), scope)
+            .get(30, TimeUnit.SECONDS);
+        assertFalse(legacy.supportsDeploymentBindings());
+        assertFalse(legacy.supportsMemberDirectory());
+      }
+
+      var activation = memberDirectoryActivation(plan);
+      var runtimeConfiguration = new RuntimeConfiguration(1, List.of(
+          new RuntimeConfiguration.Listener(
+              "m5-j54-it", "127.0.0.1", 0, plan.source().tableGroupId())),
+          List.of(), List.of(), List.of(), RESOURCES);
+      var budgets = M3RuntimeBudgets.create(runtimeConfiguration, activation);
+      try (var scans = new ScanScheduler(budgets, Duration.ofSeconds(30));
+           var startup = RequestScope.withTimeout(Duration.ofSeconds(90))) {
+        M3TableGroupRuntime runtime = M3TableGroupRuntime.openDuringRuntimeStartup(
+            plan, activation, RESOURCES, provider, identity, provider,
+            Optional.of(ignored -> memberConfiguration(plan)),
+            budgets, scans, startup, Optional.empty(), null, null, null, new RequestMetrics(),
+            ignored -> {}, Optional.of(authControlBindingFingerprint));
+        try {
+          assertTrue(runtime.hasMemberAdvertisement());
+          try (Connection connection = ConnectionFactory.createConnection(
+                  cluster.clientConfiguration());
+               Admin admin = connection.getAdmin()) {
+            var upgraded = admin.getDescriptor(plan.system().table());
+            assertTrue(plan.system().supportsDeploymentBindings(upgraded));
+            assertTrue(plan.system().supportsMemberDirectory(upgraded));
+          }
+          try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+            var reopened = HBaseSystemRecordStore.open(provider, identity, plan.system(), scope)
+                .get(30, TimeUnit.SECONDS);
+            assertTrue(reopened.supportsDeploymentBindings());
+            assertTrue(reopened.supportsMemberDirectory());
+          }
+        } finally {
+          runtime.close();
+          runtime.drained().get(30, TimeUnit.SECONDS);
+        }
+      }
+    }
+  }
+
+  private static M3RuntimeConfiguration memberDirectoryActivation(M3TableGroupPlan plan)
+      throws Exception {
+    var mapper = new ObjectMapper();
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(
+        Path.of("..", "config", "examples", "m4", "activation.json")));
+    tree.put("member_id", "1");
+    ObjectNode advertisement = tree.putArray("member_advertisements").addObject();
+    advertisement.put("table_group_id", plan.source().tableGroupId())
+        .put("member_id", "1")
+        .put("incarnation", 1)
+        .put("instance_id", "j54-upgrade-owner")
+        .put("binding_ttl_millis", 60_000);
+    advertisement.putArray("client_urls").add("https://127.0.0.1:2379");
+    advertisement.putArray("permissions").add("read").add("write");
+    return new M3RuntimeConfigurationLoader(M3RuntimeConfiguration.ActivationProfile.PUBLIC_TEST)
+        .load(new ByteArrayInputStream(mapper.writeValueAsBytes(tree)));
+  }
+
+  private static io.etcdhbase.server.membership.DeploymentMemberConfiguration
+      memberConfiguration(M3TableGroupPlan plan) {
+    return new io.etcdhbase.server.membership.DeploymentMemberConfiguration(
+        "etcd-hbase", plan.source().tableGroupId(), 1, 1, "target-provider", "fixture-realm",
+        plan.source().hbaseProfile().id(), ByteKey.copyOf(new byte[32]),
+        ByteKey.copyOf(new byte[32]), java.util.Set.of("read", "write"),
+        java.util.List.of(java.net.URI.create("https://127.0.0.1:2379")), 60_000);
   }
 
   private static long prepareExpiredV4RuntimeState(
