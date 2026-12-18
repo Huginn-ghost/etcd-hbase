@@ -14,7 +14,9 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfigurationValidator;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.server.observability.RequestMetrics;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +38,9 @@ public final class RuntimeServer implements AutoCloseable {
   private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
   static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
   static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
+  private static final String HEALTH_PORT_ENV = "ETCD_HBASE_HEALTH_PORT";
+  private static final String HEALTH_BIND_HOST_ENV = "ETCD_HBASE_HEALTH_BIND_HOST";
+  private static final String DEFAULT_HEALTH_BIND_HOST = "0.0.0.0";
 
   @FunctionalInterface
   interface StartupObserver {
@@ -49,6 +54,7 @@ public final class RuntimeServer implements AutoCloseable {
   private final int shutdownTimeoutMs;
   private final RuntimeLifecycle lifecycle;
   private final AtomicBoolean closed = new AtomicBoolean();
+  private RuntimeHealthServer healthServer;
 
   private RuntimeServer(List<Bootstrap> listeners) {
     this(listeners, null, DEFAULT_SHUTDOWN_TIMEOUT_MS, null);
@@ -110,7 +116,14 @@ public final class RuntimeServer implements AutoCloseable {
       if (!groups.isReady() || !lifecycle.snapshot().allDataReady()) {
         throw new IllegalStateException("M3 table group lost readiness during startup");
       }
-      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
+      var runtime = new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
+      try {
+        runtime.startHealthServer();
+        return runtime;
+      } catch (IOException | RuntimeException | Error failure) {
+        runtime.close();
+        throw failure;
+      }
     } catch (IOException | RuntimeException | Error failure) {
       RuntimeShutdownDeadline deadline = startupRollbackDeadline.get();
       if (deadline == null) deadline = RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
@@ -293,6 +306,23 @@ public final class RuntimeServer implements AutoCloseable {
         && groups != null && groups.isReady();
   }
 
+  private void startHealthServer() throws IOException {
+    String configuredPort = System.getenv(HEALTH_PORT_ENV);
+    if (configuredPort == null || configuredPort.isBlank()) return;
+    int port;
+    try {
+      port = Integer.parseInt(configuredPort);
+    } catch (NumberFormatException invalidPort) {
+      throw new IllegalArgumentException("health listener port is invalid", invalidPort);
+    }
+    if (port < 1 || port > 65_535) {
+      throw new IllegalArgumentException("health listener port is invalid");
+    }
+    String bindHost = System.getenv(HEALTH_BIND_HOST_ENV);
+    if (bindHost == null || bindHost.isBlank()) bindHost = DEFAULT_HEALTH_BIND_HOST;
+    healthServer = RuntimeHealthServer.start(bindHost, port, this::live, this::dataReady);
+  }
+
   M3TableGroupRuntime tableGroupRuntime(String tableGroupId) {
     if (groups == null) throw new IllegalStateException("M3 runtime is not active");
     return groups.runtime(tableGroupId);
@@ -305,6 +335,9 @@ public final class RuntimeServer implements AutoCloseable {
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
+    RuntimeHealthServer currentHealthServer = healthServer;
+    healthServer = null;
+    if (currentHealthServer != null) currentHealthServer.close();
     RuntimeShutdownDeadline shutdownDeadline =
         RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
     Throwable failure = null;
@@ -492,9 +525,50 @@ public final class RuntimeServer implements AutoCloseable {
       return 2;
     } catch (IOException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-      System.err.println("runtime server failed");
+      System.err.println("runtime server failed " + failureDiagnostic(failure));
       return 1;
     }
+  }
+
+  static String failureDiagnostic(Throwable failure) {
+    Throwable cause = failureCause(failure);
+    return "category=" + failureCategory(failure)
+        + " exception=" + failure.getClass().getSimpleName()
+        + " cause=" + cause.getClass().getSimpleName()
+        + deploymentBindingReason(failure)
+        + identityReason(failure)
+        + startupFailure(failure);
+  }
+
+  private static String startupFailure(Throwable failure) {
+    var startup = FailureCauseChain.find(failure, M3TableGroupRuntime.StartupException.class);
+    return startup == null ? "" : " startup_failure=" + startup.reason();
+  }
+
+  private static String identityReason(Throwable failure) {
+    var identity = FailureCauseChain.find(failure, BackendIdentityException.class);
+    return identity == null ? "" : " identity_reason=" + identity.reason();
+  }
+
+  private static String deploymentBindingReason(Throwable failure) {
+    var binding = FailureCauseChain.find(failure, DeploymentBindingLifecycleException.class);
+    return binding == null ? "" : " binding_reason=" + binding.reason();
+  }
+
+  private static Throwable failureCause(Throwable failure) {
+    return FailureCauseChain.deepest(failure);
+  }
+
+  private static String failureCategory(Throwable failure) {
+    if (failure instanceof M3TableGroupRuntime.StartupException) {
+      return "startup";
+    }
+    if (failure instanceof java.util.concurrent.CompletionException
+        || failure instanceof java.util.concurrent.ExecutionException) {
+      return "completion";
+    }
+    if (failure instanceof IOException) return "io";
+    return "runtime";
   }
 
   public static void main(String[] arguments) {

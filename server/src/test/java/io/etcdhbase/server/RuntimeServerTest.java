@@ -8,9 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import io.etcdhbase.server.config.RuntimeConfiguration;
+import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
+import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -18,6 +22,8 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -161,6 +167,59 @@ class RuntimeServerTest {
         .putArray("keys").addObject().put("key_id", "key")
         .put("secret_reference", "secret://credential-key");
     return tree;
+  }
+
+  @Test
+  void reportsOnlyTheStableRuntimeStartupFailure() {
+    var startup = M3TableGroupRuntime.StartupException.forTesting(
+        new IllegalArgumentException("sensitive"));
+    assertEquals(M3TableGroupRuntime.StartupFailure.UNSPECIFIED, startup.reason());
+    assertEquals("category=io exception=IOException cause=IllegalArgumentException"
+        + " startup_failure=UNSPECIFIED",
+        RuntimeServer.failureDiagnostic(new IOException(startup)));
+  }
+
+  @Test
+  void classifiesActivationTimeoutSeparately() {
+    var startup = M3TableGroupRuntime.StartupException.forTesting(
+        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+    assertEquals(M3TableGroupRuntime.StartupFailure.ACTIVATION_TIMEOUT, startup.reason());
+  }
+
+  @Test
+  void classifiesRegistrationFloorFailureWithoutExposingItsMessage() {
+    var startup = M3TableGroupRuntime.StartupException.forTesting(
+        new IOException(
+            "private-detail",
+            new ExecutionException(
+                "private-cause",
+                new SnapshotPinManager.RegistrationFloorExceeded())));
+
+    assertEquals(M3TableGroupRuntime.StartupFailure.STALE_HISTORY, startup.reason());
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-private", startup));
+    assertTrue(diagnostic.contains("startup_failure=STALE_HISTORY"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
+  @Test
+  void classifiesStartupReadinessTimeoutSeparately() {
+    var startup = M3TableGroupRuntime.StartupException.forTesting(
+        new TimeoutException("private-timeout"));
+
+    assertEquals(M3TableGroupRuntime.StartupFailure.EVENT_HISTORY_READY_TIMEOUT, startup.reason());
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-private", startup));
+    assertTrue(diagnostic.contains("startup_failure=EVENT_HISTORY_READY_TIMEOUT"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableDeploymentBindingReason() {
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("sensitive"));
+    assertEquals("category=io exception=IOException cause=IllegalStateException"
+            + " binding_reason=IDENTITY_MISMATCH",
+        RuntimeServer.failureDiagnostic(new IOException(new RuntimeException(binding))));
   }
 
   private ObjectNode example() throws Exception {

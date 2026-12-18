@@ -19,9 +19,20 @@ public final class EventIndexBackfillPlanner {
   /** The caller must still capture protection and publish the checkpoint on the owner lane. */
   public CompletableFuture<EventIndexBackfillCheckpoint> plan(CommitOwnerService.OwnerToken owner,
       ByteKey namespace, ByteKey registry, RequestScope scope, ManifestCatalog.ProofReadBudget budget) {
+    return plan(owner, namespace, registry, SnapshotGcBoundary.empty(), scope, budget);
+  }
+
+  /**
+   * Starts at or after the durable snapshot registration floors. A floor below the captured history
+   * means older decisions are intentionally unavailable, not that the captured window is corrupt.
+   */
+  public CompletableFuture<EventIndexBackfillCheckpoint> plan(CommitOwnerService.OwnerToken owner,
+      ByteKey namespace, ByteKey registry, SnapshotGcBoundary floors, RequestScope scope,
+      ManifestCatalog.ProofReadBudget budget) {
     Objects.requireNonNull(owner, "owner");
     Objects.requireNonNull(namespace, "namespace");
     Objects.requireNonNull(registry, "registry");
+    Objects.requireNonNull(floors, "floors");
     Objects.requireNonNull(scope, "scope");
     Objects.requireNonNull(budget, "budget");
     if (namespace.length() != 16 || registry.length() != 16 || !budget.belongsTo(scope)) {
@@ -44,10 +55,16 @@ public final class EventIndexBackfillPlanner {
                 1, 0, 1, state.finalizedRevision(), state.finalizedRevision(), state.finalizedRevision(),
                 state.compactRevision(), registry));
           }
-          long minimumRevision = Math.max(1, state.compactRevision());
-          return findFirst(1, upper, minimumRevision, scope, budget).thenCompose(first ->
+          long minimumRevision = Math.max(1, Math.max(state.compactRevision(), floors.safeRevision()));
+          long minimumSequence = Math.max(1, floors.safeSequence());
+          if (minimumSequence > upper) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                "snapshot registration floor is beyond the finalized sequence"));
+          }
+          return findFirst(minimumSequence, upper, minimumRevision, scope, budget).thenCompose(first ->
               read(first, scope, budget).thenApply(decision -> {
-                if (decision.revision() < minimumRevision || decision.revision() > state.finalizedRevision()) {
+                if (decision.revision() < minimumRevision || decision.revision() > state.finalizedRevision()
+                    || decision.sequence() < minimumSequence) {
                   throw new IllegalStateException("retained decision lies outside the captured barrier");
                 }
                 return new EventIndexBackfillCheckpoint(owner.epoch(), commit, first, upper, first,

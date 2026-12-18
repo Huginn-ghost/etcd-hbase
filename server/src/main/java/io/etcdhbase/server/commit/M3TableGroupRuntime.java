@@ -30,6 +30,7 @@ import io.etcdhbase.core.commit.RecoveryManager;
 import io.etcdhbase.core.commit.ResultPreparation;
 import io.etcdhbase.core.commit.SharedEventTailer;
 import io.etcdhbase.core.commit.SelectedSequenceReader;
+import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.UnchangedRangeProof;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
@@ -75,6 +76,7 @@ import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
 import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.time.Duration;
 import java.time.Clock;
 import java.util.Objects;
@@ -1437,16 +1439,51 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         startup.physicalProducersCompletion().toCompletableFuture());
   }
 
+  /** Bounded startup stage for safe operator diagnostics. */
+  public enum StartupFailure {
+    UNSPECIFIED,
+    ACTIVATION,
+    ACTIVATION_TIMEOUT,
+    EVENT_HISTORY_READY_TIMEOUT,
+    STALE_HISTORY;
+
+    static StartupFailure forCause(Throwable failure) {
+      for (Throwable current = failure; current != null;
+          current = current.getCause() == current ? null : current.getCause()) {
+        if (current instanceof SnapshotPinManager.RegistrationFloorExceeded) {
+          return STALE_HISTORY;
+        }
+        if (current instanceof BackendIdentityException identity) {
+          return identity.reason() == BackendIdentityException.Reason.TIMEOUT
+              ? ACTIVATION_TIMEOUT : ACTIVATION;
+        }
+      }
+      for (Throwable current = failure; current != null;
+          current = current.getCause() == current ? null : current.getCause()) {
+        if (current instanceof TimeoutException) return EVENT_HISTORY_READY_TIMEOUT;
+      }
+      return UNSPECIFIED;
+    }
+  }
+
   /** Startup failed; callers retain the factory until this completion has settled successfully. */
   public static final class StartupException extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
     private final Pending pending;
+    private final StartupFailure reason;
 
     private StartupException(Throwable cause, CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
       this.pending = pending;
+      this.reason = StartupFailure.forCause(cause);
+    }
+
+    public StartupFailure reason() { return reason; }
+
+    public static StartupException forTesting(Throwable cause) {
+      return new StartupException(cause, CompletableFuture.completedFuture(null), null);
     }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
