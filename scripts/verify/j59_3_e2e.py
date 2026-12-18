@@ -320,7 +320,6 @@ def parse_source_descriptor(path: Path, candidate_sha: str) -> ExpectedSource:
     ):
         raise E2EError("J59.3 source descriptor repository is invalid")
     j591_pr = _positive_integer(value.get("j591_pr"), "j591_pr")
-    j592_pr = J592_PR
     j591_head = _sha(value.get("j591_head"), "j591_head")
     j591_base = _sha(value.get("j591_base"), "j591_base")
     j591_tree = _sha(value.get("j591_tree"), "j591_tree")
@@ -356,8 +355,6 @@ def parse_source_descriptor(path: Path, candidate_sha: str) -> ExpectedSource:
     digest = value.get("artifact_digest")
     if not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise E2EError("J59.3 source descriptor artifact digest is invalid")
-    if not _is_git_sha(candidate_sha):
-        raise E2EError("candidate checkout SHA is invalid")
     return ExpectedSource(
         repository=repository,
         j591=PullRequestSource(j591_pr, j591_head, "", None, j591_base),
@@ -623,14 +620,34 @@ def _git_output(arguments: list[str], repository_root: Path) -> str:
     return completed.stdout.decode("ascii", errors="strict").strip()
 
 
-def candidate_tree_sha(candidate_sha: str, repository_root: Path) -> str:
+def candidate_tree_sha(
+    candidate_sha: str, repository_root: Path, *, repository: str | None = None,
+) -> str:
     if not _is_git_sha(candidate_sha):
         raise E2EError("candidate checkout SHA is invalid")
     checkout_sha = _git_output(["rev-parse", "HEAD"], repository_root)
+    if not _is_git_sha(checkout_sha):
+        raise E2EError("candidate checkout SHA is invalid")
+    if checkout_sha != candidate_sha:
+        if repository is None:
+            raise E2EError("candidate SHA does not match the checked out candidate")
+        _require_merge_parent(repository, checkout_sha, candidate_sha)
     tree_sha = _git_output(["rev-parse", "--verify", f"{checkout_sha}^{{tree}}"], repository_root)
     if not _is_git_sha(tree_sha):
         raise E2EError("candidate Git tree identity is invalid")
     return tree_sha
+
+
+def _require_merge_parent(repository: str, checkout_sha: str, candidate_sha: str) -> None:
+    commit = _api_json(
+        f"https://api.github.com/repos/{repository}/commits/{checkout_sha}", None,
+    )
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    parent_shas = [
+        item.get("sha") for item in parents if isinstance(item, dict)
+    ] if isinstance(parents, list) else []
+    if len(parent_shas) != 2 or candidate_sha not in parent_shas:
+        raise E2EError("candidate SHA does not match the checked out candidate")
 
 
 def _git_tree_sha(revision: str, repository_root: Path) -> str:
@@ -670,7 +687,9 @@ def _resolve_trusted_source(
     ) != "":
         raise E2EError("candidate does not contain the merged J59.2 source")
     source = TrustedSource(repository, j591, current_j592)
-    tree_sha = candidate_tree_sha(candidate_sha, repository_root)
+    tree_sha = candidate_tree_sha(
+        candidate_sha, repository_root, repository=repository,
+    )
     return source, tree_sha
 
 
@@ -1613,7 +1632,7 @@ def verify_saved_artifact(
     return identity
 
 
-def main(argv: list[str] | None = None) -> int:
+def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
@@ -1636,102 +1655,125 @@ def main(argv: list[str] | None = None) -> int:
                         default=os.environ.get("J59_E2E_CREDENTIAL_FILE"))
     parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
     parser.add_argument("--result", type=Path)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _resolve_source_command(args: argparse.Namespace, repository_root: Path) -> None:
+    if (args.source is None or args.repository is None
+            or not _is_git_sha(args.candidate_sha)):
+        raise E2EError("source output, repository, and candidate SHA are required")
+    try:
+        expected = _discover_successful_source(
+            args.repository, args.candidate_sha, os.environ.get("GH_TOKEN", ""),
+            repository_root,
+        )
+    except (E2EError, OSError, urllib.error.URLError) as failure:
+        _write_source_failure(args.source, args.candidate_sha, failure)
+        raise
+    args.source.parent.mkdir(parents=True, exist_ok=True)
+    args.source.write_text(
+        json.dumps(_source_descriptor_value(expected), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps({
+        "j591_head": expected.j591.head_sha,
+        "run_id": expected.run_id,
+        "run_attempt": expected.run_attempt,
+        "artifact_digest": expected.artifact_digest,
+    }))
+
+
+def _fetch_command(args: argparse.Namespace, repository_root: Path) -> None:
+    if args.output is None or args.source is None:
+        raise E2EError("artifact output directory and source descriptor are required")
+    expected = parse_source_descriptor(args.source, args.candidate_sha or "")
+    record = fetch_artifact(
+        expected, args.output, os.environ.get("GH_TOKEN", ""),
+        args.candidate_sha or "", repository_root,
+    )
+    print(json.dumps({key: record[key] for key in (
+        "j591_head", "workflow_run_id", "workflow_run_attempt", "artifact_name",
+        "artifact_digest", "status",
+    )}))
+
+
+def _validate_report_command(args: argparse.Namespace, repository_root: Path) -> None:
+    if (args.report is None or args.provenance is None or args.workspace is None
+            or args.source is None):
+        raise E2EError(
+            "report, workspace, source descriptor, and provenance inputs are required",
+        )
+    expected = parse_source_descriptor(args.source, args.candidate_sha or "")
+    provenance = parse_json(args.provenance)
+    expected_identity = verify_saved_artifact(
+        expected, args.workspace, os.environ.get("GH_TOKEN", ""),
+        args.candidate_sha or "", provenance, repository_root,
+    )
+    validate_report(
+        parse_json(args.report), args.candidate_sha or "", provenance, expected_identity,
+    )
+    (args.workspace / "j59-1-artifact.zip").unlink(missing_ok=True)
+    print(json.dumps({"status": "passed", "report": args.report.name}))
+
+
+def _failure_report_command(args: argparse.Namespace, _repository_root: Path) -> None:
+    if args.report is None:
+        raise E2EError("failure report output path is required")
+    provenance_path = args.workspace / "provenance.json" if args.workspace else None
+    provenance = (
+        parse_json(provenance_path)
+        if provenance_path is not None and provenance_path.is_file() else None
+    )
+    if provenance is not None:
+        try:
+            _validated_report_identity(provenance)
+        except E2EError:
+            provenance = None
+    report = failure_report(
+        args.candidate_sha or "", args.failure_stage, args.failure_class,
+        verified_identity=provenance,
+    )
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_client_command(args: argparse.Namespace, repository_root: Path) -> None:
+    if args.endpoint is None or args.ca_file is None or args.credential_file is None:
+        raise E2EError("endpoint, trusted CA, and temporary credential inputs are required")
+    result_file = args.result
+    if result_file is None and args.output is not None:
+        result_file = args.output / "scenario-result.json"
+    if result_file is None:
+        raise E2EError("scenario result path is required")
+    run_client(
+        args.endpoint, args.ca_file, args.credential_file, args.run_id, result_file,
+        root=repository_root,
+    )
+    print(json.dumps({"status": "passed", "result": result_file.name}))
+
+
+COMMAND_HANDLERS = {
+    "resolve-source": _resolve_source_command,
+    "fetch": _fetch_command,
+    "validate-report": _validate_report_command,
+    "failure-report": _failure_report_command,
+    "run-client": _run_client_command,
+}
+
+
+def _dispatch_command(args: argparse.Namespace, repository_root: Path) -> None:
+    COMMAND_HANDLERS[args.command](args, repository_root)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _argument_parser().parse_args(argv)
     repository_root = Path(__file__).resolve().parents[2]
     try:
-        if args.command == "resolve-source":
-            if (args.source is None or args.repository is None
-                    or not _is_git_sha(args.candidate_sha)):
-                raise E2EError(
-                    "source output, repository, and candidate SHA are required",
-                )
-            try:
-                expected = _discover_successful_source(
-                    args.repository, args.candidate_sha, os.environ.get("GH_TOKEN", ""),
-                    repository_root,
-                )
-            except (E2EError, OSError, urllib.error.URLError) as failure:
-                _write_source_failure(args.source, args.candidate_sha, failure)
-                raise
-            args.source.parent.mkdir(parents=True, exist_ok=True)
-            args.source.write_text(
-                json.dumps(_source_descriptor_value(expected), indent=2) + "\n",
-                encoding="utf-8",
-            )
-            print(json.dumps({
-                "j591_head": expected.j591.head_sha,
-                "run_id": expected.run_id,
-                "run_attempt": expected.run_attempt,
-                "artifact_digest": expected.artifact_digest,
-            }))
-            return 0
-        if args.command == "fetch":
-            if args.output is None or args.source is None:
-                raise E2EError("artifact output directory and source descriptor are required")
-            expected = parse_source_descriptor(args.source, args.candidate_sha or "")
-            record = fetch_artifact(
-                expected, args.output, os.environ.get("GH_TOKEN", ""),
-                args.candidate_sha or "", repository_root,
-            )
-            print(json.dumps({key: record[key] for key in (
-                "j591_head", "workflow_run_id", "workflow_run_attempt", "artifact_name",
-                "artifact_digest", "status",
-            )}))
-            return 0
-        if args.command == "validate-report":
-            if (args.report is None or args.provenance is None or args.workspace is None
-                    or args.source is None):
-                raise E2EError(
-                    "report, workspace, source descriptor, and provenance inputs are required",
-                )
-            expected = parse_source_descriptor(args.source, args.candidate_sha or "")
-            provenance = parse_json(args.provenance)
-            expected_identity = verify_saved_artifact(
-                expected, args.workspace, os.environ.get("GH_TOKEN", ""),
-                args.candidate_sha or "", provenance, repository_root,
-            )
-            validate_report(
-                parse_json(args.report), args.candidate_sha or "", provenance,
-                expected_identity,
-            )
-            (args.workspace / "j59-1-artifact.zip").unlink(missing_ok=True)
-            print(json.dumps({"status": "passed", "report": args.report.name}))
-            return 0
-        if args.command == "failure-report":
-            if args.report is None:
-                raise E2EError("failure report output path is required")
-            provenance_path = args.workspace / "provenance.json" if args.workspace else None
-            provenance = (
-                parse_json(provenance_path)
-                if provenance_path is not None and provenance_path.is_file() else None
-            )
-            if provenance is not None:
-                try:
-                    _validated_report_identity(provenance)
-                except E2EError:
-                    provenance = None
-            report = failure_report(
-                args.candidate_sha or "", args.failure_stage, args.failure_class,
-                verified_identity=provenance,
-            )
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            return 0
-        if args.endpoint is None or args.ca_file is None or args.credential_file is None:
-            raise E2EError("endpoint, trusted CA, and temporary credential inputs are required")
-        result_file = args.result
-        if result_file is None and args.output is not None:
-            result_file = args.output / "scenario-result.json"
-        if result_file is None:
-            raise E2EError("scenario result path is required")
-        run_client(args.endpoint, args.ca_file, args.credential_file, args.run_id,
-                   result_file, root=Path(__file__).resolve().parents[2])
-        print(json.dumps({"status": "passed", "result": result_file.name}))
+        _dispatch_command(args, repository_root)
         return 0
     except (E2EError, OSError, zipfile.BadZipFile) as failure:
         print(f"J59.3 artifact verification failed: {failure}", file=sys.stderr)
         return 2
-    return 2
 
 
 if __name__ == "__main__":

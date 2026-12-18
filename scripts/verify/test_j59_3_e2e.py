@@ -356,6 +356,40 @@ class ArtifactBindingTest(unittest.TestCase):
                 verify.candidate_tree_sha(TEST_CANDIDATE_SHA, Path(".")),
             )
 
+    def test_candidate_sha_must_match_the_checkout_or_a_merge_parent(self):
+        checkout_sha = "a" * 40
+        candidate_sha = "b" * 40
+        tree_sha = "c" * 40
+        with mock.patch.object(
+            verify, "_git_output",
+            side_effect=lambda args, _root: checkout_sha
+            if args[:2] == ["rev-parse", "HEAD"] else tree_sha,
+        ):
+            with self.assertRaisesRegex(
+                verify.E2EError, "candidate SHA does not match the checked out candidate",
+            ):
+                verify.candidate_tree_sha(candidate_sha, Path("."))
+            with mock.patch.object(
+                verify, "_api_json",
+                return_value={"parents": [{"sha": candidate_sha}, {"sha": TEST_BASE_SHA}]},
+            ):
+                self.assertEqual(
+                    tree_sha,
+                    verify.candidate_tree_sha(
+                        candidate_sha, Path("."), repository=TEST_REPOSITORY,
+                    ),
+                )
+            with mock.patch.object(
+                verify, "_api_json",
+                return_value={"parents": [{"sha": TEST_BASE_SHA}, {"sha": TEST_J59_PREFIX}]},
+            ):
+                with self.assertRaisesRegex(
+                    verify.E2EError, "candidate SHA does not match the checked out candidate",
+                ):
+                    verify.candidate_tree_sha(
+                        candidate_sha, Path("."), repository=TEST_REPOSITORY,
+                    )
+
     def test_resolved_source_accepts_a_merge_checkout_with_verified_ancestry(self):
         expected = _expected_source()
         source = _trusted_source()
@@ -1484,6 +1518,14 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 verify.E2EError, r"failed at table-initialization-command-execution \(io-permission\)"):
             verify.validate_report(report, "f" * 40, _provenance())
 
+    def _assert_safe_failure_report(self, report, expected_pattern):
+        self.assertEqual("failed", report["status"])
+        report_text = json.dumps(report)
+        self.assertNotIn("credential", report_text)
+        self.assertNotIn("/private/keytab", report_text)
+        with self.assertRaisesRegex(verify.E2EError, expected_pattern):
+            verify.validate_report(report, "f" * 40, _provenance())
+
     def test_fixture_failure_marker_is_allowlisted_and_report_stays_failed(self):
         runner = self._load_runner()
         with tempfile.TemporaryDirectory() as temporary:
@@ -1508,13 +1550,12 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             )
             report = _failure_report("f" * 40, "table-initialization-command-execution",
                                            failure_class, failure_detail)
-            self.assertEqual("failed", report["status"])
-            report_text = json.dumps(report)
-            self.assertNotIn("credential", report_text)
-            self.assertNotIn("/private/keytab", report_text)
-            with self.assertRaisesRegex(verify.E2EError, "java-no-such-field"):
-                verify.validate_report(report, "f" * 40, _provenance())
+            self._assert_safe_failure_report(report, "java-no-such-field")
 
+    def test_fixture_failure_marker_rejects_unsafe_values(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
             marker.write_text("credential=/private/keytab", encoding="ascii")
             fallback_class, fallback_detail, fallback_state = runner["_fixture_failure_marker_info"](marker)
             self.assertEqual("command-exit", fallback_class)
@@ -1525,6 +1566,33 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             )
             self.assertIsNone(runner["_safe_failure_detail"](unsafe_failure))
 
+    def test_fixture_failure_marker_rejects_unsafe_timeout_state(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
+            marker.write_text(
+                "java-timeout\n"
+                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+                + "\nserver=10.0.0.1\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n"
+                "one-live-regionserver-no-hosted-regions\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+    def test_fixture_timeout_marker_allows_only_bounded_states(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
             marker.write_text(
                 "java-timeout\n"
                 "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n",
@@ -1566,26 +1634,6 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
             marker.write_text(
                 "java-timeout\n"
-                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
-                + "\nserver=10.0.0.1\n",
-                encoding="ascii",
-            )
-            self.assertEqual(
-                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
-            )
-
-            marker.write_text(
-                "java-timeout\n"
-                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n"
-                "one-live-regionserver-no-hosted-regions\n",
-                encoding="ascii",
-            )
-            self.assertEqual(
-                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
-            )
-
-            marker.write_text(
-                "java-timeout\n"
                 "j59-3-fixture:InitializeFixture#await.unbounded.tableIdentityActivation\n",
                 encoding="ascii",
             )
@@ -1598,6 +1646,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 ("java-timeout", None, None), runner["_fixture_failure_marker_info"](marker),
             )
 
+    def test_fixture_failure_marker_rejects_unsafe_paths(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
             marker.write_text(
                 "java-no-such-field\nClass org.apache.hadoop.hbase.Permission field at "
                 "/private/keytab",
@@ -1645,6 +1697,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 self.assertNotIn("private-table", category)
                 self.assertNotIn("private-detail", category)
 
+    def test_hbase_abort_log_exposes_only_allowlisted_java_exception(self):
+        runner = self._load_runner()
+        classify = runner["_hbase_log_failure_category"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
             abort_log = (
                 "ERROR ***** ABORTING region server server-name: private reason *****\n"
                 "java.lang.IllegalStateException: private stack message\n"
@@ -1677,6 +1734,22 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             ):
                 verify.validate_report(report, "f" * 40, _provenance())
 
+    def test_hbase_log_rejects_unbounded_abort_diagnostics(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
+            log.write_text(
+                "***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.NoClassDefFoundError: private=/secret/path\n",
+                encoding="utf-8",
+            )
+            _, _, missing_class = runner["_hbase_log_failure_diagnostics"](log, 0)
+            self.assertIsNone(missing_class)
+
+    def test_hbase_abort_log_preserves_only_allowlisted_missing_class(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
             abort_log = (
                 "ERROR ***** ABORTING region server server-name: private reason *****\n"
                 "java.lang.NoClassDefFoundError: "
@@ -1713,14 +1786,11 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             ):
                 verify.validate_report(report, "f" * 40, _provenance())
 
-            log.write_text(
-                "***** ABORTING region server server-name: private reason *****\n"
-                "java.lang.NoClassDefFoundError: private=/secret/path\n",
-                encoding="utf-8",
-            )
-            _, _, missing_class = runner["_hbase_log_failure_diagnostics"](log, 0)
-            self.assertIsNone(missing_class)
-
+    def test_hbase_log_window_and_unknown_categories(self):
+        runner = self._load_runner()
+        classify = runner["_hbase_log_failure_category"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
             log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
             start_offset = log.stat().st_size
             log.write_text(
@@ -1733,6 +1803,8 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             self.assertEqual("unknown", classify(log, 0))
             self.assertEqual("unknown", classify(log, None))
 
+    def test_hbase_failure_cause_category_rejects_unsafe_values(self):
+        runner = self._load_runner()
         timeout_failure = runner["FixtureCommandExitError"](
             "private command failure",
             "java-timeout",
