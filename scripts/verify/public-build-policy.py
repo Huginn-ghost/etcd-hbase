@@ -145,6 +145,7 @@ def require_ci_status_summary(block, job_ids):
         "WORKFLOW_PACKAGED_TESTS": dollar + "{{ needs.plan.outputs.packaged_tests }}",
         "WORKFLOW_CHECKOUT_SHA": dollar + "{{ github.sha }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
+        "STAGE_CANDIDATE_GATE_RESULT": dollar + "{{ needs.stage-candidate-gate.result }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
         "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
         "DOCS_RESULT": dollar + "{{ needs.docs-validation.result }}",
@@ -157,6 +158,31 @@ def require_ci_status_summary(block, job_ids):
             raise ValueError(f"CI summary is missing {name}")
     if "run: python3 scripts/verify/ci_impact.py --check-results\n" not in block:
         raise ValueError("CI summary must validate selected and skipped job results")
+
+
+def require_stage_candidate_gate(block):
+    required = (
+        "    if: ${{ github.event_name == 'pull_request' }}\n",
+        "    runs-on: ubuntu-24.04\n",
+        "      stage: ${{ steps.candidate.outputs.stage }}\n",
+        "      final_task: ${{ steps.candidate.outputs.final_task }}\n",
+        "      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}\n",
+        "      production_only: ${{ steps.candidate.outputs.production_only }}\n",
+        "          fetch-depth: 0\n",
+        "          persist-credentials: false\n",
+        "          EVENT_PATH: ${{ github.event_path }}\n",
+        "          REPOSITORY: ${{ github.repository }}\n",
+        "          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+        "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
+        "python3 -B scripts/verify/stage_acceptance.py validate-pr\n",
+        '--event "$EVENT_PATH"\n',
+        '--repository "$REPOSITORY"\n',
+        '--base "$BASE_SHA"\n',
+        '--head "$HEAD_SHA"\n',
+        '--output "$GITHUB_OUTPUT"',
+    )
+    if any(item not in block for item in required):
+        raise ValueError("CI must validate stage-candidate pull requests before selection")
 
 
 def multi_job_summary_policy(workflow, content, validation_job_ids):
@@ -248,7 +274,7 @@ def _maven_orchestration_policy(cache_jobs):
         re.MULTILINE,
     )
     if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
-            or "    needs: [plan, maven-dependencies]\n" not in block
+            or "    needs: [stage-candidate-gate, plan, maven-dependencies]\n" not in block
             or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in block
             or "needs.maven-dependencies.result == 'success'" not in block
             or "          cache-read-only: true\n" not in block
@@ -404,25 +430,11 @@ def ci_orchestration_policy(root, content=None):
         "      stage:\n"
         "        description: 阶段候选\n"
         "        required: true\n"
-        "        type: choice\n"
-        "        options:\n"
-        "          - M0\n"
-        "          - M1\n"
-        "          - M2\n"
-        "          - M3\n"
-        "          - M4\n"
-        "          - M5\n"
+        "        type: string\n"
         "      final_task:\n"
         "        description: 阶段最终任务声明\n"
         "        required: true\n"
-        "        type: choice\n"
-        "        options:\n"
-        "          - J09\n"
-        "          - J19\n"
-        "          - J29\n"
-        "          - J36\n"
-        "          - J47\n"
-        "          - J59.5\n"
+        "        type: string\n"
         "      candidate_sha:\n"
         "        description: 要运行全量验证的完整候选 commit SHA\n"
         "        required: true\n"
@@ -430,7 +442,7 @@ def ci_orchestration_policy(root, content=None):
     )
     events = content.partition("on:\n")[2].partition("\n\npermissions:\n")[0]
     if events != expected_events:
-        raise ValueError("CI must run for main pushes, main PRs, and merge queue checks only")
+        raise ValueError("CI triggers and extensible stage inputs must match the public policy")
 
     reusable_workflows = {MAVEN_PREPARATION, *CI_WORKFLOW_CALLS.values()}
     for reusable_workflow in reusable_workflows:
@@ -442,14 +454,20 @@ def ci_orchestration_policy(root, content=None):
 
     jobs = workflow_job_blocks(content)
     expected_job_ids = {
-        "plan", "maven-dependencies", "shared-unit-tests", "docs-validation", "ci-result",
+        "stage-candidate-gate", "plan", "maven-dependencies", "shared-unit-tests",
+        "docs-validation", "ci-result",
         *CI_WORKFLOW_CALLS,
     }
     if set(jobs) != expected_job_ids:
         raise ValueError("CI orchestration must call every expected verification workflow exactly once")
 
+    require_stage_candidate_gate(jobs["stage-candidate-gate"])
+
     plan = jobs["plan"]
     if ("    name: CI · 计算影响范围\n" not in plan
+            or "    needs: [stage-candidate-gate]\n" not in plan
+            or "needs.stage-candidate-gate.result != 'failure'" not in plan
+            or "needs.stage-candidate-gate.result != 'cancelled'" not in plan
             or "python3 scripts/verify/test_ci_impact.py\n" not in plan
             or "python3 scripts/verify/ci_impact.py" not in plan
             or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan
@@ -472,11 +490,20 @@ def ci_orchestration_policy(root, content=None):
     )
     focused_step = shared_tests.partition("      - name: 执行并核对定向 Maven 测试\n")[2].partition("      - name:")[0]
     shared_step = shared_tests.partition("      - name: 执行与任务门禁共用映射的单元测试\n")[2]
-    if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
+    stage_inputs = (
+        "          STAGE: " + dollar
+        + "{{ inputs.stage || needs.stage-candidate-gate.outputs.stage || '' }}\n",
+        "          FINAL_TASK: " + dollar
+        + "{{ inputs.final_task || needs.stage-candidate-gate.outputs.final_task || '' }}\n",
+        "          CANDIDATE_SHA: " + dollar
+        + "{{ inputs.candidate_sha || needs.stage-candidate-gate.outputs.candidate_sha || '' }}\n",
+    )
+    if ("    needs: [stage-candidate-gate, plan, maven-dependencies]\n" not in shared_tests
             or job_condition not in shared_tests.partition("    steps:\n")[0]
             or "        if: needs.plan.outputs.focused_tests != '[]'\n" not in focused_step
             or "--run-focused-tests" not in focused_step
             or "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n" not in shared_step
+            or any(item not in shared_step for item in stage_inputs)
             or "--run-shared-unit-tests" not in shared_step):
         raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
@@ -524,7 +551,8 @@ def ci_orchestration_policy(root, content=None):
 
     summary = jobs["ci-result"]
     expected_summary_jobs = [
-        "plan", "maven-dependencies", "shared-unit-tests", "docs-validation", *CI_WORKFLOW_CALL_ORDER,
+        "plan", "stage-candidate-gate", "maven-dependencies", "shared-unit-tests",
+        "docs-validation", *CI_WORKFLOW_CALL_ORDER,
     ]
     require_ci_status_summary(summary, expected_summary_jobs)
     return {
@@ -532,6 +560,7 @@ def ci_orchestration_policy(root, content=None):
         "maven_consumer_workflows": len(MAVEN_CONSUMER_WORKFLOWS),
         "maven_validation_jobs": MAVEN_VALIDATION_JOB_COUNT,
         "stable_summary_gate": True,
+        "stage_candidate_gate": True,
         "j09_independent": True,
     }
 
