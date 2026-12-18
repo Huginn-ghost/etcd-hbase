@@ -387,7 +387,7 @@ class SecureRuntimeFixture:
             "credential_reference": "secret://bootstrap/service-identity",
         })
         group = initialization["table_groups"][0]
-        group.update({"hbase_profile_id": "secure-hbase", "identity_provider_id": "secure-hbase-provider"})
+        group.update({"hbase_profile_id": "secure-hbase", "identity_provider_id": "hbase"})
         return initialization
 
     def _server_config(self, values: dict[str, str], endpoint: str, namespace: str,
