@@ -24,6 +24,22 @@ def revision(value):
     return value
 
 
+def matches_pull_request_integration(root, checkout, head, parents, event_base):
+    if checkout == head:
+        return "pr-head"
+    if len(parents) != 2 or parents[1] != head:
+        raise ValueError("checkout does not match the pull request integration")
+    integration_base = parents[0]
+    if integration_base != event_base:
+        result = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", event_base, integration_base],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            raise ValueError("pull request integration base does not follow the event base")
+    return "pr-merge"
+
+
 def capture(root, event=None):
     checkout = revision(git(root, "rev-parse", "HEAD"))
     parents = [revision(line.split()[1]) for line in git(root, "cat-file", "-p", checkout).split("\n\n", 1)[0].splitlines() if line.startswith("parent ")]
@@ -31,9 +47,7 @@ def capture(root, event=None):
     if pull_request is not None:
         base = revision(pull_request["base"]["sha"])
         head = revision(pull_request["head"]["sha"])
-        if checkout != head and parents != [base, head]:
-            raise ValueError("checkout does not match the pull request integration")
-        checkout_kind = "pr-head" if checkout == head else "pr-merge"
+        checkout_kind = matches_pull_request_integration(root, checkout, head, parents, base)
     else:
         base = git(root, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", optional=True) if event is None else None
         head = checkout
