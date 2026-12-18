@@ -34,6 +34,17 @@ def parse_json(path: Path) -> Any:
 
 
 SCHEMA_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
+MAX_UNSIGNED_LONG = (1 << 64) - 1
+
+
+def is_nonzero_unsigned_long_decimal(value: Any) -> bool:
+    if not isinstance(value, str) or re.fullmatch(r"\+?[0-9]+", value) is None:
+        return False
+    try:
+        parsed = int(value, 10)
+    except ValueError:
+        return False
+    return 0 < parsed <= MAX_UNSIGNED_LONG
 
 
 def _json_identity(value: Any) -> Any:
@@ -234,6 +245,10 @@ class J59QuickstartTest(unittest.TestCase):
         self.assertEqual("kerberos-password", endpoint["authenticator_id"])
         self.assertTrue(endpoint["credential_versions"])
         self.assertEqual("local", auth["endpoint_bindings"][0]["table_group_id"])
+
+    def test_secure_inventory_uses_durable_table_group_identity(self) -> None:
+        server = parse_json(CONFIGS / "secure-server.json")
+        endpoint_cluster_id = server["authentication"]["client_profiles"][0]["cluster_id"]
         inventory = parse_json(CONFIGS / "secure-inventory.json")
         self.assertEqual({"groups"}, set(inventory))
         self.assertEqual(1, len(inventory["groups"]))
@@ -241,7 +256,28 @@ class J59QuickstartTest(unittest.TestCase):
         self.assertEqual({"configuration_file", "table_group_id", "cluster_id", "enabled"}, set(group))
         self.assertTrue(group["configuration_file"].startswith("/"))
         self.assertEqual("local", group["table_group_id"])
-        self.assertEqual(endpoint["cluster_id"], group["cluster_id"])
+        self.assertEqual("replace-with-actual-hbase-cluster-id", endpoint_cluster_id)
+        self.assertEqual(
+            "replace-with-actual-nonzero-uint64-decimal-table-group-id", group["cluster_id"]
+        )
+        self.assertNotEqual(endpoint_cluster_id, group["cluster_id"])
+        self.assertFalse(is_nonzero_unsigned_long_decimal(group["cluster_id"]))
+        backend_cluster_id_example = "hbase-cluster-uuid"
+        table_group_cluster_id_example = str(MAX_UNSIGNED_LONG)
+        self.assertNotEqual(backend_cluster_id_example, table_group_cluster_id_example)
+        self.assertFalse(is_nonzero_unsigned_long_decimal(backend_cluster_id_example))
+        self.assertTrue(is_nonzero_unsigned_long_decimal(table_group_cluster_id_example))
+        self.assertTrue(is_nonzero_unsigned_long_decimal("+1"))
+        for invalid in (
+            "0",
+            "+0",
+            "-1",
+            str(MAX_UNSIGNED_LONG + 1),
+            backend_cluster_id_example,
+            "replace-with-actual-hbase-cluster-id",
+        ):
+            with self.subTest(cluster_id=invalid):
+                self.assertFalse(is_nonzero_unsigned_long_decimal(invalid))
         self.assertIs(group["enabled"], True)
 
     def test_docs_state_scope_credentials_and_shutdown(self) -> None:
@@ -259,6 +295,12 @@ class J59QuickstartTest(unittest.TestCase):
             "`KERBEROS_KEYTAB` 引用指向原始 keytab 文件，不采用此文本格式", secure
         )
         self.assertIn("恰好 32 个随机字节的原始 key", secure)
+        self.assertIn("业务表组的持久身份", secure)
+        self.assertIn("HBase 后端集群 ID", secure)
+        self.assertIn("不要把 HBase 后端 ID 复制到清单", secure)
+        self.assertIn("ClusterMetrics.Option.CLUSTER_ID", secure)
+        self.assertIn("已完成的受控 bootstrap 输出", secure)
+        self.assertIn("Long.parseUnsignedLong", secure)
         self.assertIn("UNIMPLEMENTED", secure)
         self.assertIn("不宣称真实 KDC/HBase 验收", secure)
         for command in ("m3-admin.sh", "runtime-server.sh"):

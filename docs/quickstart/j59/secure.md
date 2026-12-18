@@ -12,7 +12,11 @@
 - server TLS 证书、私钥、HBase client 配置、Kerberos keytab、用户凭据和 credential-encryption key 通过部署方 secret mount 提供。配置中的 `secret://` 只是相对于 `secret_directory` 的引用；文件内容不进仓库。`CREDENTIAL_REFERENCE` 的密码凭据文件采用第一行完整 principal、换行后密码的格式；`KERBEROS_KEYTAB` 引用指向原始 keytab 文件，不采用此文本格式。credential-encryption key 是恰好 32 个随机字节的原始 key。引用文件需只对 owner 可读。
 - listener 证书包含 `127.0.0.1` 的 IP SAN；客户端信任对应 CA。安全配置的 host、端口、namespace、cluster ID、principal、realm、文件路径和 ACL 均须替换为实际隔离环境中的值。
 
-[`secure-server.json`](../../../config/examples/j59/secure-server.json) 是配置模板，不是可直接启动的环境清单。[`secure-inventory.json`](../../../config/examples/j59/secure-inventory.json) 也是模板；将它的 `configuration_file` 改成服务配置的绝对路径，并把 `cluster_id` 改为与 endpoint client profile 相同的实际 HBase cluster ID。`EXAMPLE.INVALID` 和 `replace-with-actual-hbase-cluster-id` 都是必须替换的占位值。模板没有任何真实口令、keytab、私钥或加密 key。认证字段遵循当前服务配置 schema；不要添加 `advertise`、`auth_mode` 或其他不存在的路由字段。
+[`secure-server.json`](../../../config/examples/j59/secure-server.json) 是配置模板，不是可直接启动的环境清单。[`secure-inventory.json`](../../../config/examples/j59/secure-inventory.json) 也是模板；将它的 `configuration_file` 改成服务配置的绝对路径，并把 `cluster_id` 改成该业务表组的持久身份。该值必须是非零 unsigned 64-bit ID 的十进制表示；使用已完成的受控 bootstrap 输出中的 `cluster_id`，已有表组则沿用其持久身份，不要重新生成、随机指定或硬编码。
+
+清单中的 `groups[].cluster_id` 与 endpoint client profile 的 `cluster_id` 含义不同。前者是业务表组持久身份；`AuthRegistryInventory` 使用 `Long.parseUnsignedLong` 解析并拒绝 0。运行时也从表组持久身份记录读取此值，并将它用于认证 dataset。后者是 HBase 后端集群 ID，必须与 HBase `ClusterMetrics.Option.CLUSTER_ID` 返回值相同。不要把 HBase 后端 ID 复制到清单，也不要用清单值替换 endpoint 配置。`table_group_id`（本例中的 `local`）是另一项逻辑名称。
+
+`secure-server.json` 中的 `replace-with-actual-hbase-cluster-id` 和 `secure-inventory.json` 中的 `replace-with-actual-nonzero-uint64-decimal-table-group-id` 是不同字段的占位值，均须替换。模板没有任何真实口令、keytab、私钥或加密 key。认证字段遵循当前服务配置 schema；不要添加 `advertise`、`auth_mode` 或其他不存在的路由字段。
 
 完成新环境所需的受控 HBase bootstrap 后，在启动 listener 前检查并初始化认证部署清单。若 `status` 返回 `initialized=true`，不要重复初始化。`auth-registry initialize` 是一次性写操作；只有状态未初始化且 `plan` 输出与实际单表组一致时才执行。若写入返回失败或结果未知，先运行 `status` 检查，不要直接重试：
 
