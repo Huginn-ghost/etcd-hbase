@@ -89,6 +89,13 @@ SAFE_FAILURE_DETAIL = re.compile(
     r"[A-Za-z_$][A-Za-z0-9_$]{0,63}#[A-Za-z_$][A-Za-z0-9_$]{0,63}\."
     r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 )
+CLEANUP_FAILURE_DETAILS = frozenset({
+    "j59-3-fixture:cleanup.services",
+    "j59-3-fixture:cleanup.hbase",
+    "j59-3-fixture:cleanup.image",
+    "j59-3-fixture:cleanup.secret-link",
+    "j59-3-fixture:cleanup.secret-ownership",
+})
 TABLE_GROUP_CREATE_TIMEOUT_DETAIL = (
     "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable"
 )
@@ -1388,6 +1395,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
 def _valid_failure_detail(failure_class: str, failure_detail: object) -> bool:
     if not isinstance(failure_detail, str):
         return False
+    if failure_class == "fixture":
+        return failure_detail in CLEANUP_FAILURE_DETAILS
     if failure_class == "java-timeout":
         return failure_detail in SAFE_TIMEOUT_FAILURE_DETAILS
     if failure_class != "java-no-such-field":
