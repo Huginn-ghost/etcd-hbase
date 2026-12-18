@@ -535,6 +535,17 @@ def _api_array(url: str, token: str | None) -> list[object]:
     return parsed
 
 
+def _github_commit_tree(repository: str, revision: str) -> str:
+    value = _api_json(
+        f"https://api.github.com/repos/{repository}/git/commits/{revision}", None,
+    )
+    tree = value.get("tree")
+    tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+    if not _is_git_sha(tree_sha):
+        raise E2EError("GitHub commit tree identity is invalid")
+    return tree_sha
+
+
 def _resolve_pull_request(repository: str, number: int) -> PullRequestSource:
     api = f"https://api.github.com/repos/{repository}"
     pull_request = _api_json(f"{api}/pulls/{number}", None)
@@ -644,9 +655,9 @@ def _resolve_trusted_source(
     current_j592 = _resolve_merged_pull_request(repository, J592_PR)
     if current_j592.head_sha != expected.j592.head_sha or current_j592.base_sha != expected.j592.base_sha:
         raise E2EError("J59.2 PR changed after the source descriptor was created")
-    if _git_tree_sha(expected.j591.head_sha, repository_root) != expected.j591_tree:
+    if _github_commit_tree(repository, expected.j591.head_sha) != expected.j591_tree:
         raise E2EError("J59.1 source tree does not match the expected source descriptor")
-    if _git_tree_sha(expected.j592.head_sha, repository_root) != expected.j592_tree:
+    if _github_commit_tree(repository, expected.j592.head_sha) != expected.j592_tree:
         raise E2EError("J59.2 source tree does not match the expected source descriptor")
     if _git_tree_sha(expected.j59_build_head, repository_root) != expected.j59_build_tree:
         raise E2EError("J59 build tree does not match the expected source descriptor")
@@ -777,9 +788,9 @@ def _discover_successful_source(
     merged_j592 = _resolve_merged_pull_request(repository, J592_PR)
     prefix = merged_j592.head_sha
     j591 = _resolve_pull_request(repository, J591_PR)
-    j591_tree = _git_tree_sha(j591.head_sha, repository_root)
+    j591_tree = _github_commit_tree(repository, j591.head_sha)
     j59_tree = _git_tree_sha(prefix, repository_root)
-    j592_tree = _git_tree_sha(prefix, repository_root)
+    j592_tree = _github_commit_tree(repository, prefix)
     j592 = PullRequestSource(
         J592_PR, merged_j592.head_sha, merged_j592.head_ref,
         merged_j592.head_repository, merged_j592.base_sha,
