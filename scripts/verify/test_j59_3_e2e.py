@@ -1033,8 +1033,25 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with self.assertRaises(runner["FixtureCleanupError"]) as captured:
             fixture._cleanup_owned_resources()
         self.assertEqual(["services", "hbase", "image", "link", "ownership"], calls)
-        self.assertEqual("cleanup", fixture.failure_stage)
+        self.assertEqual("package-runtime", fixture.failure_stage)
         self.assertEqual("j59-3-fixture:cleanup.hbase", captured.exception.failure_detail)
+
+    def test_cleanup_failure_after_successful_execution_uses_the_cleanup_stage(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "report-validation"
+        fixture._stop_all_services = mock.Mock(
+            side_effect=runner["FixtureError"]("private cleanup"),
+        )
+        fixture._stop_hbase = mock.Mock()
+        fixture._remove_image = mock.Mock()
+        fixture._remove_host_secret_link = mock.Mock()
+        fixture._restore_image_secret_ownership = mock.Mock()
+
+        with self.assertRaises(runner["FixtureCleanupError"]):
+            fixture._cleanup_owned_resources()
+
+        self.assertEqual("cleanup", fixture.failure_stage)
 
     def test_cleanup_failure_reports_only_an_allowlisted_operation(self):
         runner = self._load_runner()
