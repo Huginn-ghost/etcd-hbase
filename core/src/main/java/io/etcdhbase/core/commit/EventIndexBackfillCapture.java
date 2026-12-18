@@ -75,13 +75,12 @@ public final class EventIndexBackfillCapture {
         throw new IllegalStateException("first legacy decision differs from the captured revision");
       }
       if (checkpoint.firstSequence() == 1) return CompletableFuture.completedFuture(null);
-      return read.apply(checkpoint.firstSequence() - 1).thenAccept(previous -> {
-        if (previous.sequence() != checkpoint.firstSequence() - 1
-            || previous.revision() != first.baseRevision()
-            || previous.revision() >= checkpoint.compactRevision()) {
-          throw new IllegalStateException("captured interval skips retained legacy history");
-        }
-      });
+      // The first retained decision crosses the compact boundary; an older decision is
+      // intentionally outside the captured interval and may already be physically unavailable.
+      if (first.baseRevision() >= checkpoint.compactRevision()) {
+        throw new IllegalStateException("captured interval skips retained legacy history");
+      }
+      return CompletableFuture.completedFuture(null);
     }).thenCompose(ignored -> read.apply(checkpoint.upperSequence()))
         .thenAccept(last -> {
           if (last.sequence() != checkpoint.upperSequence()

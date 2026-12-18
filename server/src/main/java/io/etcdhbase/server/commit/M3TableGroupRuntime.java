@@ -30,6 +30,7 @@ import io.etcdhbase.core.commit.RecoveryManager;
 import io.etcdhbase.core.commit.ResultPreparation;
 import io.etcdhbase.core.commit.SharedEventTailer;
 import io.etcdhbase.core.commit.SelectedSequenceReader;
+import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.UnchangedRangeProof;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
@@ -1537,16 +1538,23 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public enum StartupFailure {
     UNSPECIFIED,
     ACTIVATION,
-    ACTIVATION_TIMEOUT;
+    ACTIVATION_TIMEOUT,
+    EVENT_HISTORY_READY_TIMEOUT,
+    STALE_HISTORY;
 
     static StartupFailure forCause(Throwable failure) {
+      boolean historyReadyTimeout = false;
       for (Throwable cause : FailureCauseChain.from(failure)) {
+        if (cause instanceof SnapshotPinManager.RegistrationFloorExceeded) {
+          return STALE_HISTORY;
+        }
         if (cause instanceof BackendIdentityException identity) {
           return identity.reason() == BackendIdentityException.Reason.TIMEOUT
               ? ACTIVATION_TIMEOUT : ACTIVATION;
         }
+        historyReadyTimeout |= cause instanceof TimeoutException;
       }
-      return UNSPECIFIED;
+      return historyReadyTimeout ? EVENT_HISTORY_READY_TIMEOUT : UNSPECIFIED;
     }
   }
 

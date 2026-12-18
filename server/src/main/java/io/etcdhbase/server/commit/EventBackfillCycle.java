@@ -156,8 +156,10 @@ final class EventBackfillCycle {
       EventIndexBackfillCheckpoint checkpoint;
       EventBackfillWindow window;
       if (current.isEmpty()) {
+        var floors = pins.readBoundary(windowScope.scope).join();
         checkpoint = new EventIndexBackfillPlanner(stores.control(), stores.decisions())
-            .plan(owner, pins.namespace().orElseThrow(), pins.registryIdentity(), windowScope.scope, budget).join();
+            .plan(owner, pins.namespace().orElseThrow(), pins.registryIdentity(), floors,
+                windowScope.scope, budget).join();
         window = new EventIndexBackfillCapture(pins, stores.control(), stores.decisions())
             .open(checkpoint, authorization, windowScope.scope, budget).join();
       } else {
