@@ -708,11 +708,11 @@ class SecureRuntimeFixture:
             )
         except (OSError, subprocess.SubprocessError) as failure:
             raise FixtureError("published runtime container removal did not complete") from failure
-        if result.returncode != 0:
+        if result.returncode != 0 and not _container_is_confirmed_absent(result.stderr):
             try:
                 inspected = subprocess.run(
                     ["docker", "inspect", "--format", "{{.Id}}", name],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                     check=False, timeout=30,
                 )
             except (OSError, subprocess.SubprocessError) as failure:

@@ -1117,10 +1117,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         def inspect(command, **_kwargs):
             if command[-1] == "created":
                 return mock.Mock(returncode=0, stderr=b"")
-            return mock.Mock(
-                returncode=1,
-                stderr=b"Error: No such container: not-created",
-            )
+            return mock.Mock(returncode=1, stderr=b"Error: No such container: not-created")
 
         runtime_globals = fixture_type._adopt_container_after_failed_start.__globals__
         with mock.patch.dict(runtime_globals, {"subprocess": mock.Mock()}):
@@ -1163,6 +1160,39 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertEqual({"first", "second"}, set(attempted))
         self.assertIn("first", fixture.containers)
         self.assertEqual("j59-3-fixture:cleanup.services", cleanup.failure_detail)
+
+    def test_container_removal_keeps_ownership_when_absence_is_unknown(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.containers = {"unresolved"}
+        responses = (
+            mock.Mock(returncode=1, stderr=b"daemon unavailable"),
+            mock.Mock(returncode=1, stderr=b"daemon unavailable"),
+        )
+        with mock.patch.object(
+            fixture_type._remove_container.__globals__["subprocess"],
+            "run", side_effect=responses,
+        ):
+            with self.assertRaises(runner["FixtureError"]):
+                fixture._remove_container("unresolved")
+        self.assertEqual({"unresolved"}, fixture.containers)
+
+    def test_container_removal_releases_ownership_only_after_confirmed_absence(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.containers = {"removed"}
+        responses = (
+            mock.Mock(returncode=1, stderr=b"removal interrupted"),
+            mock.Mock(returncode=1, stderr=b"Error: No such container: removed"),
+        )
+        with mock.patch.object(
+            fixture_type._remove_container.__globals__["subprocess"],
+            "run", side_effect=responses,
+        ):
+            fixture._remove_container("removed")
+        self.assertEqual(set(), fixture.containers)
 
     def test_owned_command_timeout_terminates_its_child_process_group(self):
         runner = self._load_runner()
