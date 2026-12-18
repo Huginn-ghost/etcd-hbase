@@ -12,6 +12,7 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -222,6 +223,17 @@ class RuntimeServerTest {
     String diagnostic = RuntimeServer.failureDiagnostic(
         new IOException(new IllegalArgumentException("sensitive")));
     assertEquals("category=io exception=IOException cause=IllegalArgumentException", diagnostic);
+  }
+
+  @Test
+  void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("sensitive", startup));
+
+    assertTrue(diagnostic.contains("startup_failure=ACTIVATION"), diagnostic);
+    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
   @Test

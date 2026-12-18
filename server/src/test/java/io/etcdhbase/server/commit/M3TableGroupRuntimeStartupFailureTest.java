@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.etcdhbase.server.commit.M3TableGroupRuntime.StartupFailure;
 import io.etcdhbase.spi.identity.BackendIdentityException;
-import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
 class M3TableGroupRuntimeStartupFailureTest {
@@ -26,7 +25,6 @@ class M3TableGroupRuntimeStartupFailureTest {
   }
 
   private static M3TableGroupRuntime.StartupException startupFixture(Throwable cause) {
-    return new M3TableGroupRuntime.StartupException(
-        cause, CompletableFuture.completedFuture(null), null);
+    return M3TableGroupRuntimeStartupFixture.startup(cause);
   }
 }

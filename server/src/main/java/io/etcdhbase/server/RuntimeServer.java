@@ -510,9 +510,6 @@ public final class RuntimeServer implements AutoCloseable {
   private static String startupFailure(Throwable failure) {
     var startup = FailureCauseChain.find(failure, M3TableGroupRuntime.StartupException.class);
     if (startup == null) return "";
-    if (FailureCauseChain.find(failure, BackendIdentityException.class) != null) {
-      return "";
-    }
     return " startup_failure=" + startup.reason();
   }
 
