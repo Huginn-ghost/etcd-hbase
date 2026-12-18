@@ -38,6 +38,7 @@ STARTUP_TIMEOUT_SECONDS = 360
 SHUTDOWN_TIMEOUT_SECONDS = 45
 MAX_HBASE_DIAGNOSTIC_BYTES = 512 * 1024
 MAX_COMMAND_DIAGNOSTIC_BYTES = 64 * 1024
+MAX_CONTAINER_LOG_LINES = 1000
 IO_FAILURE_CLASSES = {
     errno.EACCES: "io-permission",
     errno.EPERM: "io-permission",
@@ -335,9 +336,7 @@ class SecureRuntimeFixture:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if ready.is_file():
-                self.hbase_diagnostic_offset = _private_log_offset(
-                    self.logs / "secure-hbase-fixture.log",
-                )
+                self.hbase_diagnostic_offset = _private_log_offset(log)
                 return
             if self.fixture_process.poll() is not None:
                 break
@@ -536,7 +535,11 @@ class SecureRuntimeFixture:
         command.extend(("initialize", *options))
         plan_command = [*command[:4], "plan", *options]
         hbase_log = self.logs / "secure-hbase-fixture.log"
-        hbase_log_offset = _private_log_offset(hbase_log)
+        fixture_log = getattr(self, "fixture_log", None)
+        hbase_log_offset = (
+            _private_log_offset(fixture_log)
+            if hasattr(fixture_log, "fileno") else None
+        )
         try:
             self._run_private(
                 command, "published runtime authentication registry initialization", timeout=180,
@@ -587,8 +590,8 @@ class SecureRuntimeFixture:
         runtime = self.runtime_root / "runtime"
         binary = runtime / "etcd-hbase"
         log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
-        log_offset = _private_log_offset(log_path)
         log = log_path.open("ab")
+        log_offset = _private_log_offset(log)
         environment = dict(os.environ)
         environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'}"
         command = [str(binary), "--config", str(self._config_path(endpoint)),
@@ -1189,22 +1192,35 @@ def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
             if not stat.S_ISREG(metadata.st_mode) or start_offset > metadata.st_size:
                 return False
             log.seek(start_offset)
-            return b"data_readiness=READY" in log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+            while log.tell() < metadata.st_size:
+                current = log.tell()
+                chunk = log.read(min(MAX_COMMAND_DIAGNOSTIC_BYTES, metadata.st_size - current))
+                if not chunk:
+                    return False
+                if b"data_readiness=READY" in chunk:
+                    return True
+            return False
     except OSError:
         return False
 
 
 def _container_log_has_data_readiness(name: str) -> bool:
     try:
-        result = build_process.run_captured(
-            ["docker", "logs", "--tail", "64k", name], ROOT, timeout=30,
-            capture_combined=True,
-        )
+        with tempfile.TemporaryFile(mode="w+b") as output:
+            result = build_process.run_to_stream(
+                [
+                    "docker", "logs", "--tail", str(MAX_CONTAINER_LOG_LINES),
+                    name,
+                ], ROOT, output, timeout=30,
+            )
+            if result.returncode != 0:
+                return False
+            output.seek(0, os.SEEK_END)
+            size = output.tell()
+            output.seek(max(0, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+            tail = output.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except (OSError, subprocess.SubprocessError):
         return False
-    if result.returncode != 0:
-        return False
-    tail = result.stdout[-MAX_COMMAND_DIAGNOSTIC_BYTES:]
     return b"data_readiness=READY" in tail
 
 
@@ -1352,14 +1368,14 @@ def _auth_registry_hbase_failure_category(
     return AUTH_REGISTRY_HBASE_FAILURE_CATEGORIES.get(hbase_category, backend_category)
 
 
-def _private_log_offset(path: Path) -> int | None:
+def _private_log_offset(stream: object) -> int | None:
+    if stream is None or not hasattr(stream, "fileno"):
+        return None
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        with path.open("rb") as log:
-            metadata = os.fstat(log.fileno())
+        metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             return None
+        stream.seek(0, os.SEEK_END)
         return metadata.st_size
     except OSError:
         return None

@@ -120,11 +120,20 @@ def run_captured(
                 raise failure from cleanup_failure
             raise
         stdout_value, stderr_value = _captured_output(stdout, stderr, decode_text)
-        return subprocess.CompletedProcess(
+        cleanup_failure = None
+        if code:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as failure:
+                cleanup_failure = failure
+        result = subprocess.CompletedProcess(
             command, code,
-            stdout_value if capture_stdout else None,
+            stdout_value if capture_stdout or capture_combined else None,
             stderr_value if capture_stderr else None,
         )
+        if cleanup_failure is not None:
+            raise _command_failure(result) from cleanup_failure
+        return result
 
 
 def run_to_stream(
@@ -146,7 +155,21 @@ def run_to_stream(
             except BaseException as cleanup_failure:
                 raise failure from cleanup_failure
             raise
+        if code:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                raise _command_failure(
+                    subprocess.CompletedProcess(command, code),
+                ) from cleanup_failure
         return subprocess.CompletedProcess(command, code)
+
+
+def _command_failure(result):
+    failure = subprocess.CalledProcessError(result.returncode, result.args)
+    failure.stdout = result.stdout
+    failure.stderr = result.stderr
+    return failure
 
 
 def _captured_output(stdout, stderr, decode_text):
