@@ -386,7 +386,7 @@
           "items": {
             "$ref": "#/$defs/RecordCategory"
           },
-          "maxItems": 11,
+          "maxItems": 15,
           "uniqueItems": true
         },
         "identity_permissions": {
@@ -708,7 +708,10 @@
         "CANDIDATE",
         "MANIFEST",
         "SNAPSHOT_PIN",
-        "RESULT"
+        "RESULT",
+        "DEPLOYMENT_BINDING",
+        "MEMBER_DIRECTORY_ROOT",
+        "MEMBER_DIRECTORY_PAGE"
       ]
     },
     "TablePermission": {
