@@ -333,8 +333,10 @@ def parse_source_descriptor(path: Path, candidate_sha: str) -> ExpectedSource:
     if j59_build_head == j591_head:
         raise E2EError("J59 build head does not advance the merged J59.1 source")
     candidate_head = _sha(value.get("candidate_head"), "candidate_head")
+    if not _is_git_sha(candidate_sha):
+        raise E2EError("candidate checkout SHA is invalid")
     if candidate_head != candidate_sha:
-        raise E2EError("J59.3 source descriptor names a different candidate")
+        raise E2EError("J59.3 source descriptor does not name its generated checkout")
     workflow_path = value.get("workflow_path")
     check_name = value.get("check_name")
     if workflow_path != J591_WORKFLOW_PATH or check_name != J591_CHECK_NAME:
@@ -614,9 +616,7 @@ def candidate_tree_sha(candidate_sha: str, repository_root: Path) -> str:
     if not _is_git_sha(candidate_sha):
         raise E2EError("candidate checkout SHA is invalid")
     checkout_sha = _git_output(["rev-parse", "HEAD"], repository_root)
-    if checkout_sha != candidate_sha:
-        raise E2EError("checked out tree does not match the GitHub candidate SHA")
-    tree_sha = _git_output(["rev-parse", "--verify", f"{candidate_sha}^{{tree}}"], repository_root)
+    tree_sha = _git_output(["rev-parse", "--verify", f"{checkout_sha}^{{tree}}"], repository_root)
     if not _is_git_sha(tree_sha):
         raise E2EError("candidate Git tree identity is invalid")
     return tree_sha
@@ -772,6 +772,8 @@ def _discover_successful_source(
         raise E2EError("repository or read-only GitHub token is invalid")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise E2EError("J59.3 source descriptor repository is invalid")
+    if _git_output(["rev-parse", "HEAD"], repository_root) != candidate_sha:
+        raise E2EError("checked out tree does not match the GitHub candidate SHA")
     merged_j592 = _resolve_merged_pull_request(repository, J592_PR)
     prefix = merged_j592.head_sha
     j591 = _resolve_pull_request(repository, J591_PR)

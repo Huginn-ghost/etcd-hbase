@@ -343,23 +343,18 @@ class ArtifactBindingTest(unittest.TestCase):
                         provenance, Path("."),
                     )
 
-    def test_candidate_must_contain_the_verified_j59_build_head(self):
-        expected = _expected_source()
-        source = _trusted_source()
+    def test_candidate_tree_is_validated_for_the_actual_merge_checkout(self):
         with (
-            mock.patch.object(verify, "_resolve_pull_request", return_value=source.j591),
-            mock.patch.object(verify, "_resolve_merged_pull_request", return_value=source.j592),
-            mock.patch.object(verify, "_git_tree_sha", return_value=TEST_SOURCE_TREE),
             mock.patch.object(
                 verify, "_git_output",
-                side_effect=lambda args, _root: ""
-                if args[-2:] == ["--is-ancestor", expected.j59_build_head]
-                else "different",
+                side_effect=lambda args, _root: TEST_CANDIDATE_SHA
+                if args[:2] == ["rev-parse", "HEAD"] else TEST_CANDIDATE_TREE,
             ),
-            mock.patch.object(verify, "candidate_tree_sha", return_value=TEST_CANDIDATE_TREE),
         ):
-            with self.assertRaisesRegex(verify.E2EError, "verified J59 build head"):
-                verify._resolve_trusted_source(expected, TEST_CANDIDATE_SHA, Path("."))
+            self.assertEqual(
+                TEST_CANDIDATE_TREE,
+                verify.candidate_tree_sha(TEST_CANDIDATE_SHA, Path(".")),
+            )
 
 class RuntimePackageTest(unittest.TestCase):
     def test_package_requires_exact_jar_digests_and_image_evidence(self):
