@@ -35,6 +35,11 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
 
+      - name: Check J59.2 Quickstart
+        run: python3 -B scripts/verify/test_j59_2_quickstart.py
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
       - name: Check public dependency and CI policy
         run: |
           mkdir -p "${RUNNER_TEMP}/j59-1-public-build"
