@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: 验证 fail-closed artifact 与报告约束
-        run: python3 -B scripts/verify/test_j59_3_e2e.py
+        run: python3 -B scripts/verify/test_j59_3_e2e.py -v
         env:
           PYTHONDONTWRITEBYTECODE: '1'
 
@@ -56,6 +56,20 @@ jobs:
           printf 'JAVA_HOME=%s\n' "${java_home}" >> "${GITHUB_ENV}"
           printf '%s/bin\n' "${java_home}" >> "${GITHUB_PATH}"
 
+      - name: 固定本次候选与前序发行工件来源
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/j59-3"
+          python3 -B scripts/verify/j59_3_e2e.py resolve-source \
+            --repository "${GITHUB_REPOSITORY}" \
+            --candidate-sha "${GITHUB_SHA}" \
+            --source "${RUNNER_TEMP}/j59-3/j59-3-source.json"
+
       - name: 校验当前 J59.1 来源、artifact 与发行包
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,7 +80,7 @@ jobs:
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/j59-3"
           python3 -B scripts/verify/j59_3_e2e.py fetch \
-            --repository "${GITHUB_REPOSITORY}" \
+            --source "${RUNNER_TEMP}/j59-3/j59-3-source.json" \
             --output "${RUNNER_TEMP}/j59-3/input" \
             --candidate-sha "${GITHUB_SHA}"
 
@@ -108,7 +122,7 @@ jobs:
             --report "${report}" \
             --provenance "${RUNNER_TEMP}/j59-3/provenance.json" \
             --workspace "${RUNNER_TEMP}/j59-3/input" \
-            --repository "${GITHUB_REPOSITORY}" \
+            --source "${RUNNER_TEMP}/j59-3/j59-3-source.json" \
             --candidate-sha "${GITHUB_SHA}"
 
       - name: 准备只含脱敏结果的 CI artifact

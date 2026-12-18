@@ -29,10 +29,122 @@ TEST_BASE_SHA = "3" * 40
 TEST_SOURCE_TREE = "4" * 40
 TEST_CANDIDATE_SHA = "f" * 40
 TEST_CANDIDATE_TREE = "e" * 40
+TEST_J59_PREFIX = "5" * 40
 TEST_ARCHIVE_DIGEST = "a" * 64
 
 
 class ArtifactBindingTest(unittest.TestCase):
+    def test_source_descriptor_accepts_a_new_verified_build_and_rejects_bad_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "j59-3-source.json"
+            value = verify._source_descriptor_value(_expected_source())
+            path.write_text(json.dumps(value), encoding="utf-8")
+            parsed = verify.parse_source_descriptor(path, TEST_CANDIDATE_SHA)
+            self.assertEqual(70001, parsed.run_id)
+            self.assertEqual(TEST_ARCHIVE_DIGEST, parsed.artifact_digest)
+            for changed in (
+                {**value, "candidate_head": "0" * 40},
+                {
+                    **value, "run_id": 70002,
+                    "artifact_name": "j59-1-public-build-70002-3",
+                    "check_run_id": "invalid",
+                },
+                {**value, "artifact_digest": "0" * 64, "run_id": "invalid"},
+                {**value, "j59_build_head": TEST_J591_HEAD},
+                {**value, "unexpected": "not allowed"},
+            ):
+                with self.subTest(changed=changed):
+                    path.write_text(json.dumps(changed), encoding="utf-8")
+                    with self.assertRaises(verify.E2EError):
+                        verify.parse_source_descriptor(path, TEST_CANDIDATE_SHA)
+
+    def test_source_failure_descriptor_is_for_diagnostics_but_never_trusted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "j59-3-source.json"
+            verify._write_source_failure(
+                path, TEST_CANDIDATE_SHA, verify.E2EError("source unavailable"),
+            )
+            value = json.loads(path.read_text())
+            self.assertEqual("failed", value["status"])
+            self.assertEqual("source-verification", value["failure_class"])
+            with self.assertRaisesRegex(verify.E2EError, "expected source is unavailable"):
+                verify.parse_source_descriptor(path, TEST_CANDIDATE_SHA)
+
+    def test_saved_artifact_rejects_a_different_expected_run_or_digest(self):
+        source = _trusted_source()
+        expected = _expected_source()
+        artifact = {
+            "id": expected.artifact_id,
+            "name": expected.artifact_name,
+            "run_id": expected.run_id,
+            "expired": False,
+            "digest": f"sha256:{expected.artifact_digest}",
+            "workflow_run": {"id": expected.run_id, "head_sha": expected.j59_build_head},
+            "archive_download_url": (
+                f"https://api.github.com/repos/{source.repository}/actions/artifacts/"
+                f"{expected.artifact_id}/zip"
+            ),
+        }
+        run = {
+            "id": expected.run_id,
+            "head_sha": expected.j59_build_head,
+            "head_branch": "main",
+            "path": verify.J591_WORKFLOW_PATH,
+            "event": "push",
+            "run_attempt": expected.run_attempt,
+            "status": "completed",
+            "conclusion": "success",
+            "pull_requests": [],
+        }
+        check = {
+            "id": expected.check_run_id,
+            "name": verify.J591_CHECK_NAME,
+            "head_sha": expected.j59_build_head,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": (
+                f"https://github.com/{source.repository}/actions/runs/{expected.run_id}"
+                f"/job/{expected.job_id}"
+            ),
+        }
+
+        def api_response(url, _token):
+            if url.endswith("/actions/runs/70002"):
+                raise verify.E2EError("expected workflow run is unavailable")
+            if url.endswith(f"/actions/runs/{expected.run_id}"):
+                return run
+            if url.endswith(f"/actions/runs/{expected.run_id}/attempts/"
+                            f"{expected.run_attempt}/jobs?per_page=100"):
+                return {"jobs": [{
+                    "id": expected.job_id, "name": verify.J591_CHECK_NAME,
+                    "status": "completed", "conclusion": "success",
+                }]}
+            if url.endswith(f"/check-runs/{expected.check_run_id}"):
+                return check
+            if url.endswith(f"/actions/runs/{expected.run_id}/artifacts?per_page=100"):
+                return {"artifacts": [artifact]}
+            self.fail(f"unexpected GitHub API request: {url}")
+
+        with mock.patch.object(verify, "_api_json", side_effect=api_response):
+            self.assertEqual(
+                expected.artifact_id,
+                verify._find_verified_artifact(expected, source, "read-token").artifact_id,
+            )
+        for changed in (
+            {**expected.__dict__, "run_id": 70002},
+            {
+                **expected.__dict__, "artifact_digest": "0" * 64,
+                "artifact_id": expected.artifact_id + 1,
+            },
+            {**expected.__dict__, "job_id": 90002},
+        ):
+            with self.subTest(changed=changed):
+                with mock.patch.object(verify, "_api_json", side_effect=api_response):
+                    with self.assertRaises(verify.E2EError):
+                        verify._find_verified_artifact(
+                            verify.ExpectedSource(**changed), source, "read-token",
+                        )
+
     def test_public_metadata_requests_do_not_send_the_workflow_token(self):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = b"{}"
@@ -51,26 +163,24 @@ class ArtifactBindingTest(unittest.TestCase):
             authenticated_request = opener.open.call_args.args[0]
             self.assertEqual("Bearer read-token", authenticated_request.get_header("Authorization"))
 
-    def test_new_successful_run_attempt_is_bound_to_the_current_pr_head(self):
+    def test_new_main_run_attempt_is_bound_to_the_verified_build_head(self):
         source = _trusted_source()
         run = {
             "id": 70001,
-            "head_sha": source.j591.head_sha,
+            "head_sha": TEST_J59_PREFIX,
             "path": verify.J591_WORKFLOW_PATH,
-            "event": "pull_request",
+            "event": "push",
+            "head_branch": "main",
             "run_attempt": 3,
             "status": "completed",
             "conclusion": "success",
-            "pull_requests": [{
-                "number": source.j591.number,
-                "head": {"sha": source.j591.head_sha},
-                "base": {"sha": TEST_BASE_SHA},
-            }],
+            "pull_requests": [],
         }
         self.assertEqual(
-            TEST_BASE_SHA,
+            TEST_J59_PREFIX,
             verify.validate_run(
                 run, run_id=70001, attempt=3, source=source.j591,
+                build_head=TEST_J59_PREFIX,
             ),
         )
         for changed in (
@@ -79,19 +189,12 @@ class ArtifactBindingTest(unittest.TestCase):
             {**run, "conclusion": "failure"},
             {**run, "run_attempt": 2},
             {**run, "path": "another-workflow.yml"},
-            {
-                **run,
-                "pull_requests": [{
-                    "number": source.j591.number,
-                    "head": {"sha": source.j591.head_sha},
-                    "base": {"sha": "5" * 40},
-                }],
-            },
-            {**run, "pull_requests": []},
+            {**run, "head_branch": "codex/not-main"},
         ):
             with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
                 verify.validate_run(
                     changed, run_id=70001, attempt=3, source=source.j591,
+                    build_head=TEST_J59_PREFIX,
                 )
 
     def test_new_artifact_attempt_requires_its_run_head_name_and_digest(self):
@@ -137,47 +240,47 @@ class ArtifactBindingTest(unittest.TestCase):
 
     def test_current_successful_job_selects_its_new_run_attempt_artifact(self):
         source = _trusted_source()
-        run_id, attempt, job_id, artifact_id = 70001, 3, 90001, 12
+        expected = _expected_source()
+        run_id, attempt, job_id, artifact_id = (
+            expected.run_id, expected.run_attempt, expected.job_id, expected.artifact_id,
+        )
         check_run = {
-            "id": 80001,
+            "id": expected.check_run_id,
             "name": verify.J591_CHECK_NAME,
-            "head_sha": source.j591.head_sha,
+            "head_sha": expected.j59_build_head,
             "status": "completed",
             "conclusion": "success",
             "app": {"slug": "github-actions"},
             "details_url": (
-                f"https://github.com/{source.repository}/actions/runs/{run_id}/job/{job_id}"
+                f"https://github.com/{source.repository}/actions/runs/{expected.run_id}"
+                f"/job/{expected.job_id}"
             ),
         }
         run = {
             "id": run_id,
-            "head_sha": source.j591.head_sha,
+            "head_sha": expected.j59_build_head,
             "path": verify.J591_WORKFLOW_PATH,
-            "event": "pull_request",
+            "event": "push",
+            "head_branch": "main",
             "run_attempt": attempt,
             "status": "completed",
             "conclusion": "success",
-            "pull_requests": [{
-                "number": source.j591.number,
-                "head": {"sha": source.j591.head_sha},
-                "base": {"sha": source.j591.base_sha},
-            }],
+            "pull_requests": [],
         }
         artifact = {
-            "id": artifact_id,
-            "name": f"j59-1-public-build-{run_id}-{attempt}",
-            "run_id": run_id,
+            "id": expected.artifact_id,
+            "name": expected.artifact_name,
+            "run_id": expected.run_id,
             "expired": False,
-            "digest": f"sha256:{TEST_ARCHIVE_DIGEST}",
-            "workflow_run": {"id": run_id, "head_sha": source.j591.head_sha},
+            "digest": f"sha256:{expected.artifact_digest}",
+            "workflow_run": {"id": expected.run_id, "head_sha": expected.j59_build_head},
             "archive_download_url": (
-                f"https://api.github.com/repos/{source.repository}/actions/artifacts/{artifact_id}/zip"
+                f"https://api.github.com/repos/{source.repository}/actions/artifacts/"
+                f"{expected.artifact_id}/zip"
             ),
         }
 
         def api_response(url, _token):
-            if url.endswith("/check-runs?check_name=J59.1a%20Public%20Runtime%20Package%20and%20Image&per_page=100"):
-                return {"check_runs": [check_run]}
             if url.endswith(f"/actions/runs/{run_id}"):
                 return run
             if url.endswith(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
@@ -185,15 +288,17 @@ class ArtifactBindingTest(unittest.TestCase):
                                   "status": "completed", "conclusion": "success"}]}
             if url.endswith(f"/actions/runs/{run_id}/artifacts?per_page=100"):
                 return {"artifacts": [artifact]}
+            if url.endswith(f"/check-runs/{expected.check_run_id}"):
+                return check_run
             self.fail(f"unexpected GitHub API request: {url}")
 
         with mock.patch.object(verify, "_api_json", side_effect=api_response):
-            selected = verify._find_verified_artifact(source.repository, source, "read-token")
+            selected = verify._find_verified_artifact(expected, source, "read-token")
 
         self.assertEqual(run_id, selected.run_id)
         self.assertEqual(attempt, selected.run_attempt)
         self.assertEqual(artifact_id, selected.artifact_id)
-        self.assertEqual(TEST_ARCHIVE_DIGEST, selected.artifact_digest)
+        self.assertEqual(expected.artifact_digest, selected.artifact_digest)
 
     def test_saved_artifact_rejects_a_cross_candidate_provenance(self):
         source = _trusted_source()
@@ -212,7 +317,8 @@ class ArtifactBindingTest(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr("public-build/runtime/runtime-dependencies.json", "{}")
             artifact = verify.VerifiedArtifact(
-                source, artifact.run_id, artifact.run_attempt, artifact.run_base_sha,
+                source, artifact.run_id, artifact.run_attempt, artifact.run_event,
+                artifact.run_head_sha, artifact.run_tree_sha, artifact.run_base_sha,
                 artifact.artifact_id, artifact.artifact_name, hashlib.sha256(
                     archive.read_bytes()
                 ).hexdigest(), artifact.archive_url,
@@ -237,52 +343,23 @@ class ArtifactBindingTest(unittest.TestCase):
                         provenance, Path("."),
                     )
 
-    def test_j592_file_inventory_must_match_the_resolved_head_and_base(self):
+    def test_candidate_must_contain_the_verified_j59_build_head(self):
+        expected = _expected_source()
         source = _trusted_source()
         with (
+            mock.patch.object(verify, "_resolve_pull_request", return_value=source.j591),
+            mock.patch.object(verify, "_resolve_merged_pull_request", return_value=source.j592),
+            mock.patch.object(verify, "_git_tree_sha", return_value=TEST_SOURCE_TREE),
             mock.patch.object(
-                verify, "_api_json",
-                return_value={
-                    "changed_files": 1,
-                    "head": {"sha": "0" * 40},
-                    "base": {"sha": source.j592.base_sha},
-                },
+                verify, "_git_output",
+                side_effect=lambda args, _root: ""
+                if args[-2:] == ["--is-ancestor", expected.j59_build_head]
+                else "different",
             ),
-            mock.patch.object(verify, "_api_array", return_value=[]),
+            mock.patch.object(verify, "candidate_tree_sha", return_value=TEST_CANDIDATE_TREE),
         ):
-            with self.assertRaisesRegex(verify.E2EError, "changed while its file inventory"):
-                verify._pull_request_files(
-                    source.repository, source.j592,
-                )
-
-    def test_j592_file_inventory_rejects_a_head_change_during_listing(self):
-        source = _trusted_source()
-        initial = {
-            "number": source.j592.number,
-            "changed_files": 1,
-            "head": {"sha": source.j592.head_sha},
-            "base": {"sha": source.j592.base_sha, "ref": "main"},
-        }
-        changed = {
-            **initial,
-            "head": {"sha": "0" * 40},
-        }
-        with (
-            mock.patch.object(verify, "_api_json", side_effect=[initial, changed]),
-            mock.patch.object(
-                verify, "_api_array",
-                return_value=[{
-                    "filename": "config/examples/j59/secure-server.json",
-                    "status": "modified",
-                    "sha": "c" * 40,
-                }],
-            ),
-        ):
-            with self.assertRaisesRegex(verify.E2EError, "changed while its file inventory"):
-                verify._pull_request_files(
-                    source.repository, source.j592,
-                )
-
+            with self.assertRaisesRegex(verify.E2EError, "verified J59 build head"):
+                verify._resolve_trusted_source(expected, TEST_CANDIDATE_SHA, Path("."))
 
 class RuntimePackageTest(unittest.TestCase):
     def test_package_requires_exact_jar_digests_and_image_evidence(self):
@@ -333,6 +410,34 @@ class RuntimePackageTest(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaises(verify.E2EError):
                 verify.validate_runtime_package(root, _trusted_source(), TEST_BASE_SHA)
+
+    def test_package_accepts_a_main_build_only_for_the_verified_main_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = _runtime_package(Path(temporary))
+            summary_path = root / "reproducible" / "summary.json"
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary.update({
+                "checkout": TEST_J59_PREFIX,
+                "head": TEST_J59_PREFIX,
+                "source_tree": TEST_SOURCE_TREE,
+                "pr_head": TEST_J59_PREFIX,
+                "base": None,
+                "parents": ["6" * 40],
+                "checkout_kind": "ci-non-pr",
+            })
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            manifest_path = root / "runtime" / "runtime-dependencies.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.update({"source_checkout": TEST_J59_PREFIX, "source_tree": TEST_SOURCE_TREE})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            verify.validate_runtime_package(
+                root, _trusted_source(), TEST_J59_PREFIX, "push",
+            )
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(
+                    root, _trusted_source(), TEST_J59_PREFIX, "pull_request",
+                )
+            source = _write_build_summary(root)
             manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             source["pr_head"] = "0" * 40
@@ -642,8 +747,13 @@ class ScenarioReportTest(unittest.TestCase):
             directory = Path(temporary)
             report = directory / "report.json"
             provenance = directory / "provenance.json"
+            source = directory / "j59-3-source.json"
             report.write_text(json.dumps(_candidate_report()), encoding="utf-8")
             provenance.write_text(json.dumps(_provenance()), encoding="utf-8")
+            source.write_text(
+                json.dumps(verify._source_descriptor_value(_expected_source())),
+                encoding="utf-8",
+            )
             with mock.patch.dict(os.environ, {"GH_TOKEN": "read-token"}):
                 with mock.patch.object(
                     verify, "verify_saved_artifact", return_value=_test_artifact().report_identity(
@@ -653,12 +763,13 @@ class ScenarioReportTest(unittest.TestCase):
                     result = verify.main([
                         "validate-report", "--report", str(report),
                         "--provenance", str(provenance), "--workspace", str(directory),
-                        "--repository", TEST_REPOSITORY,
+                        "--source", str(source),
                         "--candidate-sha", TEST_CANDIDATE_SHA,
                     ])
             self.assertEqual(0, result)
+            parsed_source = verify.parse_source_descriptor(source, TEST_CANDIDATE_SHA)
             verify_artifact.assert_called_once_with(
-                TEST_REPOSITORY, directory, "read-token", TEST_CANDIDATE_SHA,
+                parsed_source, directory, "read-token", TEST_CANDIDATE_SHA,
                 _provenance(), Path(verify.__file__).resolve().parents[2],
             )
 
@@ -696,6 +807,53 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertIsNotNone(server_protobuf)
         self.assertEqual(server_protobuf.text, fixture_protobuf[0])
         self.assertEqual("4.36.2", app_protobuf)
+
+    def test_runner_inputs_are_loaded_before_fixture_or_report_steps(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            runtime_root = directory / "artifact"
+            runtime = runtime_root / "runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "etcd-hbase").write_text("runtime", encoding="utf-8")
+            with mock.patch.dict(
+                runner["_load_runner_inputs"].__globals__,
+                {"_verified_runtime_root": lambda _output: runtime_root},
+            ):
+                inputs = runner["_load_runner_inputs"](
+                    mock.Mock(workspace=directory, candidate_sha="f" * 40),
+                )
+            self.assertEqual(directory.resolve(), inputs.workspace)
+            self.assertEqual(runtime_root, inputs.runtime_root)
+
+    def test_runner_success_and_failure_reporting_are_separate_steps(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            success = directory / "success.json"
+            runner["_write_success_report"](success, {"status": "passed"})
+            self.assertEqual({"status": "passed"}, json.loads(success.read_text()))
+            failure = runner["FixtureExecutionFailure"](
+                "table-initialization-command-execution",
+                runner["FixtureCommandExitError"]("private", "command-exit"),
+            )
+            report = directory / "failure.json"
+            runtime_globals = runner["main"].__globals__
+            with mock.patch.dict(
+                runtime_globals,
+                {
+                    "_load_runner_inputs": lambda _args: runner["RunnerInputs"](
+                        directory, "f" * 40, runtime_root,
+                    ),
+                    "_execute_fixture": mock.Mock(side_effect=failure),
+                },
+            ):
+                result = runner["main"]([
+                    "--workspace", str(directory), "--report", str(report),
+                    "--candidate-sha", "f" * 40,
+                ])
+            self.assertEqual(2, result)
+            self.assertEqual("failed", json.loads(report.read_text())["status"])
 
     def test_fixture_dependency_resolution_requests_private_maven_classification(self):
         runner = self._load_runner()
@@ -1809,45 +1967,16 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("${GITHUB_PATH}", workflow)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", workflow)
         self.assertIn("j59_3_e2e.py fetch", workflow)
+        self.assertIn("j59_3_e2e.py resolve-source", workflow)
+        self.assertIn("--source", workflow)
         self.assertIn("j59_3_e2e.py failure-report", workflow)
         self.assertIn("--workspace", workflow)
         verifier = (root / "scripts" / "verify" / "j59_3_e2e.py").read_text(encoding="utf-8")
         self.assertIn("/pulls/{number}", verifier)
-        self.assertIn("/pulls/{pull_request.number}/files?per_page=100", verifier)
+        self.assertIn('"j59_build_head"', verifier)
+        self.assertIn('"run_event"', verifier)
         self.assertIn("/check-runs", verifier)
         self.assertNotIn("48540973738", verifier)
-
-    def test_current_j592_contract_and_candidate_tree_must_match(self):
-        source_file = verify.PullRequestFile(
-            "config/examples/j59/secure-server.json", "modified", "c" * 40, None,
-        )
-        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
-              mock.patch.object(verify, "_candidate_blob_sha", return_value="c" * 40)):
-            self.assertEqual(
-                "d" * 40,
-                verify.validate_candidate_contract("f" * 40, (source_file,), Path(".")),
-            )
-        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
-              mock.patch.object(verify, "_candidate_blob_sha", return_value="e" * 40)):
-            with self.assertRaisesRegex(verify.E2EError, "does not contain the verified J59.2"):
-                verify.validate_candidate_contract("f" * 40, (source_file,), Path("."))
-        renamed_file = verify.PullRequestFile(
-            "config/examples/j59/secure-server-v2.json", "renamed", "c" * 40,
-            "config/examples/j59/secure-server.json",
-        )
-        with (mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40),
-              mock.patch.object(
-                  verify, "_candidate_blob_sha",
-                  side_effect=lambda _candidate, path, _root: "c" * 40
-                  if path.endswith("secure-server-v2.json") else "b" * 40,
-              )):
-            with self.assertRaisesRegex(verify.E2EError, "verified J59.2 rename"):
-                verify.validate_candidate_contract("f" * 40, (renamed_file,), Path("."))
-        unsafe_file = verify.PullRequestFile("../outside", "added", "c" * 40, None)
-        with mock.patch.object(verify, "candidate_tree_sha", return_value="d" * 40):
-            with self.assertRaisesRegex(verify.E2EError, "unsafe repository path"):
-                verify.validate_candidate_contract("f" * 40, (unsafe_file,), Path("."))
-
 
 def _runtime_package(root: Path) -> Path:
     runtime = root / "runtime"
@@ -1957,13 +2086,36 @@ def _trusted_source() -> verify.TrustedSource:
         verify.PullRequestSource(
             verify.J592_PR, TEST_J592_HEAD, "codex/j59.2", TEST_REPOSITORY, TEST_BASE_SHA,
         ),
-        (),
+    )
+
+
+def _expected_source() -> verify.ExpectedSource:
+    return verify.ExpectedSource(
+        repository=TEST_REPOSITORY,
+        j591=_trusted_source().j591,
+        j591_tree=TEST_SOURCE_TREE,
+        j592=_trusted_source().j592,
+        j592_tree=TEST_SOURCE_TREE,
+        j59_build_head=TEST_J59_PREFIX,
+        j59_build_tree=TEST_SOURCE_TREE,
+        candidate_head=TEST_CANDIDATE_SHA,
+        workflow_path=verify.J591_WORKFLOW_PATH,
+        check_name=verify.J591_CHECK_NAME,
+        run_id=70001,
+        run_attempt=3,
+        run_event="pull_request",
+        check_run_id=80001,
+        job_id=90001,
+        artifact_id=12,
+        artifact_name="j59-1-public-build-70001-3",
+        artifact_digest=TEST_ARCHIVE_DIGEST,
     )
 
 
 def _test_artifact() -> verify.VerifiedArtifact:
     return verify.VerifiedArtifact(
-        _trusted_source(), 70001, 3, TEST_BASE_SHA, 12,
+        _trusted_source(), 70001, 3, "pull_request", TEST_J591_HEAD,
+        TEST_SOURCE_TREE, TEST_BASE_SHA, 12,
         "j59-1-public-build-70001-3", TEST_ARCHIVE_DIGEST,
         "https://api.github.com/repos/Reidddddd/etcd-hbase/actions/artifacts/12/zip",
     )

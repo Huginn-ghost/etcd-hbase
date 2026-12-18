@@ -1326,6 +1326,21 @@ def _argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@dataclass(frozen=True)
+class RunnerInputs:
+    workspace: Path
+    candidate_sha: str
+    runtime_root: Path
+
+
+def _load_runner_inputs(args: argparse.Namespace) -> RunnerInputs:
+    output = args.workspace.resolve(strict=True)
+    candidate_sha = args.candidate_sha
+    if not output.is_dir() or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+        raise FixtureError("artifact workspace is unavailable")
+    return RunnerInputs(output, candidate_sha, _verified_runtime_root(output))
+
+
 def _verified_runtime_root(output: Path) -> Path:
     runtime_relative = verify.parse_json(output / "provenance.json").get("runtime_root")
     if not isinstance(runtime_relative, str):
@@ -1353,6 +1368,13 @@ def _execute_fixture(
     except Exception as failure:
         stage = fixture.failure_stage if fixture is not None else "fixture-initialization"
         raise FixtureExecutionFailure(stage, failure) from failure
+
+
+def _write_success_report(
+    report_path: Path, report: dict[str, object],
+) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(report_path, report, 0o600)
 
 
 def _write_failure_report(
@@ -1418,16 +1440,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
     failure_stage = "artifact-input"
     try:
-        output = args.workspace.resolve(strict=True)
-        candidate_sha = args.candidate_sha
-        if not output.is_dir() or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
-            raise FixtureError("artifact workspace is unavailable")
-        runtime_root = _verified_runtime_root(output)
+        inputs = _load_runner_inputs(args)
         failure_stage = "fixture-initialization"
-        report = _execute_fixture(output, candidate_sha, runtime_root)
+        report = _execute_fixture(
+            inputs.workspace, inputs.candidate_sha, inputs.runtime_root,
+        )
         failure_stage = "report-validation"
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        _write_json(args.report, report, 0o600)
+        _write_success_report(args.report, report)
         print("J59.3 published runtime scenarios passed")
         return 0
     except Exception as failure:
