@@ -237,6 +237,21 @@ class RuntimeServerTest {
   }
 
   @Test
+  void reportsNestedIdentityTimeoutAsTheActivationTimeoutStage() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new IOException(
+            "inner-sensitive",
+            new ExecutionException(
+                "middle-sensitive",
+                new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
+
+    assertTrue(diagnostic.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
+    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
+  }
+
+  @Test
   void reportsBoundedNestedCauseWithoutAnySensitiveMessages() {
     String sensitive = "sensitive=/private/backend/identity";
     var failure = new IOException(

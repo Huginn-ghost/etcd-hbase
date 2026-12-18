@@ -1536,7 +1536,17 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   /** Bounded startup stage for safe operator diagnostics. */
   public enum StartupFailure {
     UNSPECIFIED,
-    ACTIVATION
+    ACTIVATION,
+    ACTIVATION_TIMEOUT;
+
+    static StartupFailure forCause(Throwable failure) {
+      var identity = FailureCauseChain.find(failure, BackendIdentityException.class);
+      if (identity != null) {
+        return identity.reason() == BackendIdentityException.Reason.TIMEOUT
+            ? ACTIVATION_TIMEOUT : ACTIVATION;
+      }
+      return UNSPECIFIED;
+    }
   }
 
   /** Startup failed; callers retain the factory until this completion has settled successfully. */
@@ -1550,8 +1560,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
       this.pending = pending;
-      this.reason = cause instanceof BackendIdentityException
-          ? StartupFailure.ACTIVATION : StartupFailure.UNSPECIFIED;
+      this.reason = StartupFailure.forCause(cause);
     }
 
     public StartupFailure reason() { return reason; }
