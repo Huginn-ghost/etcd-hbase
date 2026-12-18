@@ -658,7 +658,7 @@ def _resolve_trusted_source(
         ["merge-base", "--is-ancestor", expected.j592.head_sha, candidate_sha], repository_root,
     ) != "":
         raise E2EError("candidate does not contain the merged J59.2 source")
-    source = TrustedSource(repository, j591, current_j592, ())
+    source = TrustedSource(repository, j591, current_j592)
     tree_sha = candidate_tree_sha(candidate_sha, repository_root)
     return source, tree_sha
 

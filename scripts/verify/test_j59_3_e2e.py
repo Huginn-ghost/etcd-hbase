@@ -356,6 +356,22 @@ class ArtifactBindingTest(unittest.TestCase):
                 verify.candidate_tree_sha(TEST_CANDIDATE_SHA, Path(".")),
             )
 
+    def test_resolved_source_accepts_a_merge_checkout_with_verified_ancestry(self):
+        expected = _expected_source()
+        source = _trusted_source()
+        with (
+            mock.patch.object(verify, "_resolve_pull_request", return_value=source.j591),
+            mock.patch.object(verify, "_resolve_merged_pull_request", return_value=source.j592),
+            mock.patch.object(verify, "_git_tree_sha", return_value=TEST_SOURCE_TREE),
+            mock.patch.object(verify, "_git_output", return_value=""),
+            mock.patch.object(verify, "candidate_tree_sha", return_value=TEST_CANDIDATE_TREE),
+        ):
+            resolved, tree = verify._resolve_trusted_source(
+                expected, TEST_CANDIDATE_SHA, Path("."),
+            )
+        self.assertEqual(source, resolved)
+        self.assertEqual(TEST_CANDIDATE_TREE, tree)
+
 class RuntimePackageTest(unittest.TestCase):
     def test_package_requires_exact_jar_digests_and_image_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
