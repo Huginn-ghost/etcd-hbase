@@ -14,6 +14,7 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfigurationValidator;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.IOException;
@@ -503,7 +504,8 @@ public final class RuntimeServer implements AutoCloseable {
     return "category=" + failureCategory(failure)
         + " exception=" + failure.getClass().getSimpleName()
         + " cause=" + cause.getClass().getSimpleName()
-        + identityReason(cause)
+        + deploymentBindingReason(failure)
+        + identityReason(failure)
         + startupFailure(failure);
   }
 
@@ -514,9 +516,8 @@ public final class RuntimeServer implements AutoCloseable {
   }
 
   private static String identityReason(Throwable failure) {
-    return failure instanceof BackendIdentityException identity
-        ? " identity_reason=" + identity.reason()
-        : "";
+    var identity = FailureCauseChain.find(failure, BackendIdentityException.class);
+    return identity == null ? "" : " identity_reason=" + identity.reason();
   }
 
   private static String deploymentBindingReason(Throwable failure) {
