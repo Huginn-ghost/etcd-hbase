@@ -1358,7 +1358,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_java_exception: str | None = None,
                    failure_missing_java_class: str | None = None,
                    failure_command_category: str | None = None,
-                   verified_identity: dict[str, object] | None = None) -> dict[str, object]:
+                   verified_identity: dict[str, object] | None = None,
+                   cleanup_detail: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1367,6 +1368,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         status="failed", failure_stage=failure_stage, failure_class=failure_class,
         failure_detail=failure_detail,
     )
+    if cleanup_detail in CLEANUP_FAILURE_DETAILS:
+        report["cleanup_detail"] = cleanup_detail
     if failure_class == "java-timeout":
         report["failure_cause_category"] = (
             failure_cause_category
@@ -1435,6 +1438,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     allowed_fields = set(expected_identity) | {
         "status", "failure_stage", "failure_class", "failure_detail",
     }
+    if report.get("cleanup_detail") in CLEANUP_FAILURE_DETAILS:
+        allowed_fields.add("cleanup_detail")
     failure_class = report.get("failure_class")
     if failure_class == "java-timeout":
         allowed_fields.add("failure_cause_category")
@@ -1486,11 +1491,13 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and command_category in allowed_command_categories
         )
     )
+    cleanup_detail = report.get("cleanup_detail")
+    valid_cleanup_detail = cleanup_detail is None or cleanup_detail in CLEANUP_FAILURE_DETAILS
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
             or not valid_java_exception or not valid_missing_java_class
-            or not valid_command_category):
+            or not valid_command_category or not valid_cleanup_detail):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1501,10 +1508,11 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     missing_class_suffix = f" [missing-class={missing_class}]" if missing_class is not None else ""
     command_category_suffix = (f" [command-category={command_category}]"
                                if command_category is not None else "")
+    cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
-        f"{exception_suffix}{missing_class_suffix}{command_category_suffix}"
+        f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
     )
 
 
