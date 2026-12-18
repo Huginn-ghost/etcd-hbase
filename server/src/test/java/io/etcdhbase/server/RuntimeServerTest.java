@@ -18,8 +18,10 @@ import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -183,6 +185,25 @@ class RuntimeServerTest {
             + " cause=NoSuchFileException"),
         diagnostic);
     assertFalse(diagnostic.contains(missing.toString()), diagnostic);
+  }
+
+  @Test
+  void reportsDeepestWrappedIoFailureWithoutMessages() {
+    String outerMessage = "outer credential=secret-outer";
+    String middleMessage = "middle credential=secret-middle";
+    String innerMessage = "inner credential=secret-inner";
+    var failure = new IOException(
+        outerMessage,
+        new ExecutionException(middleMessage, new NoSuchFileException(innerMessage)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertEquals(
+        "category=io exception=IOException cause=NoSuchFileException",
+        diagnostic);
+    assertFalse(diagnostic.contains(outerMessage), diagnostic);
+    assertFalse(diagnostic.contains(middleMessage), diagnostic);
+    assertFalse(diagnostic.contains(innerMessage), diagnostic);
   }
 
   private ObjectNode example() throws Exception {
