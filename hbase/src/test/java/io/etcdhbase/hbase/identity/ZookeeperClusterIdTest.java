@@ -1,6 +1,7 @@
 package io.etcdhbase.hbase.identity;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,10 +13,13 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.ClusterId;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.shaded.org.apache.zookeeper.client.ZKClientConfig;
+import org.apache.hadoop.hbase.zookeeper.ZKMetadata;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -28,6 +32,14 @@ class ZookeeperClusterIdTest {
     configuration.set("hbase.client.registry.impl",
         "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
     configuration.setInt("zookeeper.registry.async.get.timeout", 0);
+    var called = new AtomicBoolean();
+    assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration,
+        (ignoredConfiguration, ignoredClientConfig, ignoredTimeout) -> {
+          called.set(true);
+          return encodedClusterId("unused");
+        }));
+    assertFalse(called.get());
+    configuration.setInt("zookeeper.registry.async.get.timeout", -1);
     assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration));
   }
 
@@ -43,6 +55,42 @@ class ZookeeperClusterIdTest {
     Configuration configuration = HBaseConfiguration.create();
     configuration.setLong("zookeeper.registry.async.get.timeout", 2_000);
     assertEquals(2_000, ZookeeperClusterId.discoveryTimeoutMillis(configuration));
+  }
+
+  @Test
+  void discoverPassesDefaultThirtySecondBudgetAndClientRequestBounds() throws Exception {
+    Configuration configuration = HBaseConfiguration.create();
+    var observedTimeout = new AtomicLong();
+    var observedRequestTimeout = new AtomicLong();
+    String discovered = ZookeeperClusterId.discover(configuration,
+        (ignoredConfiguration, clientConfiguration, timeoutMillis) -> {
+          observedTimeout.set(timeoutMillis);
+          observedRequestTimeout.set(
+              clientConfiguration.getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0));
+          return encodedClusterId("cluster-default");
+        });
+    assertEquals("cluster-default", discovered);
+    assertEquals(30_000, observedTimeout.get());
+    assertEquals(1_000, observedRequestTimeout.get());
+  }
+
+  @Test
+  void discoverPassesExplicitDiscoveryOverrideWithoutRaisingShortRequestTimeout() throws Exception {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.setLong("zookeeper.registry.async.get.timeout", 2_000);
+    configuration.setLong("hbase.zookeeper.property.request.timeout", 500);
+    var observedTimeout = new AtomicLong();
+    var observedRequestTimeout = new AtomicLong();
+    String discovered = ZookeeperClusterId.discover(configuration,
+        (ignoredConfiguration, clientConfiguration, timeoutMillis) -> {
+          observedTimeout.set(timeoutMillis);
+          observedRequestTimeout.set(
+              clientConfiguration.getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0));
+          return encodedClusterId("cluster-override");
+        });
+    assertEquals("cluster-override", discovered);
+    assertEquals(2_000, observedTimeout.get());
+    assertEquals(500, observedRequestTimeout.get());
   }
 
   @Test
@@ -114,6 +162,10 @@ class ZookeeperClusterIdTest {
     configuration.set("hbase.zookeeper.quorum", "127.0.0.1");
     configuration.setInt("hbase.zookeeper.property.clientPort", port);
     return configuration;
+  }
+
+  private static byte[] encodedClusterId(String clusterId) {
+    return ZKMetadata.appendMetaData(new byte[] {0}, new ClusterId(clusterId).toByteArray());
   }
 
   private static boolean hasDiscoveryThreads(String workerName) {

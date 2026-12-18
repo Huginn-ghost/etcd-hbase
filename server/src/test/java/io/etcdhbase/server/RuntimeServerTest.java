@@ -23,7 +23,6 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
@@ -231,15 +230,11 @@ class RuntimeServerTest {
     var startup = M3TableGroupRuntimeStartupFixture.startup(
         new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("sensitive", startup));
-    List<String> tokens = List.of(diagnostic.split(" "));
 
-    assertEquals(
-        "category=io exception=IOException cause=BackendIdentityException"
-            + " identity_reason=INSUFFICIENT_PERMISSION startup_failure=ACTIVATION",
-        diagnostic);
-    assertTrue(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
-    assertFalse(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
-    assertTrue(tokens.contains("identity_reason=INSUFFICIENT_PERMISSION"), diagnostic);
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION startup_failure=ACTIVATION", diagnostic);
+    assertEquals("ACTIVATION", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("INSUFFICIENT_PERMISSION", diagnosticToken(diagnostic, "identity_reason"));
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
@@ -252,15 +247,11 @@ class RuntimeServerTest {
                 "middle-sensitive",
                 new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
-    List<String> tokens = List.of(diagnostic.split(" "));
 
-    assertEquals(
-        "category=io exception=IOException cause=BackendIdentityException"
-            + " identity_reason=TIMEOUT startup_failure=ACTIVATION_TIMEOUT",
-        diagnostic);
-    assertTrue(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
-    assertFalse(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
-    assertTrue(tokens.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=TIMEOUT startup_failure=ACTIVATION_TIMEOUT", diagnostic);
+    assertEquals("ACTIVATION_TIMEOUT", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("TIMEOUT", diagnosticToken(diagnostic, "identity_reason"));
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
@@ -275,6 +266,14 @@ class RuntimeServerTest {
 
     assertTrue(diagnostic.contains("cause=RuntimeException"), diagnostic);
     assertFalse(diagnostic.contains(sensitive), diagnostic);
+  }
+
+  private static String diagnosticToken(String diagnostic, String key) {
+    String prefix = key + "=";
+    for (String token : diagnostic.split(" ")) {
+      if (token.startsWith(prefix)) return token.substring(prefix.length());
+    }
+    throw new AssertionError("missing diagnostic token " + key + " in: " + diagnostic);
   }
 
   private ObjectNode example() throws Exception {

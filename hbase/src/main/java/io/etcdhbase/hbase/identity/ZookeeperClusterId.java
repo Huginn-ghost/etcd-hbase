@@ -20,23 +20,52 @@ import org.apache.hadoop.hbase.zookeeper.ZNodePaths;
 final class ZookeeperClusterId {
   private static final String REGISTRY = "org.apache.hadoop.hbase.client.ZKConnectionRegistry";
   private static final int CLOSE_TIMEOUT_MILLIS = 1_000;
+  private static final long DEFAULT_DISCOVERY_TIMEOUT_MILLIS = 30_000;
 
   private ZookeeperClusterId() {}
 
+  @FunctionalInterface
+  interface ClusterIdReader {
+    byte[] read(Configuration configuration, ZKClientConfig clientConfiguration, long timeoutMillis)
+        throws IOException, InterruptedException, TimeoutException;
+  }
+
   static String discover(Configuration configuration)
+      throws IOException, InterruptedException, TimeoutException {
+    return discover(configuration, ZookeeperClusterId::readClusterId);
+  }
+
+  static String discover(Configuration configuration, ClusterIdReader reader)
       throws IOException, InterruptedException, TimeoutException {
     if (!REGISTRY.equals(configuration.get("hbase.client.registry.impl", REGISTRY))) {
       throw new IOException("HBase cluster ID discovery requires the ZooKeeper registry");
     }
-    long timeoutMillis = configuration.getLong("zookeeper.registry.async.get.timeout", 10_000);
-    if (timeoutMillis <= 0) throw new IOException("invalid ZooKeeper registry timeout");
+    long timeoutMillis = discoveryTimeoutMillis(configuration);
+    ZKClientConfig zkConfig = discoveryClientConfiguration(configuration);
+    byte[] data = reader.read(configuration, zkConfig, timeoutMillis);
+    if (data == null || data.length == 0) throw new IOException("HBase cluster ID is unavailable");
+    String id;
+    try {
+      id = ClusterId.parseFrom(ZKMetadata.removeMetaData(data)).toString();
+    } catch (DeserializationException | RuntimeException failure) {
+      throw new IOException("HBase cluster ID is invalid", failure);
+    }
+    if (id == null || id.isBlank() || id.length() > 128
+        || id.codePoints().anyMatch(Character::isISOControl)) {
+      throw new IOException("HBase cluster ID is invalid");
+    }
+    return id;
+  }
+
+  private static byte[] readClusterId(
+      Configuration configuration, ZKClientConfig clientConfiguration, long timeoutMillis)
+      throws IOException, InterruptedException, TimeoutException {
     String quorum = ZKConfig.getClientZKQuorumServersString(configuration);
     if (quorum == null) quorum = ZKConfig.getZKQuorumServersString(configuration);
     int sessionTimeout = configuration.getInt(HConstants.ZK_SESSION_TIMEOUT,
         HConstants.DEFAULT_ZK_SESSION_TIMEOUT);
-    ZKClientConfig zkConfig = discoveryClientConfiguration(configuration);
     try (var discoveryClient = new DiscoveryClient(
-        new ZooKeeper(quorum, sessionTimeout, ignored -> {}, zkConfig))) {
+        new ZooKeeper(quorum, sessionTimeout, ignored -> {}, clientConfiguration))) {
       ZooKeeper client = discoveryClient.client;
       String path = new ZNodePaths(configuration).clusterIdZNode;
       var result = new CompletableFuture<byte[]>();
@@ -44,27 +73,14 @@ final class ZookeeperClusterId {
         if (code == KeeperException.Code.OK.intValue()) result.complete(data);
         else result.completeExceptionally(KeeperException.create(KeeperException.Code.get(code), path));
       }, null);
-      byte[] data;
       try {
-        data = result.get(timeoutMillis, TimeUnit.MILLISECONDS);
+        return result.get(timeoutMillis, TimeUnit.MILLISECONDS);
       } catch (ExecutionException failure) {
         throw new IOException("cannot discover HBase cluster ID", failure.getCause());
       } catch (InterruptedException failure) {
         Thread.currentThread().interrupt();
         throw failure;
       }
-      if (data == null || data.length == 0) throw new IOException("HBase cluster ID is unavailable");
-      String id;
-      try {
-        id = ClusterId.parseFrom(ZKMetadata.removeMetaData(data)).toString();
-      } catch (DeserializationException | RuntimeException failure) {
-        throw new IOException("HBase cluster ID is invalid", failure);
-      }
-      if (id == null || id.isBlank() || id.length() > 128
-          || id.codePoints().anyMatch(Character::isISOControl)) {
-        throw new IOException("HBase cluster ID is invalid");
-      }
-      return id;
     }
   }
 
@@ -81,7 +97,8 @@ final class ZookeeperClusterId {
   }
 
   static long discoveryTimeoutMillis(Configuration configuration) throws IOException {
-    long timeoutMillis = configuration.getLong("zookeeper.registry.async.get.timeout", 30_000);
+    long timeoutMillis = configuration.getLong(
+        "zookeeper.registry.async.get.timeout", DEFAULT_DISCOVERY_TIMEOUT_MILLIS);
     if (timeoutMillis <= 0) throw new IOException("invalid ZooKeeper registry timeout");
     return timeoutMillis;
   }
