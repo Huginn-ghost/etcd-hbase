@@ -34,14 +34,7 @@ final class ZookeeperClusterId {
     if (quorum == null) quorum = ZKConfig.getZKQuorumServersString(configuration);
     int sessionTimeout = configuration.getInt(HConstants.ZK_SESSION_TIMEOUT,
         HConstants.DEFAULT_ZK_SESSION_TIMEOUT);
-    ZKClientConfig zkConfig = ZKConfig.getZKClientConfig(configuration);
-    // ZooKeeper close submits a synchronous request. Bound it on this private discovery client
-    // so an unavailable server cannot leave an unbounded number of detached close operations.
-    long configuredRequestTimeout = zkConfig.getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0);
-    long closeRequestTimeout = configuredRequestTimeout > 0
-        ? Math.min(configuredRequestTimeout, CLOSE_TIMEOUT_MILLIS) : CLOSE_TIMEOUT_MILLIS;
-    zkConfig.setProperty(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT,
-        Long.toString(closeRequestTimeout));
+    ZKClientConfig zkConfig = discoveryClientConfiguration(configuration);
     try (var discoveryClient = new DiscoveryClient(
         new ZooKeeper(quorum, sessionTimeout, ignored -> {}, zkConfig))) {
       ZooKeeper client = discoveryClient.client;
@@ -73,6 +66,24 @@ final class ZookeeperClusterId {
       }
       return id;
     }
+  }
+
+  static ZKClientConfig discoveryClientConfiguration(Configuration configuration) {
+    ZKClientConfig zkConfig = ZKConfig.getZKClientConfig(configuration);
+    // ZooKeeper close submits a synchronous request. Bound it on this private discovery client
+    // so an unavailable server cannot leave an unbounded number of detached close operations.
+    long configuredRequestTimeout = zkConfig.getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0);
+    long closeRequestTimeout = configuredRequestTimeout > 0
+        ? Math.min(configuredRequestTimeout, CLOSE_TIMEOUT_MILLIS) : CLOSE_TIMEOUT_MILLIS;
+    zkConfig.setProperty(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT,
+        Long.toString(closeRequestTimeout));
+    return zkConfig;
+  }
+
+  static long discoveryTimeoutMillis(Configuration configuration) throws IOException {
+    long timeoutMillis = configuration.getLong("zookeeper.registry.async.get.timeout", 30_000);
+    if (timeoutMillis <= 0) throw new IOException("invalid ZooKeeper registry timeout");
+    return timeoutMillis;
   }
 
   private static final class DiscoveryClient implements AutoCloseable {
