@@ -23,6 +23,7 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
@@ -228,11 +229,17 @@ class RuntimeServerTest {
   @Test
   void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
     var startup = M3TableGroupRuntimeStartupFixture.startup(
-        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+        new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("sensitive", startup));
+    List<String> tokens = List.of(diagnostic.split(" "));
 
-    assertTrue(diagnostic.contains("startup_failure=ACTIVATION"), diagnostic);
-    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertEquals(
+        "category=io exception=IOException cause=BackendIdentityException"
+            + " identity_reason=INSUFFICIENT_PERMISSION startup_failure=ACTIVATION",
+        diagnostic);
+    assertTrue(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
+    assertFalse(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
+    assertTrue(tokens.contains("identity_reason=INSUFFICIENT_PERMISSION"), diagnostic);
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
@@ -245,9 +252,15 @@ class RuntimeServerTest {
                 "middle-sensitive",
                 new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
+    List<String> tokens = List.of(diagnostic.split(" "));
 
-    assertTrue(diagnostic.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
-    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertEquals(
+        "category=io exception=IOException cause=BackendIdentityException"
+            + " identity_reason=TIMEOUT startup_failure=ACTIVATION_TIMEOUT",
+        diagnostic);
+    assertTrue(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
+    assertFalse(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
+    assertTrue(tokens.contains("identity_reason=TIMEOUT"), diagnostic);
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
