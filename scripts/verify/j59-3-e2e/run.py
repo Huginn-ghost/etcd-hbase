@@ -220,7 +220,8 @@ class SecureRuntimeFixture:
             except Exception:
                 failures.append(FixtureCleanupError(name))
         if failures:
-            self.failure_stage = "cleanup"
+            if previous_stage == "report-validation":
+                self.failure_stage = "cleanup"
             raise failures[0]
         self.failure_stage = previous_stage
 
