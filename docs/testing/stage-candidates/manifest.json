@@ -1,0 +1,284 @@
+{
+  "schema": "etcd-hbase-stage-manifest/v1",
+  "stages": {
+    "M0": {
+      "stage": "M0",
+      "final_task": "J09",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J00", "J01", "J02", "J03", "J04", "J05", "J06", "J07", "J08", "J09"],
+      "tasks": [
+        {"id": "J00", "status": "registered", "pull_requests": [3]},
+        {"id": "J01", "status": "registered", "pull_requests": [5]},
+        {"id": "J02", "status": "registered", "pull_requests": [6]},
+        {"id": "J03", "status": "registered", "pull_requests": [7]},
+        {"id": "J04", "status": "registered", "pull_requests": [8]},
+        {"id": "J05", "status": "registered", "pull_requests": [9]},
+        {"id": "J06", "status": "registered", "pull_requests": [10]},
+        {"id": "J07", "status": "registered", "pull_requests": [11]},
+        {"id": "J08", "status": "registered", "pull_requests": [12]},
+        {"id": "J09", "status": "registered", "pull_requests": [13]}
+      ],
+      "runner": {
+        "status": "registered",
+        "checks": [{"group": "j09", "tasks": ["J09"]}],
+        "required_tasks": ["J09"],
+        "entries": [".github/workflows/ci.yml", ".github/workflows/j09.yml"]
+      },
+      "production_only": []
+    },
+    "M1": {
+      "stage": "M1",
+      "final_task": "J19",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J10", "J11", "J12", "J13", "J14", "J15", "J16", "J17", "J18", "J19"],
+      "tasks": [
+        {"id": "J10", "status": "unregistered", "pull_requests": []},
+        {"id": "J11", "status": "unregistered", "pull_requests": []},
+        {"id": "J12", "status": "unregistered", "pull_requests": []},
+        {"id": "J13", "status": "unregistered", "pull_requests": []},
+        {"id": "J14", "status": "unregistered", "pull_requests": []},
+        {"id": "J15", "status": "unregistered", "pull_requests": []},
+        {"id": "J16", "status": "unregistered", "pull_requests": []},
+        {"id": "J17", "status": "unregistered", "pull_requests": []},
+        {"id": "J18", "status": "unregistered", "pull_requests": []},
+        {"id": "J19", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J19"],
+        "entries": [".github/workflows/m1.yml"],
+        "reason": "现有 M1 workflow 没有登记 J19 最终组合门禁。"
+      },
+      "production_only": []
+    },
+    "M2": {
+      "stage": "M2",
+      "final_task": "J29",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J20", "J21", "J22", "J23", "J24", "J25", "J26", "J27", "J28", "J29", "J28.2", "J29.4"],
+      "tasks": [
+        {"id": "J20", "status": "unregistered", "pull_requests": []},
+        {"id": "J21", "status": "unregistered", "pull_requests": []},
+        {"id": "J22", "status": "unregistered", "pull_requests": []},
+        {"id": "J23", "status": "unregistered", "pull_requests": []},
+        {"id": "J24", "status": "unregistered", "pull_requests": []},
+        {"id": "J25", "status": "unregistered", "pull_requests": []},
+        {"id": "J26", "status": "unregistered", "pull_requests": []},
+        {"id": "J27", "status": "unregistered", "pull_requests": []},
+        {"id": "J28", "status": "aggregate", "pull_requests": [], "subtasks": ["J28.2"]},
+        {"id": "J28.2", "status": "unregistered", "pull_requests": [], "attribution": "M3"},
+        {"id": "J29", "status": "aggregate", "pull_requests": [], "subtasks": ["J29.1", "J29.2", "J29.3", "J29.4"]},
+        {"id": "J29.1", "status": "registered", "pull_requests": [33]},
+        {"id": "J29.2", "status": "registered", "pull_requests": [33]},
+        {"id": "J29.3", "status": "registered", "pull_requests": [33]},
+        {"id": "J29.4", "status": "unregistered", "pull_requests": [], "attribution": "M4"}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J29", "J28.2", "J29.4"],
+        "entries": [],
+        "reason": "M2 阶段组合门禁尚无登记的 CI runner；需组合 J28.2 与 J29.4 的跨阶段证据。"
+      },
+      "production_only": []
+    },
+    "M3": {
+      "stage": "M3",
+      "final_task": "J36",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35", "J36"],
+      "tasks": [
+        {"id": "J28.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J30", "status": "unregistered", "pull_requests": []},
+        {"id": "J31", "status": "unregistered", "pull_requests": []},
+        {"id": "J32", "status": "unregistered", "pull_requests": []},
+        {"id": "J33", "status": "unregistered", "pull_requests": []},
+        {"id": "J34", "status": "unregistered", "pull_requests": []},
+        {"id": "J35", "status": "unregistered", "pull_requests": []},
+        {"id": "J36", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "registered",
+        "checks": [
+          {"group": "m3", "tasks": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35"]},
+          {"group": "j36-proof", "tasks": ["J36"]}
+        ],
+        "required_tasks": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35", "J36"],
+        "entries": [".github/workflows/ci.yml", ".github/workflows/m3.yml", ".github/workflows/j36-proof.yml"]
+      },
+      "production_only": []
+    },
+    "M4": {
+      "stage": "M4",
+      "final_task": "J47",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
+      "tasks": [
+        {"id": "J40", "status": "registered", "pull_requests": [47]},
+        {"id": "J41", "status": "registered", "pull_requests": [48]},
+        {"id": "J42", "status": "registered", "pull_requests": [49]},
+        {"id": "J43", "status": "registered", "pull_requests": [50]},
+        {"id": "J44", "status": "registered", "pull_requests": [51]},
+        {"id": "J45", "status": "registered", "pull_requests": [52]},
+        {"id": "J46", "status": "registered", "pull_requests": [53]},
+        {"id": "J47", "status": "registered", "pull_requests": [54]}
+      ],
+      "runner": {
+        "status": "registered",
+        "checks": [{"group": "m4", "tasks": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"]}],
+        "required_tasks": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
+        "entries": [".github/workflows/ci.yml", ".github/workflows/m4.yml", "scripts/verify/m4.sh"]
+      },
+      "production_only": []
+    },
+    "M5": {
+      "stage": "M5",
+      "final_task": "J59.5",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J50", "J51", "J52", "J53", "J54", "J55", "J56", "J57", "J58", "J59"],
+      "tasks": [
+        {"id": "J50", "status": "aggregate", "pull_requests": [], "subtasks": ["J50.1", "J50.2", "J50.3"]},
+        {"id": "J50.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J50.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J50.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J51", "status": "aggregate", "pull_requests": [], "subtasks": ["J51.1", "J51.2", "J51.3"]},
+        {"id": "J51.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J51.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J51.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J52", "status": "aggregate", "pull_requests": [64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76], "subtasks": ["J52.1", "J52.2"]},
+        {"id": "J52.1", "status": "registered", "pull_requests": [75]},
+        {"id": "J52.2", "status": "aggregate", "pull_requests": [], "subtasks": ["J52.2a", "J52.2b", "J52.2c", "J52.2d"]},
+        {"id": "J52.2a", "status": "registered", "pull_requests": [71]},
+        {"id": "J52.2b", "status": "registered", "pull_requests": [72]},
+        {"id": "J52.2c", "status": "registered", "pull_requests": [73]},
+        {"id": "J52.2d", "status": "registered", "pull_requests": [74]},
+        {"id": "J53", "status": "aggregate", "pull_requests": [77, 78, 81, 82], "subtasks": ["J53.1", "J53.2", "J53.3", "J53.4"]},
+        {"id": "J53.1", "status": "registered", "pull_requests": [76]},
+        {"id": "J53.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J53.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J53.4", "status": "unregistered", "pull_requests": []},
+        {"id": "J54", "status": "registered", "pull_requests": [79, 83, 87, 89, 94]},
+        {"id": "J55", "status": "aggregate", "pull_requests": [80, 84, 86, 90, 91], "subtasks": ["J55.1", "J55.2"]},
+        {"id": "J55.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J55.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J56", "status": "aggregate", "pull_requests": [85, 95, 97, 98], "subtasks": ["J56.1", "J56.2", "J56.3", "J56.4"]},
+        {"id": "J56.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J56.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J56.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J56.4", "status": "unregistered", "pull_requests": []},
+        {"id": "J57", "status": "registered", "pull_requests": [92, 99, 100, 101, 102, 103]},
+        {"id": "J58", "status": "aggregate", "pull_requests": [], "subtasks": ["J58.1", "J58.2", "J58.3", "J58.4", "J58.5"]},
+        {"id": "J58.1", "status": "registered", "pull_requests": [105]},
+        {"id": "J58.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J58.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J58.4", "status": "unregistered", "pull_requests": []},
+        {"id": "J58.5", "status": "unregistered", "pull_requests": []},
+        {"id": "J59", "status": "aggregate", "pull_requests": [], "subtasks": ["J59.1", "J59.2", "J59.3", "J59.4", "J59.5"]},
+        {"id": "J59.1", "status": "registered", "pull_requests": [93]},
+        {"id": "J59.2", "status": "registered", "pull_requests": [107]},
+        {"id": "J59.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J59.4", "status": "registered", "pull_requests": [104]},
+        {"id": "J59.5", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J57", "J59.4", "J59.5"],
+        "entries": [".github/workflows/m5.yml", "scripts/verify/m5.sh"],
+        "reason": "M5 组合 runner 尚未登记 J57、J59.4 与 J59.5 的共同执行和报告；#104 的 --all 或等价入口尚未在此基线可用。"
+      },
+      "production_only": []
+    },
+    "M6": {
+      "stage": "M6",
+      "final_task": "J67",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J60", "J61", "J62", "J63", "J64", "J65", "J66", "J67"],
+      "tasks": [
+        {"id": "J60", "status": "unregistered", "pull_requests": []},
+        {"id": "J61", "status": "unregistered", "pull_requests": []},
+        {"id": "J62", "status": "unregistered", "pull_requests": []},
+        {"id": "J63", "status": "unregistered", "pull_requests": []},
+        {"id": "J64", "status": "unregistered", "pull_requests": []},
+        {"id": "J65", "status": "unregistered", "pull_requests": []},
+        {"id": "J66", "status": "unregistered", "pull_requests": []},
+        {"id": "J67", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J67"],
+        "entries": [],
+        "reason": "M6 业务组合 runner 尚未登记；不得以现有 M5 或全量普通 CI 代替。"
+      },
+      "production_only": []
+    },
+    "M7": {
+      "stage": "M7",
+      "final_task": "J77",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J70", "J71", "J72", "J73", "J74", "J75", "J76", "J77"],
+      "tasks": [
+        {"id": "J70", "status": "unregistered", "pull_requests": []},
+        {"id": "J71", "status": "aggregate", "pull_requests": [], "subtasks": ["J71.1", "J71.2"]},
+        {"id": "J71.1", "status": "production_only", "pull_requests": []},
+        {"id": "J71.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J72", "status": "unregistered", "pull_requests": []},
+        {"id": "J73", "status": "unregistered", "pull_requests": []},
+        {"id": "J74", "status": "unregistered", "pull_requests": []},
+        {"id": "J75", "status": "aggregate", "pull_requests": [], "subtasks": ["J75.1", "J75.2"]},
+        {"id": "J75.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J75.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J76", "status": "unregistered", "pull_requests": []},
+        {"id": "J77", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J77"],
+        "entries": [],
+        "reason": "M7 综合故障、HBase 压力和长期运行 runner 尚未登记。"
+      },
+      "production_only": [
+        {
+          "id": "J71.1-production-request-distribution",
+          "owner": "J71.1",
+          "reason_code": "production-target-environment",
+          "reason": "需要指定生产集群和真实请求流量才能测得跨 Pod 请求分布；CI、MiniCluster 和临时 Kubernetes 环境不能代表该目标结果。此项保持未验收。"
+        },
+        {
+          "id": "J75-production-environment-metrics",
+          "owner": "J75",
+          "reason_code": "production-target-environment",
+          "reason": "需要指定目标环境的实际运行指标与生产负载基线；公开 CI 和隔离临时环境不能提供该证据。此项保持未验收。"
+        }
+      ]
+    },
+    "M8": {
+      "stage": "M8",
+      "final_task": "J86",
+      "acceptance_status": "not_signed",
+      "required_tasks": ["J80", "J81", "J82", "J83", "J84", "J85", "J86"],
+      "tasks": [
+        {"id": "J80", "status": "unregistered", "pull_requests": []},
+        {"id": "J81", "status": "unregistered", "pull_requests": []},
+        {"id": "J82", "status": "unregistered", "pull_requests": []},
+        {"id": "J83", "status": "unregistered", "pull_requests": []},
+        {"id": "J84", "status": "unregistered", "pull_requests": []},
+        {"id": "J85", "status": "unregistered", "pull_requests": []},
+        {"id": "J86", "status": "aggregate", "pull_requests": [], "subtasks": ["J86.1", "J86.2"]},
+        {"id": "J86.1", "status": "unregistered", "pull_requests": []},
+        {"id": "J86.2", "status": "unregistered", "pull_requests": []}
+      ],
+      "runner": {
+        "status": "unregistered",
+        "checks": [],
+        "required_tasks": ["J86"],
+        "entries": [],
+        "reason": "M8 灰度和公开交付 runner 尚未登记。"
+      },
+      "production_only": []
+    }
+  }
+}
