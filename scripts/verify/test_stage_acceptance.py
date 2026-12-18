@@ -165,6 +165,53 @@ class ManifestValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(STAGE_ACCEPTANCE.StageAcceptanceError, "owners"):
             STAGE_ACCEPTANCE.validate_manifest(manifest, "M9")
 
+    def test_manifest_rejects_invalid_stage_header_task_and_runner_fields(self):
+        invalid_declarations = (
+            (
+                "acceptance_status",
+                "signed",
+                "acceptance status",
+            ),
+            (
+                "required_tasks",
+                [],
+                "required task list",
+            ),
+            (
+                "runner",
+                {"entries": ["../outside.sh"]},
+                "entry path",
+            ),
+        )
+        for field, replacement, error_pattern in invalid_declarations:
+            with self.subTest(field=field):
+                manifest = complete_manifest()
+                declaration = manifest["stages"]["M9"]
+                if field == "runner":
+                    declaration["runner"].update(replacement)
+                else:
+                    declaration[field] = replacement
+                with self.assertRaisesRegex(
+                    STAGE_ACCEPTANCE.StageAcceptanceError, error_pattern
+                ):
+                    STAGE_ACCEPTANCE.validate_manifest(manifest, "M9")
+
+        manifest = complete_manifest()
+        manifest["stages"]["M9"]["tasks"][0]["status"] = "aggregate"
+        with self.assertRaisesRegex(
+            STAGE_ACCEPTANCE.StageAcceptanceError, "has no subtasks|subtasks"
+        ):
+            STAGE_ACCEPTANCE.validate_manifest(manifest, "M9")
+
+        manifest = complete_manifest()
+        declaration = manifest["stages"]["M9"]
+        declaration.pop("final_task")
+        declaration.pop("tasks")
+        with self.assertRaisesRegex(
+            STAGE_ACCEPTANCE.StageAcceptanceError, "final task is missing"
+        ):
+            STAGE_ACCEPTANCE.validate_manifest(manifest, "M9")
+
 
 class CandidateEvidenceTest(unittest.TestCase):
     def setUp(self):
@@ -281,6 +328,38 @@ class CandidateEvidenceTest(unittest.TestCase):
             lambda merge_sha, base_sha: True,
         )
         self.assertIn("candidate manifest digest is stale", errors)
+
+    def test_candidate_rejects_metadata_index_and_source_identity_errors(self):
+        candidate = copy.deepcopy(self.candidate)
+        candidate["unexpected"] = True
+        candidate["merged_pull_requests"].append({
+            "number": "19",
+            "merge_commit": "b" * 40,
+            "head_sha": "c" * 40,
+            "tasks": ["J99"],
+            "url": "https://example.invalid/pull/19",
+        })
+        candidate["merged_pull_requests"][0]["head_sha"] = "short"
+        errors = STAGE_ACCEPTANCE.validate_candidate(
+            self.manifest, candidate, self.manifest_bytes, "M9", self.base_sha,
+            lambda merge_sha, base_sha: False,
+        )
+        self.assertIn("candidate fields do not match the registered schema", errors)
+        self.assertIn("candidate pull request data is malformed", errors)
+        self.assertIn("candidate PR #19 has no full head SHA", errors)
+        self.assertIn("candidate PR #19 is not merged into the current base", errors)
+
+        candidate = copy.deepcopy(self.candidate)
+        candidate["merged_pull_requests"] = {}
+        candidate["production_only"] = []
+        errors = STAGE_ACCEPTANCE.validate_candidate(
+            self.manifest, candidate, self.manifest_bytes, "M9", self.base_sha,
+            lambda merge_sha, base_sha: self.fail("invalid PR index must stop ancestry checks"),
+        )
+        self.assertEqual(errors[-1], "candidate merged pull requests are invalid")
+        self.assertNotIn(
+            "candidate production-only exceptions do not match the manifest", errors
+        )
 
 
 class ReconcileTest(unittest.TestCase):

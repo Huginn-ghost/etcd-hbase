@@ -116,6 +116,20 @@ def _validate_runner(
     runner_status = runner.get("status")
     if not isinstance(runner_status, str) or runner_status not in {"registered", "unregistered"}:
         raise StageAcceptanceError("stage runner registration is invalid")
+    checks, entries, runner_tasks = _validate_runner_identity(
+        runner, final_task, task_ids
+    )
+    covered_tasks = _validate_runner_checks(
+        checks, entries, runner_tasks, runner_status
+    )
+    if runner_status == "registered" and covered_tasks != set(runner_tasks):
+        raise StageAcceptanceError("registered stage runner does not cover its declared tasks")
+    return _runner_blockers(runner, runner_status)
+
+
+def _validate_runner_identity(
+    runner: dict[str, Any], final_task: str, task_ids: set[str]
+) -> tuple[list[Any], list[str], list[str]]:
     checks = runner.get("checks")
     entries = runner.get("entries")
     runner_tasks = runner.get("required_tasks")
@@ -137,6 +151,15 @@ def _validate_runner(
         raise StageAcceptanceError("stage runner references a task outside the stage")
     if final_task not in runner_tasks:
         raise StageAcceptanceError("stage runner does not declare its final task")
+    return checks, entries, runner_tasks
+
+
+def _validate_runner_checks(
+    checks: list[Any],
+    entries: list[str],
+    runner_tasks: list[str],
+    runner_status: str,
+) -> set[str]:
     check_groups: set[str] = set()
     covered_tasks: set[str] = set()
     for check in checks:
@@ -152,8 +175,10 @@ def _validate_runner(
         covered_tasks.update(check["tasks"])
     if runner_status == "registered" and (not checks or not entries or not runner_tasks):
         raise StageAcceptanceError("registered stage runner is incomplete")
-    if runner_status == "registered" and covered_tasks != set(runner_tasks):
-        raise StageAcceptanceError("registered stage runner does not cover its declared tasks")
+    return covered_tasks
+
+
+def _runner_blockers(runner: dict[str, Any], runner_status: str) -> list[str]:
     reason = runner.get("reason")
     if runner_status == "unregistered" and (not isinstance(reason, str) or not reason):
         raise StageAcceptanceError("unregistered stage runner needs a stable reason")
@@ -180,9 +205,9 @@ def _production_exceptions(declaration: dict[str, Any]) -> list[dict[str, str]]:
     return checked
 
 
-def validate_manifest(
+def _validate_stage_header(
     manifest: dict[str, Any], stage: str
-) -> tuple[dict[str, Any], list[str]]:
+) -> tuple[dict[str, Any], list[str], str]:
     stage_order(stage)
     if stage not in registered_stages(manifest):
         raise StageAcceptanceError(f"stage {stage} is not registered")
@@ -192,74 +217,137 @@ def validate_manifest(
     if declaration.get("stage") != stage:
         raise StageAcceptanceError(f"stage {stage} declaration is inconsistent")
     if declaration.get("acceptance_status") != "not_signed":
-        raise StageAcceptanceError(f"stage {stage} acceptance status must remain not_signed")
-    if not isinstance(declaration.get("final_task"), str) or not declaration["final_task"]:
+        raise StageAcceptanceError(
+            f"stage {stage} acceptance status must remain not_signed"
+        )
+    final_task = declaration.get("final_task")
+    if not isinstance(final_task, str) or not final_task:
         raise StageAcceptanceError(f"stage {stage} final task is missing")
-    required_tasks = declaration.get("required_tasks")
     task_records = declaration.get("tasks")
-    if not isinstance(required_tasks, list) or not isinstance(task_records, list):
+    required_tasks = declaration.get("required_tasks")
+    if not isinstance(task_records, list) or not isinstance(required_tasks, list):
         raise StageAcceptanceError(f"stage {stage} task registration is incomplete")
-    if (not required_tasks or any(not isinstance(task_id, str) for task_id in required_tasks)
-            or len(required_tasks) != len(set(required_tasks))):
+    if (
+        not required_tasks
+        or any(not isinstance(task_id, str) for task_id in required_tasks)
+        or len(required_tasks) != len(set(required_tasks))
+    ):
         raise StageAcceptanceError(f"stage {stage} required task list is invalid")
+    return declaration, required_tasks, final_task
 
+
+def _validate_task_registration(
+    task: dict[str, Any], stage: str
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(task.get("id"), str):
+        raise StageAcceptanceError(f"stage {stage} contains an invalid task record")
+    task_id = task["id"]
+    status = task.get("status")
+    if (
+        not isinstance(status, str)
+        or status not in {"registered", "aggregate", "unregistered", "production_only"}
+    ):
+        raise StageAcceptanceError(f"task {task_id} has an invalid registration state")
+    pull_requests = task.get("pull_requests")
+    if (
+        not isinstance(pull_requests, list)
+        or any(type(number) is not int or number <= 0 for number in pull_requests)
+        or len(pull_requests) != len(set(pull_requests))
+    ):
+        raise StageAcceptanceError(
+            f"task {task_id} has invalid pull request registrations"
+        )
+    subtasks = task.get("subtasks", [])
+    if not isinstance(subtasks, list) or any(
+        not isinstance(item, str) for item in subtasks
+    ):
+        raise StageAcceptanceError(f"task {task_id} has invalid subtasks")
+    if status == "registered" and not pull_requests:
+        raise StageAcceptanceError(f"registered task {task_id} has no pull request")
+    if status in {"unregistered", "production_only"} and pull_requests:
+        raise StageAcceptanceError(f"unregistered task {task_id} has pull requests")
+    if status == "aggregate" and not subtasks:
+        raise StageAcceptanceError(f"aggregate task {task_id} has no subtasks")
+    if status == "production_only" and subtasks:
+        raise StageAcceptanceError(
+            f"production-only task {task_id} cannot have subtasks"
+        )
+    return task_id, task
+
+
+def _validate_task_graph(
+    declaration: dict[str, Any],
+    required_tasks: list[str],
+    final_task: str,
+    stage: str,
+) -> tuple[list[dict[str, str]], list[str], set[str], dict[str, dict[str, Any]]]:
     tasks_by_id: dict[str, dict[str, Any]] = {}
-    for task in task_records:
-        if not isinstance(task, dict) or not isinstance(task.get("id"), str):
+    for task in declaration["tasks"]:
+        if not isinstance(task, dict):
             raise StageAcceptanceError(f"stage {stage} contains an invalid task record")
-        task_id = task["id"]
+        task_id, checked_task = _validate_task_registration(task, stage)
         if task_id in tasks_by_id:
             raise StageAcceptanceError(f"stage {stage} contains duplicate task {task_id}")
-        status = task.get("status")
-        pull_requests = task.get("pull_requests")
-        subtasks = task.get("subtasks", [])
-        if (not isinstance(status, str)
-                or status not in {"registered", "aggregate", "unregistered", "production_only"}):
-            raise StageAcceptanceError(f"task {task_id} has an invalid registration state")
-        if (not isinstance(pull_requests, list)
-                or any(type(number) is not int or number <= 0 for number in pull_requests)
-                or len(pull_requests) != len(set(pull_requests))):
-            raise StageAcceptanceError(f"task {task_id} has invalid pull request registrations")
-        if not isinstance(subtasks, list) or any(not isinstance(item, str) for item in subtasks):
-            raise StageAcceptanceError(f"task {task_id} has invalid subtasks")
-        if status == "registered" and not pull_requests:
-            raise StageAcceptanceError(f"registered task {task_id} has no pull request")
-        if status in {"unregistered", "production_only"} and pull_requests:
-            raise StageAcceptanceError(f"unregistered task {task_id} has pull requests")
-        if status == "aggregate" and not subtasks:
-            raise StageAcceptanceError(f"aggregate task {task_id} has no subtasks")
-        if status == "production_only" and subtasks:
-            raise StageAcceptanceError(f"production-only task {task_id} cannot have subtasks")
-        tasks_by_id[task_id] = task
+        tasks_by_id[task_id] = checked_task
 
     if any(task_id not in tasks_by_id for task_id in required_tasks):
-        raise StageAcceptanceError(f"stage {stage} required task is missing from the registry")
+        raise StageAcceptanceError(
+            f"stage {stage} required task is missing from the registry"
+        )
     for task in tasks_by_id.values():
         if any(subtask not in tasks_by_id for subtask in task.get("subtasks", [])):
-            raise StageAcceptanceError(f"task {task['id']} references an unregistered subtask")
+            raise StageAcceptanceError(
+                f"task {task['id']} references an unregistered subtask"
+            )
     _task_graph(tasks_by_id)
     production_only = _production_exceptions(declaration)
     production_owners = {item["owner"] for item in production_only}
-    task_owners = {
+    production_tasks = {
         task_id for task_id, task in tasks_by_id.items()
         if task["status"] == "production_only"
     }
-    if not task_owners <= production_owners:
-        raise StageAcceptanceError("production-only tasks must have matching exception owners")
+    if not production_tasks <= production_owners:
+        raise StageAcceptanceError(
+            "production-only tasks must have matching exception owners"
+        )
     reachable = _reachable_tasks(tasks_by_id, required_tasks)
-    if declaration["final_task"] not in reachable:
+    if final_task not in reachable:
         raise StageAcceptanceError("stage final task is outside the required task graph")
     if not production_owners <= reachable:
-        raise StageAcceptanceError("production-only exception owner is outside the required stage graph")
+        raise StageAcceptanceError(
+            "production-only exception owner is outside the required stage graph"
+        )
     if any(tasks_by_id[owner]["status"] == "unregistered" for owner in production_owners):
-        raise StageAcceptanceError("production-only exception cannot replace unregistered task evidence")
+        raise StageAcceptanceError(
+            "production-only exception cannot replace unregistered task evidence"
+        )
+    return production_only, reachable, set(tasks_by_id), tasks_by_id
+
+
+def _validate_runner_scope(
+    declaration: dict[str, Any],
+    final_task: str,
+    reachable: set[str],
+    task_ids: set[str],
+) -> list[str]:
     runner = declaration.get("runner")
-    runner_blockers = _validate_runner(
-        declaration.get("runner"), declaration["final_task"], set(tasks_by_id)
-    )
+    runner_blockers = _validate_runner(runner, final_task, task_ids)
     runner_tasks = runner.get("required_tasks", []) if isinstance(runner, dict) else []
     if any(task not in reachable for task in runner_tasks):
         raise StageAcceptanceError("stage runner task is outside the required task graph")
+    return runner_blockers
+
+
+def validate_manifest(
+    manifest: dict[str, Any], stage: str
+) -> tuple[dict[str, Any], list[str]]:
+    declaration, required_tasks, final_task = _validate_stage_header(manifest, stage)
+    _, reachable, task_ids, tasks_by_id = _validate_task_graph(
+        declaration, required_tasks, final_task, stage
+    )
+    runner_blockers = _validate_runner_scope(
+        declaration, final_task, reachable, task_ids
+    )
     blockers = _task_blockers(tasks_by_id, required_tasks) + runner_blockers
     return declaration, sorted(blockers)
 
@@ -413,6 +501,30 @@ def validate_candidate(
     declaration, blockers = validate_manifest(manifest, stage)
     if blockers:
         return blockers
+    errors = _validate_candidate_metadata(
+        declaration, candidate, manifest_bytes, stage, base_sha
+    )
+    recorded_prs, pr_errors = _validate_candidate_pull_request_index(
+        candidate.get("merged_pull_requests")
+    )
+    if recorded_prs is None:
+        return errors + pr_errors
+    errors.extend(pr_errors)
+    errors.extend(_validate_candidate_sources(
+        declaration, recorded_prs, base_sha, merged_ancestor
+    ))
+    if candidate.get("production_only") != _production_exceptions(declaration):
+        errors.append("candidate production-only exceptions do not match the manifest")
+    return errors
+
+
+def _validate_candidate_metadata(
+    declaration: dict[str, Any],
+    candidate: dict[str, Any],
+    manifest_bytes: bytes,
+    stage: str,
+    base_sha: str,
+) -> list[str]:
     errors: list[str] = []
     expected_keys = {
         "schema", "stage", "final_task", "base_sha", "manifest_sha256",
@@ -445,11 +557,15 @@ def validate_candidate(
         errors.append("candidate task registrations do not match the manifest")
     if candidate.get("runner") != declaration["runner"]:
         errors.append("candidate runner registration does not match the manifest")
+    return errors
 
-    expected_pr_tasks = _task_pull_requests(declaration)
-    recorded_prs = candidate.get("merged_pull_requests")
+
+def _validate_candidate_pull_request_index(
+    recorded_prs: Any,
+) -> tuple[dict[int, dict[str, Any]] | None, list[str]]:
     if not isinstance(recorded_prs, list):
-        return errors + ["candidate merged pull requests are invalid"]
+        return None, ["candidate merged pull requests are invalid"]
+    errors: list[str] = []
     recorded_map: dict[int, dict[str, Any]] = {}
     for item in recorded_prs:
         if not isinstance(item, dict) or type(item.get("number")) is not int:
@@ -461,6 +577,17 @@ def validate_candidate(
             errors.append("candidate contains duplicate pull request records")
             continue
         recorded_map[item["number"]] = item
+    return recorded_map, errors
+
+
+def _validate_candidate_sources(
+    declaration: dict[str, Any],
+    recorded_map: dict[int, dict[str, Any]],
+    base_sha: str,
+    merged_ancestor,
+) -> list[str]:
+    errors: list[str] = []
+    expected_pr_tasks = _task_pull_requests(declaration)
     if set(recorded_map) != set(expected_pr_tasks):
         errors.append("candidate pull request list does not match registered tasks")
     for number, task_ids in expected_pr_tasks.items():
@@ -476,8 +603,6 @@ def validate_candidate(
             errors.append(f"candidate PR #{number} is not merged into the current base")
         if not isinstance(head_sha, str) or not OBJECT_ID_PATTERN.fullmatch(head_sha):
             errors.append(f"candidate PR #{number} has no full head SHA")
-    if candidate.get("production_only") != _production_exceptions(declaration):
-        errors.append("candidate production-only exceptions do not match the manifest")
     return errors
 
 
