@@ -1071,6 +1071,24 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
+    def test_package_readiness_failure_preserves_a_distinct_safe_stage(self):
+        runner = self._load_runner()
+        failure = runner["FixtureStageError"](
+            "private package failure",
+            "j59-3-fixture:package.readiness-timeout",
+        )
+        detail = runner["_safe_failure_detail"](failure)
+        self.assertEqual("j59-3-fixture:package.readiness-timeout", detail)
+        report = _failure_report(
+            "f" * 40, "package-runtime", "fixture", detail,
+        )
+        with self.assertRaisesRegex(
+            verify.E2EError,
+            r"package-runtime \(fixture\) \[j59-3-fixture:package\.readiness-timeout\]",
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private", json.dumps(report))
+
     def test_failed_container_start_keeps_only_a_container_docker_actually_created(self):
         runner = self._load_runner()
         fixture_type = runner["SecureRuntimeFixture"]

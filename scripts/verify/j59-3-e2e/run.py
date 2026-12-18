@@ -126,6 +126,14 @@ class FixtureCleanupError(FixtureError):
         self.failure_detail = f"j59-3-fixture:cleanup.{operation}"
 
 
+class FixtureStageError(FixtureError):
+    """Attach one allowlisted stage to an otherwise unspecified fixture failure."""
+
+    def __init__(self, message: str, failure_detail: str):
+        super().__init__(message)
+        self.failure_detail = failure_detail
+
+
 @dataclass
 class RunningService:
     name: str
@@ -571,7 +579,15 @@ class SecureRuntimeFixture:
                    "--m3-config", str(self._activation_path(endpoint))]
         process = self._start_process(command, runtime, environment, log, "published package")
         self.services[endpoint] = RunningService(f"package-{urlsplit_port(endpoint)}", endpoint, process, log)
-        self._wait_for_tls(endpoint, process)
+        try:
+            self._wait_for_tls(endpoint, process)
+        except FixtureError as failure:
+            if isinstance(failure, FixtureStageError):
+                raise
+            raise FixtureStageError(
+                "published package failed before data readiness",
+                "j59-3-fixture:package.startup",
+            ) from failure
 
     def _stop_package(self, endpoint: str) -> None:
         service = self.services.pop(endpoint, None)
@@ -743,14 +759,20 @@ class SecureRuntimeFixture:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
-                raise FixtureError("published package stopped before serving TLS")
+                raise FixtureStageError(
+                    "published package stopped before serving TLS",
+                    "j59-3-fixture:package.tls-exited",
+                )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
             if _port_accepts_tls(endpoint, self._ca_file()):
                 self._await_data_readiness(endpoint, process, container_name)
                 return
             time.sleep(1)
-        raise FixtureError("published runtime did not accept TLS connections")
+        raise FixtureStageError(
+            "published runtime did not accept TLS connections",
+            "j59-3-fixture:package.tls-timeout",
+        )
 
     def _await_data_readiness(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
@@ -760,7 +782,10 @@ class SecureRuntimeFixture:
         log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
-                raise FixtureError("published package stopped before data readiness")
+                raise FixtureStageError(
+                    "published package stopped before data readiness",
+                    "j59-3-fixture:package.readiness-exited",
+                )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
             ready = (
@@ -770,7 +795,10 @@ class SecureRuntimeFixture:
             if ready:
                 return
             time.sleep(1)
-        raise FixtureError("published runtime did not report data readiness")
+        raise FixtureStageError(
+            "published runtime did not report data readiness",
+            "j59-3-fixture:package.readiness-timeout",
+        )
 
     def _container_is_running(self, name: str) -> bool:
         try:
@@ -1343,6 +1371,9 @@ def _safe_missing_java_class(
 
 
 def _safe_failure_detail(failure: Exception) -> str | None:
+    if isinstance(failure, FixtureStageError):
+        detail = failure.failure_detail
+        return detail if verify._valid_failure_detail("fixture", detail) else None
     if isinstance(failure, FixtureCleanupError):
         detail = failure.failure_detail
         return detail if verify._valid_failure_detail("fixture", detail) else None
