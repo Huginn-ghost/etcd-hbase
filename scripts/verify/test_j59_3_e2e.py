@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import re
 import runpy
+import signal
 import stat
 import subprocess
 import sys
@@ -515,7 +516,11 @@ class ScenarioReportTest(unittest.TestCase):
                 evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
             )
         evidence = _complete_evidence()
-        evidence["runs"].pop()
+        evidence["runs"].remove(next(
+            run for run in evidence["runs"]
+            if run["target"] == "package" and run["phase"] == "initial"
+            and run["endpoint"] == _endpoints()[1]
+        ))
         with self.assertRaisesRegex(verify.E2EError, "missing a package/image"):
             verify.validate_scenario_evidence(
                 evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
@@ -551,10 +556,42 @@ class ScenarioReportTest(unittest.TestCase):
 
     def test_scenario_evidence_rejects_duplicate_target_endpoint_records(self):
         evidence = _complete_evidence()
-        evidence["runs"].append(dict(evidence["runs"][0]))
+        evidence["runs"].append({**dict(evidence["runs"][0]), "phase": "initial"})
         with self.assertRaisesRegex(verify.E2EError, "duplicated"):
             verify.validate_scenario_evidence(
                 evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+
+    def test_scenario_evidence_requires_rebuild_round_and_rejects_missing_or_duplicate(self):
+        evidence = _complete_evidence()
+        verify.validate_scenario_evidence(
+            evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+        )
+
+        missing = _complete_evidence()
+        missing["runs"] = [
+            run for run in missing["runs"]
+            if not (run["target"] == "package" and run["phase"] == "rebuild")
+        ]
+        with self.assertRaisesRegex(verify.E2EError, "required rebuild"):
+            verify.validate_scenario_evidence(
+                missing, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+
+        duplicate = _complete_evidence()
+        duplicate["runs"].append(dict(next(
+            run for run in duplicate["runs"] if run["phase"] == "rebuild"
+        )))
+        with self.assertRaisesRegex(verify.E2EError, "duplicated"):
+            verify.validate_scenario_evidence(
+                duplicate, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+
+        wrong_endpoint = _complete_evidence()
+        wrong_endpoint["rebuild_evidence"]["image_endpoint"] = _endpoints()[1]
+        with self.assertRaisesRegex(verify.E2EError, "rebuild endpoints"):
+            verify.validate_scenario_evidence(
+                wrong_endpoint, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
             )
 
     def test_report_rejects_old_candidate_head_and_zero_scenarios(self):
@@ -900,6 +937,141 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 ])
             self.assertEqual(2, result)
             self.assertEqual("failed", json.loads(report.read_text())["status"])
+
+    def test_container_stop_state_requires_successful_exit_without_error_or_oom(self):
+        runner = self._load_runner()
+        stopped = runner["_container_stopped_cleanly"]
+        for exit_code in (0, 143):
+            with self.subTest(exit_code=exit_code):
+                self.assertTrue(stopped(json.dumps({
+                    "ExitCode": exit_code, "OOMKilled": False, "Error": "",
+                })))
+        for state in (
+            {"ExitCode": 1, "OOMKilled": False, "Error": ""},
+            {"ExitCode": 0, "OOMKilled": True, "Error": ""},
+            {"ExitCode": 0, "OOMKilled": False, "Error": "private"},
+            [],
+        ):
+            with self.subTest(state=state):
+                self.assertFalse(stopped(json.dumps(state)))
+        self.assertFalse(stopped("not-json"))
+
+    def test_tls_waits_for_data_readiness_before_returning(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.logs = Path(temporary)
+            fixture._ca_file = lambda: Path(temporary) / "ca.crt"
+            log = fixture.logs / "package-23791.log"
+            log.write_text(
+                "listeners=2 data_readiness=UNIMPLEMENTED\n"
+                + ("private log padding\n" * 200_000),
+                encoding="ascii",
+            )
+            readiness = mock.Mock(side_effect=[
+                False, True,
+            ])
+            with mock.patch.dict(
+                fixture_type._wait_for_tls.__globals__,
+                {"_port_accepts_tls": mock.Mock(return_value=True),
+                 "_log_has_data_readiness": readiness},
+            ), mock.patch.dict(fixture_type._await_data_readiness.__globals__,
+                               {"time.sleep": mock.Mock()}):
+                fixture._wait_for_tls("https://127.0.0.1:23791", mock.Mock(poll=mock.Mock(return_value=None)))
+        self.assertEqual(2, readiness.call_count)
+
+    def test_data_readiness_marker_is_required_after_tls(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.logs = Path(temporary)
+            fixture._ca_file = lambda: Path(temporary) / "ca.crt"
+            log = fixture.logs / "package-23791.log"
+            log.write_text("listeners=2 data_readiness=READY\n", encoding="ascii")
+            process = mock.Mock(poll=mock.Mock(return_value=None))
+            with mock.patch.dict(
+                fixture_type._wait_for_tls.__globals__,
+                {"_port_accepts_tls": mock.Mock(return_value=True)},
+            ):
+                fixture._wait_for_tls("https://127.0.0.1:23791", process)
+
+    def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
+        runner = self._load_runner()
+        function = runner["_container_log_has_data_readiness"]
+        with mock.patch.object(
+            function.__globals__["subprocess"], "run",
+            return_value=mock.Mock(returncode=0, stdout=b"data_readiness=READY\n"),
+        ) as run:
+            self.assertTrue(function("private-container"))
+        self.assertEqual(["docker", "logs", "private-container"], run.call_args.args[0])
+        with mock.patch.object(
+            function.__globals__["subprocess"], "run",
+            return_value=mock.Mock(returncode=0, stdout=b"not ready\n"),
+        ):
+            self.assertFalse(function("private-container"))
+
+    def test_cleanup_attempts_every_owned_release_and_preserves_original_stage(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "package-runtime"
+        calls = []
+
+        def operation(name, *, fail=False):
+            def run():
+                calls.append(name)
+                if fail:
+                    raise runner["FixtureError"]("private cleanup")
+            return run
+
+        fixture._stop_all_services = operation("services")
+        fixture._stop_hbase = operation("hbase", fail=True)
+        fixture._remove_image = operation("image")
+        fixture._remove_host_secret_link = operation("link")
+        fixture._restore_image_secret_ownership = operation("ownership")
+        with self.assertRaisesRegex(runner["FixtureError"], "cleanup did not complete"):
+            fixture._cleanup_owned_resources()
+        self.assertEqual(["services", "hbase", "image", "link", "ownership"], calls)
+        self.assertEqual("cleanup", fixture.failure_stage)
+
+    def test_failed_container_start_keeps_only_a_container_docker_actually_created(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.containers = {"created", "not-created"}
+
+        def inspect(command, **_kwargs):
+            return mock.Mock(returncode=0 if command[-1] == "created" else 1)
+
+        runtime_globals = fixture_type._adopt_container_after_failed_start.__globals__
+        with mock.patch.dict(runtime_globals, {"subprocess": mock.Mock()}):
+            runtime_globals["subprocess"].run = mock.Mock(side_effect=inspect)
+            fixture._adopt_container_after_failed_start("created")
+            fixture._adopt_container_after_failed_start("not-created")
+
+        self.assertEqual({"created"}, fixture.containers)
+
+    def test_sigterm_handler_is_installed_and_restored_around_execution(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "fixture-initialization"
+        fixture._prepare_paths = mock.Mock(side_effect=runner["FixtureError"]("private"))
+        fixture._stop_all_services = mock.Mock()
+        fixture._stop_hbase = mock.Mock()
+        fixture._remove_image = mock.Mock()
+        fixture._remove_host_secret_link = mock.Mock()
+        fixture._restore_image_secret_ownership = mock.Mock()
+        observed = []
+
+        fixture._prepare_paths.side_effect = lambda: (
+            observed.append(signal.getsignal(signal.SIGTERM)),
+            (_ for _ in ()).throw(runner["FixtureError"]("private")),
+        )
+        with self.assertRaises(runner["FixtureError"]):
+            fixture.execute()
+        self.assertNotEqual(signal.SIG_DFL, observed[0])
+        self.assertEqual("fixture-paths", fixture.failure_stage)
 
     def test_fixture_dependency_resolution_requests_private_maven_classification(self):
         runner = self._load_runner()
@@ -2122,9 +2294,24 @@ def _complete_evidence() -> dict[str, object]:
     for target in ("package", "image"):
         for endpoint in _endpoints():
             scenarios = [{"name": name, "status": "passed"} for name in verify.REQUIRED_SCENARIOS]
-            runs.append({"target": target, "endpoint": endpoint, "scenarios": scenarios})
-    return {"client_version": verify.ETCD_CLIENT_VERSION,
-            "image_digest": "sha256:" + "d" * 64, "runs": runs}
+            runs.append({
+                "target": target, "endpoint": endpoint, "phase": "initial",
+                "scenarios": scenarios,
+            })
+        scenarios = [{"name": name, "status": "passed"} for name in verify.REQUIRED_SCENARIOS]
+        runs.append({
+            "target": target, "endpoint": _endpoints()[0], "phase": "rebuild",
+            "scenarios": scenarios,
+        })
+    return {
+        "client_version": verify.ETCD_CLIENT_VERSION,
+        "image_digest": "sha256:" + "d" * 64,
+        "runs": runs,
+        "rebuild_evidence": {
+            "package_endpoint": _endpoints()[0],
+            "image_endpoint": _endpoints()[0],
+        },
+    }
 
 
 def _candidate_report() -> dict[str, object]:
