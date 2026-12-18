@@ -2332,7 +2332,7 @@ time.sleep(60)
             marker = Path(temporary) / "failure-class"
             marker.write_text("java-authentication\n", encoding="ascii")
             run_patch = mock.patch.object(
-                fixture_type._run_private.__globals__["subprocess"], "run",
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
                 return_value=mock.Mock(returncode=1),
             )
             with run_patch:
