@@ -90,6 +90,11 @@ SAFE_FAILURE_DETAIL = re.compile(
     r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 )
 CLEANUP_FAILURE_DETAILS = frozenset({
+    "j59-3-fixture:package.startup",
+    "j59-3-fixture:package.tls-exited",
+    "j59-3-fixture:package.tls-timeout",
+    "j59-3-fixture:package.readiness-exited",
+    "j59-3-fixture:package.readiness-timeout",
     "j59-3-fixture:cleanup.services",
     "j59-3-fixture:cleanup.hbase",
     "j59-3-fixture:cleanup.image",
