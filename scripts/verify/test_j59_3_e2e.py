@@ -362,6 +362,7 @@ class ArtifactBindingTest(unittest.TestCase):
         with (
             mock.patch.object(verify, "_resolve_pull_request", return_value=source.j591),
             mock.patch.object(verify, "_resolve_merged_pull_request", return_value=source.j592),
+            mock.patch.object(verify, "_github_commit_tree", return_value=TEST_SOURCE_TREE),
             mock.patch.object(verify, "_git_tree_sha", return_value=TEST_SOURCE_TREE),
             mock.patch.object(verify, "_git_output", return_value=""),
             mock.patch.object(verify, "candidate_tree_sha", return_value=TEST_CANDIDATE_TREE),
