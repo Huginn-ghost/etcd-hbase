@@ -118,6 +118,14 @@ class FixtureCommandExitError(FixtureError):
         self.failure_command_category = failure_command_category
 
 
+class FixtureCleanupError(FixtureError):
+    """Identify one allowlisted cleanup operation without exposing its cause."""
+
+    def __init__(self, operation: str):
+        super().__init__("owned fixture cleanup did not complete")
+        self.failure_detail = f"j59-3-fixture:cleanup.{operation}"
+
+
 @dataclass
 class RunningService:
     name: str
@@ -199,21 +207,22 @@ class SecureRuntimeFixture:
     def _cleanup_owned_resources(self) -> None:
         """Attempt every owned release while preserving the original failure stage."""
         previous_stage = self.failure_stage
-        failures: list[Exception] = []
-        for operation in (
-            self._stop_all_services,
-            self._stop_hbase,
-            self._remove_image,
-            self._remove_host_secret_link,
-            self._restore_image_secret_ownership,
+        failures: list[FixtureCleanupError] = []
+        for name, operation in (
+            ("services", self._stop_all_services),
+            ("hbase", self._stop_hbase),
+            ("image", self._remove_image),
+            ("secret-link", self._remove_host_secret_link),
+            ("secret-ownership", self._restore_image_secret_ownership),
         ):
             try:
                 operation()
-            except Exception as failure:
-                failures.append(failure)
-        self.failure_stage = previous_stage if not failures else "cleanup"
+            except Exception:
+                failures.append(FixtureCleanupError(name))
         if failures:
-            raise FixtureError("owned fixture cleanup did not complete") from failures[0]
+            self.failure_stage = "cleanup"
+            raise failures[0]
+        self.failure_stage = previous_stage
 
     def _prepare_paths(self) -> None:
         self.workspace.mkdir(parents=True, exist_ok=False)
@@ -1333,6 +1342,9 @@ def _safe_missing_java_class(
 
 
 def _safe_failure_detail(failure: Exception) -> str | None:
+    if isinstance(failure, FixtureCleanupError):
+        detail = failure.failure_detail
+        return detail if verify._valid_failure_detail("fixture", detail) else None
     if not isinstance(failure, FixtureCommandExitError):
         return None
     if failure.failure_class not in {"java-no-such-field", "java-timeout"}:

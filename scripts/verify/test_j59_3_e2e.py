@@ -1030,10 +1030,29 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture._remove_image = operation("image")
         fixture._remove_host_secret_link = operation("link")
         fixture._restore_image_secret_ownership = operation("ownership")
-        with self.assertRaisesRegex(runner["FixtureError"], "cleanup did not complete"):
+        with self.assertRaises(runner["FixtureCleanupError"]) as captured:
             fixture._cleanup_owned_resources()
         self.assertEqual(["services", "hbase", "image", "link", "ownership"], calls)
         self.assertEqual("cleanup", fixture.failure_stage)
+        self.assertEqual("j59-3-fixture:cleanup.hbase", captured.exception.failure_detail)
+
+    def test_cleanup_failure_reports_only_an_allowlisted_operation(self):
+        runner = self._load_runner()
+        failure = runner["FixtureCleanupError"]("secret-ownership")
+        detail = runner["_safe_failure_detail"](failure)
+        self.assertEqual("j59-3-fixture:cleanup.secret-ownership", detail)
+        report = _failure_report(
+            "f" * 40, "cleanup", "fixture", detail,
+        )
+        with self.assertRaisesRegex(
+            verify.E2EError,
+            r"cleanup \(fixture\) \[j59-3-fixture:cleanup\.secret-ownership\]",
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_detail": "j59-3-fixture:cleanup.token=/private"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
 
     def test_failed_container_start_keeps_only_a_container_docker_actually_created(self):
         runner = self._load_runner()
