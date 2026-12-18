@@ -31,10 +31,23 @@ def matches_pull_request_integration(root, checkout, head, parents, event_base):
         raise ValueError("checkout does not match the pull request integration")
     integration_base = parents[0]
     if integration_base != event_base:
-        result = subprocess.run(
-            ["git", "-C", str(root), "merge-base", "--is-ancestor", event_base, integration_base],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is None:
+            origin_main = git(
+                root, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", optional=True,
+            )
+            if origin_main is None:
+                raise ValueError("pull request integration target is unavailable")
+            result = subprocess.run(
+                ["git", "-C", str(root), "merge-base", "--is-ancestor",
+                 integration_base, origin_main],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        else:
+            result = subprocess.run(
+                ["git", "-C", str(root), "merge-base", "--is-ancestor",
+                 event_base, integration_base],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         if result.returncode != 0:
             raise ValueError("pull request integration base does not follow the event base")
     return "pr-merge"
