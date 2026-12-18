@@ -655,6 +655,7 @@ class RunContext:
     temporary: Path
     environment: dict
     runtime_environment: dict
+    event: Path | None
 
 
 def prepare_run_context(args):
@@ -674,6 +675,7 @@ def prepare_run_context(args):
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["ETCD_HBASE_JDK21_HOME"] = str(Path(jdk_home).resolve())
     environment["TMPDIR"] = str(temporary)
+    event = _copy_github_event(environment, temporary)
     if args.mode == "local":
         environment["MAVEN_ARGS"] = "-o"
     else:
@@ -681,7 +683,7 @@ def prepare_run_context(args):
     runtime_environment = default_runtime_environment(environment)
     runtime_environment.pop("MAVEN_ARGS", None)
     return RunContext(args.mode, args.timeout, work, logs, temporary, environment,
-                      runtime_environment)
+                      runtime_environment, event)
 
 
 def build_default_runtime(context):
@@ -696,17 +698,34 @@ def build_default_runtime(context):
                   [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
                    sys.executable, str(build_source / "scripts/verify/maven-reproducible-build.py"),
                    "--phase", "install", "--artifact-only", "--output", str(reproducible)],
-                  context.logs, context.environment, context.timeout, cwd=build_source)
+                  context.logs, _clean_build_environment(context), context.timeout, cwd=build_source)
         run_phase("stage-default-runtime",
                   [sys.executable, str(build_source / "scripts/verify/j09-locked.py"),
                    sys.executable, str(build_source / "scripts/verify/package-runtime.py"),
                    "--verification", str(reproducible / "summary.json"), "--output", str(runtime)],
-                  context.logs, context.environment, context.timeout, cwd=build_source)
+                  context.logs, _clean_build_environment(context), context.timeout, cwd=build_source)
         succeeded = True
     finally:
         if succeeded:
             discard_clean_build_source(build_source)
     return runtime
+
+
+def _clean_build_environment(context):
+    environment = context.environment.copy()
+    if context.event is not None:
+        environment["GITHUB_EVENT_PATH"] = str(context.event)
+    return environment
+
+
+def _copy_github_event(environment, temporary):
+    event_path = environment.get("GITHUB_EVENT_PATH")
+    if not event_path:
+        return None
+    event = temporary / "github-event.json"
+    shutil.copyfile(event_path, event)
+    environment["GITHUB_EVENT_PATH"] = str(event)
+    return event
 
 
 def verify_candidate(context, release_artifact_dir):
