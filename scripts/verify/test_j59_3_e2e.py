@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
@@ -995,24 +996,46 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 fixture_type._wait_for_tls.__globals__,
                 {"_port_accepts_tls": mock.Mock(return_value=True)},
             ):
-                fixture._wait_for_tls("https://127.0.0.1:23791", process)
+                fixture._wait_for_tls(
+                    "https://127.0.0.1:23791", process,
+                    log_offset=0,
+                )
+
+    def test_rebuilt_package_ignores_ready_marker_from_its_previous_process(self):
+        runner = self._load_runner()
+        function = runner["_log_has_data_readiness"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            log.write_text(
+                "first process data_readiness=READY\n"
+                "second process data_readiness=UNIMPLEMENTED\n",
+                encoding="ascii",
+            )
+            offset = log.stat().st_size
+            self.assertFalse(function(log, offset))
+            with log.open("ab") as stream:
+                stream.write(b"second process data_readiness=READY\n")
+            self.assertTrue(function(log, offset))
 
     def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
         runner = self._load_runner()
         function = runner["_container_log_has_data_readiness"]
         with mock.patch.object(
-            function.__globals__["subprocess"], "run",
+            function.__globals__["build_process"], "run_captured",
             return_value=mock.Mock(returncode=0, stdout=b"data_readiness=READY\n"),
         ) as run:
             self.assertTrue(function("private-container"))
-        self.assertEqual(["docker", "logs", "private-container"], run.call_args.args[0])
+        self.assertEqual(
+            ["docker", "logs", "--tail", "64k", "private-container"],
+            run.call_args.args[0],
+        )
         with mock.patch.object(
-            function.__globals__["subprocess"], "run",
+            function.__globals__["build_process"], "run_captured",
             return_value=mock.Mock(returncode=0, stdout=b"not ready\n"),
         ):
             self.assertFalse(function("private-container"))
 
-    def test_cleanup_attempts_every_owned_release_and_preserves_original_stage(self):
+    def test_cleanup_attempts_every_owned_release_and_returns_its_first_failure(self):
         runner = self._load_runner()
         fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
         fixture.failure_stage = "package-runtime"
@@ -1030,16 +1053,15 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture._remove_image = operation("image")
         fixture._remove_host_secret_link = operation("link")
         fixture._restore_image_secret_ownership = operation("ownership")
-        with self.assertRaises(runner["FixtureCleanupError"]) as captured:
-            fixture._cleanup_owned_resources()
+        captured = fixture._cleanup_owned_resources()
         self.assertEqual(["services", "hbase", "image", "link", "ownership"], calls)
         self.assertEqual("package-runtime", fixture.failure_stage)
-        self.assertEqual("j59-3-fixture:cleanup.hbase", captured.exception.failure_detail)
+        self.assertEqual("j59-3-fixture:cleanup.hbase", captured.failure_detail)
 
-    def test_cleanup_failure_after_successful_execution_uses_the_cleanup_stage(self):
+    def test_cleanup_result_is_returned_without_selecting_failure_stage(self):
         runner = self._load_runner()
         fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
-        fixture.failure_stage = "report-validation"
+        fixture.failure_stage = "fixture-initialization"
         fixture._stop_all_services = mock.Mock(
             side_effect=runner["FixtureError"]("private cleanup"),
         )
@@ -1048,10 +1070,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture._remove_host_secret_link = mock.Mock()
         fixture._restore_image_secret_ownership = mock.Mock()
 
-        with self.assertRaises(runner["FixtureCleanupError"]):
-            fixture._cleanup_owned_resources()
-
-        self.assertEqual("cleanup", fixture.failure_stage)
+        self.assertIsNotNone(fixture._cleanup_owned_resources())
 
     def test_cleanup_failure_reports_only_an_allowlisted_operation(self):
         runner = self._load_runner()
@@ -1096,7 +1115,12 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture.containers = {"created", "not-created"}
 
         def inspect(command, **_kwargs):
-            return mock.Mock(returncode=0 if command[-1] == "created" else 1)
+            if command[-1] == "created":
+                return mock.Mock(returncode=0, stderr=b"")
+            return mock.Mock(
+                returncode=1,
+                stderr=b"Error: No such container: not-created",
+            )
 
         runtime_globals = fixture_type._adopt_container_after_failed_start.__globals__
         with mock.patch.dict(runtime_globals, {"subprocess": mock.Mock()}):
@@ -1105,6 +1129,131 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             fixture._adopt_container_after_failed_start("not-created")
 
         self.assertEqual({"created"}, fixture.containers)
+
+    def test_failed_container_inspect_keeps_ownership_when_absence_is_unknown(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.containers = {"unresolved"}
+        result = mock.Mock(returncode=1, stderr=b"Cannot connect to the Docker daemon")
+        with mock.patch.object(
+            fixture_type._adopt_container_after_failed_start.__globals__["subprocess"],
+            "run", return_value=result,
+        ):
+            fixture._adopt_container_after_failed_start("unresolved")
+        self.assertEqual({"unresolved"}, fixture.containers)
+
+    def test_container_removal_attempts_every_container_after_a_timeout(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.services = {}
+        fixture.containers = {"first", "second"}
+        attempted = []
+
+        def remove(name):
+            attempted.append(name)
+            if name == "first":
+                raise runner["FixtureError"]("private timeout")
+            fixture.containers.discard(name)
+
+        fixture._remove_container = mock.Mock(side_effect=remove)
+        cleanup = fixture._cleanup_owned_resources()
+
+        self.assertEqual({"first", "second"}, set(attempted))
+        self.assertIn("first", fixture.containers)
+        self.assertEqual("j59-3-fixture:cleanup.services", cleanup.failure_detail)
+
+    def test_owned_command_timeout_terminates_its_child_process_group(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_path = Path(temporary) / "child.pid"
+            owner = """
+import subprocess
+import sys
+import time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+Path(sys.argv[1]).write_text(str(child.pid))
+time.sleep(60)
+"""
+            with self.assertRaises(runner["FixtureCommandTimeoutError"]):
+                fixture._run_private(
+                    [sys.executable, "-c", owner, str(pid_path)],
+                    "private owned command",
+                    timeout=1,
+                )
+            child_pid = int(pid_path.read_text())
+            deadline = time.monotonic() + 5
+            while True:
+                state = subprocess.run(
+                    ["ps", "-p", str(child_pid), "-o", "stat="],
+                    capture_output=True, text=True, check=False,
+                ).stdout.strip()
+                if not state or state.startswith("Z"):
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail("owned command descendant survived timeout cleanup")
+                time.sleep(0.05)
+
+    def test_package_launch_records_its_log_offset_before_starting(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.logs = Path(temporary)
+            fixture.runtime_root = Path(temporary)
+            fixture.package_secrets = Path(temporary)
+            fixture.config_dir = Path(temporary)
+            fixture.services = {}
+            endpoint = "https://127.0.0.1:23791"
+            log_path = fixture.logs / "package-23791.log"
+            log_path.write_text("old data_readiness=READY\n", encoding="ascii")
+            expected_offset = log_path.stat().st_size
+            process = mock.Mock()
+            log = mock.Mock()
+            fixture._start_process = mock.Mock(return_value=process)
+            fixture._wait_for_tls = mock.Mock()
+            runtime_globals = fixture_type._start_package.__globals__
+            original_open = fixture_type._start_package.__globals__["Path"].open
+            def open_log(path, mode):
+                if mode == "rb":
+                    return original_open(path, mode)
+                self.assertEqual(log_path, path)
+                self.assertEqual("ab", mode)
+                return log
+            fixture_type._start_package.__globals__["Path"].open = open_log
+            try:
+                fixture._start_package(endpoint)
+            finally:
+                fixture_type._start_package.__globals__["Path"].open = original_open
+            self.assertEqual(
+                expected_offset, fixture.services[endpoint].log_offset,
+            )
+            fixture._wait_for_tls.assert_called_once_with(
+                endpoint, process, log_offset=expected_offset,
+            )
+
+    def test_package_stop_settles_an_exited_leader_before_releasing_ownership(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        process = mock.Mock()
+        process.poll.return_value = 0
+        process.wait.return_value = 0
+        process.returncode = 0
+        log = mock.Mock()
+        with mock.patch.object(
+            fixture._stop_process.__globals__["build_process"],
+            "stop_group",
+        ) as stop:
+            fixture._stop_process(
+                process, log, "published package cleanup",
+                label_suffix="package-23791", require_graceful=False,
+            )
+        stop.assert_called_once_with(process, grace=45)
+        log.close.assert_called_once_with()
 
     def test_sigterm_handler_is_installed_and_restored_around_execution(self):
         runner = self._load_runner()
@@ -1122,7 +1271,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             observed.append(signal.getsignal(signal.SIGTERM)),
             (_ for _ in ()).throw(runner["FixtureError"]("private")),
         )
-        with self.assertRaises(runner["FixtureError"]):
+        with self.assertRaises(runner["FixtureFailure"]):
             fixture.execute()
         self.assertNotEqual(signal.SIG_DFL, observed[0])
         self.assertEqual("fixture-paths", fixture.failure_stage)
@@ -1374,28 +1523,31 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture_type = runner["SecureRuntimeFixture"]
         fixture = fixture_type.__new__(fixture_type)
         cases = (
-            (mock.patch("subprocess.run", side_effect=OSError("diagnostic-message-marker")),
+            (mock.patch.object(fixture_type._run_private.__globals__["build_process"],
+                               "run_captured", side_effect=OSError("diagnostic-message-marker")),
              "command-start", False),
-            (mock.patch(
-                "subprocess.run",
+            (mock.patch.object(
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
                 side_effect=subprocess.TimeoutExpired(["javac", "diagnostic-path-marker"], 1),
             ), "command-timeout", False),
-            (mock.patch(
-                "subprocess.run", side_effect=subprocess.SubprocessError("diagnostic-message-marker"),
+            (mock.patch.object(
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
+                side_effect=subprocess.SubprocessError("diagnostic-message-marker"),
             ),
              "command-error", False),
-            (mock.patch(
-                "subprocess.run", return_value=subprocess.CompletedProcess(["javac"], 1),
+            (mock.patch.object(
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
+                return_value=subprocess.CompletedProcess(["javac"], 1),
             ), "command-exit", False),
-            (mock.patch(
-                "subprocess.run",
+            (mock.patch.object(
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
                 return_value=subprocess.CompletedProcess(
                     ["javac"], 1,
                     stderr="SecureMiniCluster.java:1: compiler.err.doesnt.exist: diagnostic-type-marker",
                 ),
             ), "javac-missing-type", True),
-            (mock.patch(
-                "subprocess.run",
+            (mock.patch.object(
+                fixture_type._run_private.__globals__["build_process"], "run_captured",
                 return_value=subprocess.CompletedProcess(
                     ["javac"], 1, stderr="unrecognized diagnostic text marker",
                 ),
@@ -1417,10 +1569,16 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         )
 
         def fail_with_private_output(command, **kwargs):
-            kwargs["stdout"].write(secret_diagnostic.encode("utf-8"))
             return subprocess.CompletedProcess(command, 1)
 
-        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+        def fail_with_private_diagnostic(command, cwd, output, **kwargs):
+            output.write(secret_diagnostic.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 1)
+
+        with mock.patch.object(
+            fixture_type._run_private.__globals__["build_process"],
+            "run_to_stream", side_effect=fail_with_private_diagnostic,
+        ):
             with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
                 fixture._run_private(
                     ["mvnw", "dependency:build-classpath"],
@@ -1637,17 +1795,21 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
     def test_auth_registry_command_failure_never_exposes_private_output(self):
         runner = self._load_runner()
-        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
         private_output = (
             "auth-registry write outcome may be unknown; inspect status before retry\n"
             "path=/private/config token=private-marker"
         )
 
-        def fail_with_private_output(command, **kwargs):
-            kwargs["stdout"].write(private_output.encode("utf-8"))
+        def fail_with_private_diagnostic(command, cwd, output, **kwargs):
+            output.write(private_output.encode("utf-8"))
             return subprocess.CompletedProcess(command, 2)
 
-        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+        with mock.patch.object(
+            fixture_type._run_private.__globals__["build_process"],
+            "run_to_stream", side_effect=fail_with_private_diagnostic,
+        ):
             with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
                 fixture._run_private(
                     ["java", "AuthRegistryAdminCommand"],
@@ -1684,7 +1846,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             fixture_type._run_private.__globals__["os"], "environ", BrokenEnvironment(),
         )
         run_patch = mock.patch.object(
-            fixture_type._run_private.__globals__["subprocess"], "run",
+            fixture_type._run_private.__globals__["build_process"], "run_captured",
         )
         with environment_patch, run_patch as run_command:
             with self.assertRaises(runner["FixtureCommandError"]) as captured:
@@ -1711,7 +1873,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 raise OSError("private")
 
         run_patch = mock.patch.object(
-            fixture_type._run_private.__globals__["subprocess"], "run",
+            fixture_type._run_private.__globals__["build_process"], "run_captured",
             return_value=BrokenResult(),
         )
         with run_patch:
@@ -2196,15 +2358,164 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         fixture._remove_host_secret_link = mock.Mock()
         fixture._restore_image_secret_ownership = mock.Mock()
 
-        with self.assertRaises(runner["FixtureError"]):
+        with self.assertRaises(runner["FixtureFailure"]) as captured:
             fixture.execute()
 
+        self.assertIsInstance(captured.exception.error, runner["FixtureError"])
+        self.assertEqual("fixture-paths", captured.exception.stage)
         fixture._stop_all_services.assert_called_once_with()
         fixture._stop_hbase.assert_called_once_with()
         fixture._remove_image.assert_called_once_with()
         fixture._remove_host_secret_link.assert_called_once_with()
         fixture._restore_image_secret_ownership.assert_called_once_with()
         self.assertEqual("fixture-paths", fixture.failure_stage)
+
+    def test_package_stop_retains_ownership_until_the_group_settles(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        endpoint = "https://127.0.0.1:23791"
+        service = runner["RunningService"](
+            "package-23791", endpoint, mock.Mock(), mock.Mock(), 0,
+        )
+        fixture.services = {endpoint: service}
+        fixture._stop_process = mock.Mock(
+            side_effect=runner["FixtureError"]("group did not settle"),
+        )
+
+        with self.assertRaises(runner["FixtureError"]):
+            fixture._stop_package(endpoint)
+
+        self.assertIn(endpoint, fixture.services)
+        fixture._stop_process.assert_called_once()
+
+    def test_exited_hbase_leader_still_terminates_its_owned_group(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.fixture_process = mock.Mock(stdin=None)
+        fixture.fixture_process.poll.return_value = 0
+        fixture.fixture_log = mock.Mock()
+        runtime_globals = fixture_type._stop_hbase.__globals__
+        terminate = mock.Mock()
+        original = runtime_globals["_terminate_fixture_process"]
+        runtime_globals["_terminate_fixture_process"] = terminate
+        try:
+            with self.assertRaises(runner["FixtureError"]):
+                fixture._stop_hbase()
+        finally:
+            runtime_globals["_terminate_fixture_process"] = original
+        terminate.assert_called_once_with(fixture.fixture_process)
+
+    def test_business_failure_and_cleanup_failure_preserve_the_business_exception(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture._prepare_paths = mock.Mock(side_effect=runner["FixtureStageError"](
+            "private package failure",
+            "j59-3-fixture:package.readiness-exited",
+        ))
+        fixture._stop_all_services = mock.Mock(
+            side_effect=runner["FixtureError"]("private cleanup"),
+        )
+        fixture._stop_hbase = mock.Mock()
+        fixture._remove_image = mock.Mock()
+        fixture._remove_host_secret_link = mock.Mock()
+        fixture._restore_image_secret_ownership = mock.Mock()
+
+        with self.assertRaises(runner["FixtureFailure"]) as captured:
+            fixture.execute()
+
+        self.assertEqual("fixture-paths", captured.exception.stage)
+        self.assertIsInstance(captured.exception.error, runner["FixtureStageError"])
+        self.assertEqual(
+            "j59-3-fixture:package.readiness-exited",
+            runner["_safe_failure_detail"](captured.exception.error),
+        )
+        self.assertEqual(
+            "j59-3-fixture:cleanup.services",
+            captured.exception.cleanup_detail,
+        )
+        report = _failure_report(
+            "f" * 40, "package-runtime", "fixture",
+            "j59-3-fixture:package.readiness-exited",
+            cleanup_detail="j59-3-fixture:cleanup.services",
+        )
+        self.assertEqual(
+            "j59-3-fixture:cleanup.services", report["cleanup_detail"],
+        )
+        unsafe = {**report, "cleanup_detail": "j59-3-fixture:cleanup.token=/private"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        fixture._stop_hbase.assert_called_once_with()
+        fixture._remove_image.assert_called_once_with()
+        fixture._remove_host_secret_link.assert_called_once_with()
+        fixture._restore_image_secret_ownership.assert_called_once_with()
+
+    def test_successful_execution_raises_cleanup_failure_after_all_releases(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "fixture-initialization"
+        fixture._prepare_paths = mock.Mock()
+        fixture._resolve_fixture_dependencies = mock.Mock()
+        fixture._compile_fixtures = mock.Mock()
+        fixture._start_hbase = mock.Mock()
+        fixture._prepare_configs_and_secrets = mock.Mock()
+        fixture._initialize_real_tables = mock.Mock()
+        fixture._initialize_auth_registry = mock.Mock()
+        fixture._exercise_package_instances = mock.Mock()
+        fixture._build_runtime_image = mock.Mock()
+        fixture._exercise_image_instances = mock.Mock()
+        fixture._stop_hbase = mock.Mock()
+        fixture._build_report = mock.Mock(return_value={"status": "passed"})
+
+        def fail_cleanup():
+            if not hasattr(fixture, "_cleanup_calls"):
+                fixture._cleanup_calls = 0
+            fixture._cleanup_calls += 1
+            if fixture._cleanup_calls == 1:
+                return runner["FixtureCleanupError"]("services")
+            raise AssertionError("cleanup was retried")
+
+        fixture._cleanup_owned_resources = mock.Mock(side_effect=fail_cleanup)
+
+        with self.assertRaises(runner["FixtureCleanupError"]) as captured:
+            fixture.execute()
+
+        self.assertEqual("j59-3-fixture:cleanup.services", captured.exception.failure_detail)
+        self.assertEqual(1, fixture._cleanup_owned_resources.call_count)
+        self.assertEqual("cleanup", fixture.failure_stage)
+
+    def test_runner_report_keeps_business_failure_and_adds_cleanup_diagnostic(self):
+        runner = self._load_runner()
+        business = runner["FixtureStageError"](
+            "private package failure",
+            "j59-3-fixture:package.readiness-exited",
+        )
+        failure = runner["FixtureExecutionFailure"](
+            "package-runtime", business, "j59-3-fixture:cleanup.services",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            report = directory / "failure.json"
+            runtime_globals = runner["main"].__globals__
+            with mock.patch.dict(runtime_globals, {
+                "_load_runner_inputs": lambda _args: runner["RunnerInputs"](
+                    directory, "f" * 40, directory / "runtime",
+                ),
+                "_execute_fixture": mock.Mock(side_effect=failure),
+            }):
+                self.assertEqual(2, runner["main"]([
+                    "--workspace", str(directory), "--report", str(report),
+                    "--candidate-sha", "f" * 40,
+                ]))
+            value = json.loads(report.read_text())
+        self.assertEqual("package-runtime", value["failure_stage"])
+        self.assertEqual(
+            "j59-3-fixture:package.readiness-exited", value["failure_detail"],
+        )
+        self.assertEqual(
+            "j59-3-fixture:cleanup.services", value["cleanup_detail"],
+        )
 
     def test_secret_ownership_restore_makes_nested_directories_removable(self):
         runner = self._load_runner()
