@@ -284,10 +284,8 @@ final class J52PhysicalCompactScenario {
       System.out.printf("j52-zero-rpc layout=%s physical=%s durable=true businessScans=0%n",
           plan.primary().layout(), physical);
       try {
-        // Do not let the fixture's normal 30-second stub cancel the runtime's 300-second wait.
-        KVGrpc.newBlockingStub(fixture.channel).withDeadlineAfter(360, TimeUnit.SECONDS)
-            .compact(Rpc.CompactionRequest.newBuilder()
-                .setRevision(revision).setPhysical(true).build());
+        fixture.client().compact(Rpc.CompactionRequest.newBuilder()
+            .setRevision(revision).setPhysical(true).build());
       } catch (StatusRuntimeException failure) {
         fixture.recordCompletionProgress(failure);
         throw failure;
