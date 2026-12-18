@@ -42,7 +42,7 @@
       "schema_version": 1,
       "hbase_profile_id": "secure-hbase",
       "salt_profile_id": "crc32-sixteen-buckets",
-      "identity_provider_id": "secure-hbase-provider",
+      "identity_provider_id": "hbase",
       "history_layout": "NATIVE_CELL_VERSIONS",
       "system_table": {
         "table_name": "system",
@@ -307,7 +307,7 @@
       "hbase_profile_id": "secure-hbase",
       "salt_profile_id": "crc32-sixteen-buckets",
       "table_name": "auth-control",
-      "provider_id": "secure-control-provider",
+      "provider_id": "hbase",
       "client_profile_id": "control-client",
       "identity": {
         "source": "KERBEROS_KEYTAB",
@@ -349,14 +349,14 @@
     "endpoint_bindings": [
       {
         "table_group_id": "local",
-        "provider_id": "secure-hbase-provider",
+        "provider_id": "hbase",
         "client_profile_id": "endpoint-client"
       }
     ],
     "background_identities": [
       {
         "table_group_id": "local",
-        "provider_id": "secure-hbase-provider",
+        "provider_id": "hbase",
         "client_profile_id": "background-client",
         "identity": {
           "source": "KERBEROS_KEYTAB",
