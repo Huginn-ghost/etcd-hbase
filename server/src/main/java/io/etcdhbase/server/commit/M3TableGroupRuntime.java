@@ -98,6 +98,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import org.apache.hadoop.hbase.client.AsyncAdmin;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 
 /** Owns the local KV runtime for one validated table group; the caller owns its HBase factory. */
 public final class M3TableGroupRuntime implements AutoCloseable {
@@ -820,24 +822,39 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var request = new HBaseRequestContext(scope);
     return request.borrowConnection(connections, identity).thenCompose(connection -> {
       var admin = connection.getAdmin();
-      return request.execute(() -> admin.getDescriptor(plan.system().table())).thenCompose(descriptor -> {
-        if (plan.system().supportsDeploymentBindings(descriptor)
-            && plan.system().supportsMemberDirectory(descriptor)) {
-          return CompletableFuture.completedFuture(null);
-        }
-        var replacement = plan.system().withDeploymentBindingCapability(descriptor);
-        replacement = plan.system().withMemberDirectoryCapability(replacement);
-        var verifiedCapability = replacement;
-        return request.execute(() -> admin.modifyTable(verifiedCapability))
-            .thenCompose(ignored -> request.execute(() -> admin.getDescriptor(plan.system().table())))
-            .thenAccept(verified -> {
-              if (!plan.system().supportsDeploymentBindings(verified)
-                  || !plan.system().supportsMemberDirectory(verified)) {
-                throw new IllegalStateException("J54 system-table capability was not persisted");
-              }
-            });
-      });
+      return request.execute(() -> admin.getDescriptor(plan.system().table()))
+          .thenCompose(descriptor -> ensureMemberDirectoryCapabilities(plan, request, admin, descriptor));
     }).exceptionallyCompose(failure -> CompletableFuture.failedFuture(HBaseFailures.classify(failure)));
+  }
+
+  private static CompletableFuture<Void> ensureMemberDirectoryCapabilities(M3TableGroupPlan plan,
+      HBaseRequestContext request, AsyncAdmin admin, TableDescriptor descriptor) {
+    if (supportsMemberDirectoryCapabilities(plan, descriptor)) {
+      return CompletableFuture.completedFuture(null);
+    }
+    TableDescriptor replacement = memberDirectoryReplacement(plan, descriptor);
+    return request.execute(() -> admin.modifyTable(replacement))
+        .thenCompose(ignored -> request.execute(() -> admin.getDescriptor(plan.system().table())))
+        .thenAccept(verified -> verifyMemberDirectoryCapabilities(plan, verified));
+  }
+
+  private static boolean supportsMemberDirectoryCapabilities(
+      M3TableGroupPlan plan, TableDescriptor descriptor) {
+    return plan.system().supportsDeploymentBindings(descriptor)
+        && plan.system().supportsMemberDirectory(descriptor);
+  }
+
+  private static TableDescriptor memberDirectoryReplacement(
+      M3TableGroupPlan plan, TableDescriptor descriptor) {
+    TableDescriptor replacement = plan.system().withDeploymentBindingCapability(descriptor);
+    return plan.system().withMemberDirectoryCapability(replacement);
+  }
+
+  private static void verifyMemberDirectoryCapabilities(
+      M3TableGroupPlan plan, TableDescriptor verified) {
+    if (!supportsMemberDirectoryCapabilities(plan, verified)) {
+      throw new IllegalStateException("J54 system-table capability was not persisted");
+    }
   }
 
   private static void verifyMemberDirectoryFormat(TableGroupStores stores, RequestScope scope)
