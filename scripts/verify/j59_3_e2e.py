@@ -1116,12 +1116,22 @@ def validate_scenario_evidence(
     if not isinstance(runs, list) or not runs:
         raise E2EError("scenario evidence has no execution records")
     found: set[tuple[str, str]] = set()
+    rebuilt: set[tuple[str, str]] = set()
     for run in runs:
-        if not isinstance(run, dict) or set(run) != {"target", "endpoint", "scenarios"}:
+        if not isinstance(run, dict) or set(run) != {
+            "target", "endpoint", "phase", "scenarios",
+        }:
             raise E2EError("scenario execution record is invalid")
-        target, endpoint, scenarios = run.get("target"), run.get("endpoint"), run.get("scenarios")
+        target = run.get("target")
+        endpoint = run.get("endpoint")
+        phase = run.get("phase")
+        scenarios = run.get("scenarios")
         if target not in {"package", "image"} or endpoint not in endpoints:
             raise E2EError("scenario execution target or endpoint is invalid")
+        if phase not in {"initial", "rebuild"}:
+            raise E2EError("scenario execution phase is invalid")
+        if phase == "rebuild" and (target, endpoint) not in found:
+            raise E2EError("scenario rebuild has no initial execution")
         if not isinstance(scenarios, list):
             raise E2EError("scenario execution record has no scenario list")
         names: set[str] = set()
@@ -1135,12 +1145,22 @@ def validate_scenario_evidence(
         if names != set(REQUIRED_SCENARIOS):
             raise E2EError("scenario record omits one or more required API paths")
         identity = (target, endpoint)
-        if identity in found:
-            raise E2EError("scenario execution target and endpoint are duplicated")
-        found.add(identity)
+        destination = rebuilt if phase == "rebuild" else found
+        if identity in destination:
+            raise E2EError("scenario execution target, endpoint, and phase are duplicated")
+        destination.add(identity)
     required_runs = {(target, endpoint) for target in ("package", "image") for endpoint in endpoints}
     if found != required_runs:
         raise E2EError("scenario evidence is missing a package/image endpoint execution")
+    required_rebuilds = {("package", endpoints[0]), ("image", endpoints[0])}
+    if rebuilt != required_rebuilds:
+        raise E2EError("scenario evidence is missing a required rebuild execution")
+    expected_rebuild = {
+        "package_endpoint": endpoints[0],
+        "image_endpoint": endpoints[0],
+    }
+    if evidence.get("rebuild_evidence") != expected_rebuild:
+        raise E2EError("scenario evidence has invalid rebuild endpoints")
 
 
 def validate_report(
@@ -1183,8 +1203,8 @@ def _validate_report_status(
         _reject_failed_report(report, expected)
         return
     allowed_fields = set(REPORT_IDENTITY_FIELDS) | {
-        "status", "client_version", "image_digest", "endpoints", "runs", "runtime_package",
-        "lifecycle",
+        "status", "client_version", "image_digest", "endpoints", "runs",
+        "rebuild_evidence", "runtime_package", "lifecycle",
     }
     if set(report) != allowed_fields:
         raise E2EError("J59.3 report has missing or unapproved evidence fields")

@@ -26,6 +26,7 @@ SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parents[3]
 sys.path.insert(0, str(ROOT / "scripts" / "verify"))
 import j59_3_e2e as verify
+import build_process
 
 
 FIXTURE_DIR = ROOT / "scripts" / "verify" / "j59-3-e2e"
@@ -125,6 +126,12 @@ class RunningService:
     log: object
 
 
+@dataclass
+class RebuildEvidence:
+    package_endpoint: str | None = None
+    image_endpoint: str | None = None
+
+
 class SecureRuntimeFixture:
     def __init__(self, workspace: Path, runtime_root: Path, candidate_sha: str,
                  provenance_path: Path):
@@ -139,6 +146,7 @@ class SecureRuntimeFixture:
         self.image_tag = f"j59-3-e2e:{secrets.token_hex(8)}"
         self.image_id = ""
         self.run_records: list[dict[str, object]] = []
+        self.rebuild_evidence = RebuildEvidence()
         self.client_cleanup_ok = True
         self.secret_password = ""
         self.client_password = ""
@@ -175,28 +183,37 @@ class SecureRuntimeFixture:
             ("image-runtime", self._exercise_image_instances),
             ("hbase-shutdown", self._stop_hbase),
         )
-        try:
-            for stage, operation in steps:
-                self.failure_stage = stage
-                operation()
-            self.failure_stage = "report-validation"
-            return self._build_report()
-        finally:
-            previous_stage = self.failure_stage
-            self.failure_stage = "cleanup"
+        with build_process.termination_is_exception():
             try:
-                try:
-                    self._stop_all_services()
-                    self._stop_hbase()
-                    self._remove_image()
-                    self._remove_host_secret_link()
-                finally:
-                    self._restore_image_secret_ownership()
-            except Exception:
-                self.failure_stage = "cleanup"
+                for stage, operation in steps:
+                    self.failure_stage = stage
+                    operation()
+                self.failure_stage = "report-validation"
+                report = self._build_report()
+            except BaseException:
+                self._cleanup_owned_resources()
                 raise
-            else:
-                self.failure_stage = previous_stage
+            self._cleanup_owned_resources()
+        return report
+
+    def _cleanup_owned_resources(self) -> None:
+        """Attempt every owned release while preserving the original failure stage."""
+        previous_stage = self.failure_stage
+        failures: list[Exception] = []
+        for operation in (
+            self._stop_all_services,
+            self._stop_hbase,
+            self._remove_image,
+            self._remove_host_secret_link,
+            self._restore_image_secret_ownership,
+        ):
+            try:
+                operation()
+            except Exception as failure:
+                failures.append(failure)
+        self.failure_stage = previous_stage if not failures else "cleanup"
+        if failures:
+            raise FixtureError("owned fixture cleanup did not complete") from failures[0]
 
     def _prepare_paths(self) -> None:
         self.workspace.mkdir(parents=True, exist_ok=False)
@@ -523,12 +540,13 @@ class SecureRuntimeFixture:
     def _exercise_package_instances(self) -> None:
         for endpoint in PACKAGE_ENDPOINTS:
             self._start_package(endpoint)
-        self._record_client_runs("package", PACKAGE_ENDPOINTS)
+        self._record_client_runs("package", PACKAGE_ENDPOINTS, phase="initial")
         first = PACKAGE_ENDPOINTS[0]
         self._stop_package(first)
         time.sleep(7)
         self._start_package(first)
-        self._record_client_runs("package", (first,))
+        self._record_client_runs("package", (first,), phase="rebuild")
+        self.rebuild_evidence.package_endpoint = first
         for endpoint in PACKAGE_ENDPOINTS:
             self._stop_package(endpoint)
         time.sleep(7)
@@ -570,17 +588,19 @@ class SecureRuntimeFixture:
     def _exercise_image_instances(self) -> None:
         for index, endpoint in enumerate(PACKAGE_ENDPOINTS, start=1):
             self._start_image(index, endpoint)
-        self._record_client_runs("image", PACKAGE_ENDPOINTS)
+        self._record_client_runs("image", PACKAGE_ENDPOINTS, phase="initial")
         first = PACKAGE_ENDPOINTS[0]
         self._stop_image(1)
         time.sleep(7)
         self._start_image(1, first)
-        self._record_client_runs("image", (first,))
+        self._record_client_runs("image", (first,), phase="rebuild")
+        self.rebuild_evidence.image_endpoint = first
         self._stop_image(1)
         self._stop_image(2)
 
     def _start_image(self, index: int, endpoint: str) -> None:
         name = f"j59-3-e2e-{secrets.token_hex(6)}"
+        self.containers.add(name)
         command = [
             "docker", "run", "--detach", "--name", name, "--network", "host", "--read-only",
             "--user", f"{SERVICE_UID}:{SERVICE_GID}", "--security-opt", "no-new-privileges:true",
@@ -591,10 +611,26 @@ class SecureRuntimeFixture:
             self.image_id, "--config", f"{IMAGE_SECRET_ROOT}/server-{index}.json",
             "--m3-config", f"{IMAGE_SECRET_ROOT}/activation-{index}.json",
         ]
-        self._run_output(command, "published runtime container startup", timeout=60)
-        self.containers.add(name)
-        self._wait_for_tls(endpoint, None)
+        try:
+            self._run_output(command, "published runtime container startup", timeout=60)
+        except FixtureError:
+            self._adopt_container_after_failed_start(name)
+            raise
+        self._wait_for_tls(endpoint, None, container_name=name)
         setattr(self, f"_container_{index}", name)
+
+    def _adopt_container_after_failed_start(self, name: str) -> None:
+        """Keep ownership only when Docker actually created the named container."""
+        try:
+            result = subprocess.run(
+                ["docker", "inspect", "--format", "{{.Id}}", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=False, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if result.returncode != 0:
+            self.containers.discard(name)
 
     def _stop_image(self, index: int) -> None:
         name = getattr(self, f"_container_{index}", None)
@@ -607,16 +643,29 @@ class SecureRuntimeFixture:
         self._run_output(["docker", "stop", "--time", str(SHUTDOWN_TIMEOUT_SECONDS), name],
                          "published runtime container shutdown", timeout=SHUTDOWN_TIMEOUT_SECONDS + 15)
         state = self._run_output([
-            "docker", "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Error}}", name,
-        ], "published runtime container shutdown verification", timeout=30).strip().split(maxsplit=2)
-        if len(state) != 3 or state[0] not in {"0", "143"} or state[1] != "false" or state[2]:
+            "docker", "inspect", "--format", "{{json .State}}", name,
+        ], "published runtime container shutdown verification", timeout=30)
+        if not _container_stopped_cleanly(state):
             raise FixtureError("published runtime container did not stop cleanly")
-        self._run_private(["docker", "rm", name], "published runtime container removal", timeout=30)
-        self.containers.remove(name)
+        self._remove_container(name)
         if _port_accepts_tls(PACKAGE_ENDPOINTS[index - 1], self._ca_file()):
             raise FixtureError("published runtime container listener remained open after shutdown")
 
-    def _record_client_runs(self, target: str, endpoints: tuple[str, ...]) -> None:
+    def _remove_container(self, name: str) -> None:
+        result = subprocess.run(
+            ["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False, timeout=30,
+        )
+        if result.returncode != 0:
+            raise FixtureError("published runtime container could not be removed")
+        self.containers.discard(name)
+        for index in (1, 2):
+            if getattr(self, f"_container_{index}", None) == name:
+                delattr(self, f"_container_{index}")
+
+    def _record_client_runs(
+        self, target: str, endpoints: tuple[str, ...], *, phase: str,
+    ) -> None:
         for endpoint in endpoints:
             credential = self.workspace / f"client-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}"
             result = self.workspace / f"scenario-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}.json"
@@ -634,6 +683,7 @@ class SecureRuntimeFixture:
             self.run_records.append({
                 "target": target,
                 "endpoint": endpoint,
+                "phase": phase,
                 "scenarios": evidence.get("scenarios"),
             })
 
@@ -655,6 +705,10 @@ class SecureRuntimeFixture:
             "image_digest": self.image_id,
             "endpoints": list(PACKAGE_ENDPOINTS),
             "runs": self.run_records,
+            "rebuild_evidence": {
+                "package_endpoint": self.rebuild_evidence.package_endpoint,
+                "image_endpoint": self.rebuild_evidence.image_endpoint,
+            },
             "runtime_package": provenance["runtime_package"],
             "lifecycle": lifecycle,
         }
@@ -672,53 +726,91 @@ class SecureRuntimeFixture:
             log.close()
             raise FixtureError(f"{label} could not start") from failure
 
-    def _wait_for_tls(self, endpoint: str, process: subprocess.Popen[bytes] | None) -> None:
+    def _wait_for_tls(
+        self, endpoint: str, process: subprocess.Popen[bytes] | None,
+        *, container_name: str | None = None,
+    ) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
                 raise FixtureError("published package stopped before serving TLS")
+            if container_name is not None and not self._container_is_running(container_name):
+                raise FixtureError("published runtime container stopped before serving TLS")
             if _port_accepts_tls(endpoint, self._ca_file()):
+                self._await_data_readiness(endpoint, process, container_name)
                 return
             time.sleep(1)
         raise FixtureError("published runtime did not accept TLS connections")
 
-    def _stop_process(self, process: subprocess.Popen[bytes], log: object, label: str) -> None:
-        if process.poll() is not None:
-            log.close()
-            raise FixtureError(f"{label} exited before graceful shutdown")
+    def _await_data_readiness(
+        self, endpoint: str, process: subprocess.Popen[bytes] | None,
+        container_name: str | None,
+    ) -> None:
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
+        while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise FixtureError("published package stopped before data readiness")
+            if container_name is not None and not self._container_is_running(container_name):
+                raise FixtureError("published runtime container stopped before data readiness")
+            ready = (
+                _log_has_data_readiness(log_path) if process is not None
+                else _container_log_has_data_readiness(container_name)
+            )
+            if ready:
+                return
+            time.sleep(1)
+        raise FixtureError("published runtime did not report data readiness")
+
+    def _container_is_running(self, name: str) -> bool:
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-            exit_code = process.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired as failure:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=10)
+            return self._run_output(
+                ["docker", "inspect", "--format", "{{.State.Running}}", name],
+                "published runtime container state lookup", timeout=30,
+            ).strip() == "true"
+        except FixtureError:
+            return False
+
+    def _stop_process(self, process: subprocess.Popen[bytes], log: object, label: str) -> None:
+        try:
+            if process.poll() is not None:
+                raise FixtureError(f"{label} exited before graceful shutdown")
+            try:
+                build_process.stop_group(process, grace=SHUTDOWN_TIMEOUT_SECONDS)
+            except (OSError, subprocess.SubprocessError) as failure:
+                raise FixtureError(f"{label} did not complete graceful shutdown") from failure
+            exit_code = process.returncode
+            if exit_code is None:
+                exit_code = process.wait(timeout=10)
+        finally:
             log.close()
-            raise FixtureError(f"{label} did not complete graceful shutdown") from failure
-        except ProcessLookupError:
-            exit_code = process.wait(timeout=10)
-        log.close()
         if exit_code not in {0, 128 + signal.SIGTERM}:
             raise FixtureError(f"{label} exited unexpectedly during shutdown")
 
     def _stop_all_services(self) -> None:
+        failures: list[Exception] = []
         for endpoint, service in list(self.services.items()):
-            self.services.pop(endpoint, None)
             try:
                 self._stop_process(service.process, service.log, "published package cleanup")
-            except (FixtureError, OSError):
-                pass
+            except (FixtureError, OSError) as failure:
+                failures.append(failure)
+            else:
+                self.services.pop(endpoint, None)
         for name in tuple(self.containers):
-            subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=False, timeout=30)
-            self.containers.discard(name)
+            try:
+                self._remove_container(name)
+            except FixtureError as failure:
+                failures.append(failure)
+        if failures:
+            raise FixtureError("owned service cleanup did not complete") from failures[0]
 
     def _stop_hbase(self) -> None:
         process = self.fixture_process
         if process is None:
             return
-        self.fixture_process = None
         if process.poll() is not None or process.stdin is None:
             self._close_fixture_log()
+            self.fixture_process = None
             raise FixtureError("secure HBase fixture stopped before graceful cleanup")
         try:
             process.stdin.write(b"STOP\n")
@@ -733,6 +825,7 @@ class SecureRuntimeFixture:
         self._close_fixture_log()
         if exit_code != 0:
             raise FixtureError("secure HBase fixture did not stop cleanly")
+        self.fixture_process = None
 
     def _close_fixture_log(self) -> None:
         if self.fixture_log is not None:
@@ -741,8 +834,13 @@ class SecureRuntimeFixture:
 
     def _remove_image(self) -> None:
         if self.image_built:
-            subprocess.run(["docker", "image", "rm", self.image_tag], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=False, timeout=60)
+            result = subprocess.run(
+                ["docker", "image", "rm", self.image_tag], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=60,
+            )
+            if result.returncode != 0:
+                raise FixtureError("rebuilt runtime image could not be removed")
+            self.image_built = False
 
     def _make_image_secrets_private(self) -> None:
         for path in self.image_secrets.rglob("*"):
@@ -794,13 +892,20 @@ class SecureRuntimeFixture:
     def _remove_host_secret_link(self) -> None:
         if not self.host_secret_link_created:
             return
-        subprocess.run(["sudo", "rm", "--", IMAGE_SECRET_ROOT], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=False, timeout=30)
+        result = subprocess.run(["sudo", "rm", "--", IMAGE_SECRET_ROOT],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                check=False, timeout=30)
+        if result.returncode != 0:
+            raise FixtureError("temporary host secret link could not be removed")
         self.host_secret_link_created = False
         if self.host_secret_parent_created:
-            subprocess.run(["sudo", "rmdir", "--", str(Path(IMAGE_SECRET_ROOT).parent)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=False, timeout=30)
+            result = subprocess.run(
+                ["sudo", "rmdir", "--", str(Path(IMAGE_SECRET_ROOT).parent)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=False, timeout=30,
+            )
+            if result.returncode != 0:
+                raise FixtureError("temporary host secret directory could not be removed")
             self.host_secret_parent_created = False
 
     def _run_private(self, command: list[str], label: str, *, timeout: int,
@@ -940,9 +1045,8 @@ def _private_files(root: Path) -> list[Path]:
 
 def _terminate_fixture_process(process: subprocess.Popen[bytes]) -> None:
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as failure:
+        build_process.stop_group(process, grace=10)
+    except (OSError, subprocess.SubprocessError) as failure:
         raise FixtureError("secure HBase fixture cleanup failed") from failure
 
 
@@ -974,6 +1078,45 @@ def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:
                 return True
     except (OSError, ssl.SSLError):
         return False
+
+
+def _log_has_data_readiness(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            size = log.tell()
+            log.seek(max(0, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+            return b"data_readiness=READY" in log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return False
+
+
+def _container_log_has_data_readiness(name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "logs", name], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    return b"data_readiness=READY" in result.stdout[-MAX_COMMAND_DIAGNOSTIC_BYTES:]
+
+
+def _container_stopped_cleanly(raw_state: str) -> bool:
+    try:
+        state = json.loads(raw_state)
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(state, dict)
+        and state.get("ExitCode") in {0, 143}
+        and state.get("OOMKilled") is False
+        and state.get("Error") == ""
+    )
 
 
 def urlsplit_port(endpoint: str) -> int:
