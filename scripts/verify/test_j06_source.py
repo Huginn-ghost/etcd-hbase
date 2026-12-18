@@ -44,6 +44,50 @@ class SourceManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             source.capture(self.root, event)
 
+    def test_pull_request_merge_accepts_a_target_branch_that_has_advanced(self):
+        event_base = self.head
+        self.git("switch", "-q", "-c", "feature")
+        (self.root / "feature").write_text("feature")
+        self.git("add", "feature")
+        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "feature")
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--detach", event_base)
+        (self.root / "main").write_text("main")
+        self.git("add", "main")
+        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "main")
+        integration_base = self.git("rev-parse", "HEAD")
+        self.git("merge", "--no-ff", "--no-edit", "-q", "feature")
+        merge = self.git("rev-parse", "HEAD")
+        event = {"pull_request": {"base": {"sha": event_base}, "head": {"sha": head}}}
+        metadata = source.capture(self.root, event)
+        self.assertEqual(merge, metadata["checkout"])
+        self.assertEqual([integration_base, head], metadata["parents"])
+        self.assertEqual("pr-merge", metadata["checkout_kind"])
+
+    def test_pull_request_merge_rejects_an_unrelated_integration_base(self):
+        self.git("switch", "-q", "-c", "feature")
+        (self.root / "feature").write_text("feature")
+        self.git("add", "feature")
+        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "feature")
+        head = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--orphan", "unrelated")
+        for path in self.root.iterdir():
+            if path.name != ".git":
+                path.unlink()
+        (self.root / "unrelated").write_text("unrelated")
+        self.git("add", "unrelated")
+        self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "unrelated")
+        unrelated_base = self.git("rev-parse", "HEAD")
+        self.git("merge", "--allow-unrelated-histories", "--no-ff", "--no-edit", "-q", "feature")
+        event = {"pull_request": {"base": {"sha": self.head}, "head": {"sha": head}}}
+        with self.assertRaisesRegex(ValueError, "does not follow the event base"):
+            source.capture(self.root, event)
+        self.assertNotEqual(unrelated_base, self.head)
+
     def test_commit_message_text_cannot_add_fake_parent_headers(self):
         self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture\n\nparent " + "c" * 40)
         metadata = source.capture(self.root)
