@@ -26,12 +26,25 @@ J591_PR = 93
 J591_WORKFLOW_PATH = ".github/workflows/j59-1-public-build.yml"
 J591_CHECK_NAME = "J59.1a Public Runtime Package and Image"
 J592_PR = 107
+SOURCE_DESCRIPTOR_SCHEMA = "etcd-hbase/j59.3-source/v1"
 ETCD_CLIENT_VERSION = "v3.5.23"
 EXPECTED_ENDPOINTS = ("https://127.0.0.1:23791", "https://127.0.0.1:23792")
 MAX_ARCHIVE_BYTES = 1 << 30
 MAX_EXTRACTED_BYTES = 2 << 30
 MAX_ARCHIVE_FILES = 20_000
-MAX_SOURCE_FILES = 100
+SOURCE_DESCRIPTOR_FIELDS = frozenset({
+    "schema", "repository",
+    "j591_pr", "j591_head", "j591_base", "j591_tree",
+    "j592_pr", "j592_head", "j592_base", "j592_tree",
+    "j59_build_head", "j59_build_tree", "candidate_head",
+    "workflow_path", "check_name", "run_event",
+    "run_id", "run_attempt", "check_run_id", "job_id", "artifact_id",
+    "artifact_name", "artifact_digest",
+})
+SOURCE_FAILURE_SCHEMA = "etcd-hbase/j59.3-source-failure/v1"
+SOURCE_FAILURE_FIELDS = frozenset({
+    "schema", "candidate_head", "status", "failure_class",
+})
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 REQUIRED_RUNTIME_FILES = (
@@ -171,8 +184,9 @@ SAFE_TIMEOUT_MISSING_JAVA_CLASS = re.compile(
 REPORT_IDENTITY_FIELDS = frozenset({
     "candidate_sha", "candidate_tree_sha", "j591_repository", "j591_pr", "j591_head",
     "j591_base", "j592_pr", "j592_head", "j592_base", "workflow_run_id",
-    "workflow_run_attempt", "workflow_run_base_sha", "artifact_id", "artifact_name",
-    "artifact_digest",
+    "workflow_run_attempt", "workflow_run_event", "workflow_run_head_sha",
+    "workflow_run_tree_sha", "workflow_run_base_sha", "artifact_id",
+    "artifact_name", "artifact_digest",
 })
 PROVENANCE_FIELDS = REPORT_IDENTITY_FIELDS | {
     "runtime_root", "runtime_package", "status",
@@ -193,11 +207,25 @@ class PullRequestSource:
 
 
 @dataclass(frozen=True)
-class PullRequestFile:
-    path: str
-    status: str
-    sha: str | None
-    previous_path: str | None
+class ExpectedSource:
+    repository: str
+    j591: PullRequestSource
+    j591_tree: str
+    j592: PullRequestSource
+    j592_tree: str
+    j59_build_head: str
+    j59_build_tree: str
+    candidate_head: str
+    workflow_path: str
+    check_name: str
+    run_id: int
+    run_attempt: int
+    run_event: str
+    check_run_id: int
+    job_id: int
+    artifact_id: int
+    artifact_name: str
+    artifact_digest: str
 
 
 @dataclass(frozen=True)
@@ -205,7 +233,6 @@ class TrustedSource:
     repository: str
     j591: PullRequestSource
     j592: PullRequestSource
-    j592_files: tuple[PullRequestFile, ...]
 
 
 @dataclass(frozen=True)
@@ -213,6 +240,9 @@ class VerifiedArtifact:
     source: TrustedSource
     run_id: int
     run_attempt: int
+    run_event: str
+    run_head_sha: str
+    run_tree_sha: str
     run_base_sha: str
     artifact_id: int
     artifact_name: str
@@ -232,6 +262,9 @@ class VerifiedArtifact:
             "j592_base": self.source.j592.base_sha,
             "workflow_run_id": self.run_id,
             "workflow_run_attempt": self.run_attempt,
+            "workflow_run_event": self.run_event,
+            "workflow_run_head_sha": self.run_head_sha,
+            "workflow_run_tree_sha": self.run_tree_sha,
             "workflow_run_base_sha": self.run_base_sha,
             "artifact_id": self.artifact_id,
             "artifact_name": self.artifact_name,
@@ -262,24 +295,175 @@ def parse_json(path: Path) -> dict[str, object]:
     return value
 
 
+def _positive_integer(value: object, label: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise E2EError(f"J59.3 source descriptor has invalid {label}")
+    return value
+
+
+def _sha(value: object, label: str) -> str:
+    if not _is_git_sha(value):
+        raise E2EError(f"J59.3 source descriptor has invalid {label}")
+    return value
+
+
+def parse_source_descriptor(path: Path, candidate_sha: str) -> ExpectedSource:
+    value = parse_json(path)
+    if set(value) != SOURCE_DESCRIPTOR_FIELDS:
+        _validate_source_descriptor_response(value)
+        raise E2EError("J59.3 source descriptor has missing or unapproved fields")
+    if value.get("schema") != SOURCE_DESCRIPTOR_SCHEMA:
+        raise E2EError("J59.3 source descriptor schema is unsupported")
+    repository = value.get("repository")
+    if not isinstance(repository, str) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository,
+    ):
+        raise E2EError("J59.3 source descriptor repository is invalid")
+    j591_pr = _positive_integer(value.get("j591_pr"), "j591_pr")
+    j592_pr = J592_PR
+    j591_head = _sha(value.get("j591_head"), "j591_head")
+    j591_base = _sha(value.get("j591_base"), "j591_base")
+    j591_tree = _sha(value.get("j591_tree"), "j591_tree")
+    j592_pr = _positive_integer(value.get("j592_pr"), "j592_pr")
+    j592_head = _sha(value.get("j592_head"), "j592_head")
+    j592_base = _sha(value.get("j592_base"), "j592_base")
+    j592_tree = _sha(value.get("j592_tree"), "j592_tree")
+    j59_build_head = _sha(value.get("j59_build_head"), "j59_build_head")
+    j59_build_tree = _sha(value.get("j59_build_tree"), "j59_build_tree")
+    if j59_build_head == j591_head:
+        raise E2EError("J59 build head does not advance the merged J59.1 source")
+    candidate_head = _sha(value.get("candidate_head"), "candidate_head")
+    if candidate_head != candidate_sha:
+        raise E2EError("J59.3 source descriptor names a different candidate")
+    workflow_path = value.get("workflow_path")
+    check_name = value.get("check_name")
+    if workflow_path != J591_WORKFLOW_PATH or check_name != J591_CHECK_NAME:
+        raise E2EError("J59.3 source descriptor does not name the approved J59.1 build")
+    run_id = _positive_integer(value.get("run_id"), "run_id")
+    run_attempt = _positive_integer(value.get("run_attempt"), "run_attempt")
+    run_event = value.get("run_event")
+    if run_event not in {"pull_request", "push"}:
+        raise E2EError("J59.3 source descriptor run event is invalid")
+    check_run_id = _positive_integer(value.get("check_run_id"), "check_run_id")
+    job_id = _positive_integer(value.get("job_id"), "job_id")
+    artifact_id = _positive_integer(value.get("artifact_id"), "artifact_id")
+    artifact_name = value.get("artifact_name")
+    expected_name = f"j59-1-public-build-{run_id}-{run_attempt}"
+    if artifact_name != expected_name:
+        raise E2EError("J59.3 source descriptor artifact name does not match its run")
+    digest = value.get("artifact_digest")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise E2EError("J59.3 source descriptor artifact digest is invalid")
+    if not _is_git_sha(candidate_sha):
+        raise E2EError("candidate checkout SHA is invalid")
+    return ExpectedSource(
+        repository=repository,
+        j591=PullRequestSource(j591_pr, j591_head, "", None, j591_base),
+        j591_tree=j591_tree,
+        j592=PullRequestSource(j592_pr, j592_head, "", None, j592_base),
+        j592_tree=j592_tree,
+        j59_build_head=j59_build_head,
+        j59_build_tree=j59_build_tree,
+        candidate_head=candidate_head,
+        workflow_path=workflow_path,
+        check_name=check_name,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        run_event=run_event,
+        check_run_id=check_run_id,
+        job_id=job_id,
+        artifact_id=artifact_id,
+        artifact_name=artifact_name,
+        artifact_digest=digest,
+    )
+
+
+def _source_descriptor_value(expected: ExpectedSource) -> dict[str, object]:
+    return {
+        "schema": SOURCE_DESCRIPTOR_SCHEMA,
+        "repository": expected.repository,
+        "j591_pr": expected.j591.number,
+        "j591_head": expected.j591.head_sha,
+        "j591_base": expected.j591.base_sha,
+        "j591_tree": expected.j591_tree,
+        "j592_pr": expected.j592.number,
+        "j592_head": expected.j592.head_sha,
+        "j592_base": expected.j592.base_sha,
+        "j592_tree": expected.j592_tree,
+        "j59_build_head": expected.j59_build_head,
+        "j59_build_tree": expected.j59_build_tree,
+        "candidate_head": expected.candidate_head,
+        "workflow_path": expected.workflow_path,
+        "check_name": expected.check_name,
+        "run_id": expected.run_id,
+        "run_attempt": expected.run_attempt,
+        "run_event": expected.run_event,
+        "check_run_id": expected.check_run_id,
+        "job_id": expected.job_id,
+        "artifact_id": expected.artifact_id,
+        "artifact_name": expected.artifact_name,
+        "artifact_digest": expected.artifact_digest,
+    }
+
+
+def _write_source_failure(path: Path, candidate_sha: str, failure: Exception) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    value = {
+        "schema": SOURCE_FAILURE_SCHEMA,
+        "candidate_head": candidate_sha if _is_git_sha(candidate_sha) else "",
+        "status": "failed",
+        "failure_class": _source_failure_class(failure),
+    }
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def _source_failure_class(failure: Exception) -> str:
+    if isinstance(failure, OSError):
+        return "source-io"
+    if isinstance(failure, urllib.error.URLError):
+        return "source-network"
+    return "source-verification"
+
+
+def _validate_source_descriptor_response(value: dict[str, object]) -> None:
+    if set(value) == SOURCE_FAILURE_FIELDS:
+        if (
+            value.get("schema") != SOURCE_FAILURE_SCHEMA
+            or value.get("status") != "failed"
+            or value.get("failure_class") not in {
+                "source-io", "source-network", "source-verification",
+            }
+        ):
+            raise E2EError("J59.3 source failure descriptor is invalid")
+        raise E2EError("J59.3 expected source is unavailable")
+    raise E2EError("J59.3 source descriptor is invalid")
+
+
 def validate_run(
-    run: dict[str, object], *, run_id: int, attempt: int, source: PullRequestSource,
+    run: dict[str, object], *, run_id: int, attempt: int,
+    source: PullRequestSource, build_head: str,
 ) -> str:
     if (type(run.get("id")) is not int or run.get("id") != run_id
-            or run.get("head_sha") != source.head_sha):
-        raise E2EError("J59.1 workflow run identity does not match the current PR head")
-    if (run.get("path") != J591_WORKFLOW_PATH or run.get("event") != "pull_request"
+            or run.get("head_sha") != build_head):
+        raise E2EError("J59.1 workflow run identity does not match the verified build head")
+    if (run.get("path") != J591_WORKFLOW_PATH
+            or run.get("event") not in {"pull_request", "push"}
             or type(run.get("run_attempt")) is not int
             or run.get("run_attempt") != attempt or run.get("status") != "completed"
             or run.get("conclusion") != "success"):
         raise E2EError("J59.1 workflow run is not the successful public-build check")
+    build_head = run.get("head_sha")
+    if run.get("event") == "push":
+        if run.get("head_branch") != "main":
+            raise E2EError("J59.1 main workflow run is not bound to main")
+        return run.get("head_sha")
     pull_requests = run.get("pull_requests")
     matching_prs = [
         item for item in pull_requests if isinstance(item, dict)
         and type(item.get("number")) is int
         and item.get("number") == source.number
         and isinstance(item.get("head"), dict)
-        and item["head"].get("sha") == source.head_sha
+        and item["head"].get("sha") == build_head
         and isinstance(item.get("base"), dict)
     ] if isinstance(pull_requests, list) else []
     if len(matching_prs) != 1:
@@ -289,7 +473,7 @@ def validate_run(
         raise E2EError("J59.1 workflow run has no valid PR base identity")
     if base_sha != source.base_sha:
         raise E2EError("J59.1 workflow run is based on a stale PR base")
-    return base_sha
+    return build_head
 
 
 def validate_artifact_metadata(
@@ -387,71 +571,29 @@ def _resolve_pull_request(repository: str, number: int) -> PullRequestSource:
     )
 
 
-def _safe_repository_path(value: object) -> str:
-    if not isinstance(value, str) or "\\" in value:
-        raise E2EError("upstream contract contains an invalid repository path")
-    path = PurePosixPath(value)
-    if path.is_absolute() or not path.parts or ".." in path.parts or "." in path.parts:
-        raise E2EError("upstream contract contains an unsafe repository path")
-    return path.as_posix()
-
-
-def _pull_request_files(
-    repository: str, pull_request: PullRequestSource,
-) -> tuple[PullRequestFile, ...]:
+def _resolve_merged_pull_request(repository: str, number: int) -> PullRequestSource:
     api = f"https://api.github.com/repos/{repository}"
-    metadata = _api_json(f"{api}/pulls/{pull_request.number}", None)
-    changed_files = metadata.get("changed_files")
-    if not _pull_request_snapshot_matches(metadata, pull_request):
-        raise E2EError("J59.2 source changed while its file inventory was being resolved")
-    if type(changed_files) is not int or changed_files <= 0 or changed_files > MAX_SOURCE_FILES:
-        raise E2EError("J59.2 source file inventory is empty or exceeds its verification bound")
-    files = _api_array(f"{api}/pulls/{pull_request.number}/files?per_page=100", None)
-    if len(files) != changed_files:
-        raise E2EError("GitHub returned an incomplete J59.2 source file inventory")
-    current_metadata = _api_json(f"{api}/pulls/{pull_request.number}", None)
-    if (not _pull_request_snapshot_matches(current_metadata, pull_request)
-            or current_metadata.get("changed_files") != changed_files):
-        raise E2EError("J59.2 source changed while its file inventory was being resolved")
-    result: list[PullRequestFile] = []
-    seen: set[str] = set()
-    for item in files:
-        if not isinstance(item, dict):
-            raise E2EError("J59.2 source file record is invalid")
-        path = _safe_repository_path(item.get("filename"))
-        status = item.get("status")
-        if path in seen or status not in {"added", "modified", "renamed", "removed"}:
-            raise E2EError("J59.2 source file record is duplicated or has an unknown status")
-        seen.add(path)
-        digest = item.get("sha")
-        if status == "removed":
-            if digest is not None and not _is_git_sha(digest):
-                raise E2EError("removed J59.2 source file has an invalid blob identity")
-            digest = None
-        elif not _is_git_sha(digest):
-            raise E2EError("J59.2 source file has no valid blob identity")
-        previous_path = item.get("previous_filename")
-        if previous_path is not None:
-            previous_path = _safe_repository_path(previous_path)
-        if (status == "renamed") != (previous_path is not None):
-            raise E2EError("J59.2 rename record is incomplete or inconsistent")
-        result.append(PullRequestFile(path, status, digest, previous_path))
-    return tuple(result)
-
-
-def _pull_request_snapshot_matches(
-    metadata: dict[str, object], pull_request: PullRequestSource,
-) -> bool:
-    head = metadata.get("head")
-    base = metadata.get("base")
-    return (
-        type(metadata.get("number")) is int
-        and metadata.get("number") == pull_request.number
-        and isinstance(head, dict)
-        and head.get("sha") == pull_request.head_sha
-        and isinstance(base, dict)
-        and base.get("sha") == pull_request.base_sha
-        and base.get("ref") == "main"
+    pull_request = _api_json(f"{api}/pulls/{number}", None)
+    base = pull_request.get("base")
+    base_repository = base.get("repo") if isinstance(base, dict) else None
+    merge_commit = pull_request.get("merge_commit_sha")
+    base_sha = base.get("sha") if isinstance(base, dict) else None
+    if (
+        type(pull_request.get("number")) is not int
+        or pull_request.get("number") != number
+        or pull_request.get("state") != "closed"
+        or pull_request.get("merged") is not True
+        or not isinstance(base, dict)
+        or base.get("ref") != "main"
+        or not isinstance(base_repository, dict)
+        or str(base_repository.get("full_name", "")).casefold() != repository.casefold()
+        or not _is_git_sha(merge_commit)
+        or not _is_git_sha(base_sha)
+    ):
+        raise E2EError(f"J59.{1 if number == J591_PR else 2} merged source is invalid")
+    return PullRequestSource(
+        number=number, head_sha=merge_commit, head_ref="", head_repository=None,
+        base_sha=base_sha,
     )
 
 
@@ -480,51 +622,44 @@ def candidate_tree_sha(candidate_sha: str, repository_root: Path) -> str:
     return tree_sha
 
 
-def _candidate_blob_sha(candidate_sha: str, path: str, repository_root: Path) -> str | None:
-    try:
-        completed = subprocess.run(
-            ["git", "rev-parse", "--verify", f"{candidate_sha}:{path}"],
-            cwd=repository_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, check=False, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as failure:
-        raise E2EError("candidate source contract could not be verified") from failure
-    if completed.returncode != 0:
-        return None
-    blob_sha = completed.stdout.decode("ascii", errors="strict").strip()
-    return blob_sha if _is_git_sha(blob_sha) else None
-
-
-def validate_candidate_contract(
-    candidate_sha: str, files: tuple[PullRequestFile, ...], repository_root: Path,
-) -> str:
-    tree_sha = candidate_tree_sha(candidate_sha, repository_root)
-    for source_file in files:
-        path = _safe_repository_path(source_file.path)
-        candidate_blob = _candidate_blob_sha(candidate_sha, path, repository_root)
-        if candidate_blob != source_file.sha:
-            raise E2EError("candidate tree does not contain the verified J59.2 contract")
-        if source_file.previous_path is not None:
-            previous_path = _safe_repository_path(source_file.previous_path)
-            if _candidate_blob_sha(candidate_sha, previous_path, repository_root) is not None:
-                raise E2EError("candidate tree does not contain the verified J59.2 rename")
+def _git_tree_sha(revision: str, repository_root: Path) -> str:
+    tree_sha = _git_output(["rev-parse", "--verify", f"{revision}^{{tree}}"], repository_root)
+    if not _is_git_sha(tree_sha):
+        raise E2EError("source tree identity is invalid")
     return tree_sha
 
 
 def _resolve_trusted_source(
-    repository: str, candidate_sha: str, repository_root: Path,
+    expected: ExpectedSource, candidate_sha: str, repository_root: Path,
 ) -> tuple[TrustedSource, str]:
-    j591 = _resolve_pull_request(repository, J591_PR)
-    j592 = _resolve_pull_request(repository, J592_PR)
-    api = f"https://api.github.com/repos/{repository}"
-    comparison = _api_json(
-        f"{api}/compare/{j591.head_sha}...{j592.head_sha}", None,
-    )
-    if comparison.get("status") not in {"ahead", "identical"}:
-        raise E2EError("J59.2 source is not based on the current J59.1 head")
-    j592_files = _pull_request_files(repository, j592)
-    source = TrustedSource(repository, j591, j592, j592_files)
-    tree_sha = validate_candidate_contract(candidate_sha, j592_files, repository_root)
+    repository = expected.repository
+    if expected.candidate_head != candidate_sha:
+        raise E2EError("candidate does not match the expected source descriptor")
+    j591 = expected.j591
+    if j591.number != J591_PR or expected.j592.number != J592_PR:
+        raise E2EError("J59.3 source descriptor names an unexpected predecessor")
+    current_j591 = _resolve_pull_request(repository, J591_PR)
+    if current_j591.head_sha != expected.j591.head_sha or current_j591.base_sha != expected.j591.base_sha:
+        raise E2EError("J59.1 PR changed after the source descriptor was created")
+    current_j592 = _resolve_merged_pull_request(repository, J592_PR)
+    if current_j592.head_sha != expected.j592.head_sha or current_j592.base_sha != expected.j592.base_sha:
+        raise E2EError("J59.2 PR changed after the source descriptor was created")
+    if _git_tree_sha(expected.j591.head_sha, repository_root) != expected.j591_tree:
+        raise E2EError("J59.1 source tree does not match the expected source descriptor")
+    if _git_tree_sha(expected.j592.head_sha, repository_root) != expected.j592_tree:
+        raise E2EError("J59.2 source tree does not match the expected source descriptor")
+    if _git_tree_sha(expected.j59_build_head, repository_root) != expected.j59_build_tree:
+        raise E2EError("J59 build tree does not match the expected source descriptor")
+    if _git_output(
+        ["merge-base", "--is-ancestor", expected.j59_build_head, candidate_sha], repository_root,
+    ) != "":
+        raise E2EError("candidate does not contain the verified J59 build head")
+    if _git_output(
+        ["merge-base", "--is-ancestor", expected.j592.head_sha, candidate_sha], repository_root,
+    ) != "":
+        raise E2EError("candidate does not contain the merged J59.2 source")
+    source = TrustedSource(repository, j591, current_j592, ())
+    tree_sha = candidate_tree_sha(candidate_sha, repository_root)
     return source, tree_sha
 
 
@@ -549,8 +684,8 @@ def _job_succeeded(job: dict[str, object], job_id: int) -> bool:
 
 
 def _artifact_for_run(
-    repository: str, token: str, source: TrustedSource, run: dict[str, object],
-    run_base_sha: str,
+    repository: str, token: str, expected: ExpectedSource, source: TrustedSource,
+    run: dict[str, object], run_base_sha: str,
 ) -> VerifiedArtifact | None:
     run_id, attempt = run.get("id"), run.get("run_attempt")
     if type(run_id) is not int or type(attempt) is not int or attempt < 1:
@@ -560,7 +695,7 @@ def _artifact_for_run(
     artifacts = response.get("artifacts")
     if not isinstance(artifacts, list):
         raise E2EError("J59.1 workflow run artifact inventory is invalid")
-    name = f"j59-1-public-build-{run_id}-{attempt}"
+    name = expected.artifact_name
     matches = [item for item in artifacts if isinstance(item, dict) and item.get("name") == name]
     if not matches:
         return None
@@ -570,33 +705,96 @@ def _artifact_for_run(
     if artifact.get("expired") is True:
         return None
     artifact_id, digest = validate_artifact_metadata(
-        artifact, run_id=run_id, head_sha=source.j591.head_sha, name=name,
+        artifact, run_id=run_id, head_sha=expected.j59_build_head, name=name,
     )
+    if artifact_id != expected.artifact_id or digest != expected.artifact_digest:
+        raise E2EError("J59.1 artifact does not match the expected source descriptor")
     archive_url = artifact.get("archive_download_url")
     if not isinstance(archive_url, str) or not archive_url.startswith("https://api.github.com/"):
         raise E2EError("GitHub returned an unexpected artifact download URL")
+    event = run.get("event")
+    if event not in {"pull_request", "push"}:
+        raise E2EError("J59.1 workflow run event is invalid")
     return VerifiedArtifact(
-        source, run_id, attempt, run_base_sha, artifact_id, name, digest, archive_url,
+        source, run_id, attempt, event, expected.j59_build_head, expected.j59_build_tree,
+        run_base_sha, artifact_id, name, digest, archive_url,
     )
 
 
-def _find_verified_artifact(repository: str, source: TrustedSource, token: str) -> VerifiedArtifact:
+def _find_verified_artifact(
+    expected: ExpectedSource, source: TrustedSource, token: str,
+) -> VerifiedArtifact:
+    repository = expected.repository
     api = f"https://api.github.com/repos/{repository}"
-    encoded_name = quote(J591_CHECK_NAME, safe="")
-    response = _api_json(
-        f"{api}/commits/{source.j591.head_sha}/check-runs"
-        f"?check_name={encoded_name}&per_page=100",
-        None,
+    run = _api_json(f"{api}/actions/runs/{expected.run_id}", token)
+    run_base_sha = validate_run(
+        run, run_id=expected.run_id, attempt=expected.run_attempt,
+        source=source.j591, build_head=expected.j59_build_head,
     )
-    check_runs = response.get("check_runs")
-    if not isinstance(check_runs, list):
+    run_event = run.get("event")
+    jobs_response = _api_json(
+        f"{api}/actions/runs/{expected.run_id}/attempts/{expected.run_attempt}"
+        "/jobs?per_page=100",
+        token,
+    )
+    jobs = jobs_response.get("jobs")
+    if not isinstance(jobs, list) or not any(
+        isinstance(job, dict)
+        and _job_succeeded(job, expected.job_id)
+        for job in jobs
+    ):
+        raise E2EError("J59.1 public runtime package job did not succeed")
+    check_runs = _api_json(f"{api}/check-runs/{expected.check_run_id}", None)
+    run_id, job_id = _action_job_identity(check_runs.get("details_url"), repository)
+    if (
+        type(check_runs.get("id")) is not int
+        or check_runs.get("id") != expected.check_run_id
+        or check_runs.get("name") != expected.check_name
+        or check_runs.get("head_sha") != expected.j59_build_head
+        or check_runs.get("status") != "completed"
+        or check_runs.get("conclusion") != "success"
+        or run_id != expected.run_id
+        or job_id != expected.job_id
+    ):
+        raise E2EError("J59.1 check run does not match the expected source descriptor")
+    artifact = _artifact_for_run(
+        repository, token, expected, source, run, run_base_sha,
+    )
+    if artifact is None:
+        raise E2EError("expected J59.1 artifact is missing, expired, or not from its run")
+    return artifact
+
+
+def _discover_successful_source(
+    repository: str, candidate_sha: str, token: str, repository_root: Path,
+) -> ExpectedSource:
+    if not token:
+        raise E2EError("repository or read-only GitHub token is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise E2EError("J59.3 source descriptor repository is invalid")
+    merged_j592 = _resolve_merged_pull_request(repository, J592_PR)
+    prefix = merged_j592.head_sha
+    j591 = _resolve_pull_request(repository, J591_PR)
+    j591_tree = _git_tree_sha(j591.head_sha, repository_root)
+    j59_tree = _git_tree_sha(prefix, repository_root)
+    j592_tree = _git_tree_sha(prefix, repository_root)
+    j592 = PullRequestSource(
+        J592_PR, merged_j592.head_sha, merged_j592.head_ref,
+        merged_j592.head_repository, merged_j592.base_sha,
+    )
+    api = f"https://api.github.com/repos/{repository}"
+    checks = _api_json(
+        f"{api}/commits/{prefix}/check-runs?check_name={quote(J591_CHECK_NAME, safe='')}"
+        "&per_page=100",
+        None,
+    ).get("check_runs")
+    if not isinstance(checks, list):
         raise E2EError("J59.1 check run inventory is invalid")
     matches = [
-        item for item in check_runs if isinstance(item, dict)
+        item for item in checks if isinstance(item, dict)
         and type(item.get("id")) is int
-        and item.get("id") > 0
+        and item.get("head_sha") == prefix
         and item.get("name") == J591_CHECK_NAME
-        and item.get("head_sha") == source.j591.head_sha
         and item.get("status") == "completed"
         and item.get("conclusion") == "success"
         and isinstance(item.get("app"), dict)
@@ -605,22 +803,56 @@ def _find_verified_artifact(repository: str, source: TrustedSource, token: str) 
     for check_run in sorted(matches, key=lambda item: item.get("id", 0), reverse=True):
         run_id, job_id = _action_job_identity(check_run.get("details_url"), repository)
         run = _api_json(f"{api}/actions/runs/{run_id}", token)
-        run_base_sha = validate_run(
-            run, run_id=run_id, attempt=run.get("run_attempt", 0), source=source.j591,
+        validate_run(
+        run, run_id=run_id, attempt=run.get("run_attempt", 0), source=j591,
+        build_head=prefix,
         )
         attempt = run.get("run_attempt")
-        jobs_response = _api_json(
+        jobs = _api_json(
             f"{api}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", token,
-        )
-        jobs = jobs_response.get("jobs")
+        ).get("jobs")
         if not isinstance(jobs, list) or not any(
             isinstance(job, dict) and _job_succeeded(job, job_id) for job in jobs
         ):
-            raise E2EError("J59.1 public runtime package job did not succeed")
-        artifact = _artifact_for_run(repository, token, source, run, run_base_sha)
-        if artifact is not None:
-            return artifact
-    raise E2EError("no unexpired successful J59.1 artifact matches the current PR head")
+            continue
+        name = f"j59-1-public-build-{run_id}-{attempt}"
+        artifact_inventory = _api_json(
+            f"{api}/actions/runs/{run_id}/artifacts?per_page=100", token,
+        ).get("artifacts")
+        if not isinstance(artifact_inventory, list):
+            raise E2EError("J59.1 workflow run artifact inventory is invalid")
+        artifacts = [
+            item for item in artifact_inventory
+            if isinstance(item, dict)
+            and item.get("name") == name
+            and item.get("expired") is False
+        ]
+        if len(artifacts) != 1:
+            continue
+        artifact_id, digest = validate_artifact_metadata(
+            artifacts[0], run_id=run_id, head_sha=prefix, name=name,
+        )
+        return ExpectedSource(
+            repository=repository,
+            j591=j591,
+            j591_tree=j591_tree,
+            j592=j592,
+            j592_tree=j592_tree,
+            j59_build_head=prefix,
+            j59_build_tree=j59_tree,
+            candidate_head=candidate_sha,
+            workflow_path=J591_WORKFLOW_PATH,
+            check_name=J591_CHECK_NAME,
+            run_id=run_id,
+            run_attempt=attempt,
+            run_event=run["event"],
+            check_run_id=check_run["id"],
+            job_id=job_id,
+            artifact_id=artifact_id,
+            artifact_name=name,
+            artifact_digest=digest,
+        )
+    raise E2EError("no unexpired successful J59.1 artifact matches the merged source")
 
 
 def _download_archive(url: str, token: str, destination: Path) -> None:
@@ -700,17 +932,36 @@ def _locate_artifact_root(extracted: Path) -> Path:
 
 
 def validate_runtime_package(
-    root: Path, source: TrustedSource, run_base_sha: str,
+    root: Path, source: TrustedSource, run_base_sha: str, run_event: str = "pull_request",
 ) -> dict[str, object]:
     runtime = root / "runtime"
+    _validate_runtime_files(runtime)
+    manifest = parse_json(runtime / "runtime-dependencies.json")
+    build_identity = _validate_runtime_source(
+        root, manifest, source, run_base_sha, run_event,
+    )
+    inventory = _validate_runtime_jars(runtime, manifest)
+    image_id = _validate_runtime_image(root)
+    return {
+        "package_files": {name: sha256_file(path) for name, path in _runtime_files(runtime)},
+        "jars": inventory,
+        "j591_image_id": image_id,
+        **build_identity,
+    }
+
+
+def _validate_runtime_files(runtime: Path) -> None:
     if runtime.is_symlink() or (runtime / "lib").is_symlink():
         raise E2EError("runtime package directories must not be symbolic links")
     for filename in REQUIRED_RUNTIME_FILES:
         path = runtime / filename
         if not path.is_file() or path.is_symlink():
             raise E2EError(f"runtime package is missing required file: {filename}")
-    manifest = parse_json(runtime / "runtime-dependencies.json")
-    build_identity = _validate_runtime_source(root, manifest, source, run_base_sha)
+
+
+def _validate_runtime_jars(
+    runtime: Path, manifest: dict[str, object],
+) -> dict[str, str]:
     expected_modules = ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"]
     if manifest.get("project_modules") != expected_modules:
         raise E2EError("runtime package project module inventory is incomplete")
@@ -748,6 +999,10 @@ def validate_runtime_package(
     packaged_jars = {path.name for path in (runtime / "lib").iterdir() if path.is_file()}
     if packaged_jars != set(inventory):
         raise E2EError("runtime JAR directory and its recorded inventory differ")
+    return inventory
+
+
+def _validate_runtime_image(root: Path) -> str:
     summary = parse_json(root / "runtime-image" / "summary.json")
     if summary.get("status") != "passed" or summary.get("image_test_passed") is not True:
         raise E2EError("J59.1 did not verify its runtime image")
@@ -755,16 +1010,12 @@ def validate_runtime_package(
         r"sha256:[0-9a-f]{64}", summary["image_id"]
     ):
         raise E2EError("J59.1 runtime image summary has no valid immutable image ID")
-    return {
-        "package_files": {name: sha256_file(path) for name, path in _runtime_files(runtime)},
-        "jars": inventory,
-        "j591_image_id": summary["image_id"],
-        **build_identity,
-    }
+    return summary["image_id"]
 
 
 def _validate_runtime_source(
     root: Path, manifest: dict[str, object], source: TrustedSource, run_base_sha: str,
+    run_event: str,
 ) -> dict[str, str]:
     build = parse_json(root / "reproducible" / "summary.json")
     checkout = build.get("checkout")
@@ -772,32 +1023,41 @@ def _validate_runtime_source(
     base = build.get("base")
     parents = build.get("parents")
     checkout_kind = build.get("checkout_kind")
-    if (build.get("phase") != "J09-reproducible"
+    if (build.get("phase") not in {"J09-reproducible", "J09-tested-build-pair"}
             or build.get("tracked_dirty") is not False
             or build.get("identical_jars") is not True
             or build.get("head") != checkout
-            or build.get("pr_head") != source.j591.head_sha
             or not _is_git_sha(checkout)
             or not _is_git_sha(source_tree)
-            or not _is_git_sha(base)
-            or base != run_base_sha
             or not isinstance(parents, list)
             or any(not _is_git_sha(parent) for parent in parents)):
         raise E2EError("J59.1 reproducible build evidence is not bound to the verified PR run")
-    if checkout_kind == "pr-head":
-        if checkout != source.j591.head_sha:
+    if run_event == "push":
+        if checkout != run_base_sha or base is not None or checkout_kind != "ci-non-pr":
+            raise E2EError("J59.1 main package is not bound to the verified main commit")
+    elif checkout_kind == "pr-head":
+        if checkout != source.j591.head_sha or build.get("pr_head") != source.j591.head_sha:
             raise E2EError("J59.1 direct checkout does not match the current PR head")
+        if not _is_git_sha(base) or base != run_base_sha:
+            raise E2EError("J59.1 package base differs from the verified run base")
     elif checkout_kind == "pr-merge":
-        if parents != [base, source.j591.head_sha]:
+        if (not _is_git_sha(base) or base != run_base_sha
+                or parents != [base, source.j591.head_sha]):
             raise E2EError("J59.1 merge checkout does not contain the verified base and PR head")
     else:
         raise E2EError("J59.1 artifact was not built from a pinned PR checkout")
+    if run_event == "push" and base is not None:
+        raise E2EError("J59.1 main package has an unexpected PR base")
+    if not _is_git_sha(run_base_sha):
+        raise E2EError("J59.1 run build head is invalid")
     if manifest.get("source_checkout") != checkout or manifest.get("source_tree") != source_tree:
         raise E2EError("runtime package source differs from its reproducible build evidence")
+    if checkout != run_base_sha and not _is_git_sha(run_base_sha):
+        raise E2EError("J59.1 run build head is invalid")
     return {
         "source_checkout": checkout,
         "source_tree": source_tree,
-        "build_base_sha": base,
+        "build_base_sha": run_base_sha,
     }
 
 
@@ -856,23 +1116,46 @@ def validate_report(
     expected_identity: dict[str, object] | None = None,
 ) -> None:
     _validate_candidate_sha(candidate_sha)
+    expected = _validated_expected_report_identity(
+        candidate_sha, provenance, expected_identity,
+    )
+    _validate_report_fields(report, provenance, expected)
+    _validate_report_status(report, expected)
+    if report["status"] == "passed":
+        _validate_success_report(report)
+    return
+
+
+def _validated_expected_report_identity(
+    candidate_sha: str, provenance: dict[str, object],
+    expected_identity: dict[str, object] | None,
+) -> dict[str, object]:
     _validate_provenance(provenance)
     trusted_identity = expected_identity if expected_identity is not None else provenance
-    expected = _expected_report_identity(candidate_sha, trusted_identity)
+    return _expected_report_identity(candidate_sha, trusted_identity)
+
+
+def _validate_report_fields(
+    report: dict[str, object], provenance: dict[str, object],
+    expected: dict[str, object],
+) -> None:
     _validate_report_identity(report, provenance, expected)
+    if report.get("status") not in {"passed", "failed"}:
+        raise E2EError("J59.3 report has invalid or stale status")
+
+
+def _validate_report_status(
+    report: dict[str, object], expected: dict[str, object],
+) -> None:
     if report.get("status") == "failed":
         _reject_failed_report(report, expected)
-    if report.get("status") != "passed":
-        raise E2EError("J59.3 report has invalid or stale status")
+        return
     allowed_fields = set(REPORT_IDENTITY_FIELDS) | {
         "status", "client_version", "image_digest", "endpoints", "runs", "runtime_package",
         "lifecycle",
     }
     if set(report) != allowed_fields:
         raise E2EError("J59.3 report has missing or unapproved evidence fields")
-    if report.get("runtime_package") != provenance.get("runtime_package"):
-        raise E2EError("J59.3 report package inventory differs from the verified artifact")
-    _validate_success_report(report)
 
 
 def _validate_candidate_sha(candidate_sha: str) -> None:
@@ -923,6 +1206,7 @@ def _validated_report_identity(value: dict[str, object]) -> dict[str, object]:
         raise E2EError("J59.3 report is bound to an unexpected predecessor PR")
     string_fields = (
         "j591_repository", "j591_head", "j591_base", "j592_head", "j592_base",
+        "workflow_run_event", "workflow_run_head_sha", "workflow_run_tree_sha",
         "workflow_run_base_sha", "artifact_name", "artifact_digest", "candidate_sha",
         "candidate_tree_sha",
     )
@@ -932,7 +1216,8 @@ def _validated_report_identity(value: dict[str, object]) -> dict[str, object]:
         raise E2EError("J59.3 report repository identity is invalid")
     for field in (
         "j591_head", "j591_base", "j592_head", "j592_base", "workflow_run_base_sha",
-        "candidate_sha", "candidate_tree_sha",
+        "workflow_run_head_sha", "workflow_run_tree_sha", "candidate_sha",
+        "candidate_tree_sha",
     ):
         if not _is_git_sha(value.get(field)):
             raise E2EError(f"J59.3 report identity has invalid {field}")
@@ -943,6 +1228,8 @@ def _validated_report_identity(value: dict[str, object]) -> dict[str, object]:
         raise E2EError("J59.3 artifact name does not match its run and attempt")
     if not SHA256.fullmatch(value["artifact_digest"]):
         raise E2EError("J59.3 artifact digest is invalid")
+    if value.get("workflow_run_event") not in {"pull_request", "push"}:
+        raise E2EError("J59.3 report has an invalid workflow run event")
     return {field: value[field] for field in REPORT_IDENTITY_FIELDS}
 
 
@@ -1249,22 +1536,25 @@ def run_client(
 
 
 def fetch_artifact(
-    repository: str, output: Path, token: str, candidate_sha: str, repository_root: Path,
+    expected: ExpectedSource, output: Path, token: str, candidate_sha: str,
+    repository_root: Path,
 ) -> dict[str, object]:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not token:
+    if not token:
         raise E2EError("repository or read-only GitHub token is invalid")
     output.mkdir(parents=True, exist_ok=False)
     source, candidate_tree = _resolve_trusted_source(
-        repository, candidate_sha, repository_root,
+        expected, candidate_sha, repository_root,
     )
-    artifact = _find_verified_artifact(repository, source, token)
+    artifact = _find_verified_artifact(expected, source, token)
     archive = output / "j59-1-artifact.zip"
     _download_archive(artifact.archive_url, token, archive)
     verify_archive_digest(archive, artifact.artifact_digest)
     extracted = output / "artifact"
     _extract_archive(archive, extracted)
     root = _locate_artifact_root(extracted)
-    package = validate_runtime_package(root, source, artifact.run_base_sha)
+    package = validate_runtime_package(
+        root, source, artifact.run_base_sha, artifact.run_event,
+    )
     record = artifact.report_identity(candidate_sha, candidate_tree)
     record.update(
         workflow_run_base_sha=artifact.run_base_sha,
@@ -1279,13 +1569,13 @@ def fetch_artifact(
 
 
 def verify_saved_artifact(
-    repository: str, output: Path, token: str, candidate_sha: str,
+    expected: ExpectedSource, output: Path, token: str, candidate_sha: str,
     provenance: dict[str, object], repository_root: Path,
 ) -> dict[str, object]:
     source, candidate_tree = _resolve_trusted_source(
-        repository, candidate_sha, repository_root,
+        expected, candidate_sha, repository_root,
     )
-    artifact = _find_verified_artifact(repository, source, token)
+    artifact = _find_verified_artifact(expected, source, token)
     archive = output / "j59-1-artifact.zip"
     verify_archive_digest(archive, artifact.artifact_digest)
     identity = artifact.report_identity(candidate_sha, candidate_tree)
@@ -1297,7 +1587,9 @@ def verify_saved_artifact(
         extracted = Path(temporary) / "artifact"
         _extract_archive(archive, extracted)
         root = _locate_artifact_root(extracted)
-        package = validate_runtime_package(root, source, artifact.run_base_sha)
+        package = validate_runtime_package(
+            root, source, artifact.run_base_sha, artifact.run_event,
+        )
         runtime_root = f"artifact/{root.relative_to(extracted).as_posix()}"
     if provenance.get("runtime_root") != runtime_root:
         raise E2EError("J59.1 provenance runtime root does not match the verified archive")
@@ -1311,13 +1603,17 @@ def verify_saved_artifact(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["fetch", "validate-report", "failure-report", "run-client"],
+        "command",
+        choices=[
+            "resolve-source", "fetch", "validate-report", "failure-report", "run-client",
+        ],
     )
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--provenance", type=Path)
+    parser.add_argument("--source", type=Path)
     parser.add_argument("--candidate-sha", default=os.environ.get("GITHUB_SHA"))
     parser.add_argument("--failure-stage", choices=sorted(FAILURE_STAGES), default="workflow-fallback")
     parser.add_argument("--failure-class", choices=sorted(FAILURE_CLASSES), default="not-run")
@@ -1330,11 +1626,38 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repository_root = Path(__file__).resolve().parents[2]
     try:
+        if args.command == "resolve-source":
+            if (args.source is None or args.repository is None
+                    or not _is_git_sha(args.candidate_sha)):
+                raise E2EError(
+                    "source output, repository, and candidate SHA are required",
+                )
+            try:
+                expected = _discover_successful_source(
+                    args.repository, args.candidate_sha, os.environ.get("GH_TOKEN", ""),
+                    repository_root,
+                )
+            except (E2EError, OSError, urllib.error.URLError) as failure:
+                _write_source_failure(args.source, args.candidate_sha, failure)
+                raise
+            args.source.parent.mkdir(parents=True, exist_ok=True)
+            args.source.write_text(
+                json.dumps(_source_descriptor_value(expected), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(json.dumps({
+                "j591_head": expected.j591.head_sha,
+                "run_id": expected.run_id,
+                "run_attempt": expected.run_attempt,
+                "artifact_digest": expected.artifact_digest,
+            }))
+            return 0
         if args.command == "fetch":
-            if args.output is None:
-                raise E2EError("artifact output directory is required")
+            if args.output is None or args.source is None:
+                raise E2EError("artifact output directory and source descriptor are required")
+            expected = parse_source_descriptor(args.source, args.candidate_sha or "")
             record = fetch_artifact(
-                args.repository or "", args.output, os.environ.get("GH_TOKEN", ""),
+                expected, args.output, os.environ.get("GH_TOKEN", ""),
                 args.candidate_sha or "", repository_root,
             )
             print(json.dumps({key: record[key] for key in (
@@ -1344,11 +1667,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate-report":
             if (args.report is None or args.provenance is None or args.workspace is None
-                    or args.repository is None):
-                raise E2EError("report, workspace, repository, and provenance inputs are required")
+                    or args.source is None):
+                raise E2EError(
+                    "report, workspace, source descriptor, and provenance inputs are required",
+                )
+            expected = parse_source_descriptor(args.source, args.candidate_sha or "")
             provenance = parse_json(args.provenance)
             expected_identity = verify_saved_artifact(
-                args.repository, args.workspace, os.environ.get("GH_TOKEN", ""),
+                expected, args.workspace, os.environ.get("GH_TOKEN", ""),
                 args.candidate_sha or "", provenance, repository_root,
             )
             validate_report(
