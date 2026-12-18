@@ -13,6 +13,7 @@ import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -274,6 +275,47 @@ class RuntimeServerTest {
       if (token.startsWith(prefix)) return token.substring(prefix.length());
     }
     throw new AssertionError("missing diagnostic token " + key + " in: " + diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableDeploymentBindingReason() {
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(
+            "config-path",
+            new ExecutionException(
+                "backend-host",
+                new IllegalArgumentException("outer-config", binding))));
+    assertTrue(diagnostic.contains("binding_reason=IDENTITY_MISMATCH"), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+    assertFalse(diagnostic.contains("config-path"), diagnostic);
+    assertFalse(diagnostic.contains("backend-host"), diagnostic);
+  }
+
+  @Test
+  void deploymentBindingReasonStopsAtCyclesAndDepthLimit() {
+    String cyclic = RuntimeServer.failureDiagnostic(causeCycle());
+    assertFalse(cyclic.contains("binding_reason="), cyclic);
+    assertFalse(cyclic.contains("sensitive"), cyclic);
+
+    Throwable beyondBound = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    for (int depth = 0; depth < 8; depth++) {
+      beyondBound = new IOException("wrapper-" + depth, beyondBound);
+    }
+    String diagnostic = RuntimeServer.failureDiagnostic(beyondBound);
+    assertFalse(diagnostic.contains("binding_reason="), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+  }
+
+  private static RuntimeException causeCycle() {
+    var first = new RuntimeException("first-sensitive");
+    var second = new RuntimeException("second-sensitive", first);
+    first.initCause(second);
+    return second;
   }
 
   private ObjectNode example() throws Exception {

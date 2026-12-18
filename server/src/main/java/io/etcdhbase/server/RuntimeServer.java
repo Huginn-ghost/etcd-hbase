@@ -519,6 +519,11 @@ public final class RuntimeServer implements AutoCloseable {
         : "";
   }
 
+  private static String deploymentBindingReason(Throwable failure) {
+    var binding = FailureCauseChain.find(failure, DeploymentBindingLifecycleException.class);
+    return binding == null ? "" : " binding_reason=" + binding.reason();
+  }
+
   private static Throwable failureCause(Throwable failure) {
     return FailureCauseChain.deepest(failure);
   }
