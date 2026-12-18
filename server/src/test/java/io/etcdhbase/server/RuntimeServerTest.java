@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -219,12 +220,37 @@ class RuntimeServerTest {
 
   @Test
   void reportsOnlyTheStableRuntimeStartupFailure() {
-    var startup = M3TableGroupRuntime.StartupException.forTesting(
-        new IllegalArgumentException("sensitive"));
+    var startup = startupFixture(new IllegalArgumentException("sensitive"));
     assertEquals(M3TableGroupRuntime.StartupFailure.UNSPECIFIED, startup.reason());
     assertEquals("category=io exception=IOException cause=IllegalArgumentException"
         + " startup_failure=UNSPECIFIED",
         RuntimeServer.failureDiagnostic(new IOException(startup)));
+  }
+
+  @Test
+  void reportsBoundedNestedCauseWithoutAnySensitiveMessages() {
+    String sensitive = "sensitive=/private/backend/identity";
+    var failure = new IOException(
+        "outer " + sensitive,
+        new ExecutionException("middle " + sensitive, new RuntimeException(sensitive)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertTrue(diagnostic.contains("cause=RuntimeException"), diagnostic);
+    assertFalse(diagnostic.contains(sensitive), diagnostic);
+  }
+
+  private static M3TableGroupRuntime.StartupException startupFixture(Throwable cause) {
+    try {
+      var constructor = M3TableGroupRuntime.StartupException.class.getDeclaredConstructor(
+          Throwable.class, CompletableFuture.class,
+          Class.forName("io.etcdhbase.server.commit.M3TableGroupRuntime$Pending"));
+      constructor.setAccessible(true);
+      return constructor.newInstance(
+          cause, CompletableFuture.completedFuture(null), null);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError(failure);
+    }
   }
 
   private ObjectNode example() throws Exception {

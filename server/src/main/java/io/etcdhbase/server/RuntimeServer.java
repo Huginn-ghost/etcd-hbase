@@ -508,14 +508,12 @@ public final class RuntimeServer implements AutoCloseable {
   }
 
   private static String startupFailure(Throwable failure) {
-    for (Throwable current = failure; current != null;
-        current = current.getCause() == current ? null : current.getCause()) {
-      if (current instanceof M3TableGroupRuntime.StartupException startup) {
-        return " startup_failure=" + startup.reason();
-      }
-      if (current instanceof BackendIdentityException) return "";
+    var startup = FailureCauseChain.find(failure, M3TableGroupRuntime.StartupException.class);
+    if (startup == null) return "";
+    if (FailureCauseChain.find(failure, BackendIdentityException.class) != null) {
+      return "";
     }
-    return "";
+    return " startup_failure=" + startup.reason();
   }
 
   private static String identityReason(Throwable failure) {
@@ -525,12 +523,7 @@ public final class RuntimeServer implements AutoCloseable {
   }
 
   private static Throwable failureCause(Throwable failure) {
-    Throwable cause = failure;
-    for (int depth = 0; depth < 8 && cause.getCause() != null && cause.getCause() != cause;
-        depth++) {
-      cause = cause.getCause();
-    }
-    return cause;
+    return FailureCauseChain.deepest(failure);
   }
 
   private static String failureCategory(Throwable failure) {
