@@ -1017,23 +1017,34 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 stream.write(b"second process data_readiness=READY\n")
             self.assertTrue(function(log, offset))
 
+    def test_first_package_log_reads_ready_beyond_one_chunk(self):
+        runner = self._load_runner()
+        function = runner["_log_has_data_readiness"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            log.write_bytes(b"private padding\n" * 10_000 + b"data_readiness=READY\n")
+            self.assertTrue(function(log, 0))
+
     def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
         runner = self._load_runner()
         function = runner["_container_log_has_data_readiness"]
-        with mock.patch.object(
-            function.__globals__["build_process"], "run_captured",
-            return_value=mock.Mock(returncode=0, stdout=b"data_readiness=READY\n"),
-        ) as run:
-            self.assertTrue(function("private-container"))
-        self.assertEqual(
-            ["docker", "logs", "--tail", "64k", "private-container"],
-            run.call_args.args[0],
-        )
-        with mock.patch.object(
-            function.__globals__["build_process"], "run_captured",
-            return_value=mock.Mock(returncode=0, stdout=b"not ready\n"),
-        ):
-            self.assertFalse(function("private-container"))
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "docker.log"
+            output.write_bytes(b"padding\n" * 10_000 + b"data_readiness=READY\n")
+
+            def run_to_stream(command, cwd, stream, **kwargs):
+                stream.write(output.read_bytes())
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(
+                function.__globals__["build_process"], "run_to_stream",
+                side_effect=run_to_stream,
+            ) as run:
+                self.assertTrue(function("private-container"))
+            self.assertEqual(
+                ["docker", "logs", "--tail", "1000", "private-container"],
+                run.call_args.args[0],
+            )
 
     def test_cleanup_attempts_every_owned_release_and_returns_its_first_failure(self):
         runner = self._load_runner()
@@ -1228,6 +1239,40 @@ time.sleep(60)
                     self.fail("owned command descendant survived timeout cleanup")
                 time.sleep(0.05)
 
+    def test_owned_command_nonzero_exit_terminates_descendants(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_path = Path(temporary) / "child.pid"
+            owner = """
+import subprocess
+import sys
+import time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+Path(sys.argv[1]).write_text(str(child.pid))
+raise SystemExit(7)
+"""
+            with self.assertRaises(runner["FixtureCommandExitError"]):
+                fixture._run_private(
+                    [sys.executable, "-c", owner, str(pid_path)],
+                    "private failed command",
+                    timeout=5,
+                )
+            child_pid = int(pid_path.read_text())
+            deadline = time.monotonic() + 5
+            while True:
+                state = subprocess.run(
+                    ["ps", "-p", str(child_pid), "-o", "stat="],
+                    capture_output=True, text=True, check=False,
+                ).stdout.strip()
+                if not state or state.startswith("Z"):
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail("descendant survived nonzero owned-command exit")
+                time.sleep(0.05)
+
     def test_package_launch_records_its_log_offset_before_starting(self):
         runner = self._load_runner()
         fixture_type = runner["SecureRuntimeFixture"]
@@ -1248,17 +1293,23 @@ time.sleep(60)
             fixture._wait_for_tls = mock.Mock()
             runtime_globals = fixture_type._start_package.__globals__
             original_open = fixture_type._start_package.__globals__["Path"].open
+            original_offset = fixture_type._start_package.__globals__["_private_log_offset"]
             def open_log(path, mode):
                 if mode == "rb":
                     return original_open(path, mode)
                 self.assertEqual(log_path, path)
                 self.assertEqual("ab", mode)
                 return log
+            def offset(stream):
+                self.assertIs(stream, log)
+                return expected_offset
             fixture_type._start_package.__globals__["Path"].open = open_log
+            fixture_type._start_package.__globals__["_private_log_offset"] = offset
             try:
                 fixture._start_package(endpoint)
             finally:
                 fixture_type._start_package.__globals__["Path"].open = original_open
+                fixture_type._start_package.__globals__["_private_log_offset"] = original_offset
             self.assertEqual(
                 expected_offset, fixture.services[endpoint].log_offset,
             )
@@ -1337,7 +1388,11 @@ time.sleep(60)
         fixture.config_dir = Path("fixture-config")
         with mock.patch.object(fixture, "_artifact_classpath", return_value="published.jar"):
             with mock.patch.object(fixture, "_run_private") as run_private:
-                fixture._initialize_auth_registry()
+                with mock.patch.dict(
+                    fixture_type._run_private.__globals__,
+                    {"_private_log_offset": mock.Mock(return_value=0)},
+                ):
+                    fixture._initialize_auth_registry()
 
         self.assertEqual(1, run_private.call_count)
         self.assertTrue(run_private.call_args.kwargs["classify_auth_registry"])
@@ -1754,6 +1809,7 @@ time.sleep(60)
         fixture.logs = Path("fixture-logs")
         fixture.package_secrets = Path("fixture-secrets")
         fixture.config_dir = Path("fixture-config")
+        fixture.fixture_log = mock.Mock()
         failure = runner["FixtureCommandExitError"](
             "private command failure", failure_command_category=(
                 "auth-registry-input-or-backend-unavailable"
@@ -1776,9 +1832,10 @@ time.sleep(60)
             with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
                 fixture._initialize_auth_registry()
 
-        log_path = fixture.logs / "secure-hbase-fixture.log"
-        offset_reader.assert_called_once_with(log_path)
-        hbase_classifier.assert_called_once_with(log_path, 32)
+        offset_reader.assert_called_once_with(fixture.fixture_log)
+        hbase_classifier.assert_called_once_with(
+            fixture.logs / "secure-hbase-fixture.log", 32,
+        )
         self.assertEqual(2, run_private.call_count)
         self.assertEqual("initialize", run_private.call_args_list[0].args[0][4])
         self.assertEqual("plan", run_private.call_args_list[1].args[0][4])
