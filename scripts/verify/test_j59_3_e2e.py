@@ -1490,6 +1490,11 @@ raise SystemExit(7)
             fixture._wait_for_tls.assert_called_once_with(
                 endpoint, process, log_offset=expected_offset,
             )
+            environment = fixture._start_process.call_args.args[2]
+            self.assertIn(
+                "-Dzookeeper.registry.async.get.timeout=30000",
+                environment["JAVA_TOOL_OPTIONS"],
+            )
 
     def test_package_stop_settles_an_exited_leader_before_releasing_ownership(self):
         runner = self._load_runner()
