@@ -68,7 +68,10 @@ FAILURE_STAGES = frozenset({
     "table-initialization-completion",
     "table-initialization-inventory",
     "table-initialization", "auth-registry", "package-runtime", "image-build",
-    "image-runtime", "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
+    "image-runtime", "image-start-1", "image-start-2", "image-client-initial",
+    "image-stop-first", "image-recreate", "image-client-rebuild",
+    "image-shutdown-first", "image-shutdown-second",
+    "hbase-shutdown", "report-validation", "cleanup", "workflow-fallback",
 })
 FAILURE_CLASSES = frozenset({
     "fixture", "verification", "timeout", "subprocess", "command-start", "command-error",
