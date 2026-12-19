@@ -2041,29 +2041,29 @@ raise SystemExit(7)
         ))
         self.assertEqual({"READ", "WRITE", "EXEC", "CREATE", "ADMIN"}, actions)
 
-    def test_runtime_service_can_upgrade_only_the_system_descriptor(self):
+    def test_runtime_identities_can_upgrade_only_planned_table_descriptors(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / "scripts" / "verify" / "j59-3-e2e" / "InitializeFixture.java")
         content = source.read_text(encoding="utf-8")
+        table_loop = re.search(
+            r"for \(var schema : plan\.source\(\)\.tables\(\)\) \{(?P<loop>.*?)"
+            r"\}\s*var control =",
+            content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(table_loop)
         for principal in ("servicePrincipal", "backgroundPrincipal"):
-            system_grant = re.search(
-                r'if \("system"\.equals\(schema\.tableName\(\)\)\) \{'
-                r"(?P<system>.*?" + principal + r".*?)\} else \{"
-                r"(?P<other>.*?" + principal + r".*?)\}",
-                content,
+            grant = re.search(
+                r"grant\(admin, table, shortPrincipal\(" + principal + r"\),"
+                r"(?P<actions>.*?)\);",
+                table_loop.group("loop"),
                 re.DOTALL,
             )
-            self.assertIsNotNone(system_grant)
+            self.assertIsNotNone(grant)
             self.assertEqual(
                 {"READ", "WRITE", "CREATE", "ADMIN"},
                 set(re.findall(
-                    r"Permission\.Action\.([A-Z]+)", system_grant.group("system"),
-                )),
-            )
-            self.assertEqual(
-                {"READ", "WRITE"},
-                set(re.findall(
-                    r"Permission\.Action\.([A-Z]+)", system_grant.group("other"),
+                    r"Permission\.Action\.([A-Z]+)", grant.group("actions"),
                 )),
             )
 
