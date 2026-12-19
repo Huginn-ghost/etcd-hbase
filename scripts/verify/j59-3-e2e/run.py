@@ -640,6 +640,7 @@ class SecureRuntimeFixture:
         environment = dict(os.environ)
         environment["JAVA_TOOL_OPTIONS"] = (
             f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
+            "-Dzookeeper.registry.async.get.timeout=30000 "
             "-Xlog:exceptions=info"
         )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
