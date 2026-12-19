@@ -1042,11 +1042,15 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             log = Path(temporary) / "package-23791.log"
             log.write_bytes(
                 b"previous process java.lang.ClassNotFoundException\n"
-                b"current process java.net.BindException\n"
+                b"current process java.lang.NoClassDefFoundError: io/etcdhbase/Missing\n"
                 b"sensitive=/private/backend token=secret\n"
             )
             offset = len(b"previous process java.lang.ClassNotFoundException\n")
-            self.assertEqual("package.bind-failed", function(log, offset))
+            self.assertEqual("package.missing-class", function(log, offset))
+            self.assertEqual(
+                "io.etcdhbase.Missing",
+                runner["_package_log_missing_class"](log, offset),
+            )
             self.assertEqual("package.unknown", function(log, log.stat().st_size + 1))
 
     def test_package_exit_report_exposes_only_a_fixed_category(self):
@@ -1055,17 +1059,25 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "j59-3-fixture:package.tls-exited",
             failure_package_category="package.missing-class",
             failure_package_exit_code=2,
+            failure_package_missing_class="io.etcdhbase.Missing",
             cleanup_detail="j59-3-fixture:cleanup.services",
         )
         self.assertEqual("package.missing-class", report["failure_package_category"])
         self.assertEqual(2, report["failure_package_exit_code"])
+        self.assertEqual(
+            "io.etcdhbase.Missing", report["failure_package_missing_class"],
+        )
         with self.assertRaisesRegex(
-                verify.E2EError, "package.missing-class.*package-exit=2"):
+                verify.E2EError,
+                "package.missing-class.*package-exit=2.*io.etcdhbase.Missing"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_category": "private.backend.host"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_exit_code": 999}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        unsafe = {**report, "failure_package_missing_class": "private.backend.Key"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 

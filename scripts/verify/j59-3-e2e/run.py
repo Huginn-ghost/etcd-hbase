@@ -132,11 +132,13 @@ class FixtureStageError(FixtureError):
 
     def __init__(self, message: str, failure_detail: str,
                  failure_package_category: str | None = None,
-                 failure_package_exit_code: int | None = None):
+                 failure_package_exit_code: int | None = None,
+                 failure_package_missing_class: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
         self.failure_package_exit_code = failure_package_exit_code
+        self.failure_package_missing_class = failure_package_missing_class
 
 
 @dataclass
@@ -806,6 +808,11 @@ class SecureRuntimeFixture:
             self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
         )
 
+    def _package_missing_class(self, endpoint: str, log_offset: int | None) -> str | None:
+        return _package_log_missing_class(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+        )
+
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
@@ -818,6 +825,7 @@ class SecureRuntimeFixture:
                     "j59-3-fixture:package.tls-exited",
                     self._package_exit_category(endpoint, log_offset),
                     process.returncode,
+                    self._package_missing_class(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -843,6 +851,7 @@ class SecureRuntimeFixture:
                     "j59-3-fixture:package.readiness-exited",
                     self._package_exit_category(endpoint, log_offset),
                     process.returncode,
+                    self._package_missing_class(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1252,6 +1261,36 @@ def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
     return "package.unknown"
 
 
+PACKAGE_MISSING_CLASS_PATTERNS = (
+    re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)(?::\s*|\s+)"
+               rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
+    re.compile(rb"Could not find or load main class\s+"
+               rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
+)
+
+
+def _package_log_missing_class(path: Path, start_offset: int | None) -> str | None:
+    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
+        return None
+    try:
+        with path.open("rb") as log:
+            log.seek(start_offset)
+            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return None
+    for pattern in PACKAGE_MISSING_CLASS_PATTERNS:
+        match = pattern.search(content)
+        if match is None:
+            continue
+        try:
+            class_name = match.group(1).decode("ascii").replace("/", ".")
+        except UnicodeDecodeError:
+            continue
+        if verify._valid_timeout_missing_java_class(class_name):
+            return class_name
+    return None
+
+
 def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
     if start_offset is None or start_offset < 0:
         return False
@@ -1573,6 +1612,17 @@ def _safe_failure_package_exit_code(failure: Exception) -> int | None:
     return exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else None
 
 
+def _safe_failure_package_missing_class(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
+        return None
+    if failure.failure_package_category != "package.missing-class":
+        return None
+    class_name = failure.failure_package_missing_class
+    return class_name if verify._valid_timeout_missing_java_class(class_name) else None
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -1776,6 +1826,7 @@ def _write_failure_report(
     failure_command_category = _safe_failure_command_category(failure)
     failure_package_category = _safe_failure_package_category(failure)
     failure_package_exit_code = _safe_failure_package_exit_code(failure)
+    failure_package_missing_class = _safe_failure_package_missing_class(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -1787,6 +1838,7 @@ def _write_failure_report(
             cleanup_detail=cleanup_detail,
             failure_package_category=failure_package_category,
             failure_package_exit_code=failure_package_exit_code,
+            failure_package_missing_class=failure_package_missing_class,
         ),
         0o600,
     )
@@ -1794,6 +1846,7 @@ def _write_failure_report(
         failure_stage, failure_class, failure_detail, failure_cause_category,
         failure_hbase_state, failure_java_exception, failure_missing_java_class,
         failure_command_category, failure_package_category, failure_package_exit_code,
+        failure_package_missing_class,
     )
 
 
@@ -1803,6 +1856,7 @@ def _format_failure(
     failure_java_exception: str | None, failure_missing_java_class: str | None,
     failure_command_category: str | None, failure_package_category: str | None,
     failure_package_exit_code: int | None,
+    failure_package_missing_class: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -1822,10 +1876,15 @@ def _format_failure(
         f" [package-exit={failure_package_exit_code}]"
         if failure_package_exit_code is not None else ""
     )
+    package_missing_suffix = (
+        f" [package-missing-class={failure_package_missing_class}]"
+        if failure_package_missing_class is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
+        f"{package_missing_suffix}"
     )
 
 
