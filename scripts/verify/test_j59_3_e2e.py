@@ -1060,6 +1060,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
             log.write_text(
+                "java.util.concurrent.ExecutionException\n"
                 "org.apache.hadoop.hbase.security.AccessDeniedException: "
                 "Insufficient permissions (action=READ, "
                 "table=j59e2e_demo:auth-control)\n",

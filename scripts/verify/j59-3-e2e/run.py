@@ -1370,14 +1370,17 @@ def _package_log_exception_class(path: Path, start_offset: int | None) -> str | 
             content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
         return None
+    classes = []
     for match in PACKAGE_EXCEPTION_CLASS.finditer(content):
         try:
             class_name = match.group(1).decode("ascii").replace("/", ".")
         except UnicodeDecodeError:
             continue
         if verify._valid_package_exception(class_name):
-            return class_name
-    return None
+            classes.append(class_name)
+    if "org.apache.hadoop.hbase.security.AccessDeniedException" in classes:
+        return "org.apache.hadoop.hbase.security.AccessDeniedException"
+    return classes[0] if classes else None
 
 
 HBASE_ACCESS_ACTION = re.compile(
