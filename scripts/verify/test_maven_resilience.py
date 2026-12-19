@@ -653,6 +653,27 @@ class MavenOfflineCacheRepairTest(unittest.TestCase):
                 fetch.assert_called_with("-N", PREPARATION.GOAL + "get",
                                          "-Dartifact=net.bytebuddy:byte-buddy:1.18.3:jar")
 
+    def test_transient_maven_rate_limit_is_retried_with_a_fixed_bound(self):
+        rate_limited = subprocess.CompletedProcess(
+            [], 1, "status code: 429, reason phrase: Too Many Requests",
+        )
+        with patch.object(PREPARATION.subprocess, "run",
+                          side_effect=[rate_limited, rate_limited, rate_limited, rate_limited]) as run, \
+                patch.object(PREPARATION.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                PREPARATION.run_maven("validate")
+        self.assertEqual(4, run.call_count)
+        self.assertEqual([2, 4, 8], [call.args[0] for call in sleep.call_args_list])
+
+    def test_non_transient_maven_failure_is_not_retried(self):
+        failure = subprocess.CompletedProcess([], 1, "model validation failed")
+        with patch.object(PREPARATION.subprocess, "run", return_value=failure) as run, \
+                patch.object(PREPARATION.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                PREPARATION.run_maven("validate")
+        self.assertEqual(1, run.call_count)
+        sleep.assert_not_called()
+
 
 class MavenWrapperStartupRetryTest(unittest.TestCase):
     def run_wrapper_startup(self, status):
