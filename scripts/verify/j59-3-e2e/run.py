@@ -1290,7 +1290,7 @@ def _package_log_missing_class(path: Path, start_offset: int | None) -> str | No
             class_name = match.group(1).decode("ascii").replace("/", ".")
         except UnicodeDecodeError:
             continue
-        if verify._valid_timeout_missing_java_class(class_name):
+        if verify._valid_package_class(class_name):
             return class_name
     return None
 
@@ -1624,7 +1624,7 @@ def _safe_failure_package_missing_class(failure: Exception) -> str | None:
     if failure.failure_package_category != "package.missing-class":
         return None
     class_name = failure.failure_package_missing_class
-    return class_name if verify._valid_timeout_missing_java_class(class_name) else None
+    return class_name if verify._valid_package_class(class_name) else None
 
 
 def _safe_failure_cause_category(failure: Exception) -> str | None:

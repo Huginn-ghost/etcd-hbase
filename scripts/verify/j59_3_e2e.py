@@ -123,6 +123,10 @@ SAFE_PACKAGE_FAILURE_CATEGORIES = frozenset({
     "package.tls",
     "package.unknown",
 })
+SAFE_PACKAGE_CLASS = re.compile(
+    r"(?:java|javax|jdk|sun|com|org|io)"
+    r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
+)
 TABLE_GROUP_CREATE_TIMEOUT_DETAIL = (
     "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable"
 )
@@ -1432,7 +1436,7 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         if type(failure_package_exit_code) is int and 0 <= failure_package_exit_code <= 255:
             report["failure_package_exit_code"] = failure_package_exit_code
         if (failure_package_category == "package.missing-class"
-                and _valid_timeout_missing_java_class(failure_package_missing_class)):
+                and _valid_package_class(failure_package_missing_class)):
             report["failure_package_missing_class"] = failure_package_missing_class
     return report
 
@@ -1468,6 +1472,14 @@ def _valid_timeout_missing_java_class(value: object) -> bool:
         isinstance(value, str)
         and len(value) <= 192
         and SAFE_TIMEOUT_MISSING_JAVA_CLASS.fullmatch(value) is not None
+    )
+
+
+def _valid_package_class(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 < len(value) <= 240
+        and SAFE_PACKAGE_CLASS.fullmatch(value) is not None
     )
 
 
@@ -1557,7 +1569,7 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         or failure_detail not in PACKAGE_FAILURE_DETAILS
         or (
             package_category == "package.missing-class"
-            and _valid_timeout_missing_java_class(package_missing_class)
+            and _valid_package_class(package_missing_class)
         )
     )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
