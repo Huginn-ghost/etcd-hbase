@@ -1079,6 +1079,20 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 runner["_package_log_hbase_access"](log, 0),
             )
 
+    def test_package_linkage_error_exposes_only_class_and_member(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            log.write_text(
+                "java.lang.NoSuchMethodError: "
+                "org.etcdhbase.runtime.Service.run(Ljava/lang/String;)V\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                "org.etcdhbase.runtime.Service#run",
+                runner["_package_log_linkage_member"](log, 0),
+            )
+
     def test_package_exit_report_exposes_only_a_fixed_category(self):
         report = _failure_report(
             "f" * 40, "package-runtime", "fixture",

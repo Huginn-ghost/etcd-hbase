@@ -132,6 +132,11 @@ SAFE_PACKAGE_EXCEPTION = re.compile(
     r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
     r"(?:Exception|Error)"
 )
+SAFE_PACKAGE_LINKAGE_MEMBER = re.compile(
+    r"(?:java|javax|jdk|sun|com|org|io)"
+    r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
+    r"#[A-Za-z_$][A-Za-z0-9_$]*"
+)
 SAFE_PACKAGE_RESOURCES = frozenset({
     "client-credential",
     "credential-key",
@@ -1415,7 +1420,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_package_resource: str | None = None,
                    failure_package_exception_class: str | None = None,
                    failure_package_hbase_action: str | None = None,
-                   failure_package_hbase_table: str | None = None) -> dict[str, object]:
+                   failure_package_hbase_table: str | None = None,
+                   failure_package_linkage_member: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1492,6 +1498,9 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 if failure_package_hbase_table in SAFE_PACKAGE_HBASE_TABLES
                 else "other"
             )
+        if (failure_package_category == "package.linkage"
+                and _valid_package_linkage_member(failure_package_linkage_member)):
+            report["failure_package_linkage_member"] = failure_package_linkage_member
     return report
 
 
@@ -1545,6 +1554,14 @@ def _valid_package_exception(value: object) -> bool:
     )
 
 
+def _valid_package_linkage_member(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 300
+        and SAFE_PACKAGE_LINKAGE_MEMBER.fullmatch(value) is not None
+    )
+
+
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
     allowed_fields = set(expected_identity) | {
         "status", "failure_stage", "failure_class", "failure_detail",
@@ -1579,6 +1596,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             allowed_fields.add("failure_package_hbase_action")
         if "failure_package_hbase_table" in report:
             allowed_fields.add("failure_package_hbase_table")
+        if "failure_package_linkage_member" in report:
+            allowed_fields.add("failure_package_linkage_member")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1680,6 +1699,14 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and package_hbase_table in SAFE_PACKAGE_HBASE_TABLES
         )
     )
+    package_linkage_member = report.get("failure_package_linkage_member")
+    valid_package_linkage_member = (
+        package_linkage_member is None
+        or (
+            package_category == "package.linkage"
+            and _valid_package_linkage_member(package_linkage_member)
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
@@ -1694,6 +1721,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     if not valid_package_exception:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     if not valid_package_hbase_access:
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_linkage_member:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1726,6 +1755,10 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f"{report['failure_package_hbase_table']}]"
         if report.get("failure_package_hbase_action") else ""
     )
+    package_linkage_suffix = (
+        f" [package-linkage={report['failure_package_linkage_member']}]"
+        if report.get("failure_package_linkage_member") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
@@ -1733,6 +1766,7 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
         f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
         f"{package_resource_suffix}{package_exception_suffix}{package_hbase_suffix}"
+        f"{package_linkage_suffix}"
     )
 
 
