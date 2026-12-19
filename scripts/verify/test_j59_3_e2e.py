@@ -1488,7 +1488,7 @@ raise SystemExit(7)
                 expected_offset, fixture.services[endpoint].log_offset,
             )
             fixture._wait_for_tls.assert_called_once_with(
-                endpoint, process, log_offset=expected_offset,
+                endpoint, process, log_offset=expected_offset, jfr_path=mock.ANY,
             )
 
     def test_package_stop_settles_an_exited_leader_before_releasing_ownership(self):
