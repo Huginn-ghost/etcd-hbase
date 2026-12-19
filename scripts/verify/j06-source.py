@@ -53,22 +53,27 @@ def git_ancestor(root, base, descendant):
     return result.returncode == 0
 
 
+def require_ancestor(root, base, descendant):
+    if not git_ancestor(root, base, descendant):
+        raise ValueError("pull request integration base does not follow the event base")
+
+
 def matches_pull_request_integration(root, checkout, head, parents, event_base, event_base_ref):
     if checkout == head:
         return "pr-head"
     if len(parents) != 2 or parents[1] != head:
         raise ValueError("checkout does not match the pull request integration")
     integration_base = parents[0]
-    if integration_base != event_base:
-        if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is None:
-            target = remote_target_ref(root, event_base_ref)
-            if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is None:
-                if not git_ancestor(root, integration_base, target):
-                    raise ValueError("pull request integration base does not follow the event base")
-            elif not git_ancestor(root, event_base, integration_base):
-                raise ValueError("pull request integration base does not follow the event base")
-        elif not git_ancestor(root, event_base, integration_base):
-            raise ValueError("pull request integration base does not follow the event base")
+    if integration_base == event_base:
+        return "pr-merge"
+    if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is not None:
+        require_ancestor(root, event_base, integration_base)
+        return "pr-merge"
+    target = remote_target_ref(root, event_base_ref)
+    if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is not None:
+        require_ancestor(root, event_base, integration_base)
+    else:
+        require_ancestor(root, integration_base, target)
     return "pr-merge"
 
 
