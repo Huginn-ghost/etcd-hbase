@@ -1418,6 +1418,7 @@ def _package_log_linkage_member(path: Path, start_offset: int | None) -> str | N
     if linkage_start < 0:
         return None
     window = content[linkage_start:linkage_start + 2_048]
+    members = []
     for match in LINKAGE_MEMBER.finditer(window):
         try:
             owner = match.group(1).decode("ascii")
@@ -1426,6 +1427,16 @@ def _package_log_linkage_member(path: Path, start_offset: int | None) -> str | N
             continue
         member = f"{owner}#{method}"
         if verify._valid_package_linkage_member(member):
+            members.append(member)
+    preferred_prefixes = (
+        "io.etcdhbase.", "org.apache.", "org.slf4j.", "com.google.", "javax.net."
+    )
+    for member in members:
+        if member.startswith(preferred_prefixes):
+            return member
+    for member in members:
+        if not member.startswith(("java.lang.Object#", "java.lang.String#",
+                                  "java.lang.Throwable#")):
             return member
     return None
 
