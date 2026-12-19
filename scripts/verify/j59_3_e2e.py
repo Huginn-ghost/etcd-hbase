@@ -1476,7 +1476,7 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
             )
         if (failure_package_category in {
                 "package.authentication", "package.backend-unavailable",
-                "package.io", "package.permission", "package.runtime",
+                "package.io", "package.linkage", "package.permission", "package.runtime",
                 "package.timeout", "package.tls",
         } and _valid_package_exception(failure_package_exception_class)):
             report["failure_package_exception_class"] = failure_package_exception_class
@@ -1661,7 +1661,7 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         or (
             package_category in {
                 "package.authentication", "package.backend-unavailable",
-                "package.io", "package.permission", "package.runtime",
+                "package.io", "package.linkage", "package.permission", "package.runtime",
                 "package.timeout", "package.tls",
             }
             and _valid_package_exception(package_exception)

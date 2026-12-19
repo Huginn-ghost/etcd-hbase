@@ -1784,7 +1784,7 @@ def _safe_failure_package_exception_class(failure: Exception) -> str | None:
         return None
     if failure.failure_package_category not in {
             "package.authentication", "package.backend-unavailable",
-            "package.io", "package.permission", "package.runtime",
+            "package.io", "package.linkage", "package.permission", "package.runtime",
             "package.timeout", "package.tls",
     }:
         return None
