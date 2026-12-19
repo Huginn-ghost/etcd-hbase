@@ -133,12 +133,14 @@ class FixtureStageError(FixtureError):
     def __init__(self, message: str, failure_detail: str,
                  failure_package_category: str | None = None,
                  failure_package_exit_code: int | None = None,
-                 failure_package_missing_class: str | None = None):
+                 failure_package_missing_class: str | None = None,
+                 failure_package_resource: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
         self.failure_package_exit_code = failure_package_exit_code
         self.failure_package_missing_class = failure_package_missing_class
+        self.failure_package_resource = failure_package_resource
 
 
 @dataclass
@@ -813,6 +815,11 @@ class SecureRuntimeFixture:
             self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
         )
 
+    def _package_resource(self, endpoint: str, log_offset: int | None) -> str:
+        return _package_log_resource(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+        )
+
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
@@ -826,6 +833,7 @@ class SecureRuntimeFixture:
                     self._package_exit_category(endpoint, log_offset),
                     process.returncode,
                     self._package_missing_class(endpoint, log_offset),
+                    self._package_resource(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -852,6 +860,7 @@ class SecureRuntimeFixture:
                     self._package_exit_category(endpoint, log_offset),
                     process.returncode,
                     self._package_missing_class(endpoint, log_offset),
+                    self._package_resource(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1295,6 +1304,35 @@ def _package_log_missing_class(path: Path, start_offset: int | None) -> str | No
     return None
 
 
+PACKAGE_RESOURCE_PATTERNS = (
+    (re.compile(rb"\bkrb5\.conf\b"), "krb5-config"),
+    (re.compile(rb"\b(?:keytabs?/|\.keytab\b)"), "keytab"),
+    (re.compile(rb"\bserver\.key\b"), "tls-private-key"),
+    (re.compile(rb"\b(?:server\.crt|ca\.crt)\b"), "tls-certificate"),
+    (re.compile(rb"\bhbase-site\.xml\b"), "hbase-site"),
+    (re.compile(rb"\bquickstart-user\b"), "client-credential"),
+    (re.compile(rb"\bcredential\.key\b"), "credential-key"),
+    (re.compile(rb"\bserver-\d+\.json\b"), "server-config"),
+    (re.compile(rb"/run/secrets/etcd-hbase\b"), "secret-root"),
+)
+
+
+def _package_log_resource(path: Path, start_offset: int | None) -> str:
+    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
+        return "unknown"
+    try:
+        with path.open("rb") as log:
+            size = os.fstat(log.fileno()).st_size
+            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return "unknown"
+    for pattern, resource in PACKAGE_RESOURCE_PATTERNS:
+        if pattern.search(content):
+            return resource
+    return "unknown"
+
+
 def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
     if start_offset is None or start_offset < 0:
         return False
@@ -1627,6 +1665,19 @@ def _safe_failure_package_missing_class(failure: Exception) -> str | None:
     return class_name if verify._valid_package_class(class_name) else None
 
 
+def _safe_failure_package_resource(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
+        return None
+    if failure.failure_package_category not in {
+            "package.input-missing", "package.permission", "package.tls",
+    }:
+        return None
+    resource = failure.failure_package_resource
+    return resource if resource in verify.SAFE_PACKAGE_RESOURCES else "unknown"
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -1831,6 +1882,7 @@ def _write_failure_report(
     failure_package_category = _safe_failure_package_category(failure)
     failure_package_exit_code = _safe_failure_package_exit_code(failure)
     failure_package_missing_class = _safe_failure_package_missing_class(failure)
+    failure_package_resource = _safe_failure_package_resource(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -1843,6 +1895,7 @@ def _write_failure_report(
             failure_package_category=failure_package_category,
             failure_package_exit_code=failure_package_exit_code,
             failure_package_missing_class=failure_package_missing_class,
+            failure_package_resource=failure_package_resource,
         ),
         0o600,
     )
@@ -1850,7 +1903,7 @@ def _write_failure_report(
         failure_stage, failure_class, failure_detail, failure_cause_category,
         failure_hbase_state, failure_java_exception, failure_missing_java_class,
         failure_command_category, failure_package_category, failure_package_exit_code,
-        failure_package_missing_class,
+        failure_package_missing_class, failure_package_resource,
     )
 
 
@@ -1861,6 +1914,7 @@ def _format_failure(
     failure_command_category: str | None, failure_package_category: str | None,
     failure_package_exit_code: int | None,
     failure_package_missing_class: str | None,
+    failure_package_resource: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -1884,11 +1938,15 @@ def _format_failure(
         f" [package-missing-class={failure_package_missing_class}]"
         if failure_package_missing_class is not None else ""
     )
+    package_resource_suffix = (
+        f" [package-resource={failure_package_resource}]"
+        if failure_package_resource is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
-        f"{package_missing_suffix}"
+        f"{package_missing_suffix}{package_resource_suffix}"
     )
 
 
