@@ -1428,7 +1428,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_package_linkage_member: str | None = None,
                    failure_package_linkage_detail: str | None = None,
                    failure_package_io_category: str | None = None,
-                   failure_package_io_detail: str | None = None) -> dict[str, object]:
+                   failure_package_io_detail: str | None = None,
+                   failure_package_exception_site: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1493,6 +1494,9 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 "package.timeout", "package.tls",
         } and _valid_package_exception(failure_package_exception_class)):
             report["failure_package_exception_class"] = failure_package_exception_class
+        if (_valid_package_linkage_member(failure_package_exception_site)
+                and failure_package_exception_class is not None):
+            report["failure_package_exception_site"] = failure_package_exception_site
         if failure_package_exception_class == \
                 "org.apache.hadoop.hbase.security.AccessDeniedException":
             report["failure_package_hbase_action"] = (
@@ -1639,6 +1643,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             allowed_fields.add("failure_package_io_category")
         if "failure_package_io_detail" in report:
             allowed_fields.add("failure_package_io_detail")
+        if "failure_package_exception_site" in report:
+            allowed_fields.add("failure_package_exception_site")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1776,6 +1782,14 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and _valid_package_linkage_detail(package_io_detail)
         )
     )
+    package_exception_site = report.get("failure_package_exception_site")
+    valid_package_exception_site = (
+        package_exception_site is None
+        or (
+            package_exception is not None
+            and _valid_package_linkage_member(package_exception_site)
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
@@ -1798,6 +1812,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     if not valid_package_io_category:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     if not valid_package_io_detail:
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_exception_site:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1846,6 +1862,10 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f" [package-io-detail={report['failure_package_io_detail']}]"
         if report.get("failure_package_io_detail") else ""
     )
+    package_exception_site_suffix = (
+        f" [package-site={report['failure_package_exception_site']}]"
+        if report.get("failure_package_exception_site") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
@@ -1854,7 +1874,7 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
         f"{package_resource_suffix}{package_exception_suffix}{package_hbase_suffix}"
         f"{package_linkage_suffix}{package_linkage_detail_suffix}{package_io_suffix}"
-        f"{package_io_detail_suffix}"
+        f"{package_io_detail_suffix}{package_exception_site_suffix}"
     )
 
 

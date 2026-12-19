@@ -141,7 +141,8 @@ class FixtureStageError(FixtureError):
                  failure_package_linkage_member: str | None = None,
                  failure_package_linkage_detail: str | None = None,
                  failure_package_io_category: str | None = None,
-                 failure_package_io_detail: str | None = None):
+                 failure_package_io_detail: str | None = None,
+                 failure_package_exception_site: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
@@ -155,6 +156,7 @@ class FixtureStageError(FixtureError):
         self.failure_package_linkage_detail = failure_package_linkage_detail
         self.failure_package_io_category = failure_package_io_category
         self.failure_package_io_detail = failure_package_io_detail
+        self.failure_package_exception_site = failure_package_exception_site
 
 
 @dataclass
@@ -638,9 +640,12 @@ class SecureRuntimeFixture:
         log = log_path.open("ab")
         log_offset = _private_log_offset(log)
         environment = dict(os.environ)
+        jfr_path = self.logs / f"package-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}.jfr"
         environment["JAVA_TOOL_OPTIONS"] = (
             f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
-            "-Xlog:exceptions=info"
+            "-Xlog:exceptions=info "
+            f"-XX:StartFlightRecording=filename={jfr_path},dumponexit=true,"
+            "settings=profile,jdk.JavaExceptionThrow#enabled=true"
         )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
                    "--m3-config", str(self._activation_path(endpoint))]
@@ -649,7 +654,9 @@ class SecureRuntimeFixture:
             f"package-{urlsplit_port(endpoint)}", endpoint, process, log, log_offset,
         )
         try:
-            self._wait_for_tls(endpoint, process, log_offset=log_offset)
+            self._wait_for_tls(
+                endpoint, process, log_offset=log_offset, jfr_path=jfr_path,
+            )
         except FixtureError as failure:
             if isinstance(failure, FixtureStageError):
                 raise
@@ -890,10 +897,16 @@ class SecureRuntimeFixture:
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
+        jfr_path: Path | None = None,
     ) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
+                jfr_class, jfr_site = _package_jfr_exception(jfr_path)
+                exception_class = (
+                    jfr_class if verify._valid_package_exception(jfr_class)
+                    else self._package_exception_class(endpoint, log_offset)
+                )
                 raise FixtureStageError(
                     "published package stopped before serving TLS",
                     "j59-3-fixture:package.tls-exited",
@@ -901,12 +914,13 @@ class SecureRuntimeFixture:
                     process.returncode,
                     self._package_missing_class(endpoint, log_offset),
                     self._package_resource(endpoint, log_offset),
-                    self._package_exception_class(endpoint, log_offset),
+                    exception_class,
                     *self._package_hbase_access(endpoint, log_offset),
                     self._package_linkage_member(endpoint, log_offset),
                     self._package_linkage_detail(endpoint, log_offset),
                     self._package_io_category(endpoint, log_offset),
                     self._package_io_detail(endpoint, log_offset),
+                    jfr_site,
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -927,6 +941,11 @@ class SecureRuntimeFixture:
         log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
+                jfr_class, jfr_site = _package_jfr_exception(jfr_path)
+                exception_class = (
+                    jfr_class if verify._valid_package_exception(jfr_class)
+                    else self._package_exception_class(endpoint, log_offset)
+                )
                 raise FixtureStageError(
                     "published package stopped before data readiness",
                     "j59-3-fixture:package.readiness-exited",
@@ -934,12 +953,13 @@ class SecureRuntimeFixture:
                     process.returncode,
                     self._package_missing_class(endpoint, log_offset),
                     self._package_resource(endpoint, log_offset),
-                    self._package_exception_class(endpoint, log_offset),
+                    exception_class,
                     *self._package_hbase_access(endpoint, log_offset),
                     self._package_linkage_member(endpoint, log_offset),
                     self._package_linkage_detail(endpoint, log_offset),
                     self._package_io_category(endpoint, log_offset),
                     self._package_io_detail(endpoint, log_offset),
+                    jfr_site,
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1582,6 +1602,81 @@ def _package_log_io_detail(path: Path, start_offset: int | None) -> str | None:
     return None
 
 
+def _package_jfr_exception(path: Path | None) -> tuple[str | None, str | None]:
+    if path is None or not path.is_file() or path.is_symlink():
+        return None, None
+    java_home = os.environ.get("JAVA_HOME")
+    jfr = Path(java_home) / "bin" / "jfr" if java_home else None
+    if jfr is None or not jfr.is_file():
+        return None, None
+    try:
+        result = subprocess.run(
+            [str(jfr), "print", "--json", "--stack-depth", "32",
+             "--events", "jdk.JavaExceptionThrow", str(path)],
+            text=True, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if result.returncode:
+        return None, None
+    try:
+        document = json.loads(result.stdout)
+        events = document["recording"]["events"]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return None, None
+    candidates = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        values = event.get("values")
+        thread = values.get("eventThread") if isinstance(values, dict) else None
+        if not isinstance(thread, dict) or thread.get("osName") != "main":
+            continue
+        stack = values.get("stackTrace")
+        frames = stack.get("frames") if isinstance(stack, dict) else None
+        if isinstance(frames, list) and frames:
+            candidates.append(frames)
+    if not candidates:
+        return None, None
+    frames = candidates[-1]
+    exception_class = None
+    site = None
+    for frame in frames:
+        method = frame.get("method") if isinstance(frame, dict) else None
+        owner = method.get("type") if isinstance(method, dict) else None
+        owner_name = owner.get("name") if isinstance(owner, dict) else None
+        method_name = method.get("name") if isinstance(method, dict) else None
+        if not isinstance(owner_name, str) or not isinstance(method_name, str):
+            continue
+        normalized = owner_name.replace("/", ".")
+        if method_name == "<init>" and (
+                normalized.endswith("Exception") or normalized.endswith("Error")):
+            if normalized not in {"java.lang.Throwable", "java.lang.Exception"}:
+                exception_class = normalized
+            continue
+        member = f"{normalized}#{method_name}"
+        if (site is None and verify._valid_package_linkage_member(member)
+                and normalized.startswith((
+                    "io.etcdhbase.", "org.apache.hadoop.", "org.apache.hbase.",
+                    "org.apache.zookeeper.",
+                ))):
+            site = member
+    if exception_class is None:
+        for frame in frames:
+            method = frame.get("method") if isinstance(frame, dict) else None
+            owner = method.get("type") if isinstance(owner, dict) else None
+            owner_name = owner.get("name") if isinstance(owner, dict) else None
+            if not isinstance(owner_name, str):
+                continue
+            normalized = owner_name.replace("/", ".")
+            if normalized.endswith(("Exception", "Error")) and normalized not in {
+                    "java.lang.Throwable", "java.lang.Exception",
+            }:
+                exception_class = normalized
+                break
+    return exception_class, site
+
+
 HBASE_ACCESS_ACTION = re.compile(
     rb"\baction[=:]\s*([A-Z]+(?:[,_ ][A-Z]+)*)\b",
 )
@@ -2051,6 +2146,13 @@ def _safe_failure_package_io_detail(failure: Exception) -> str | None:
     return detail if verify._valid_package_linkage_detail(detail) else None
 
 
+def _safe_failure_package_exception_site(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    site = failure.failure_package_exception_site
+    return site if verify._valid_package_linkage_member(site) else None
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -2264,6 +2366,7 @@ def _write_failure_report(
     failure_package_linkage_detail = _safe_failure_package_linkage_detail(failure)
     failure_package_io_category = _safe_failure_package_io_category(failure)
     failure_package_io_detail = _safe_failure_package_io_detail(failure)
+    failure_package_exception_site = _safe_failure_package_exception_site(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -2284,6 +2387,7 @@ def _write_failure_report(
             failure_package_linkage_detail=failure_package_linkage_detail,
             failure_package_io_category=failure_package_io_category,
             failure_package_io_detail=failure_package_io_detail,
+            failure_package_exception_site=failure_package_exception_site,
         ),
         0o600,
     )
@@ -2298,6 +2402,7 @@ def _write_failure_report(
         failure_package_linkage_detail,
         failure_package_io_category,
         failure_package_io_detail,
+        failure_package_exception_site,
     )
 
 
@@ -2316,6 +2421,7 @@ def _format_failure(
     failure_package_linkage_detail: str | None,
     failure_package_io_category: str | None,
     failure_package_io_detail: str | None,
+    failure_package_exception_site: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -2367,13 +2473,17 @@ def _format_failure(
         f" [package-io-detail={failure_package_io_detail}]"
         if failure_package_io_detail is not None else ""
     )
+    package_site_suffix = (
+        f" [package-site={failure_package_exception_site}]"
+        if failure_package_exception_site is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
         f"{package_missing_suffix}{package_resource_suffix}{package_exception_suffix}"
         f"{package_hbase_suffix}{package_linkage_suffix}{package_linkage_detail_suffix}"
-        f"{package_io_suffix}{package_io_detail_suffix}"
+        f"{package_io_suffix}{package_io_detail_suffix}{package_site_suffix}"
     )
 
 
