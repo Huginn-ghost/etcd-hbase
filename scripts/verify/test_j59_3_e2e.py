@@ -1035,6 +1035,34 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             log.write_bytes(b"x" * (maximum - 5) + marker + b"\n")
             self.assertTrue(function(log, 0))
 
+    def test_package_exit_diagnostics_are_bounded_to_the_current_process(self):
+        runner = self._load_runner()
+        function = runner["_package_log_failure_category"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            log.write_bytes(
+                b"previous process java.lang.ClassNotFoundException\n"
+                b"current process java.net.BindException\n"
+                b"sensitive=/private/backend token=secret\n"
+            )
+            offset = len(b"previous process java.lang.ClassNotFoundException\n")
+            self.assertEqual("package.bind-failed", function(log, offset))
+            self.assertEqual("package.unknown", function(log, log.stat().st_size + 1))
+
+    def test_package_exit_report_exposes_only_a_fixed_category(self):
+        report = _failure_report(
+            "f" * 40, "package-runtime", "fixture",
+            "j59-3-fixture:package.tls-exited",
+            failure_package_category="package.missing-class",
+            cleanup_detail="j59-3-fixture:cleanup.services",
+        )
+        self.assertEqual("package.missing-class", report["failure_package_category"])
+        with self.assertRaisesRegex(verify.E2EError, "package.missing-class"):
+            verify.validate_report(report, "f" * 40, _provenance())
+        unsafe = {**report, "failure_package_category": "private.backend.host"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
     def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
         runner = self._load_runner()
         function = runner["_container_log_has_data_readiness"]
