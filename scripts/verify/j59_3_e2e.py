@@ -1383,7 +1383,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    verified_identity: dict[str, object] | None = None,
                    cleanup_detail: str | None = None,
                    failure_package_category: str | None = None,
-                   failure_package_exit_code: int | None = None) -> dict[str, object]:
+                   failure_package_exit_code: int | None = None,
+                   failure_package_missing_class: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1430,6 +1431,9 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         )
         if type(failure_package_exit_code) is int and 0 <= failure_package_exit_code <= 255:
             report["failure_package_exit_code"] = failure_package_exit_code
+        if (failure_package_category == "package.missing-class"
+                and _valid_timeout_missing_java_class(failure_package_missing_class)):
+            report["failure_package_missing_class"] = failure_package_missing_class
     return report
 
 
@@ -1491,6 +1495,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         allowed_fields.add("failure_package_category")
         if "failure_package_exit_code" in report:
             allowed_fields.add("failure_package_exit_code")
+        if "failure_package_missing_class" in report:
+            allowed_fields.add("failure_package_missing_class")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1545,12 +1551,23 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         or failure_detail not in PACKAGE_FAILURE_DETAILS
         or (type(package_exit_code) is int and 0 <= package_exit_code <= 255)
     )
+    package_missing_class = report.get("failure_package_missing_class")
+    valid_package_missing_class = (
+        package_missing_class is None
+        or failure_detail not in PACKAGE_FAILURE_DETAILS
+        or (
+            package_category == "package.missing-class"
+            and _valid_timeout_missing_java_class(package_missing_class)
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
             or not valid_java_exception or not valid_missing_java_class
             or not valid_command_category or not valid_cleanup_detail
             or not valid_package_category or not valid_package_exit_code):
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_missing_class:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1566,12 +1583,16 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     package_exit_code = report.get("failure_package_exit_code")
     package_exit_suffix = (f" [package-exit={package_exit_code}]"
                            if package_exit_code is not None else "")
+    package_missing_suffix = (
+        f" [package-missing-class={report['failure_package_missing_class']}]"
+        if report.get("failure_package_missing_class") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
         f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
-        f"{package_category_suffix}{package_exit_suffix}"
+        f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
     )
 
 
