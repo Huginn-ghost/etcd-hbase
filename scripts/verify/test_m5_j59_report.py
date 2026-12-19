@@ -156,31 +156,63 @@ def j59_e2e_profile():
     }
 
 
-def j59_e2e_documents(candidate):
+def j59_e2e_documents(candidate, tree, *, workflow_run_id=424242):
+    identity = {
+        "candidate_sha": candidate,
+        "candidate_tree_sha": tree,
+        "j591_repository": "Reidddddd/etcd-hbase",
+        "j591_pr": 93,
+        "j591_head": "1" * 40,
+        "j591_base": "2" * 40,
+        "j592_pr": 107,
+        "j592_head": "3" * 40,
+        "j592_base": "4" * 40,
+        "workflow_run_id": workflow_run_id,
+        "workflow_run_attempt": 1,
+        "workflow_run_event": "push",
+        "workflow_run_head_sha": "5" * 40,
+        "workflow_run_tree_sha": "6" * 40,
+        "workflow_run_base_sha": "7" * 40,
+        "artifact_id": workflow_run_id,
+        "artifact_name": f"j59-1-public-build-{workflow_run_id}-1",
+        "artifact_digest": "8" * 64,
+    }
     package = {
         "package_files": {"runtime/etcd-hbase": "a" * 64, "runtime/classpath.txt": "b" * 64},
         "jars": {"lib/server.jar": "c" * 64},
         "j591_image_id": "sha256:" + "d" * 64,
+        "source_checkout": identity["workflow_run_head_sha"],
+        "source_tree": identity["workflow_run_tree_sha"],
+        "build_base_sha": identity["workflow_run_base_sha"],
     }
     provenance = {
-        **m5.J59_E2E_IDENTITY,
+        **identity,
         "runtime_root": "runtime",
         "runtime_package": package,
         "status": "provenance-verified",
     }
     report = {
-        "candidate_sha": candidate,
-        **m5.J59_E2E_IDENTITY,
+        **identity,
         "status": "passed",
         "client_version": "v3.5.23",
         "image_digest": "sha256:" + "d" * 64,
         "endpoints": list(m5.J59_E2E_ENDPOINTS),
         "runs": [
-            {"target": target, "endpoint": endpoint,
+            {"target": target, "endpoint": endpoint, "phase": "initial",
              "scenarios": [{"name": scenario, "status": "passed"}
                            for scenario in m5.J59_E2E_SCENARIOS]}
-            for target in ("package", "image") for endpoint in m5.J59_E2E_ENDPOINTS
+            for target in ("package", "image")
+            for endpoint in m5.J59_E2E_ENDPOINTS
+        ] + [
+            {"target": target, "endpoint": m5.J59_E2E_ENDPOINTS[0], "phase": "rebuild",
+             "scenarios": [{"name": scenario, "status": "passed"}
+                           for scenario in m5.J59_E2E_SCENARIOS]}
+            for target in ("package", "image")
         ],
+        "rebuild_evidence": {
+            "package_endpoint": m5.J59_E2E_ENDPOINTS[0],
+            "image_endpoint": m5.J59_E2E_ENDPOINTS[0],
+        },
         "runtime_package": package,
         "lifecycle": [{"name": name, "status": "passed"} for name in m5.J59_E2E_LIFECYCLE],
     }
@@ -217,7 +249,7 @@ class J59E2EReceiptTest(unittest.TestCase):
         self.commit = "a" * 40
         self.tree = "b" * 40
         self.run_id = "j59-e2e-run"
-        self.report, self.provenance = j59_e2e_documents(self.commit)
+        self.report, self.provenance = j59_e2e_documents(self.commit, self.tree)
         self.selector_root, self.tracked, self.selector_bytes = committed_selector(
             self.registry, self.root)
 
@@ -242,6 +274,13 @@ class J59E2EReceiptTest(unittest.TestCase):
         self.assertEqual(len(m5.J59_E2E_SCENARIOS) + len(m5.J59_E2E_LIFECYCLE), summary["tests"])
         self.assertEqual(hashlib.sha256(self.selector_bytes).hexdigest(), selector_digest)
 
+    def test_same_candidate_new_verified_build_identity_is_accepted(self):
+        report, provenance = j59_e2e_documents(
+            self.commit, self.tree, workflow_run_id=777777)
+        self.assertEqual(777777, report["workflow_run_id"])
+        summary, _ = self.validate(report=report, provenance=provenance)
+        self.assertEqual("passed", summary["status"])
+
     def test_stale_candidate_and_failed_report_are_rejected(self):
         stale = copy.deepcopy(self.report)
         stale["candidate_sha"] = "f" * 40
@@ -255,7 +294,7 @@ class J59E2EReceiptTest(unittest.TestCase):
     def test_runtime_image_digest_must_match_pinned_j591_image_id(self):
         mismatched = copy.deepcopy(self.report)
         mismatched["image_digest"] = "sha256:" + "e" * 64
-        with self.assertRaisesRegex(ValueError, "differs from the pinned J59.1 image ID"):
+        with self.assertRaisesRegex(ValueError, "package or image differs from verified provenance"):
             self.validate(report=mismatched)
 
     def test_missing_report_fields_and_invalid_provenance_are_rejected(self):
@@ -265,7 +304,7 @@ class J59E2EReceiptTest(unittest.TestCase):
             self.validate(report=missing)
         invalid = copy.deepcopy(self.provenance)
         invalid["status"] = "unverified"
-        with self.assertRaisesRegex(ValueError, "was not verified"):
+        with self.assertRaisesRegex(ValueError, "not produced by the artifact verifier"):
             self.validate(provenance=invalid)
         invalid = copy.deepcopy(self.provenance)
         invalid["runtime_package"]["jars"]["lib/server.jar"] = "bad"
@@ -275,11 +314,11 @@ class J59E2EReceiptTest(unittest.TestCase):
     def test_failed_or_missing_required_scenario_and_lifecycle_are_rejected(self):
         failed = copy.deepcopy(self.report)
         failed["runs"][0]["scenarios"][0]["status"] = "skipped"
-        with self.assertRaisesRegex(ValueError, "failed or was skipped"):
+        with self.assertRaisesRegex(ValueError, "failed, skipped"):
             self.validate(report=failed)
         missing = copy.deepcopy(self.report)
         missing["lifecycle"].pop()
-        with self.assertRaisesRegex(ValueError, "incomplete lifecycle"):
+        with self.assertRaisesRegex(ValueError, "lifecycle"):
             self.validate(report=missing)
 
     def test_zero_tests_and_missing_committed_selector_are_rejected(self):
@@ -596,7 +635,7 @@ class ArtifactTest(unittest.TestCase):
         self.tree = "c" * 40
         self.registry_digest = "b" * 64
         self.profile_root = self.root / "J50" / "fixture"
-        self.started = time.time_ns()
+        self.started = time.time_ns() - 1_000_000_000
         self.write_file("reports/TEST-fixture.xml", self.xml())
         self.write_file("result.json", self.artifact("J50", self.profile))
         self.result = {"id": "fixture", "task": "J50", "status": "passed", "selector": "fixture-selector",
@@ -938,7 +977,7 @@ class RuntimeImageArtifactTest(unittest.TestCase):
         self.commit = "a" * 40
         self.tree = "b" * 40
         self.registry_digest = "c" * 64
-        self.started = time.time_ns()
+        self.started = time.time_ns() - 1_000_000_000
         self.profile = {
             "id": "runtime-image",
             "selector": "j59-runtime-image",

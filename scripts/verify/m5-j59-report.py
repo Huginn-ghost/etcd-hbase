@@ -20,6 +20,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+import j59_3_e2e as j59_verifier
 from m5_j59_evidence import validate_runtime_package, validate_runtime_package_summary
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -43,14 +44,6 @@ REQUIREMENTS = {
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-J59_E2E_IDENTITY = {
-    "j591_pr": 93,
-    "j591_head": "e2edb0a300ad55fcdf66656f46fa5b857e88f251",
-    "workflow_run_id": 48540973738,
-    "artifact_name": "j59-1-public-build-48540973738-1",
-    "artifact_digest": "sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0",
-    "j592_head": "1cb92a6760a16cd6b4c53425e5ab4f397f39c3e0",
-}
 J59_E2E_ENDPOINTS = ("https://127.0.0.1:23791", "https://127.0.0.1:23792")
 J59_E2E_SCENARIOS = (
     "authenticate", "kv", "txn", "lease-grant-register", "lease-keepalive",
@@ -65,15 +58,11 @@ J59_E2E_REQUIREMENTS = frozenset({
     "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
     "native-client-end-to-end", "restart-and-shutdown",
 })
-J59_E2E_REPORT_FIELDS = frozenset({
-    "candidate_sha", "j591_pr", "j591_head", "workflow_run_id", "artifact_name",
-    "artifact_digest", "j592_head", "status", "client_version", "image_digest",
-    "endpoints", "runs", "runtime_package", "lifecycle",
+J59_E2E_REPORT_FIELDS = j59_verifier.REPORT_IDENTITY_FIELDS | frozenset({
+    "status", "client_version", "image_digest", "endpoints", "runs",
+    "rebuild_evidence", "runtime_package", "lifecycle",
 })
-J59_E2E_PROVENANCE_FIELDS = frozenset({
-    "j591_pr", "j591_head", "workflow_run_id", "artifact_name", "artifact_digest",
-    "j592_head", "runtime_root", "runtime_package", "status",
-})
+J59_E2E_PROVENANCE_FIELDS = j59_verifier.PROVENANCE_FIELDS
 
 
 def unique_pairs(pairs):
@@ -360,112 +349,92 @@ def validate_task_summary_document(summary, registry, commit, tree, task_id):
     return summary
 
 
-def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
-    """Map a passing J59.3 report and verified provenance to one J59 task summary."""
-    validate_registry_document(registry)
-    if not COMMIT.fullmatch(commit) or not COMMIT.fullmatch(tree) or not isinstance(run_id, str) \
-            or not NAME.fullmatch(run_id):
-        raise ValueError("invalid J59.3 candidate or task-summary run identity")
+def validate_j59_3_identity_and_package(report, provenance, commit):
+    """Bind a passing J59.3 report to producer-verified source and package identity."""
+    if not COMMIT.fullmatch(commit):
+        raise ValueError("invalid J59.3 candidate identity")
     if not isinstance(report, dict) or report.get("status") != "passed":
         raise ValueError("J59.3 report is missing or not passing")
     if set(report) != J59_E2E_REPORT_FIELDS:
         raise ValueError("J59.3 report has missing or unapproved fields")
     if not isinstance(provenance, dict) or set(provenance) != J59_E2E_PROVENANCE_FIELDS:
         raise ValueError("J59.1 provenance has missing or unapproved fields")
-
-    expected_report_identity = {
-        "candidate_sha": commit,
-        **J59_E2E_IDENTITY,
-        "status": "passed",
-    }
-    for field, expected in expected_report_identity.items():
-        if report.get(field) != expected:
-            raise ValueError(f"J59.3 report has invalid or stale {field}")
-        if field != "candidate_sha" and field != "status" and provenance.get(field) != expected:
-            raise ValueError(f"J59.1 provenance does not match the pinned {field}")
+    try:
+        j59_verifier.validate_report(report, commit, provenance)
+    except j59_verifier.E2EError as failure:
+        raise ValueError(str(failure)) from failure
     if provenance.get("status") != "provenance-verified":
         raise ValueError("J59.1 provenance was not verified")
-
-    runtime_root = provenance.get("runtime_root")
-    if not isinstance(runtime_root, str):
-        raise ValueError("J59.1 provenance runtime root is invalid")
-    evidence_path(runtime_root)
     package = provenance.get("runtime_package")
-    if not isinstance(package, dict) or set(package) != {"package_files", "jars", "j591_image_id"}:
-        raise ValueError("J59.1 package provenance has missing or unapproved fields")
-    for inventory_name in ("package_files", "jars"):
-        inventory = package[inventory_name]
-        if not isinstance(inventory, dict) or not inventory:
-            raise ValueError("J59.1 package provenance inventory is empty or invalid")
-        for filename, digest in inventory.items():
-            if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_./+-]+", filename):
-                raise ValueError("J59.1 package provenance contains an invalid file name")
-            relative = PurePosixPath(filename)
-            if relative.is_absolute() or ".." in relative.parts or "\\" in filename:
-                raise ValueError("J59.1 package provenance contains an unsafe file name")
-            if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
-                raise ValueError("J59.1 package provenance contains an invalid file digest")
+    if not isinstance(package, dict):
+        raise ValueError("J59.1 package provenance is missing")
     image_id = package.get("j591_image_id")
-    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-        raise ValueError("J59.1 provenance has no valid immutable image ID")
-    if report.get("runtime_package") != package:
-        raise ValueError("J59.3 report package inventory differs from verified provenance")
+    if report.get("runtime_package") != package or report.get("image_digest") != image_id:
+        raise ValueError("J59.3 runtime package or image differs from verified provenance")
+    return package
+
+
+def validate_j59_3_scenario_matrix(report):
+    """Validate the complete package/image API and lifecycle matrix."""
     if report.get("client_version") != "v3.5.23":
         raise ValueError("J59.3 report does not use the pinned Go client")
-    image_digest = report.get("image_digest")
-    if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
-        raise ValueError("J59.3 report has no valid runtime image digest")
-    if image_digest != image_id:
-        raise ValueError("J59.3 runtime image digest differs from the pinned J59.1 image ID")
-
     endpoints = report.get("endpoints")
     if (not isinstance(endpoints, list) or len(endpoints) != len(J59_E2E_ENDPOINTS)
             or any(not isinstance(endpoint, str) for endpoint in endpoints)
             or set(endpoints) != set(J59_E2E_ENDPOINTS)):
         raise ValueError("J59.3 report does not cover both pinned runtime endpoints")
-    expected_runs = {(target, endpoint) for target in ("package", "image")
-                     for endpoint in J59_E2E_ENDPOINTS}
+    expected_runs = {
+        (phase, target, endpoint)
+        for phase, target, endpoint in (
+            ("initial", target, endpoint)
+            for target in ("package", "image")
+            for endpoint in J59_E2E_ENDPOINTS
+        )
+    } | {
+        ("rebuild", target, J59_E2E_ENDPOINTS[0])
+        for target in ("package", "image")
+    }
     runs = report.get("runs")
     if not isinstance(runs, list) or len(runs) != len(expected_runs):
         raise ValueError("J59.3 report has an incomplete package/image scenario matrix")
     observed_runs = set()
     for run in runs:
-        if not isinstance(run, dict) or set(run) != {"target", "endpoint", "scenarios"}:
+        if (not isinstance(run, dict)
+                or set(run) != {"target", "endpoint", "phase", "scenarios"}):
             raise ValueError("J59.3 scenario execution record is invalid")
-        target, endpoint = run.get("target"), run.get("endpoint")
-        if not isinstance(target, str) or not isinstance(endpoint, str):
-            raise ValueError("J59.3 scenario execution target or endpoint is invalid")
-        identity = (target, endpoint)
+        identity = (run.get("phase"), run.get("target"), run.get("endpoint"))
         if identity not in expected_runs or identity in observed_runs:
             raise ValueError("J59.3 scenario execution target or endpoint is invalid")
         observed_runs.add(identity)
         scenarios = run.get("scenarios")
         if not isinstance(scenarios, list) or len(scenarios) != len(J59_E2E_SCENARIOS):
             raise ValueError("J59.3 scenario execution record is incomplete")
-        observed_scenarios = []
-        for item in scenarios:
-            if not isinstance(item, dict) or set(item) != {"name", "status"}:
-                raise ValueError("J59.3 scenario outcome is invalid")
-            if item.get("status") != "passed" or item.get("name") not in J59_E2E_SCENARIOS:
-                raise ValueError("a required J59.3 API scenario failed or was skipped")
-            observed_scenarios.append(item["name"])
-        if Counter(observed_scenarios) != Counter(J59_E2E_SCENARIOS):
-            raise ValueError("J59.3 scenario execution record omits or duplicates a required scenario")
+        names = [
+            item.get("name") for item in scenarios
+            if isinstance(item, dict) and item.get("status") == "passed"
+            and set(item) == {"name", "status"}
+        ]
+        if Counter(names) != Counter(J59_E2E_SCENARIOS):
+            raise ValueError("J59.3 scenario execution record is incomplete")
     if observed_runs != expected_runs:
         raise ValueError("J59.3 report omits a package/image endpoint execution")
-
     lifecycle = report.get("lifecycle")
     if not isinstance(lifecycle, list) or len(lifecycle) != len(J59_E2E_LIFECYCLE):
         raise ValueError("J59.3 report has incomplete lifecycle evidence")
-    lifecycle_names = []
-    for item in lifecycle:
-        if (not isinstance(item, dict) or set(item) != {"name", "status"}
-                or item.get("status") != "passed" or item.get("name") not in J59_E2E_LIFECYCLE):
-            raise ValueError("a required J59.3 lifecycle check failed or was skipped")
-        lifecycle_names.append(item["name"])
-    if Counter(lifecycle_names) != Counter(J59_E2E_LIFECYCLE):
-        raise ValueError("J59.3 report omits or duplicates a required lifecycle check")
+    names = [
+        item.get("name") for item in lifecycle
+        if isinstance(item, dict) and item.get("status") == "passed"
+        and set(item) == {"name", "status"}
+    ]
+    if Counter(names) != Counter(J59_E2E_LIFECYCLE):
+        raise ValueError("J59.3 report omits or fails a required lifecycle check")
 
+
+def build_j59_task_summary(registry, commit, tree, run_id):
+    """Map the validated J59.3 receipt to its committed J59 task selector."""
+    validate_registry_document(registry)
+    if not COMMIT.fullmatch(tree) or not isinstance(run_id, str) or not NAME.fullmatch(run_id):
+        raise ValueError("invalid J59.3 source tree or task-summary run identity")
     task = next(item for item in registry["tasks"] if item["id"] == "J59")
     if not task["profiles"]:
         raise ValueError("J59 task report has no registered profiles")
@@ -486,7 +455,6 @@ def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
     if (expected_tests <= 0 or expected_tests != len(expected_test_names)
             or Counter(selected_test_names) != Counter(expected_test_names)):
         raise ValueError("J59 committed selector is missing required J59.3 tests or has zero tests")
-
     summary = {
         "schema": TASK_REPORT_SCHEMA,
         "scope": "task-only",
@@ -510,6 +478,12 @@ def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
     validate_task_summary_document(summary, registry, commit, tree, "J59")
     return summary, selector_digest
 
+
+def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
+    """Map a passing J59.3 report and verified provenance to one J59 task summary."""
+    validate_j59_3_identity_and_package(report, provenance, commit)
+    validate_j59_3_scenario_matrix(report)
+    return build_j59_task_summary(registry, commit, tree, run_id)
 
 def read_bounded_regular_file(path, label, *, limit=MAX_TASK_SUMMARY_BYTES):
     """Read one stable regular file without following a final-component symlink."""
@@ -904,19 +878,21 @@ def validate_profile_result(root, profile, result, commit, tree, task_id, run_id
     return count
 
 
-def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=None):
-    """Validate a full aggregate, or only one task while leaving the aggregate pending."""
+def validate_artifact_identity(root, registry, commit, tree, registry_digest, task_id):
     validate_registry_document(registry)
-    selected_task_id = task_id
     if task_id is not None:
         if not isinstance(task_id, str) or task_id not in TASKS:
             raise ValueError("unknown task-only report task")
-        selected_task = next(task for task in registry["tasks"] if task["id"] == task_id)
-        if not selected_task["profiles"]:
+        selected = next(task for task in registry["tasks"] if task["id"] == task_id)
+        if not selected["profiles"]:
             raise ValueError(f"{task_id} task-only report has no registered profiles")
-    if (root.is_symlink() or not root.is_dir() or not COMMIT.fullmatch(commit) or not COMMIT.fullmatch(tree)
-            or not DIGEST.fullmatch(registry_digest)):
+    if (root.is_symlink() or not root.is_dir() or not COMMIT.fullmatch(commit)
+            or not COMMIT.fullmatch(tree) or not DIGEST.fullmatch(registry_digest)):
         raise ValueError("invalid artifact root or source identity")
+    return task_id
+
+
+def read_run_document(root, registry_digest, commit, tree):
     run = read_json(root / "run.json")
     run_fields = {"schema", "run_id", "source_commit", "registry_sha256", "dependency_status",
                   "source_tree", "started_ns", "finished_ns", "tasks"}
@@ -928,16 +904,18 @@ def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=
             or run["registry_sha256"] != registry_digest
             or run["dependency_status"] != "passed" or not isinstance(run["tasks"], list)):
         raise ValueError("run identity or dependency status differs")
-    if selected_task_id == "J59":
-        validate_predecessor_summary_bundle(root, registry, commit, tree)
-    j59_summary = None
-    if selected_task_id in (None, "J59") and "j59_3_evidence" in run:
-        j59_summary = validate_j59_e2e_bundle(
-            root, run["j59_3_evidence"], registry, commit, tree, run["run_id"])
+    return run
+
+
+def validate_run_window(run):
     started, finished = run["started_ns"], run["finished_ns"]
     if (type(started) is not int or type(finished) is not int
             or not 0 < started <= finished <= time.time_ns()):
         raise ValueError("invalid aggregate run window")
+    return started, finished
+
+
+def validate_task_results(run):
     results = {}
     for item in run["tasks"]:
         if (not isinstance(item, dict) or set(item) != {"id", "profiles"}
@@ -947,87 +925,102 @@ def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=
         results[item["id"]] = item["profiles"]
     if set(results) != TASKS:
         raise ValueError("task results are incomplete")
+    return results
+
+
+def pending_profiles(task):
+    return {profile["id"]: {"id": profile["id"], "status": "pending"}
+            for profile in task["profiles"]}
+
+
+def apply_j59_task_summary(summary, task, actual, j59_summary):
+    if actual != pending_profiles(task):
+        raise ValueError("J59 task profiles must be derived only from the validated J59.3 receipt")
+    summary["profiles"][task["id"]] = j59_summary["profiles"]
+    summary["tasks"][task["id"]] = "passed"
+    summary["tests"] += j59_summary["tests"]
+    for requirement, status in j59_summary["stage_requirements"].items():
+        if status == "passed":
+            summary["stage_requirements"][requirement] = "passed"
+
+
+def apply_regular_task(root, task, actual, commit, tree, run_id, started, finished, summary):
+    statuses = {}
+    for profile in task["profiles"]:
+        profile_root = root / task["id"] / profile["id"]
+        if profile_root.is_symlink() or profile_root.parent.is_symlink():
+            raise ValueError("linked profile directory")
+        count = validate_profile_result(
+            profile_root, profile, actual[profile["id"]], commit, tree,
+            task["id"], run_id, started, finished)
+        statuses[profile["id"]] = "pending" if count is None else "passed"
+        if count is not None:
+            summary["tests"] += count
+            for requirement in profile["requirements"]:
+                summary["stage_requirements"][requirement] = "passed"
+    summary["profiles"][task["id"]] = statuses
+    if statuses and all(status == "passed" for status in statuses.values()):
+        summary["tasks"][task["id"]] = "passed"
+
+
+def task_only_summary(summary, task_id):
+    selected_profiles = summary["profiles"][task_id]
+    if (summary["tasks"][task_id] != "passed" or not selected_profiles
+            or any(status != "passed" for status in selected_profiles.values())):
+        raise ValueError(f"{task_id} task-only report lacks passing profile evidence")
+    if summary["status"] != "pending":
+        raise ValueError("task-only report unexpectedly certified the aggregate")
+    return {
+        "schema": TASK_REPORT_SCHEMA, "scope": "task-only", "task": task_id,
+        "status": "passed", "aggregate_status": summary["status"],
+        "source_commit": summary["source_commit"], "source_tree": summary["source_tree"],
+        "run_id": summary["run_id"], "tasks": summary["tasks"],
+        "profiles": selected_profiles, "stage_requirements": summary["stage_requirements"],
+        "tests": summary["tests"],
+    }
+
+
+def validate_artifact(root, registry, commit, tree, registry_digest, *, task_id=None):
+    """Validate a full aggregate, or only one task while leaving the aggregate pending."""
+    selected_task_id = validate_artifact_identity(
+        root, registry, commit, tree, registry_digest, task_id)
+    run = read_run_document(root, registry_digest, commit, tree)
+    if selected_task_id == "J59":
+        validate_predecessor_summary_bundle(root, registry, commit, tree)
+    j59_summary = None
+    if selected_task_id in (None, "J59") and "j59_3_evidence" in run:
+        j59_summary = validate_j59_e2e_bundle(
+            root, run["j59_3_evidence"], registry, commit, tree, run["run_id"])
+    started, finished = validate_run_window(run)
+    results = validate_task_results(run)
     summary = pending_summary(registry)
-    summary["source_commit"] = commit
-    summary["source_tree"] = tree
-    summary["run_id"] = run["run_id"]
-    summary["profiles"] = {}
-    summary["tests"] = 0
+    summary.update(source_commit=commit, source_tree=tree, run_id=run["run_id"],
+                   profiles={}, tests=0)
     for task in registry["tasks"]:
-        current_task_id = task["id"]
+        actual_items = results[task["id"]]
         actual = {}
-        for item in results[current_task_id]:
-            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] in actual:
+        for item in actual_items:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) \
+                    or item["id"] in actual:
                 raise ValueError("invalid or duplicate profile result")
             actual[item["id"]] = item
         if set(actual) != {profile["id"] for profile in task["profiles"]}:
             raise ValueError("profile results are incomplete or unexpected")
-        if current_task_id == "J59" and j59_summary is not None:
-            expected_pending = {
-                profile["id"]: {"id": profile["id"], "status": "pending"}
-                for profile in task["profiles"]
-            }
-            if actual != expected_pending:
-                raise ValueError("J59 task profiles must be derived only from the validated J59.3 receipt")
-            summary["profiles"][current_task_id] = j59_summary["profiles"]
-            summary["tasks"][current_task_id] = "passed"
-            summary["tests"] += j59_summary["tests"]
-            for requirement, status in j59_summary["stage_requirements"].items():
-                if status == "passed":
-                    summary["stage_requirements"][requirement] = "passed"
-            continue
-        if selected_task_id is not None and selected_task_id != current_task_id:
-            expected_pending = {
-                profile["id"]: {"id": profile["id"], "status": "pending"}
-                for profile in task["profiles"]
-            }
+        if task["id"] == "J59" and j59_summary is not None:
+            apply_j59_task_summary(summary, task, actual, j59_summary)
+        elif selected_task_id is not None and selected_task_id != task["id"]:
+            expected_pending = pending_profiles(task)
             if actual != expected_pending:
                 raise ValueError("task-only report contains an out-of-scope task result")
-            summary["profiles"][current_task_id] = {
-                profile_id: "pending" for profile_id in expected_pending
-            }
-            continue
-        statuses = {}
-        for profile in task["profiles"]:
-            profile_root = root / current_task_id / profile["id"]
-            if profile_root.is_symlink() or profile_root.parent.is_symlink():
-                raise ValueError("linked profile directory")
-            count = validate_profile_result(profile_root, profile, actual[profile["id"]], commit, tree,
-                                            current_task_id, run["run_id"], started, finished)
-            statuses[profile["id"]] = "pending" if count is None else "passed"
-            if count is not None:
-                summary["tests"] += count
-                for requirement in profile["requirements"]:
-                    summary["stage_requirements"][requirement] = "passed"
-        summary["profiles"][current_task_id] = statuses
-        if statuses and all(status == "passed" for status in statuses.values()):
-            summary["tasks"][current_task_id] = "passed"
+            summary["profiles"][task["id"]] = {
+                profile_id: "pending" for profile_id in expected_pending}
+        else:
+            apply_regular_task(
+                root, task, actual, commit, tree, run["run_id"], started, finished, summary)
     if all(status == "passed" for status in summary["tasks"].values()) and all(
             status == "passed" for status in summary["stage_requirements"].values()):
         summary["status"] = "passed"
-    if selected_task_id is not None:
-        selected_profiles = summary["profiles"][selected_task_id]
-        if (summary["tasks"][selected_task_id] != "passed" or not selected_profiles
-                or any(status != "passed" for status in selected_profiles.values())):
-            raise ValueError(f"{selected_task_id} task-only report lacks passing profile evidence")
-        if summary["status"] != "pending":
-            raise ValueError("task-only report unexpectedly certified the aggregate")
-        return {
-            "schema": TASK_REPORT_SCHEMA,
-            "scope": "task-only",
-            "task": selected_task_id,
-            "status": "passed",
-            "aggregate_status": summary["status"],
-            "source_commit": commit,
-            "source_tree": tree,
-            "run_id": run["run_id"],
-            "tasks": summary["tasks"],
-            "profiles": selected_profiles,
-            "stage_requirements": summary["stage_requirements"],
-            "tests": summary["tests"],
-        }
-    return summary
-
+    return task_only_summary(summary, selected_task_id) if selected_task_id is not None else summary
 
 def validate_task_artifact(root, registry, commit, tree, registry_digest, task_id):
     """Validate one registered task without turning its partial run into M5 success."""

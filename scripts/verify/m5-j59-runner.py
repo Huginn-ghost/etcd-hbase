@@ -589,8 +589,8 @@ def run_runtime_image_observer(profile, log_root, environment):
     return started, finished, exit_code
 
 
-def execute_profile(root, task_id, profile, candidate, run_started):
-    """Run one committed producer and bind its evidence to this candidate and run."""
+def prepare_profile_execution(root, task_id, profile, candidate, run_started):
+    """Create the isolated directory, environment, and command for one profile."""
     assert_candidate(candidate)
     producer = producer_path(profile["producer"])
     profile_root = root / task_id / profile["id"]
@@ -611,80 +611,97 @@ def execute_profile(root, task_id, profile, candidate, run_started):
         "M5_PROFILE_ROOT": str(profile_root),
         "PYTHONDONTWRITEBYTECODE": "1",
     })
-    started = time.time_ns()
-    command = [str(producer), *profile["producer"]["args"]]
-    metadata_path = log_root / (profile["id"] + ".json")
+    return {
+        "root": root, "task_id": task_id, "profile": profile, "candidate": candidate,
+        "run_started": run_started, "profile_root": profile_root, "log_root": log_root,
+        "environment": environment, "started": time.time_ns(),
+        "command": [str(producer), *profile["producer"]["args"]],
+        "metadata_path": log_root / (profile["id"] + ".json"),
+    }
+
+
+def write_profile_metadata(
+    execution, *, producer_exit_code, observer_exit_code, status,
+    observer_started=None, observer_finished=None, finished=None,
+):
+    profile = execution["profile"]
+    candidate = execution["candidate"]
+    write_json(execution["metadata_path"], {
+        "task": execution["task_id"], "profile": profile["id"],
+        "selector": profile["selector"], "producer": profile["producer"],
+        "source_commit": candidate[0], "source_tree": candidate[1],
+        "run_id": execution["root"].name,
+        "run_started_ns": execution["run_started"], "started_ns": execution["started"],
+        "finished_ns": finished or time.time_ns(),
+        "exit_code": observer_exit_code if observer_exit_code is not None else producer_exit_code,
+        "producer_exit_code": producer_exit_code, "observer_exit_code": observer_exit_code,
+        "observer_started_ns": observer_started, "observer_finished_ns": observer_finished,
+        "status": status,
+    })
+
+
+def run_profile_producer(execution):
     try:
-        producer_exit_code = run_logged(
-            command, log_root / (profile["id"] + ".stdout"), ROOT,
-            timeout=profile["producer"]["timeout_seconds"], environment=environment,
-            stderr_path=log_root / (profile["id"] + ".stderr"),
+        exit_code = run_logged(
+            execution["command"], execution["log_root"] / (execution["profile"]["id"] + ".stdout"),
+            ROOT, timeout=execution["profile"]["producer"]["timeout_seconds"],
+            environment=execution["environment"],
+            stderr_path=execution["log_root"] / (execution["profile"]["id"] + ".stderr"),
             termination_grace=PRODUCER_TERMINATION_GRACE_SECONDS)
     except subprocess.TimeoutExpired as failure:
-        write_json(metadata_path, {
-            "task": task_id, "profile": profile["id"], "selector": profile["selector"],
-            "producer": profile["producer"], "source_commit": candidate[0], "source_tree": candidate[1],
-            "run_id": root.name, "run_started_ns": run_started, "started_ns": started,
-            "finished_ns": time.time_ns(), "exit_code": None, "status": "timed_out",
-        })
-        raise ValueError(f"{task_id}/{profile['id']} producer timed out") from failure
-    if producer_exit_code != 0:
-        finished = time.time_ns()
-        write_json(metadata_path, {
-            "task": task_id, "profile": profile["id"], "selector": profile["selector"],
-            "producer": profile["producer"], "source_commit": candidate[0], "source_tree": candidate[1],
-            "run_id": root.name, "run_started_ns": run_started, "started_ns": started,
-            "finished_ns": finished, "exit_code": producer_exit_code,
-            "producer_exit_code": producer_exit_code, "observer_exit_code": None,
-            "status": "producer_failed",
-        })
-        raise ValueError(f"{task_id}/{profile['id']} producer exited {producer_exit_code}")
+        write_profile_metadata(execution, producer_exit_code=None, observer_exit_code=None,
+                               status="timed_out")
+        raise ValueError(
+            f"{execution['task_id']}/{execution['profile']['id']} producer timed out") from failure
+    if exit_code != 0:
+        write_profile_metadata(execution, producer_exit_code=exit_code, observer_exit_code=None,
+                               status="producer_failed")
+        raise ValueError(
+            f"{execution['task_id']}/{execution['profile']['id']} producer exited {exit_code}")
+    return exit_code
 
+
+def run_profile_observer(execution, producer_exit_code):
     try:
-        observer_result = run_runtime_image_observer(profile, log_root, environment)
+        return run_runtime_image_observer(
+            execution["profile"], execution["log_root"], execution["environment"])
     except subprocess.TimeoutExpired as failure:
-        write_json(metadata_path, {
-            "task": task_id, "profile": profile["id"], "selector": profile["selector"],
-            "producer": profile["producer"], "source_commit": candidate[0], "source_tree": candidate[1],
-            "run_id": root.name, "run_started_ns": run_started, "started_ns": started,
-            "finished_ns": time.time_ns(), "exit_code": None, "producer_exit_code": producer_exit_code,
-            "observer_exit_code": None, "status": "observer_timed_out",
-        })
-        raise ValueError(f"{task_id}/{profile['id']} runtime-image observer timed out") from failure
+        write_profile_metadata(execution, producer_exit_code=producer_exit_code,
+                               observer_exit_code=None, status="observer_timed_out")
+        raise ValueError(
+            f"{execution['task_id']}/{execution['profile']['id']} runtime-image observer timed out"
+        ) from failure
 
+
+def execute_profile(root, task_id, profile, candidate, run_started):
+    """Run one committed producer and bind its evidence to this candidate and run."""
+    execution = prepare_profile_execution(root, task_id, profile, candidate, run_started)
+    producer_exit_code = run_profile_producer(execution)
+    observer_result = run_profile_observer(execution, producer_exit_code)
     observer_started = observer_finished = observer_exit_code = None
     if observer_result is not None:
         observer_started, observer_finished, observer_exit_code = observer_result
     finished = time.time_ns()
-    write_json(metadata_path, {
-        "task": task_id, "profile": profile["id"], "selector": profile["selector"],
-        "producer": profile["producer"], "source_commit": candidate[0], "source_tree": candidate[1],
-        "run_id": root.name, "run_started_ns": run_started, "started_ns": started,
-        "finished_ns": finished, "exit_code": observer_exit_code if observer_exit_code is not None else 0,
-        "producer_exit_code": producer_exit_code, "observer_exit_code": observer_exit_code,
-        "observer_started_ns": observer_started, "observer_finished_ns": observer_finished,
-        "status": "observer_failed" if observer_exit_code not in (None, 0)
-                  else "producer_and_observer_exited_zero" if observer_result is not None
-                  else "producer_exited_zero",
-    })
+    status = "observer_failed" if observer_exit_code not in (None, 0) \
+        else "producer_and_observer_exited_zero" if observer_result is not None \
+        else "producer_exited_zero"
+    write_profile_metadata(
+        execution, producer_exit_code=producer_exit_code, observer_exit_code=observer_exit_code,
+        observer_started=observer_started, observer_finished=observer_finished,
+        finished=finished, status=status)
     assert_candidate(candidate)
     if observer_exit_code not in (None, 0):
-        raise ValueError(f"{task_id}/{profile['id']} runtime-image observer exited {observer_exit_code}")
-    evidence, image_digest = profile_evidence(profile_root, profile, started, finished)
+        raise ValueError(
+            f"{task_id}/{profile['id']} runtime-image observer exited {observer_exit_code}")
+    evidence, image_digest = profile_evidence(
+        execution["profile_root"], profile, execution["started"], finished)
     return {
-        "id": profile["id"],
-        "task": task_id,
-        "status": "passed",
-        "selector": profile["selector"],
-        "source_commit": candidate[0],
-        "run_id": root.name,
-        "started_ns": started,
-        "finished_ns": finished,
-        "exit_code": 0,
-        "evidence": evidence,
+        "id": profile["id"], "task": task_id, "status": "passed",
+        "selector": profile["selector"], "source_commit": candidate[0],
+        "run_id": root.name, "started_ns": execution["started"],
+        "finished_ns": finished, "exit_code": 0, "evidence": evidence,
         "image_digest": image_digest,
     }
-
 
 def task_results(registry, completed):
     return [
