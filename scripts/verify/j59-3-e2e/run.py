@@ -90,10 +90,13 @@ HBASE_FAILURE_CATEGORIES = (
 )
 
 
-def _java_tool_options(krb5_config: Path | str) -> str:
+def _java_tool_options(
+    krb5_config: Path | str, *, diagnose_exceptions: bool = False,
+) -> str:
     return (
         f"-Djava.security.krb5.conf={krb5_config} "
         "-Dzookeeper.registry.async.get.timeout=30000 "
+        f"{'-Xlog:exceptions=info ' if diagnose_exceptions else ''}"
         f"{HBASE_JAVA21_OPTIONS}"
     )
 
@@ -811,6 +814,7 @@ class SecureRuntimeFixture:
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--env", "JAVA_TOOL_OPTIONS=" + _java_tool_options(
                 f"{IMAGE_SECRET_ROOT}/krb5.conf",
+                diagnose_exceptions=True,
             ),
             "--mount", f"type=bind,src={self.image_secrets},dst={IMAGE_SECRET_ROOT},readonly",
             self.image_id, "--config", f"{IMAGE_SECRET_ROOT}/server-{index}.json",
