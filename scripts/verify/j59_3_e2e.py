@@ -107,8 +107,11 @@ PACKAGE_FAILURE_DETAILS = frozenset({
     "j59-3-fixture:package.readiness-exited",
 })
 SAFE_PACKAGE_FAILURE_CATEGORIES = frozenset({
+    "package.authentication",
+    "package.backend-unavailable",
     "package.bind-failed",
     "package.config-invalid",
+    "package.io",
     "package.input-missing",
     "package.linkage",
     "package.missing-class",
@@ -116,6 +119,7 @@ SAFE_PACKAGE_FAILURE_CATEGORIES = frozenset({
     "package.permission",
     "package.resource-exhausted",
     "package.runtime",
+    "package.timeout",
     "package.tls",
     "package.unknown",
 })
