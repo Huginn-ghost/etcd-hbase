@@ -56,6 +56,7 @@ public final class InitializeFixture {
     TABLE_GROUP_GET_DESCRIPTOR("tableGroupGetDescriptor"),
     TABLE_GROUP_GET_REGIONS("tableGroupGetRegions"),
     TABLE_GROUP_CHECK_EMPTY("tableGroupCheckEmpty"),
+    TABLE_CAPABILITY_UPDATE("tableCapabilityUpdate"),
     AUTH_CONTROL_IDENTITY_ACTIVATION("authControlIdentityActivation"),
     AUTH_CONTROL_INITIALIZATION("authControlInitialization"),
     RUNTIME_CONNECTION("runtimeConnection"),
@@ -152,6 +153,7 @@ public final class InitializeFixture {
     var pinConfiguration = new SnapshotPinConfiguration(2, 16, Duration.ofMillis(60_000));
     long tableGroupClusterId = initializeTables(plan, hbase, adminPrincipal, adminKeytab,
         pinConfiguration);
+    enableCompactionCapability(plan, hbase, adminPrincipal, adminKeytab);
     initializeAuthControl(plan, hbase, adminPrincipal, adminKeytab, authControlTable, trustDomain);
     grantRuntimePermissions(plan, hbase, adminPrincipal, adminKeytab, authControlTable,
         clientPrincipal, servicePrincipal, authControlPrincipal, backgroundPrincipal);
@@ -357,6 +359,28 @@ public final class InitializeFixture {
         }
         throw timeout;
       }
+    }
+  }
+
+  private static void enableCompactionCapability(M3TableGroupPlan plan, Configuration hbase,
+      String adminPrincipal, Path adminKeytab) throws Exception {
+    try (var operator = KerberosUserContext.fromKeytab(adminPrincipal, adminKeytab);
+        var connection = withTimeoutStage(TimeoutStage.RUNTIME_CONNECTION,
+            () -> ConnectionFactory.createAsyncConnection(hbase, operator.user())
+                .get(60, TimeUnit.SECONDS))) {
+      var admin = connection.getAdmin();
+      var binding = plan.system();
+      withTimeoutStage(TimeoutStage.TABLE_CAPABILITY_UPDATE, () -> {
+        var current = admin.getDescriptor(binding.table()).get(60, TimeUnit.SECONDS);
+        var replacement = binding.withGcFencingCapability(
+            binding.withCompactionCapability(current));
+        admin.modifyTable(replacement).get(60, TimeUnit.SECONDS);
+        var verified = admin.getDescriptor(binding.table()).get(60, TimeUnit.SECONDS);
+        if (!binding.supportsCompaction(verified) || !binding.supportsGcFencing(verified)) {
+          throw new IllegalStateException("Compact capability was not persisted");
+        }
+        return null;
+      });
     }
   }
 

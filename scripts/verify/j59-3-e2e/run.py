@@ -141,11 +141,8 @@ def _normalize_j59_configuration(
             if not isinstance(table, dict):
                 raise FixtureError("J59.3 history table configuration is invalid")
             table["split_keys_hex"] = ["0001"]
-    categories = system_table.get("record_categories")
-    if not isinstance(categories, list):
+    if not isinstance(system_table.get("record_categories"), list):
         raise FixtureError("J59.3 system-table categories are invalid")
-    if "COMPACTION" not in categories:
-        categories.append("COMPACTION")
     return configuration
 
 
