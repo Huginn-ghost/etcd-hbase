@@ -1495,6 +1495,88 @@ raise SystemExit(7)
                 "-Dzookeeper.registry.async.get.timeout=30000",
                 environment["JAVA_TOOL_OPTIONS"],
             )
+            for option in (
+                "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
+            ):
+                self.assertIn(option, environment["JAVA_TOOL_OPTIONS"])
+
+    def test_image_launch_applies_java21_hbase_module_contract(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.containers = set()
+        fixture.image_id = "sha256:" + "a" * 64
+        fixture.image_secrets = Path("/fixture/secrets")
+        fixture._run_output = mock.Mock(return_value="")
+        fixture._wait_for_tls = mock.Mock()
+
+        fixture._start_image(1, "https://127.0.0.1:23791")
+
+        command = fixture._run_output.call_args.args[0]
+        java_options = command[command.index("--env") + 1]
+        self.assertTrue(java_options.startswith("JAVA_TOOL_OPTIONS="))
+        for option in (
+            "-Djava.security.krb5.conf=/run/secrets/etcd-hbase/krb5.conf",
+            "-Dzookeeper.registry.async.get.timeout=30000",
+            "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+            "--add-opens=java.base/java.nio=ALL-UNNAMED",
+            "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
+        ):
+            self.assertIn(option, java_options)
+
+    def test_activation_configures_distinct_authenticated_owner_peers(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+
+        first = fixture._activation(1)
+        second = fixture._activation(2)
+        image_first = fixture._activation(3)
+
+        self.assertEqual("j59-owner-1", first["owner_instance_id"])
+        self.assertEqual("j59-owner-2", second["owner_instance_id"])
+        self.assertTrue(first["m4_lease_api_enabled"])
+        self.assertEqual(23891, first["owner_forwarding"]["port"])
+        self.assertEqual(23892, second["owner_forwarding"]["port"])
+        self.assertEqual(
+            "j59-owner-2",
+            second["owner_forwarding"]["peers"][1]["peer_identity"],
+        )
+        self.assertEqual(
+            ["1", "2"],
+            [peer["member_id"] for peer in first["owner_forwarding"]["peers"]],
+        )
+        self.assertEqual(
+            ["3", "4"],
+            [peer["member_id"] for peer in image_first["owner_forwarding"]["peers"]],
+        )
+        fixture.cluster_id = "1881a572-8eb0-4b24-a953-2607b0e3333f"
+        fixture.client_principal = "client@EXAMPLE.COM"
+        self.assertGreaterEqual(
+            fixture._server_config(
+                {
+                    "hbase_quorum": "127.0.0.1",
+                    "hbase_client_port": "16000",
+                    "auth_control_principal": "control@EXAMPLE.COM",
+                    "background_principal": "background@EXAMPLE.COM",
+                },
+                "https://127.0.0.1:23791",
+                "j59_test",
+                "j59-test",
+            )["resources"]["max_concurrent_requests"],
+            8,
+        )
+        self.assertIn(
+            "COMPACTION",
+            fixture._secure_initialization(
+                {
+                    "hbase_quorum": "127.0.0.1",
+                    "hbase_client_port": "16000",
+                },
+                "j59_test",
+            )["table_groups"][0]["system_table"]["record_categories"],
+        )
 
     def test_package_stop_settles_an_exited_leader_before_releasing_ownership(self):
         runner = self._load_runner()

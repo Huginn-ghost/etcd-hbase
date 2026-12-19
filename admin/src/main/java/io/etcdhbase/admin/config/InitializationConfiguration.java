@@ -129,7 +129,8 @@ public record InitializationConfiguration(
     RESULT,
     DEPLOYMENT_BINDING,
     MEMBER_DIRECTORY_ROOT,
-    MEMBER_DIRECTORY_PAGE
+    MEMBER_DIRECTORY_PAGE,
+    COMPACTION
   }
 
   public enum TablePermission {

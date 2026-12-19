@@ -386,7 +386,7 @@
           "items": {
             "$ref": "#/$defs/RecordCategory"
           },
-          "maxItems": 15,
+          "maxItems": 16,
           "uniqueItems": true
         },
         "identity_permissions": {
@@ -711,7 +711,8 @@
         "RESULT",
         "DEPLOYMENT_BINDING",
         "MEMBER_DIRECTORY_ROOT",
-        "MEMBER_DIRECTORY_PAGE"
+        "MEMBER_DIRECTORY_PAGE",
+        "COMPACTION"
       ]
     },
     "TablePermission": {

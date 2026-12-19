@@ -45,7 +45,8 @@ public final class InitializationConfigurationValidator {
           RecordCategory.RESULT,
           RecordCategory.DEPLOYMENT_BINDING,
           RecordCategory.MEMBER_DIRECTORY_ROOT,
-          RecordCategory.MEMBER_DIRECTORY_PAGE);
+          RecordCategory.MEMBER_DIRECTORY_PAGE,
+          RecordCategory.COMPACTION);
 
   private InitializationConfigurationValidator() {}
 
