@@ -1564,7 +1564,7 @@ raise SystemExit(7)
             values, "https://127.0.0.1:23791", "j59_test", "j59-test",
         )
         for configuration in (initialization, runtime):
-            self.assertIn(
+            self.assertNotIn(
                 "COMPACTION",
                 configuration["table_groups"][0]["system_table"]["record_categories"],
             )
