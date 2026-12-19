@@ -1093,6 +1093,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "org.etcdhbase.runtime.Service#run",
                 runner["_package_log_linkage_member"](log, 0),
             )
+            self.assertEqual(
+                "org.etcdhbase.runtime.Service.run(Ljava/lang/String;)V",
+                runner["_package_log_linkage_detail"](log, 0),
+            )
 
     def test_package_exit_report_exposes_only_a_fixed_category(self):
         report = _failure_report(
