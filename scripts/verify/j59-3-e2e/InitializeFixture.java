@@ -428,8 +428,14 @@ public final class InitializeFixture {
         var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
         grant(admin, table, shortPrincipal(clientPrincipal), Permission.Action.READ, Permission.Action.WRITE,
             Permission.Action.EXEC);
-        grant(admin, table, shortPrincipal(servicePrincipal),
-            Permission.Action.READ, Permission.Action.WRITE);
+        if ("system".equals(schema.tableName())) {
+          grant(admin, table, shortPrincipal(servicePrincipal),
+              Permission.Action.READ, Permission.Action.WRITE,
+              Permission.Action.CREATE, Permission.Action.ADMIN);
+        } else {
+          grant(admin, table, shortPrincipal(servicePrincipal),
+              Permission.Action.READ, Permission.Action.WRITE);
+        }
         grant(admin, table, shortPrincipal(backgroundPrincipal),
             Permission.Action.READ, Permission.Action.WRITE);
       }

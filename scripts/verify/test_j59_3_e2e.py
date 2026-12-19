@@ -2041,6 +2041,30 @@ raise SystemExit(7)
         ))
         self.assertEqual({"READ", "WRITE", "EXEC", "CREATE", "ADMIN"}, actions)
 
+    def test_runtime_service_can_upgrade_only_the_system_descriptor(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "scripts" / "verify" / "j59-3-e2e" / "InitializeFixture.java")
+        content = source.read_text(encoding="utf-8")
+        system_grant = re.search(
+            r'if \("system"\.equals\(schema\.tableName\(\)\)\) \{(?P<system>.*?)\} else \{'
+            r"(?P<other>.*?)\}\s*grant\(admin, table, shortPrincipal\(backgroundPrincipal\)",
+            content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(system_grant)
+        self.assertEqual(
+            {"READ", "WRITE", "CREATE", "ADMIN"},
+            set(re.findall(
+                r"Permission\.Action\.([A-Z]+)", system_grant.group("system"),
+            )),
+        )
+        self.assertEqual(
+            {"READ", "WRITE"},
+            set(re.findall(
+                r"Permission\.Action\.([A-Z]+)", system_grant.group("other"),
+            )),
+        )
+
     def test_auth_registry_command_failure_never_exposes_private_output(self):
         runner = self._load_runner()
         fixture_type = runner["SecureRuntimeFixture"]
