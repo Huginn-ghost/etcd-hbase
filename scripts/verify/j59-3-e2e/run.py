@@ -601,7 +601,7 @@ class SecureRuntimeFixture:
         environment = dict(os.environ)
         environment["JAVA_TOOL_OPTIONS"] = (
             f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
-            "-Xlog:exceptions=info"
+            "-Xlog:exceptions=trace"
         )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
                    "--m3-config", str(self._activation_path(endpoint))]
@@ -1267,6 +1267,8 @@ PACKAGE_MISSING_CLASS_PATTERNS = (
                rb"[^\n:]{0,240}:\s*([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
     re.compile(rb"Could not find or load main class\s+"
                rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
+    re.compile(rb"detailMessage'[^\n\"]{0,160}\""
+               rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\""),
 )
 
 
