@@ -1262,8 +1262,8 @@ def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
 
 
 PACKAGE_MISSING_CLASS_PATTERNS = (
-    re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)(?::\s*|\s+)"
-               rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
+    re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)"
+               rb"[^\n:]{0,240}:\s*([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
     re.compile(rb"Could not find or load main class\s+"
                rb"([A-Za-z_$][A-Za-z0-9_$./-]*)\b"),
 )
