@@ -567,6 +567,42 @@ class MavenConsumerRepairTest(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(["prepare", "consumer"], log.read_text().splitlines())
 
+    def test_consumer_probe_uses_the_same_serial_offline_resolution_as_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/dev").mkdir(parents=True)
+            (root / "scripts/verify").mkdir(parents=True)
+            (root / "bin").mkdir()
+            script = root / "scripts/dev/ensure-maven-dependencies.sh"
+            shutil.copyfile(ROOT / "scripts/dev/ensure-maven-dependencies.sh", script)
+            python = root / "bin/python3"
+            python.write_text('#!/bin/sh\nexit 0\n')
+            python.chmod(0o755)
+            maven = root / "scripts/dev/mvn21.sh"
+            maven.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$TASK_MAVEN_ARGS"\n'
+            )
+            maven.chmod(0o755)
+            arguments = root / "maven-args"
+            env = dict(
+                os.environ,
+                PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                TASK_MAVEN_ARGS=str(arguments),
+            )
+            result = subprocess.run(
+                ["bash", str(script)], cwd=root, env=env,
+                capture_output=True, text=True, timeout=10,
+            )
+            commands = arguments.read_text().splitlines()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(2, len(commands))
+        self.assertIn("-Dmaven.artifact.threads=1", commands[1])
+        self.assertIn(
+            "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline",
+            commands[1],
+        )
+
 
 class MavenOfflineCacheRepairTest(unittest.TestCase):
     def test_cache_repair_revalidates_negative_repository_results(self):
