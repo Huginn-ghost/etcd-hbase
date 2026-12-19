@@ -607,6 +607,25 @@ class SecureRuntimeFixture:
         time.sleep(7)
 
     def _start_package(self, endpoint: str) -> None:
+        for attempt in range(2):
+            try:
+                self._start_package_once(endpoint)
+                return
+            except FixtureStageError as failure:
+                service = self.services.pop(endpoint, None)
+                if service is not None:
+                    service.log.close()
+                retryable = (
+                    attempt == 0
+                    and failure.failure_package_category == "package.io"
+                    and failure.failure_package_io_category == "hbase-initialization"
+                )
+                if not retryable:
+                    raise
+                time.sleep(3)
+        raise AssertionError("package startup retry loop did not terminate")
+
+    def _start_package_once(self, endpoint: str) -> None:
         runtime = self.runtime_root / "runtime"
         binary = runtime / "etcd-hbase"
         log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
