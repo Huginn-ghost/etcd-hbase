@@ -609,7 +609,7 @@ class SecureRuntimeFixture:
         time.sleep(7)
 
     def _start_package(self, endpoint: str) -> None:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 self._start_package_once(endpoint)
                 return
@@ -618,13 +618,17 @@ class SecureRuntimeFixture:
                 if service is not None:
                     service.log.close()
                 retryable = (
-                    attempt == 0
+                    attempt < 2
                     and failure.failure_package_category == "package.io"
-                    and failure.failure_package_io_category == "hbase-initialization"
+                    and (
+                        failure.failure_package_io_category == "hbase-initialization"
+                        or "ClientCnxn$EndOfStreamException" in
+                            str(failure.failure_package_exception_class)
+                    )
                 )
                 if not retryable:
                     raise
-                time.sleep(3)
+                time.sleep(3 * (attempt + 1))
         raise AssertionError("package startup retry loop did not terminate")
 
     def _start_package_once(self, endpoint: str) -> None:
