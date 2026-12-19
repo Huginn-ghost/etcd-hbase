@@ -127,6 +127,18 @@ SAFE_PACKAGE_CLASS = re.compile(
     r"(?:java|javax|jdk|sun|com|org|io)"
     r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
 )
+SAFE_PACKAGE_RESOURCES = frozenset({
+    "client-credential",
+    "credential-key",
+    "hbase-site",
+    "keytab",
+    "krb5-config",
+    "secret-root",
+    "server-config",
+    "tls-certificate",
+    "tls-private-key",
+    "unknown",
+})
 TABLE_GROUP_CREATE_TIMEOUT_DETAIL = (
     "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable"
 )
@@ -1388,7 +1400,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    cleanup_detail: str | None = None,
                    failure_package_category: str | None = None,
                    failure_package_exit_code: int | None = None,
-                   failure_package_missing_class: str | None = None) -> dict[str, object]:
+                   failure_package_missing_class: str | None = None,
+                   failure_package_resource: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1438,6 +1451,15 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         if (failure_package_category == "package.missing-class"
                 and _valid_package_class(failure_package_missing_class)):
             report["failure_package_missing_class"] = failure_package_missing_class
+        if (failure_package_category in {
+                "package.input-missing", "package.permission", "package.tls",
+        }):
+            report["failure_package_resource"] = (
+                failure_package_resource
+                if isinstance(failure_package_resource, str)
+                and failure_package_resource in SAFE_PACKAGE_RESOURCES
+                else "unknown"
+            )
     return report
 
 
@@ -1509,6 +1531,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             allowed_fields.add("failure_package_exit_code")
         if "failure_package_missing_class" in report:
             allowed_fields.add("failure_package_missing_class")
+        if "failure_package_resource" in report:
+            allowed_fields.add("failure_package_resource")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1572,6 +1596,18 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and _valid_package_class(package_missing_class)
         )
     )
+    package_resource = report.get("failure_package_resource")
+    valid_package_resource = (
+        package_resource is None
+        or failure_detail not in PACKAGE_FAILURE_DETAILS
+        or (
+            package_category in {
+                "package.input-missing", "package.permission", "package.tls",
+            }
+            and isinstance(package_resource, str)
+            and package_resource in SAFE_PACKAGE_RESOURCES
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
@@ -1580,6 +1616,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             or not valid_package_category or not valid_package_exit_code):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     if not valid_package_missing_class:
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_resource:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1599,12 +1637,17 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f" [package-missing-class={report['failure_package_missing_class']}]"
         if report.get("failure_package_missing_class") else ""
     )
+    package_resource_suffix = (
+        f" [package-resource={report['failure_package_resource']}]"
+        if report.get("failure_package_resource") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
         f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
         f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
+        f"{package_resource_suffix}"
     )
 
 

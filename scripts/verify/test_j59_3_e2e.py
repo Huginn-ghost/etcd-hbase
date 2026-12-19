@@ -1055,23 +1055,35 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             )
             self.assertEqual("package.unknown", function(log, log.stat().st_size + 1))
 
+    def test_package_permission_failure_exposes_only_a_fixed_resource(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            log.write_text(
+                "java.nio.file.AccessDeniedException: "
+                "/run/secrets/etcd-hbase/tls/server.key\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                "tls-private-key",
+                runner["_package_log_resource"](log, 0),
+            )
+
     def test_package_exit_report_exposes_only_a_fixed_category(self):
         report = _failure_report(
             "f" * 40, "package-runtime", "fixture",
             "j59-3-fixture:package.tls-exited",
-            failure_package_category="package.missing-class",
+            failure_package_category="package.permission",
             failure_package_exit_code=2,
-            failure_package_missing_class="io.etcdhbase.Missing",
+            failure_package_resource="tls-private-key",
             cleanup_detail="j59-3-fixture:cleanup.services",
         )
-        self.assertEqual("package.missing-class", report["failure_package_category"])
+        self.assertEqual("package.permission", report["failure_package_category"])
         self.assertEqual(2, report["failure_package_exit_code"])
-        self.assertEqual(
-            "io.etcdhbase.Missing", report["failure_package_missing_class"],
-        )
+        self.assertEqual("tls-private-key", report["failure_package_resource"])
         with self.assertRaisesRegex(
                 verify.E2EError,
-                "package.missing-class.*package-exit=2.*io.etcdhbase.Missing"):
+                "package.permission.*package-exit=2.*tls-private-key"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_category": "private.backend.host"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
@@ -1079,7 +1091,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         unsafe = {**report, "failure_package_exit_code": 999}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
-        unsafe = {**report, "failure_package_missing_class": "private.backend.Key"}
+        unsafe = {**report, "failure_package_resource": "private.backend.Key"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
