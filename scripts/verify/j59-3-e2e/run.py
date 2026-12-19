@@ -140,7 +140,8 @@ class FixtureStageError(FixtureError):
                  failure_package_hbase_table: str | None = None,
                  failure_package_linkage_member: str | None = None,
                  failure_package_linkage_detail: str | None = None,
-                 failure_package_io_category: str | None = None):
+                 failure_package_io_category: str | None = None,
+                 failure_package_io_detail: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
@@ -153,6 +154,7 @@ class FixtureStageError(FixtureError):
         self.failure_package_linkage_member = failure_package_linkage_member
         self.failure_package_linkage_detail = failure_package_linkage_detail
         self.failure_package_io_category = failure_package_io_category
+        self.failure_package_io_detail = failure_package_io_detail
 
 
 @dataclass
@@ -876,6 +878,11 @@ class SecureRuntimeFixture:
             self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
         )
 
+    def _package_io_detail(self, endpoint: str, log_offset: int | None) -> str | None:
+        return _package_log_io_detail(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+        )
+
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
@@ -895,6 +902,7 @@ class SecureRuntimeFixture:
                     self._package_linkage_member(endpoint, log_offset),
                     self._package_linkage_detail(endpoint, log_offset),
                     self._package_io_category(endpoint, log_offset),
+                    self._package_io_detail(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -927,6 +935,7 @@ class SecureRuntimeFixture:
                     self._package_linkage_member(endpoint, log_offset),
                     self._package_linkage_detail(endpoint, log_offset),
                     self._package_io_category(endpoint, log_offset),
+                    self._package_io_detail(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1541,6 +1550,34 @@ def _package_log_io_category(path: Path, start_offset: int | None) -> str:
     return max(matches)[1] if matches else "unknown"
 
 
+def _package_log_io_detail(path: Path, start_offset: int | None) -> str | None:
+    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
+        return None
+    try:
+        with path.open("rb") as log:
+            size = os.fstat(log.fileno()).st_size
+            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return None
+    lines = content.splitlines()
+    for line in reversed(lines):
+        if b"IOException" not in line:
+            continue
+        marker = line.find(b"IOException")
+        colon = line.find(b":", marker)
+        if colon < 0:
+            continue
+        try:
+            detail = line[colon + 1:].decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError:
+            continue
+        detail = detail[:300]
+        if verify._valid_package_linkage_detail(detail):
+            return detail
+    return None
+
+
 HBASE_ACCESS_ACTION = re.compile(
     rb"\baction[=:]\s*([A-Z]+(?:[,_ ][A-Z]+)*)\b",
 )
@@ -2000,6 +2037,16 @@ def _safe_failure_package_io_category(failure: Exception) -> str | None:
     return category if category in verify.SAFE_PACKAGE_IO_CATEGORIES else "unknown"
 
 
+def _safe_failure_package_io_detail(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    if (failure.failure_package_category != "package.io"
+            or failure.failure_package_exception_class != "java.io.IOException"):
+        return None
+    detail = failure.failure_package_io_detail
+    return detail if verify._valid_package_linkage_detail(detail) else None
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -2212,6 +2259,7 @@ def _write_failure_report(
     failure_package_linkage_member = _safe_failure_package_linkage_member(failure)
     failure_package_linkage_detail = _safe_failure_package_linkage_detail(failure)
     failure_package_io_category = _safe_failure_package_io_category(failure)
+    failure_package_io_detail = _safe_failure_package_io_detail(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -2231,6 +2279,7 @@ def _write_failure_report(
             failure_package_linkage_member=failure_package_linkage_member,
             failure_package_linkage_detail=failure_package_linkage_detail,
             failure_package_io_category=failure_package_io_category,
+            failure_package_io_detail=failure_package_io_detail,
         ),
         0o600,
     )
@@ -2244,6 +2293,7 @@ def _write_failure_report(
         failure_package_linkage_member,
         failure_package_linkage_detail,
         failure_package_io_category,
+        failure_package_io_detail,
     )
 
 
@@ -2261,6 +2311,7 @@ def _format_failure(
     failure_package_linkage_member: str | None,
     failure_package_linkage_detail: str | None,
     failure_package_io_category: str | None,
+    failure_package_io_detail: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -2308,13 +2359,17 @@ def _format_failure(
         f" [package-io={failure_package_io_category}]"
         if failure_package_io_category is not None else ""
     )
+    package_io_detail_suffix = (
+        f" [package-io-detail={failure_package_io_detail}]"
+        if failure_package_io_detail is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
         f"{package_missing_suffix}{package_resource_suffix}{package_exception_suffix}"
         f"{package_hbase_suffix}{package_linkage_suffix}{package_linkage_detail_suffix}"
-        f"{package_io_suffix}"
+        f"{package_io_suffix}{package_io_detail_suffix}"
     )
 
 
