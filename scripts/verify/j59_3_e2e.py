@@ -127,6 +127,11 @@ SAFE_PACKAGE_CLASS = re.compile(
     r"(?:java|javax|jdk|sun|com|org|io)"
     r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
 )
+SAFE_PACKAGE_EXCEPTION = re.compile(
+    r"(?:java|javax|jdk|sun|com|org|io)"
+    r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+"
+    r"(?:Exception|Error)"
+)
 SAFE_PACKAGE_RESOURCES = frozenset({
     "client-credential",
     "credential-key",
@@ -1401,7 +1406,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_package_category: str | None = None,
                    failure_package_exit_code: int | None = None,
                    failure_package_missing_class: str | None = None,
-                   failure_package_resource: str | None = None) -> dict[str, object]:
+                   failure_package_resource: str | None = None,
+                   failure_package_exception_class: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1460,6 +1466,12 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 and failure_package_resource in SAFE_PACKAGE_RESOURCES
                 else "unknown"
             )
+        if (failure_package_category in {
+                "package.authentication", "package.backend-unavailable",
+                "package.io", "package.permission", "package.runtime",
+                "package.timeout", "package.tls",
+        } and _valid_package_exception(failure_package_exception_class)):
+            report["failure_package_exception_class"] = failure_package_exception_class
     return report
 
 
@@ -1505,6 +1517,14 @@ def _valid_package_class(value: object) -> bool:
     )
 
 
+def _valid_package_exception(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 240
+        and SAFE_PACKAGE_EXCEPTION.fullmatch(value) is not None
+    )
+
+
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
     allowed_fields = set(expected_identity) | {
         "status", "failure_stage", "failure_class", "failure_detail",
@@ -1533,6 +1553,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             allowed_fields.add("failure_package_missing_class")
         if "failure_package_resource" in report:
             allowed_fields.add("failure_package_resource")
+        if "failure_package_exception_class" in report:
+            allowed_fields.add("failure_package_exception_class")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1608,6 +1630,19 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and package_resource in SAFE_PACKAGE_RESOURCES
         )
     )
+    package_exception = report.get("failure_package_exception_class")
+    valid_package_exception = (
+        package_exception is None
+        or failure_detail not in PACKAGE_FAILURE_DETAILS
+        or (
+            package_category in {
+                "package.authentication", "package.backend-unavailable",
+                "package.io", "package.permission", "package.runtime",
+                "package.timeout", "package.tls",
+            }
+            and _valid_package_exception(package_exception)
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
@@ -1618,6 +1653,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     if not valid_package_missing_class:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     if not valid_package_resource:
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_exception:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1641,13 +1678,17 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f" [package-resource={report['failure_package_resource']}]"
         if report.get("failure_package_resource") else ""
     )
+    package_exception_suffix = (
+        f" [package-exception={report['failure_package_exception_class']}]"
+        if report.get("failure_package_exception_class") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
         f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
         f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
-        f"{package_resource_suffix}"
+        f"{package_resource_suffix}{package_exception_suffix}"
     )
 
 
