@@ -1147,12 +1147,16 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
             log.write_text(
-                "java.io.IOException: Connection refused backend=private-host\n",
+                "java.io.IOException: Connection refused private-host\n",
                 encoding="ascii",
             )
             self.assertEqual(
                 "connection-refused",
                 runner["_package_log_io_category"](log, 0),
+            )
+            self.assertEqual(
+                "Connection refused private-host",
+                runner["_package_log_io_detail"](log, 0),
             )
 
     def test_package_exit_report_exposes_only_a_fixed_category(self):
