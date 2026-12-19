@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -15,6 +16,11 @@ LOCK = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = LOCK
 SPEC.loader.exec_module(LOCK)
 GOAL = "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:"
+TRANSIENT_MAVEN_FAILURE = re.compile(
+    r"(?:status code:\s*429|\bToo Many Requests\b|"
+    r"Remote host terminated the handshake|Connection reset)",
+    re.IGNORECASE,
+)
 
 
 def missing_artifacts(artifacts, repository):
@@ -34,7 +40,21 @@ def maven_command(*arguments):
 
 
 def run_maven(*arguments):
-    subprocess.run(maven_command(*arguments), cwd=ROOT, check=True)
+    command = maven_command(*arguments)
+    for attempt in range(4):
+        result = subprocess.run(
+            command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, check=False,
+        )
+        if result.stdout:
+            print(result.stdout, end="", flush=True)
+        if result.returncode == 0:
+            return
+        if attempt == 3 or TRANSIENT_MAVEN_FAILURE.search(result.stdout) is None:
+            raise subprocess.CalledProcessError(
+                result.returncode, command, output=result.stdout,
+            )
+        time.sleep(2 ** (attempt + 1))
 
 
 def missing_transfer_coordinates(output):
