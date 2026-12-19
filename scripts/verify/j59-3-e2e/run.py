@@ -902,7 +902,7 @@ class SecureRuntimeFixture:
         deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
-                jfr_class, jfr_site = _safe_package_jfr_exception(jfr_path)
+                jfr_class, jfr_site = _package_jfr_exception(jfr_path)
                 exception_class = (
                     jfr_class if verify._valid_package_exception(jfr_class)
                     else self._package_exception_class(endpoint, log_offset)
@@ -941,7 +941,7 @@ class SecureRuntimeFixture:
         log_path = self.logs / f"package-{urlsplit_port(endpoint)}.log"
         while time.monotonic() < deadline:
             if process is not None and process.poll() is not None:
-                jfr_class, jfr_site = _safe_package_jfr_exception(jfr_path)
+                jfr_class, jfr_site = _package_jfr_exception(jfr_path)
                 exception_class = (
                     jfr_class if verify._valid_package_exception(jfr_class)
                     else self._package_exception_class(endpoint, log_offset)
@@ -1675,13 +1675,6 @@ def _package_jfr_exception(path: Path | None) -> tuple[str | None, str | None]:
                 exception_class = normalized
                 break
     return exception_class, site
-
-
-def _safe_package_jfr_exception(path: Path | None) -> tuple[str | None, str | None]:
-    try:
-        return _package_jfr_exception(path)
-    except (KeyError, TypeError, ValueError, IndexError, OSError):
-        return None, None
 
 
 HBASE_ACCESS_ACTION = re.compile(
