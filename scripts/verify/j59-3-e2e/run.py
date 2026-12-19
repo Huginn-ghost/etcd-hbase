@@ -131,10 +131,12 @@ class FixtureStageError(FixtureError):
     """Attach one allowlisted stage to an otherwise unspecified fixture failure."""
 
     def __init__(self, message: str, failure_detail: str,
-                 failure_package_category: str | None = None):
+                 failure_package_category: str | None = None,
+                 failure_package_exit_code: int | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
+        self.failure_package_exit_code = failure_package_exit_code
 
 
 @dataclass
@@ -812,6 +814,7 @@ class SecureRuntimeFixture:
                     "published package stopped before serving TLS",
                     "j59-3-fixture:package.tls-exited",
                     self._package_exit_category(endpoint, log_offset),
+                    process.returncode,
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -836,6 +839,7 @@ class SecureRuntimeFixture:
                     "published package stopped before data readiness",
                     "j59-3-fixture:package.readiness-exited",
                     self._package_exit_category(endpoint, log_offset),
+                    process.returncode,
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1548,6 +1552,15 @@ def _safe_failure_package_category(failure: Exception) -> str | None:
     return category
 
 
+def _safe_failure_package_exit_code(failure: Exception) -> int | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
+        return None
+    exit_code = failure.failure_package_exit_code
+    return exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else None
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -1750,6 +1763,7 @@ def _write_failure_report(
     failure_missing_java_class = _safe_failure_missing_java_class(failure)
     failure_command_category = _safe_failure_command_category(failure)
     failure_package_category = _safe_failure_package_category(failure)
+    failure_package_exit_code = _safe_failure_package_exit_code(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -1760,13 +1774,14 @@ def _write_failure_report(
             provenance,
             cleanup_detail=cleanup_detail,
             failure_package_category=failure_package_category,
+            failure_package_exit_code=failure_package_exit_code,
         ),
         0o600,
     )
     return _format_failure(
         failure_stage, failure_class, failure_detail, failure_cause_category,
         failure_hbase_state, failure_java_exception, failure_missing_java_class,
-        failure_command_category, failure_package_category,
+        failure_command_category, failure_package_category, failure_package_exit_code,
     )
 
 
@@ -1775,6 +1790,7 @@ def _format_failure(
     failure_cause_category: str | None, failure_hbase_state: str | None,
     failure_java_exception: str | None, failure_missing_java_class: str | None,
     failure_command_category: str | None, failure_package_category: str | None,
+    failure_package_exit_code: int | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -1790,10 +1806,14 @@ def _format_failure(
         f" [package-category={failure_package_category}]"
         if failure_package_category else ""
     )
+    package_exit_suffix = (
+        f" [package-exit={failure_package_exit_code}]"
+        if failure_package_exit_code is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
-        f"{missing_class_suffix}{command_suffix}{package_suffix}"
+        f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
     )
 
 

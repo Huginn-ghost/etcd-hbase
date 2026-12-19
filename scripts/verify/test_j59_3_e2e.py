@@ -1054,12 +1054,18 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "f" * 40, "package-runtime", "fixture",
             "j59-3-fixture:package.tls-exited",
             failure_package_category="package.missing-class",
+            failure_package_exit_code=2,
             cleanup_detail="j59-3-fixture:cleanup.services",
         )
         self.assertEqual("package.missing-class", report["failure_package_category"])
-        with self.assertRaisesRegex(verify.E2EError, "package.missing-class"):
+        self.assertEqual(2, report["failure_package_exit_code"])
+        with self.assertRaisesRegex(
+                verify.E2EError, "package.missing-class.*package-exit=2"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_category": "private.backend.host"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        unsafe = {**report, "failure_package_exit_code": 999}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
