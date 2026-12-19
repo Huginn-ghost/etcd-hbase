@@ -613,7 +613,7 @@ class SecureRuntimeFixture:
         environment = dict(os.environ)
         environment["JAVA_TOOL_OPTIONS"] = (
             f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
-            "-Xlog:exceptions=trace"
+            "-Xlog:exceptions=info"
         )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
                    "--m3-config", str(self._activation_path(endpoint))]
@@ -1303,10 +1303,12 @@ def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
             content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
         return "package.unknown"
-    for pattern, category in PACKAGE_FAILURE_PATTERNS:
-        if pattern.search(content):
-            return category
-    return "package.unknown"
+    matches = [
+        (match.start(), category)
+        for pattern, category in PACKAGE_FAILURE_PATTERNS
+        for match in pattern.finditer(content)
+    ]
+    return max(matches)[1] if matches else "package.unknown"
 
 
 PACKAGE_MISSING_CLASS_PATTERNS = (
@@ -1329,10 +1331,12 @@ def _package_log_missing_class(path: Path, start_offset: int | None) -> str | No
             content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
         return None
-    for pattern in PACKAGE_MISSING_CLASS_PATTERNS:
-        match = pattern.search(content)
-        if match is None:
-            continue
+    matches = [
+        match
+        for pattern in PACKAGE_MISSING_CLASS_PATTERNS
+        for match in pattern.finditer(content)
+    ]
+    for match in reversed(matches):
         try:
             class_name = match.group(1).decode("ascii").replace("/", ".")
         except UnicodeDecodeError:
@@ -1396,9 +1400,11 @@ def _package_log_exception_class(path: Path, start_offset: int | None) -> str | 
             continue
         if verify._valid_package_exception(class_name):
             classes.append(class_name)
-    if "org.apache.hadoop.hbase.security.AccessDeniedException" in classes:
-        return "org.apache.hadoop.hbase.security.AccessDeniedException"
-    return classes[0] if classes else None
+    filtered = [
+        value for value in classes
+        if not value.startswith("java.lang.invoke.")
+    ]
+    return filtered[-1] if filtered else (classes[-1] if classes else None)
 
 
 LINKAGE_MEMBER = re.compile(
