@@ -893,8 +893,19 @@ class SecureRuntimeFixture:
             credential = self.workspace / f"client-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}"
             result = self.workspace / f"scenario-{target}-{urlsplit_port(endpoint)}-{secrets.token_hex(4)}.json"
             _write_private(credential, self.client_principal + "\n" + self.client_password)
-            verify.run_client(endpoint, self._ca_file(), credential, secrets.token_hex(16), result,
-                              root=ROOT)
+            try:
+                verify.run_client(
+                    endpoint, self._ca_file(), credential, secrets.token_hex(16), result,
+                    root=ROOT,
+                )
+            except verify.E2EError as failure:
+                match = re.search(r"scenarios failed: ([a-z][a-z-]{0,63})", str(failure))
+                if match is not None and match.group(1) in verify.REQUIRED_SCENARIOS:
+                    raise FixtureStageError(
+                        "pinned Go client scenario failed",
+                        f"j59-3-fixture:client.scenario.{match.group(1)}",
+                    ) from failure
+                raise
             if credential.exists():
                 self.client_cleanup_ok = False
                 raise FixtureError("temporary client credential was not removed")

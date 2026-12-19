@@ -55,6 +55,9 @@ REQUIRED_SCENARIOS = (
     "watch", "lease-expiry", "lease-revoke", "compact", "graceful-close",
     "authenticate-rejection", "request-timeout", "request-cancellation",
 )
+CLIENT_SCENARIO_FAILURE_DETAILS = frozenset(
+    f"j59-3-fixture:client.scenario.{scenario}" for scenario in REQUIRED_SCENARIOS
+)
 REQUIRED_LIFECYCLE_SCENARIOS = (
     "dual-instance", "service-recreation", "graceful-shutdown",
     "container-stop", "credential-cleanup", "cancel-cleanup",
@@ -1538,7 +1541,10 @@ def _valid_failure_detail(failure_class: str, failure_detail: object) -> bool:
     if not isinstance(failure_detail, str):
         return False
     if failure_class == "fixture":
-        return failure_detail in CLEANUP_FAILURE_DETAILS
+        return (
+            failure_detail in CLEANUP_FAILURE_DETAILS
+            or failure_detail in CLIENT_SCENARIO_FAILURE_DETAILS
+        )
     if failure_class == "java-timeout":
         return failure_detail in SAFE_TIMEOUT_FAILURE_DETAILS
     if failure_class != "java-no-such-field":
@@ -1952,17 +1958,32 @@ def run_client(
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=480,
             )
             if completed.returncode != 0:
-                detail = completed.stderr.decode("utf-8", errors="replace").strip()
-                raise E2EError(
-                    "one or more pinned Go client scenarios failed"
-                    + (f": {detail[:512]}" if detail else ""),
-                )
+                failed_scenario = _failed_client_scenario(result_file)
+                suffix = f": {failed_scenario}" if failed_scenario else ""
+                raise E2EError("one or more pinned Go client scenarios failed" + suffix)
             return completed.returncode
     except (OSError, subprocess.SubprocessError) as failure:
         raise E2EError("pinned Go client execution could not be completed") from failure
     finally:
         if credential_file.is_file() and not credential_file.is_symlink():
             credential_file.unlink(missing_ok=True)
+
+
+def _failed_client_scenario(result_file: Path) -> str | None:
+    try:
+        value = parse_json(result_file)
+    except E2EError:
+        return None
+    scenarios = value.get("scenarios")
+    if not isinstance(scenarios, list):
+        return None
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or scenario.get("status") != "failed":
+            continue
+        name = scenario.get("name")
+        if isinstance(name, str) and name in REQUIRED_SCENARIOS:
+            return name
+    return None
 
 
 def fetch_artifact(
