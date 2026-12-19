@@ -1680,7 +1680,7 @@ def _package_jfr_exception(path: Path | None) -> tuple[str | None, str | None]:
 def _safe_package_jfr_exception(path: Path | None) -> tuple[str | None, str | None]:
     try:
         return _package_jfr_exception(path)
-    except Exception:
+    except (KeyError, TypeError, ValueError, IndexError, OSError):
         return None, None
 
 
