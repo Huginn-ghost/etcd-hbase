@@ -1025,6 +1025,16 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             log.write_bytes(b"private padding\n" * 10_000 + b"data_readiness=READY\n")
             self.assertTrue(function(log, 0))
 
+    def test_package_readiness_marker_can_span_two_read_windows(self):
+        runner = self._load_runner()
+        function = runner["_log_has_data_readiness"]
+        maximum = runner["MAX_COMMAND_DIAGNOSTIC_BYTES"]
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "package-23791.log"
+            marker = b"data_readiness=READY"
+            log.write_bytes(b"x" * (maximum - 5) + marker + b"\n")
+            self.assertTrue(function(log, 0))
+
     def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
         runner = self._load_runner()
         function = runner["_container_log_has_data_readiness"]
@@ -1643,6 +1653,73 @@ raise SystemExit(7)
                 self._assert_private_command_failure(
                     runner, fixture, command_patch, expected_class, classify_javac,
                 )
+
+    def test_javac_failure_survives_a_group_cleanup_failure_to_the_safe_report(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        cleanup = PermissionError(errno.EPERM, "private cleanup")
+        process = mock.Mock()
+        process.wait.return_value = 1
+
+        def start(command, **kwargs):
+            kwargs["stderr"].write(
+                b"SecureMiniCluster.java:1: compiler.err.doesnt.exist: diagnostic\n",
+            )
+            return process
+
+        build_process = fixture_type._run_private.__globals__["build_process"]
+        with mock.patch.object(build_process.subprocess, "Popen", side_effect=start), \
+                mock.patch.object(build_process, "stop_group", side_effect=cleanup):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["javac", "diagnostic-argument-marker"], "fixture command",
+                    timeout=1, classify_javac=True,
+                )
+
+        self.assertEqual("javac-missing-type", captured.exception.failure_class)
+        self.assertIs(cleanup, captured.exception.__cause__)
+        report = _failure_report(
+            "f" * 40, "secure-hbase-fixture-compile", captured.exception.failure_class,
+        )
+        self.assertNotIn("diagnostic-argument-marker", json.dumps(report))
+        with self.assertRaisesRegex(
+                verify.E2EError, "secure-hbase-fixture-compile \\(javac-missing-type\\)"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_maven_failure_survives_a_stream_cleanup_failure_to_the_safe_report(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        cleanup = PermissionError(errno.EPERM, "private cleanup")
+        private_output = b"Could not transfer artifact private.group:artifact; status code: 429\n"
+
+        def fail(command, cwd, output, **kwargs):
+            output.write(private_output)
+            failure = subprocess.CalledProcessError(1, command)
+            failure.__cause__ = cleanup
+            raise failure
+
+        build_process = fixture_type._run_private.__globals__["build_process"]
+        with mock.patch.object(build_process, "run_to_stream", side_effect=fail):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["mvnw", "dependency:build-classpath"], "fixture dependencies",
+                    timeout=1, classify_maven=True,
+                )
+
+        self.assertEqual(
+            "maven-central-rate-limited", captured.exception.failure_command_category,
+        )
+        self.assertIs(cleanup, captured.exception.__cause__)
+        report = _failure_report(
+            "f" * 40, "fixture-dependencies", captured.exception.failure_class,
+            failure_command_category=captured.exception.failure_command_category,
+        )
+        self.assertNotIn("private.group", json.dumps(report))
+        with self.assertRaisesRegex(
+                verify.E2EError, "maven-central-rate-limited"):
+            verify.validate_report(report, "f" * 40, _provenance())
 
     def test_fixture_dependency_failure_exposes_only_a_maven_category(self):
         runner = self._load_runner()

@@ -1017,6 +1017,7 @@ class SecureRuntimeFixture:
                      failure_marker: Path | None = None,
                      classify_maven: bool = False,
                      classify_auth_registry: bool = False) -> None:
+        cleanup_failure = None
         try:
             environment = dict(os.environ)
             if krb5 is not None:
@@ -1024,7 +1025,7 @@ class SecureRuntimeFixture:
             try:
                 command_diagnostics = None
                 if classify_maven or classify_auth_registry:
-                    result, command_diagnostics = _run_with_bounded_output(
+                    result, command_diagnostics, cleanup_failure = _run_with_bounded_output(
                         command, environment, timeout,
                     )
                 else:
@@ -1034,6 +1035,11 @@ class SecureRuntimeFixture:
                     )
             except subprocess.TimeoutExpired:
                 raise FixtureCommandTimeoutError(f"{label} timed out") from None
+            except subprocess.CalledProcessError as failure:
+                cleanup_failure = failure.__cause__
+                result = subprocess.CompletedProcess(
+                    command, failure.returncode, failure.stdout, failure.stderr,
+                )
             except OSError:
                 raise FixtureCommandStartError(f"{label} could not start") from None
             except subprocess.SubprocessError:
@@ -1058,11 +1064,14 @@ class SecureRuntimeFixture:
                     failure_command_category = _auth_registry_failure_category(
                         command_diagnostics,
                     )
-                raise FixtureCommandExitError(
+                command_failure = FixtureCommandExitError(
                     f"{label} returned a failure status", failure_class, failure_detail,
                     failure_hbase_state=failure_hbase_state,
                     failure_command_category=failure_command_category,
                 )
+                if cleanup_failure is not None:
+                    raise command_failure from cleanup_failure
+                raise command_failure
         except OSError:
             raise FixtureCommandError(f"{label} command handling failed") from None
 
@@ -1192,13 +1201,17 @@ def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
             if not stat.S_ISREG(metadata.st_mode) or start_offset > metadata.st_size:
                 return False
             log.seek(start_offset)
+            marker = b"data_readiness=READY"
+            overlap = b""
             while log.tell() < metadata.st_size:
                 current = log.tell()
                 chunk = log.read(min(MAX_COMMAND_DIAGNOSTIC_BYTES, metadata.st_size - current))
                 if not chunk:
                     return False
-                if b"data_readiness=READY" in chunk:
+                window = overlap + chunk
+                if marker in window:
                     return True
+                overlap = window[-(len(marker) - 1):]
             return False
     except OSError:
         return False
@@ -1278,20 +1291,25 @@ def _failure_class(failure: Exception) -> str:
 
 def _run_with_bounded_output(
     command: list[str], environment: dict[str, str], timeout: int,
-) -> tuple[subprocess.CompletedProcess[bytes], str | None]:
+) -> tuple[subprocess.CompletedProcess[bytes], str | None, BaseException | None]:
     with tempfile.TemporaryFile(mode="w+b") as diagnostic_log:
-        result = build_process.run_to_stream(
-            command, ROOT, diagnostic_log, timeout=timeout, environment=environment,
-        )
+        cleanup_failure = None
+        try:
+            result = build_process.run_to_stream(
+                command, ROOT, diagnostic_log, timeout=timeout, environment=environment,
+            )
+        except subprocess.CalledProcessError as failure:
+            cleanup_failure = failure.__cause__
+            result = subprocess.CompletedProcess(command, failure.returncode)
         if result.returncode == 0:
-            return result, None
+            return result, None, cleanup_failure
         diagnostic_log.seek(0, os.SEEK_END)
         diagnostic_size = diagnostic_log.tell()
         diagnostic_log.seek(max(0, diagnostic_size - MAX_COMMAND_DIAGNOSTIC_BYTES))
         diagnostics = diagnostic_log.read(MAX_COMMAND_DIAGNOSTIC_BYTES).decode(
             "utf-8", errors="replace",
         )
-        return result, diagnostics
+        return result, diagnostics, cleanup_failure
 
 
 MAVEN_FAILURE_CATEGORIES = (
