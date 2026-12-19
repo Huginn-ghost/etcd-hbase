@@ -1958,6 +1958,9 @@ def run_client(
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=480,
             )
             if completed.returncode != 0:
+                diagnostic = completed.stderr.decode("utf-8", errors="replace").strip()
+                if diagnostic:
+                    print("J59.3 client stderr:", diagnostic[:1024], file=sys.stderr)
                 failed_scenario = _failed_client_scenario(result_file)
                 suffix = f": {failed_scenario}" if failed_scenario else ""
                 raise E2EError("one or more pinned Go client scenarios failed" + suffix)
