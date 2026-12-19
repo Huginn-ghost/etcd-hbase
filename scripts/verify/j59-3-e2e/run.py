@@ -130,9 +130,11 @@ class FixtureCleanupError(FixtureError):
 class FixtureStageError(FixtureError):
     """Attach one allowlisted stage to an otherwise unspecified fixture failure."""
 
-    def __init__(self, message: str, failure_detail: str):
+    def __init__(self, message: str, failure_detail: str,
+                 failure_package_category: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
+        self.failure_package_category = failure_package_category
 
 
 @dataclass
@@ -794,6 +796,11 @@ class SecureRuntimeFixture:
             log.close()
             raise FixtureError(f"{label} could not start") from failure
 
+    def _package_exit_category(self, endpoint: str, log_offset: int | None) -> str:
+        return _package_log_failure_category(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+        )
+
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
@@ -804,6 +811,7 @@ class SecureRuntimeFixture:
                 raise FixtureStageError(
                     "published package stopped before serving TLS",
                     "j59-3-fixture:package.tls-exited",
+                    self._package_exit_category(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -827,6 +835,7 @@ class SecureRuntimeFixture:
                 raise FixtureStageError(
                     "published package stopped before data readiness",
                     "j59-3-fixture:package.readiness-exited",
+                    self._package_exit_category(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1190,6 +1199,43 @@ def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:
         return False
 
 
+PACKAGE_FAILURE_PATTERNS = (
+    (re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)\b"),
+     "package.missing-class"),
+    (re.compile(rb"\bUnsatisfiedLinkError\b"), "package.native-link"),
+    (re.compile(rb"\b(?:BindException|Address already in use)\b"), "package.bind-failed"),
+    (re.compile(rb"\b(?:SSLHandshakeException|SSLException|CertificateException|"
+                rb"CertPathValidatorException)\b"), "package.tls"),
+    (re.compile(rb"\b(?:NoSuchFileException|FileNotFoundException)\b"),
+     "package.input-missing"),
+    (re.compile(rb"\b(?:AccessDeniedException|Permission denied)\b"), "package.permission"),
+    (re.compile(rb"\b(?:OutOfMemoryError|Too many open files)\b"),
+     "package.resource-exhausted"),
+    (re.compile(rb"\b(?:NoSuchMethodError|NoSuchFieldError|IncompatibleClassChangeError|"
+                rb"VerifyError|ExceptionInInitializerError|LinkageError)\b"),
+     "package.linkage"),
+    (re.compile(rb"\b(?:JsonProcessingException|ConfigurationException|"
+                rb"IllegalArgumentException|InvalidConfigurationException)\b"),
+     "package.config-invalid"),
+    (re.compile(rb"\b(?:RuntimeException|IllegalStateException)\b"), "package.runtime"),
+)
+
+
+def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
+    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
+        return "package.unknown"
+    try:
+        with path.open("rb") as log:
+            log.seek(start_offset)
+            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return "package.unknown"
+    for pattern, category in PACKAGE_FAILURE_PATTERNS:
+        if pattern.search(content):
+            return category
+    return "package.unknown"
+
+
 def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
     if start_offset is None or start_offset < 0:
         return False
@@ -1491,6 +1537,17 @@ def _safe_failure_detail(failure: Exception) -> str | None:
     return detail
 
 
+def _safe_failure_package_category(failure: Exception) -> str | None:
+    if not isinstance(failure, FixtureStageError):
+        return None
+    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
+        return None
+    category = failure.failure_package_category
+    if not isinstance(category, str) or category not in verify.SAFE_PACKAGE_FAILURE_CATEGORIES:
+        return "package.unknown"
+    return category
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -1692,21 +1749,24 @@ def _write_failure_report(
     failure_java_exception = _safe_failure_java_exception(failure)
     failure_missing_java_class = _safe_failure_missing_java_class(failure)
     failure_command_category = _safe_failure_command_category(failure)
+    failure_package_category = _safe_failure_package_category(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
         verify.failure_report(
             candidate_sha, failure_stage, failure_class, failure_detail,
             failure_cause_category, failure_hbase_state, failure_java_exception,
-            failure_missing_java_class, failure_command_category, provenance,
+            failure_missing_java_class, failure_command_category,
+            provenance,
             cleanup_detail=cleanup_detail,
+            failure_package_category=failure_package_category,
         ),
         0o600,
     )
     return _format_failure(
         failure_stage, failure_class, failure_detail, failure_cause_category,
         failure_hbase_state, failure_java_exception, failure_missing_java_class,
-        failure_command_category,
+        failure_command_category, failure_package_category,
     )
 
 
@@ -1714,7 +1774,7 @@ def _format_failure(
     failure_stage: str, failure_class: str, failure_detail: str | None,
     failure_cause_category: str | None, failure_hbase_state: str | None,
     failure_java_exception: str | None, failure_missing_java_class: str | None,
-    failure_command_category: str | None,
+    failure_command_category: str | None, failure_package_category: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -1726,10 +1786,14 @@ def _format_failure(
     command_suffix = (
         f" [command-category={failure_command_category}]" if failure_command_category else ""
     )
+    package_suffix = (
+        f" [package-category={failure_package_category}]"
+        if failure_package_category else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
-        f"{missing_class_suffix}{command_suffix}"
+        f"{missing_class_suffix}{command_suffix}{package_suffix}"
     )
 
 
