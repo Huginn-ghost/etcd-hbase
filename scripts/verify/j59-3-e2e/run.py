@@ -783,7 +783,7 @@ class SecureRuntimeFixture:
 
     def _exercise_image_instances(self) -> None:
         for index, endpoint in enumerate(PACKAGE_ENDPOINTS, start=1):
-            self.failure_stage = f"image-start-{index}"
+            self.failure_stage = f"image-start-{index}-launch"
             self._start_image(index, endpoint)
         self.failure_stage = "image-client-initial"
         self._record_client_runs("image", PACKAGE_ENDPOINTS, phase="initial")
@@ -821,6 +821,7 @@ class SecureRuntimeFixture:
         except FixtureError:
             self._adopt_container_after_failed_start(name)
             raise
+        self.failure_stage = f"image-start-{index}-readiness"
         self._wait_for_tls(endpoint, None, container_name=name)
         setattr(self, f"_container_{index}", name)
 
@@ -1015,11 +1016,19 @@ class SecureRuntimeFixture:
                     self._package_io_detail(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
-                raise FixtureError("published runtime container stopped before serving TLS")
+                raise self._container_runtime_failure(
+                    container_name, "published runtime container stopped before serving TLS",
+                    "j59-3-fixture:image.tls-exited",
+                )
             if _port_accepts_tls(endpoint, self._ca_file()):
                 self._await_data_readiness(endpoint, process, container_name, log_offset)
                 return
             time.sleep(1)
+        if container_name is not None:
+            raise FixtureStageError(
+                "published runtime did not accept TLS connections",
+                "j59-3-fixture:image.tls-timeout",
+            )
         raise FixtureStageError(
             "published runtime did not accept TLS connections",
             "j59-3-fixture:package.tls-timeout",
@@ -1048,7 +1057,10 @@ class SecureRuntimeFixture:
                     self._package_io_detail(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
-                raise FixtureError("published runtime container stopped before data readiness")
+                raise self._container_runtime_failure(
+                    container_name, "published runtime container stopped before data readiness",
+                    "j59-3-fixture:image.readiness-exited",
+                )
             ready = (
                 _log_has_data_readiness(log_path, log_offset) if process is not None
                 else _container_log_has_data_readiness(container_name)
@@ -1056,9 +1068,47 @@ class SecureRuntimeFixture:
             if ready:
                 return
             time.sleep(1)
+        if container_name is not None:
+            raise FixtureStageError(
+                "published runtime did not report data readiness",
+                "j59-3-fixture:image.readiness-timeout",
+            )
         raise FixtureStageError(
             "published runtime did not report data readiness",
             "j59-3-fixture:package.readiness-timeout",
+        )
+
+    def _container_runtime_failure(
+        self, name: str, message: str, failure_detail: str,
+    ) -> FixtureStageError:
+        log_path = self.logs / f"{name}.log"
+        try:
+            output = self._run_output(["docker", "logs", name],
+                                      "published runtime container logs", timeout=30)
+            _write_private(log_path, output)
+        except FixtureError:
+            pass
+        try:
+            exit_code_text = self._run_output(
+                ["docker", "inspect", "--format", "{{.State.ExitCode}}", name],
+                "published runtime container exit lookup", timeout=30,
+            ).strip()
+            exit_code = int(exit_code_text)
+        except (FixtureError, ValueError):
+            exit_code = None
+        return FixtureStageError(
+            message,
+            failure_detail,
+            _package_log_failure_category(log_path, 0),
+            exit_code,
+            _package_log_missing_class(log_path, 0),
+            _package_log_resource(log_path, 0),
+            _package_log_exception_class(log_path, 0),
+            *_package_log_hbase_access(log_path, 0),
+            _package_log_linkage_member(log_path, 0),
+            _package_log_linkage_detail(log_path, 0),
+            _package_log_io_category(log_path, 0),
+            _package_log_io_detail(log_path, 0),
         )
 
     def _container_is_running(self, name: str) -> bool:
