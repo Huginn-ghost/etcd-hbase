@@ -101,17 +101,38 @@ class SourceManifestTest(unittest.TestCase):
         self.git("add", "main")
         self.git("commit", "-qm", "main")
         integration_base = self.git("rev-parse", "HEAD")
-        self.git("update-ref", "refs/remotes/origin/main", integration_base)
         self.git("merge", "--no-ff", "--no-edit", "-q", "feature")
         merge = self.git("rev-parse", "HEAD")
-        event = {"pull_request": {"base": {"sha": "c" * 40}, "head": {"sha": head}}}
+        remote_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(remote_directory.cleanup)
+        remote_path = Path(remote_directory.name) / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", remote_path], check=True)
+        self.git("remote", "add", "origin", remote_path)
+        self.git("push", "-q", "origin", f"{integration_base}:refs/heads/main")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        event_base = self.head
+        object_path = self.root / ".git" / "objects" / event_base[:2] / event_base[2:]
+        self.assertTrue(object_path.is_file())
+        object_path.unlink()
+        self.assert_not_git_object(event_base)
+        self.assertFalse((self.root / ".git/refs/remotes/origin/main").exists())
+        event = {"pull_request": {
+            "base": {"sha": event_base, "ref": "main"},
+            "head": {"sha": head},
+        }}
         metadata = source.capture(self.root, event)
         self.assertEqual(merge, metadata["checkout"])
         self.assertEqual("pr-merge", metadata["checkout_kind"])
 
-        self.git("update-ref", "refs/remotes/origin/main", self.head)
-        with self.assertRaisesRegex(ValueError, "does not follow the event base"):
-            source.capture(self.root, event)
+        clean = Path(self.directory.name) / "clean-source"
+        subprocess.run(
+            ["git", "clone", "--shared", "--quiet", "--no-checkout",
+             str(self.root), str(clean)],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(clean), "checkout", "--quiet", "--detach", merge], check=True)
+        self.assertFalse((clean / ".git/refs/remotes/origin/main").exists())
+        self.assertEqual("pr-merge", source.capture(clean, event)["checkout_kind"])
 
     def test_commit_message_text_cannot_add_fake_parent_headers(self):
         self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture\n\nparent " + "c" * 40)
@@ -121,6 +142,13 @@ class SourceManifestTest(unittest.TestCase):
     def test_malformed_revision_is_rejected(self):
         with self.assertRaises(ValueError):
             source.capture(self.root, {"pull_request": {"base": {"sha": "untrusted-value"}, "head": {"sha": self.head}}})
+
+    def assert_not_git_object(self, revision):
+        result = subprocess.run(
+            ["git", "-C", str(self.root), "cat-file", "-e", f"{revision}^{{commit}}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.assertNotEqual(0, result.returncode)
 
 
 if __name__ == "__main__":
