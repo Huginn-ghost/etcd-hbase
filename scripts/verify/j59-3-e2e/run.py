@@ -783,15 +783,22 @@ class SecureRuntimeFixture:
 
     def _exercise_image_instances(self) -> None:
         for index, endpoint in enumerate(PACKAGE_ENDPOINTS, start=1):
+            self.failure_stage = f"image-start-{index}"
             self._start_image(index, endpoint)
+        self.failure_stage = "image-client-initial"
         self._record_client_runs("image", PACKAGE_ENDPOINTS, phase="initial")
         first = PACKAGE_ENDPOINTS[0]
+        self.failure_stage = "image-stop-first"
         self._stop_image(1)
         time.sleep(7)
+        self.failure_stage = "image-recreate"
         self._start_image(1, first)
+        self.failure_stage = "image-client-rebuild"
         self._record_client_runs("image", (first,), phase="rebuild")
         self.rebuild_evidence.image_endpoint = first
+        self.failure_stage = "image-shutdown-first"
         self._stop_image(1)
+        self.failure_stage = "image-shutdown-second"
         self._stop_image(2)
 
     def _start_image(self, index: int, endpoint: str) -> None:
