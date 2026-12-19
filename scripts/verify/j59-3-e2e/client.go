@@ -43,7 +43,7 @@ var scenarioRunNonce string
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "J59.3 client scenario failed")
+		fmt.Fprintln(os.Stderr, "J59.3 client scenario failed:", err)
 		os.Exit(1)
 	}
 }
@@ -124,7 +124,7 @@ func run() error {
 			if reportErr := writeResult(endpoint, observed); reportErr != nil {
 				return errors.New("failed scenario evidence could not be written")
 			}
-			return fmt.Errorf("scenario %s failed", step.name)
+			return fmt.Errorf("scenario %s failed: %w", step.name, err)
 		}
 	}
 	return writeResult(endpoint, observed)
