@@ -98,6 +98,57 @@ def _java_tool_options(krb5_config: Path | str) -> str:
     )
 
 
+def _normalize_j59_configuration(
+        configuration: dict[str, object]) -> dict[str, object]:
+    salt_profiles = configuration.get("salt_profiles")
+    if not isinstance(salt_profiles, list) or len(salt_profiles) != 1:
+        raise FixtureError("J59.3 configuration must contain one salt profile")
+    salt_profile = salt_profiles[0]
+    if not isinstance(salt_profile, dict):
+        raise FixtureError("J59.3 salt-profile configuration is invalid")
+    salt_profile.update({
+        "id": "j59-two-buckets",
+        "bucket_count": 2,
+        "split_keys_hex": ["0001"],
+    })
+    groups = configuration["table_groups"]
+    if not isinstance(groups, list) or not groups:
+        raise FixtureError("J59.3 configuration contains no table group")
+    group = groups[0]
+    if not isinstance(group, dict):
+        raise FixtureError("J59.3 table group configuration is invalid")
+    group["salt_profile_id"] = "j59-two-buckets"
+    authentication = configuration.get("authentication")
+    if isinstance(authentication, dict):
+        authentication["session_slots"] = 64
+        authentication["maximum_identity_containers"] = 64
+        auth_control = authentication.get("auth_control")
+        if not isinstance(auth_control, dict):
+            raise FixtureError("J59.3 auth-control configuration is invalid")
+        auth_control["salt_profile_id"] = "j59-two-buckets"
+    system_table = group.get("system_table")
+    if not isinstance(system_table, dict):
+        raise FixtureError("J59.3 system-table configuration is invalid")
+    system_table["split_keys_hex"] = ["0001"]
+    history_candidates = group.get("history_candidates")
+    if not isinstance(history_candidates, list):
+        raise FixtureError("J59.3 history candidates are invalid")
+    for candidate in history_candidates:
+        tables = candidate.get("tables") if isinstance(candidate, dict) else None
+        if not isinstance(tables, list):
+            raise FixtureError("J59.3 history candidate tables are invalid")
+        for table in tables:
+            if not isinstance(table, dict):
+                raise FixtureError("J59.3 history table configuration is invalid")
+            table["split_keys_hex"] = ["0001"]
+    categories = system_table.get("record_categories")
+    if not isinstance(categories, list):
+        raise FixtureError("J59.3 system-table categories are invalid")
+    if "COMPACTION" not in categories:
+        categories.append("COMPACTION")
+    return configuration
+
+
 class FixtureError(RuntimeError):
     """Raised when an actual package or secure service lifecycle step fails."""
 
@@ -467,10 +518,7 @@ class SecureRuntimeFixture:
         })
         group = initialization["table_groups"][0]
         group.update({"hbase_profile_id": "secure-hbase", "identity_provider_id": "hbase"})
-        categories = group["system_table"]["record_categories"]
-        if "COMPACTION" not in categories:
-            categories.append("COMPACTION")
-        return initialization
+        return _normalize_j59_configuration(initialization)
 
     def _server_config(self, values: dict[str, str], endpoint: str, namespace: str,
                        trust_domain: str) -> dict[str, object]:
@@ -481,7 +529,8 @@ class SecureRuntimeFixture:
             "client_port": int(_required(values, "hbase_client_port")),
             "namespace": namespace,
         })
-        config["resources"]["max_concurrent_requests"] = 8
+        config["resources"]["max_concurrent_requests"] = 64
+        config["resources"]["max_scanners_per_table"] = 32
         config["listeners"][0]["port"] = urlsplit_port(endpoint)
         config["listeners"][0]["tls"].update({
             "certificate_file": f"{IMAGE_SECRET_ROOT}/tls/server.crt",
@@ -510,7 +559,7 @@ class SecureRuntimeFixture:
             "principal": _required(values, "background_principal"),
             "credential_reference": "secret://keytabs/background.keytab",
         })
-        return config
+        return _normalize_j59_configuration(config)
 
     def _activation(self, member_id: int) -> dict[str, object]:
         activation = _read_json(ROOT / "config" / "examples" / "m4" / "activation.json")

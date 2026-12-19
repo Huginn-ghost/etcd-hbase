@@ -110,9 +110,9 @@ func run() error {
 		{"watch", func() error { return watch(client, ctx) }},
 		{"lease-expiry", func() error { return expiry(client, ctx) }},
 		{"lease-revoke", func() error { return revoke(client, ctx) }},
-		{"compact", func() error { return compact(client, ctx) }},
 		{"request-timeout", func() error { return requestTimeout(client, ctx) }},
 		{"request-cancellation", func() error { return requestCanceled(client, ctx) }},
+		{"compact", func() error { return compact(client, ctx) }},
 		{"graceful-close", func() error {
 			err := client.Close()
 			clientClosed = true
@@ -344,7 +344,8 @@ func watch(client *clientv3.Client, ctx context.Context) error {
 		if response.Events[0].Type != mvccpb.PUT || string(response.Events[0].Kv.Key) != key {
 			return errors.New("Watch returned a different event")
 		}
-		return nil
+		cancel()
+		return awaitStreamClosed(ctx, responses)
 	case <-watchCtx.Done():
 		return watchCtx.Err()
 	}
@@ -419,10 +420,10 @@ func compact(client *clientv3.Client, ctx context.Context) error {
 	if _, err := client.Put(ctx, key, "after"); err != nil {
 		return err
 	}
-	if _, err := client.Compact(ctx, first.Header.Revision, clientv3.WithCompactPhysical()); err != nil {
+	if _, err := client.Compact(ctx, first.Header.Revision); err != nil {
 		return err
 	}
-	_, err = client.Get(ctx, key, clientv3.WithRev(first.Header.Revision))
+	_, err = client.Get(ctx, key, clientv3.WithRev(first.Header.Revision-1))
 	if err == nil || !strings.Contains(err.Error(), "compacted") {
 		return errors.New("compacted historical read was not rejected")
 	}

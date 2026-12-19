@@ -1553,30 +1553,43 @@ raise SystemExit(7)
         )
         fixture.cluster_id = "1881a572-8eb0-4b24-a953-2607b0e3333f"
         fixture.client_principal = "client@EXAMPLE.COM"
-        self.assertGreaterEqual(
-            fixture._server_config(
-                {
-                    "hbase_quorum": "127.0.0.1",
-                    "hbase_client_port": "16000",
-                    "auth_control_principal": "control@EXAMPLE.COM",
-                    "background_principal": "background@EXAMPLE.COM",
-                },
-                "https://127.0.0.1:23791",
-                "j59_test",
-                "j59-test",
-            )["resources"]["max_concurrent_requests"],
-            8,
+        values = {
+            "hbase_quorum": "127.0.0.1",
+            "hbase_client_port": "16000",
+            "auth_control_principal": "control@EXAMPLE.COM",
+            "background_principal": "background@EXAMPLE.COM",
+        }
+        initialization = fixture._secure_initialization(values, "j59_test")
+        runtime = fixture._server_config(
+            values, "https://127.0.0.1:23791", "j59_test", "j59-test",
         )
-        self.assertIn(
-            "COMPACTION",
-            fixture._secure_initialization(
-                {
-                    "hbase_quorum": "127.0.0.1",
-                    "hbase_client_port": "16000",
-                },
-                "j59_test",
-            )["table_groups"][0]["system_table"]["record_categories"],
-        )
+        for configuration in (initialization, runtime):
+            self.assertIn(
+                "COMPACTION",
+                configuration["table_groups"][0]["system_table"]["record_categories"],
+            )
+            self.assertEqual(2, configuration["salt_profiles"][0]["bucket_count"])
+            self.assertEqual(["0001"], configuration["salt_profiles"][0]["split_keys_hex"])
+            self.assertEqual(["0001"], configuration["table_groups"][0]["system_table"]["split_keys_hex"])
+            for candidate in configuration["table_groups"][0]["history_candidates"]:
+                for table in candidate["tables"]:
+                    self.assertEqual(["0001"], table["split_keys_hex"])
+            self.assertEqual(
+                configuration["salt_profiles"][0]["id"],
+                configuration["table_groups"][0]["salt_profile_id"],
+            )
+            authentication = configuration.get("authentication")
+            if authentication is not None:
+                self.assertEqual(64, authentication["session_slots"])
+                self.assertEqual(64, authentication["maximum_identity_containers"])
+                self.assertEqual(
+                    configuration["salt_profiles"][0]["id"],
+                    authentication["auth_control"]["salt_profile_id"],
+                )
+            resources = configuration.get("resources")
+            if resources is not None:
+                self.assertEqual(64, resources["max_concurrent_requests"])
+                self.assertEqual(32, resources["max_scanners_per_table"])
 
     def test_package_stop_settles_an_exited_leader_before_releasing_ownership(self):
         runner = self._load_runner()
