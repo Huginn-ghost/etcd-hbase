@@ -1025,6 +1025,50 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             log.write_bytes(b"private padding\n" * 10_000 + b"data_readiness=READY\n")
             self.assertTrue(function(log, 0))
 
+    def test_package_startup_retries_one_hbase_initialization_io_failure(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.services = {}
+        transient = runner["FixtureStageError"](
+            "private",
+            "j59-3-fixture:package.readiness-exited",
+            failure_package_category="package.io",
+            failure_package_exit_code=1,
+            failure_package_exception_class="java.io.IOException",
+            failure_package_io_category="hbase-initialization",
+        )
+        with mock.patch.object(
+                fixture, "_start_package_once", side_effect=[transient, None],
+        ) as start, mock.patch.dict(
+                fixture._start_package.__globals__, {"time": mock.Mock()},
+        ):
+            fixture._start_package("https://127.0.0.1:23791")
+        self.assertEqual(2, start.call_count)
+
+    def test_package_startup_does_not_retry_permission_or_linkage_failures(self):
+        runner = self._load_runner()
+        for category, kwargs in (
+            ("package.permission", {"failure_package_exception_class":
+                                    "org.apache.hadoop.hbase.security.AccessDeniedException"}),
+            ("package.linkage", {"failure_package_exception_class": "java.lang.NoSuchMethodError"}),
+        ):
+            with self.subTest(category=category):
+                fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+                fixture.services = {}
+                failure = runner["FixtureStageError"](
+                    "private",
+                    "j59-3-fixture:package.readiness-exited",
+                    failure_package_category=category,
+                    failure_package_exit_code=1,
+                    **kwargs,
+                )
+                with mock.patch.object(
+                        fixture, "_start_package_once", side_effect=failure,
+                ) as start:
+                    with self.assertRaises(runner["FixtureStageError"]):
+                        fixture._start_package("https://127.0.0.1:23791")
+                start.assert_called_once()
+
     def test_package_readiness_marker_can_span_two_read_windows(self):
         runner = self._load_runner()
         function = runner["_log_has_data_readiness"]
