@@ -1251,7 +1251,8 @@ def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
         return "package.unknown"
     try:
         with path.open("rb") as log:
-            log.seek(start_offset)
+            size = os.fstat(log.fileno()).st_size
+            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
             content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
         return "package.unknown"
@@ -1274,7 +1275,8 @@ def _package_log_missing_class(path: Path, start_offset: int | None) -> str | No
         return None
     try:
         with path.open("rb") as log:
-            log.seek(start_offset)
+            size = os.fstat(log.fileno()).st_size
+            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
             content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
         return None
