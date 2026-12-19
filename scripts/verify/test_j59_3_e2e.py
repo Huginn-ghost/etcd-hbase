@@ -698,7 +698,7 @@ class ScenarioReportTest(unittest.TestCase):
             if key != "failure_cause_category"
         }
         wrong_class["failure_class"] = "java-no-such-field"
-        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
             verify.validate_report(wrong_class, "f" * 40, _provenance())
 
     def test_timeout_report_requires_allowlisted_cause_category(self):
@@ -1025,49 +1025,23 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             log.write_bytes(b"private padding\n" * 10_000 + b"data_readiness=READY\n")
             self.assertTrue(function(log, 0))
 
-    def test_package_startup_retries_hbase_initialization_io_failures_with_a_bound(self):
+    def test_package_instances_have_one_owned_start_per_endpoint(self):
         runner = self._load_runner()
         fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
         fixture.services = {}
-        transient = runner["FixtureStageError"](
-            "private",
-            "j59-3-fixture:package.readiness-exited",
-            failure_package_category="package.io",
-            failure_package_exit_code=1,
-            failure_package_exception_class="java.io.IOException",
-            failure_package_io_category="hbase-initialization",
+        fixture.rebuild_evidence = runner["RebuildEvidence"]()
+        fixture._record_client_runs = mock.Mock()
+        fixture._stop_package = mock.Mock()
+        with mock.patch.object(fixture, "_start_package_once") as start, \
+                mock.patch.dict(fixture._exercise_package_instances.__globals__,
+                                {"time": mock.Mock()}):
+            fixture._exercise_package_instances()
+        self.assertEqual(
+            [mock.call("https://127.0.0.1:23791"),
+             mock.call("https://127.0.0.1:23792"),
+             mock.call("https://127.0.0.1:23791")],
+            start.call_args_list,
         )
-        with mock.patch.object(
-                fixture, "_start_package_once", side_effect=[transient, transient, None],
-        ) as start, mock.patch.dict(
-                fixture._start_package.__globals__, {"time": mock.Mock()},
-        ):
-            fixture._start_package("https://127.0.0.1:23791")
-        self.assertEqual(3, start.call_count)
-
-    def test_package_startup_does_not_retry_permission_or_linkage_failures(self):
-        runner = self._load_runner()
-        for category, kwargs in (
-            ("package.permission", {"failure_package_exception_class":
-                                    "org.apache.hadoop.hbase.security.AccessDeniedException"}),
-            ("package.linkage", {"failure_package_exception_class": "java.lang.NoSuchMethodError"}),
-        ):
-            with self.subTest(category=category):
-                fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
-                fixture.services = {}
-                failure = runner["FixtureStageError"](
-                    "private",
-                    "j59-3-fixture:package.readiness-exited",
-                    failure_package_category=category,
-                    failure_package_exit_code=1,
-                    **kwargs,
-                )
-                with mock.patch.object(
-                        fixture, "_start_package_once", side_effect=failure,
-                ) as start:
-                    with self.assertRaises(runner["FixtureStageError"]):
-                        fixture._start_package("https://127.0.0.1:23791")
-                start.assert_called_once()
 
     def test_package_readiness_marker_can_span_two_read_windows(self):
         runner = self._load_runner()
@@ -1081,7 +1055,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
 
     def test_package_exit_diagnostics_are_bounded_to_the_current_process(self):
         runner = self._load_runner()
-        function = runner["_package_log_failure_category"]
+        function = runner["_package_log_diagnostics"]
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
             padding = b"private package output\n" * 5_000
@@ -1092,12 +1066,14 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 b"sensitive=/private/backend token=secret\n"
             )
             offset = len(b"previous process java.lang.ClassNotFoundException\n")
-            self.assertEqual("package.missing-class", function(log, offset))
+            diagnostics = function(log, offset)
             self.assertEqual(
-                "io.etcdhbase.Missing",
-                runner["_package_log_missing_class"](log, offset),
+                ("package.missing-class", "io.etcdhbase.Missing"),
+                (diagnostics.category, diagnostics.missing_class),
             )
-            self.assertEqual("package.unknown", function(log, log.stat().st_size + 1))
+            self.assertEqual(
+                "package.unknown", function(log, log.stat().st_size + 1).category,
+            )
 
     def test_package_permission_failure_exposes_only_a_fixed_resource(self):
         runner = self._load_runner()
@@ -1110,17 +1086,15 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "table=j59e2e_demo:auth-control)\n",
                 encoding="ascii",
             )
-            self.assertEqual(
-                "unknown",
-                runner["_package_log_resource"](log, 0),
-            )
+            diagnostics = runner["_package_log_diagnostics"](log, 0)
+            self.assertEqual("unknown", diagnostics.resource)
             self.assertEqual(
                 "org.apache.hadoop.hbase.security.AccessDeniedException",
-                runner["_package_log_exception_class"](log, 0),
+                diagnostics.exception_class,
             )
             self.assertEqual(
                 ("READ", "auth-control"),
-                runner["_package_log_hbase_access"](log, 0),
+                (diagnostics.hbase_action, diagnostics.hbase_table),
             )
 
     def test_package_linkage_error_exposes_only_class_and_member(self):
@@ -1133,13 +1107,14 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "org.etcdhbase.runtime.Service.run(Ljava/lang/String;)V\n",
                 encoding="ascii",
             )
+            diagnostics = runner["_package_log_diagnostics"](log, 0)
             self.assertEqual(
                 "org.etcdhbase.runtime.Service#run",
-                runner["_package_log_linkage_member"](log, 0),
+                diagnostics.linkage_member,
             )
-            self.assertEqual(
-                "org.etcdhbase.runtime.Service.run(Ljava/lang/String;)V",
-                runner["_package_log_linkage_detail"](log, 0),
+            self.assertNotIn(
+                "Service.run(Ljava/lang/String;)V",
+                repr(diagnostics),
             )
 
     def test_package_io_error_exposes_only_a_fixed_subcategory(self):
@@ -1150,14 +1125,12 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
                 "java.io.IOException: Connection refused private-host\n",
                 encoding="ascii",
             )
+            diagnostics = runner["_package_log_diagnostics"](log, 0)
             self.assertEqual(
-                "connection-refused",
-                runner["_package_log_io_category"](log, 0),
+                ("package.io", "connection-refused"),
+                (diagnostics.category, diagnostics.io_category),
             )
-            self.assertEqual(
-                "Connection refused private-host",
-                runner["_package_log_io_detail"](log, 0),
-            )
+            self.assertNotIn("private-host", repr(diagnostics))
 
     def test_package_exit_report_exposes_only_a_fixed_category(self):
         report = _failure_report(
@@ -1197,6 +1170,9 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             verify.validate_report(unsafe, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_exception_class": "private.backend.Key"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        unsafe = {**report, "failure_package_io_detail": "private-host:2181"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
             verify.validate_report(unsafe, "f" * 40, _provenance())
 
     def test_container_readiness_reads_only_the_bounded_private_log_tail(self):
@@ -1465,9 +1441,9 @@ raise SystemExit(7)
             log = mock.Mock()
             fixture._start_process = mock.Mock(return_value=process)
             fixture._wait_for_tls = mock.Mock()
-            runtime_globals = fixture_type._start_package.__globals__
-            original_open = fixture_type._start_package.__globals__["Path"].open
-            original_offset = fixture_type._start_package.__globals__["_private_log_offset"]
+            runtime_globals = fixture_type._start_package_once.__globals__
+            original_open = fixture_type._start_package_once.__globals__["Path"].open
+            original_offset = fixture_type._start_package_once.__globals__["_private_log_offset"]
             def open_log(path, mode):
                 if mode == "rb":
                     return original_open(path, mode)
@@ -1477,13 +1453,14 @@ raise SystemExit(7)
             def offset(stream):
                 self.assertIs(stream, log)
                 return expected_offset
-            fixture_type._start_package.__globals__["Path"].open = open_log
-            fixture_type._start_package.__globals__["_private_log_offset"] = offset
+            fixture_type._start_package_once.__globals__["Path"].open = open_log
+            fixture_type._start_package_once.__globals__["_private_log_offset"] = offset
             try:
-                fixture._start_package(endpoint)
+                fixture._start_package_once(endpoint)
             finally:
-                fixture_type._start_package.__globals__["Path"].open = original_open
-                fixture_type._start_package.__globals__["_private_log_offset"] = original_offset
+                fixture_type._start_package_once.__globals__["Path"].open = original_open
+                fixture_type._start_package_once.__globals__["_private_log_offset"] = \
+                    original_offset
             self.assertEqual(
                 expected_offset, fixture.services[endpoint].log_offset,
             )

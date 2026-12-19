@@ -90,13 +90,10 @@ HBASE_FAILURE_CATEGORIES = (
 )
 
 
-def _java_tool_options(
-    krb5_config: Path | str, *, diagnose_exceptions: bool = False,
-) -> str:
+def _java_tool_options(krb5_config: Path | str) -> str:
     return (
         f"-Djava.security.krb5.conf={krb5_config} "
         "-Dzookeeper.registry.async.get.timeout=30000 "
-        f"{'-Xlog:exceptions=info ' if diagnose_exceptions else ''}"
         f"{HBASE_JAVA21_OPTIONS}"
     )
 
@@ -193,34 +190,27 @@ class FixtureCleanupError(FixtureError):
         self.failure_detail = f"j59-3-fixture:cleanup.{operation}"
 
 
+@dataclass(frozen=True)
+class PackageDiagnostics:
+    category: str = "package.unknown"
+    exit_code: int | None = None
+    missing_class: str | None = None
+    resource: str = "unknown"
+    exception_class: str | None = None
+    hbase_action: str | None = None
+    hbase_table: str | None = None
+    linkage_member: str | None = None
+    io_category: str = "unknown"
+
+
 class FixtureStageError(FixtureError):
     """Attach one allowlisted stage to an otherwise unspecified fixture failure."""
 
     def __init__(self, message: str, failure_detail: str,
-                 failure_package_category: str | None = None,
-                 failure_package_exit_code: int | None = None,
-                 failure_package_missing_class: str | None = None,
-                 failure_package_resource: str | None = None,
-                 failure_package_exception_class: str | None = None,
-                 failure_package_hbase_action: str | None = None,
-                 failure_package_hbase_table: str | None = None,
-                 failure_package_linkage_member: str | None = None,
-                 failure_package_linkage_detail: str | None = None,
-                 failure_package_io_category: str | None = None,
-                 failure_package_io_detail: str | None = None):
+                 package: PackageDiagnostics | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
-        self.failure_package_category = failure_package_category
-        self.failure_package_exit_code = failure_package_exit_code
-        self.failure_package_missing_class = failure_package_missing_class
-        self.failure_package_resource = failure_package_resource
-        self.failure_package_exception_class = failure_package_exception_class
-        self.failure_package_hbase_action = failure_package_hbase_action
-        self.failure_package_hbase_table = failure_package_hbase_table
-        self.failure_package_linkage_member = failure_package_linkage_member
-        self.failure_package_linkage_detail = failure_package_linkage_detail
-        self.failure_package_io_category = failure_package_io_category
-        self.failure_package_io_detail = failure_package_io_detail
+        self.package = package or PackageDiagnostics()
 
 
 @dataclass
@@ -697,40 +687,17 @@ class SecureRuntimeFixture:
 
     def _exercise_package_instances(self) -> None:
         for endpoint in PACKAGE_ENDPOINTS:
-            self._start_package(endpoint)
+            self._start_package_once(endpoint)
         self._record_client_runs("package", PACKAGE_ENDPOINTS, phase="initial")
         first = PACKAGE_ENDPOINTS[0]
         self._stop_package(first)
         time.sleep(7)
-        self._start_package(first)
+        self._start_package_once(first)
         self._record_client_runs("package", (first,), phase="rebuild")
         self.rebuild_evidence.package_endpoint = first
         for endpoint in PACKAGE_ENDPOINTS:
             self._stop_package(endpoint)
         time.sleep(7)
-
-    def _start_package(self, endpoint: str) -> None:
-        for attempt in range(3):
-            try:
-                self._start_package_once(endpoint)
-                return
-            except FixtureStageError as failure:
-                service = self.services.pop(endpoint, None)
-                if service is not None:
-                    service.log.close()
-                retryable = (
-                    attempt < 2
-                    and failure.failure_package_category == "package.io"
-                    and (
-                        failure.failure_package_io_category == "hbase-initialization"
-                        or "ClientCnxn$EndOfStreamException" in
-                            str(failure.failure_package_exception_class)
-                    )
-                )
-                if not retryable:
-                    raise
-                time.sleep(3 * (attempt + 1))
-        raise AssertionError("package startup retry loop did not terminate")
 
     def _start_package_once(self, endpoint: str) -> None:
         runtime = self.runtime_root / "runtime"
@@ -814,7 +781,6 @@ class SecureRuntimeFixture:
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--env", "JAVA_TOOL_OPTIONS=" + _java_tool_options(
                 f"{IMAGE_SECRET_ROOT}/krb5.conf",
-                diagnose_exceptions=True,
             ),
             "--mount", f"type=bind,src={self.image_secrets},dst={IMAGE_SECRET_ROOT},readonly",
             self.image_id, "--config", f"{IMAGE_SECRET_ROOT}/server-{index}.json",
@@ -964,49 +930,13 @@ class SecureRuntimeFixture:
             log.close()
             raise FixtureError(f"{label} could not start") from failure
 
-    def _package_exit_category(self, endpoint: str, log_offset: int | None) -> str:
-        return _package_log_failure_category(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_missing_class(self, endpoint: str, log_offset: int | None) -> str | None:
-        return _package_log_missing_class(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_resource(self, endpoint: str, log_offset: int | None) -> str:
-        return _package_log_resource(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_exception_class(self, endpoint: str, log_offset: int | None) -> str | None:
-        return _package_log_exception_class(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_hbase_access(self, endpoint: str, log_offset: int | None) -> tuple[str | None, str | None]:
-        return _package_log_hbase_access(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_linkage_member(self, endpoint: str, log_offset: int | None) -> str | None:
-        return _package_log_linkage_member(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_linkage_detail(self, endpoint: str, log_offset: int | None) -> str | None:
-        return _package_log_linkage_detail(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_io_category(self, endpoint: str, log_offset: int | None) -> str:
-        return _package_log_io_category(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
-        )
-
-    def _package_io_detail(self, endpoint: str, log_offset: int | None) -> str | None:
-        return _package_log_io_detail(
-            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+    def _package_diagnostics(
+        self, endpoint: str, log_offset: int | None, exit_code: int | None,
+    ) -> PackageDiagnostics:
+        return _package_log_diagnostics(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log",
+            log_offset,
+            exit_code=exit_code,
         )
 
     def _wait_for_tls(
@@ -1019,16 +949,7 @@ class SecureRuntimeFixture:
                 raise FixtureStageError(
                     "published package stopped before serving TLS",
                     "j59-3-fixture:package.tls-exited",
-                    self._package_exit_category(endpoint, log_offset),
-                    process.returncode,
-                    self._package_missing_class(endpoint, log_offset),
-                    self._package_resource(endpoint, log_offset),
-                    self._package_exception_class(endpoint, log_offset),
-                    *self._package_hbase_access(endpoint, log_offset),
-                    self._package_linkage_member(endpoint, log_offset),
-                    self._package_linkage_detail(endpoint, log_offset),
-                    self._package_io_category(endpoint, log_offset),
-                    self._package_io_detail(endpoint, log_offset),
+                    self._package_diagnostics(endpoint, log_offset, process.returncode),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise self._container_runtime_failure(
@@ -1060,16 +981,7 @@ class SecureRuntimeFixture:
                 raise FixtureStageError(
                     "published package stopped before data readiness",
                     "j59-3-fixture:package.readiness-exited",
-                    self._package_exit_category(endpoint, log_offset),
-                    process.returncode,
-                    self._package_missing_class(endpoint, log_offset),
-                    self._package_resource(endpoint, log_offset),
-                    self._package_exception_class(endpoint, log_offset),
-                    *self._package_hbase_access(endpoint, log_offset),
-                    self._package_linkage_member(endpoint, log_offset),
-                    self._package_linkage_detail(endpoint, log_offset),
-                    self._package_io_category(endpoint, log_offset),
-                    self._package_io_detail(endpoint, log_offset),
+                    self._package_diagnostics(endpoint, log_offset, process.returncode),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise self._container_runtime_failure(
@@ -1114,16 +1026,7 @@ class SecureRuntimeFixture:
         return FixtureStageError(
             message,
             failure_detail,
-            _package_log_failure_category(log_path, 0),
-            exit_code,
-            _package_log_missing_class(log_path, 0),
-            _package_log_resource(log_path, 0),
-            _package_log_exception_class(log_path, 0),
-            *_package_log_hbase_access(log_path, 0),
-            _package_log_linkage_member(log_path, 0),
-            _package_log_linkage_detail(log_path, 0),
-            _package_log_io_category(log_path, 0),
-            _package_log_io_detail(log_path, 0),
+            _package_log_diagnostics(log_path, 0, exit_code=exit_code),
         )
 
     def _container_is_running(self, name: str) -> bool:
@@ -1550,22 +1453,45 @@ PACKAGE_FAILURE_PATTERNS = (
 )
 
 
-def _package_log_failure_category(path: Path, start_offset: int | None) -> str:
+def _package_log_snapshot(path: Path, start_offset: int | None) -> bytes | None:
     if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return "package.unknown"
+        return None
     try:
         with path.open("rb") as log:
             size = os.fstat(log.fileno()).st_size
             log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+            return log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
     except OSError:
-        return "package.unknown"
+        return None
+
+
+def _package_failure_category(content: bytes) -> str:
     matches = [
         (match.start(), category)
         for pattern, category in PACKAGE_FAILURE_PATTERNS
         for match in pattern.finditer(content)
     ]
     return max(matches)[1] if matches else "package.unknown"
+
+
+def _package_log_diagnostics(
+    path: Path, start_offset: int | None, *, exit_code: int | None = None,
+) -> PackageDiagnostics:
+    content = _package_log_snapshot(path, start_offset)
+    if content is None:
+        return PackageDiagnostics(exit_code=exit_code)
+    action, table = _package_hbase_access(content)
+    return PackageDiagnostics(
+        category=_package_failure_category(content),
+        exit_code=exit_code,
+        missing_class=_package_missing_class(content),
+        resource=_package_resource(content),
+        exception_class=_package_exception_class(content),
+        hbase_action=action,
+        hbase_table=table,
+        linkage_member=_package_linkage_member(content),
+        io_category=_package_io_category(content),
+    )
 
 
 PACKAGE_MISSING_CLASS_PATTERNS = (
@@ -1578,16 +1504,7 @@ PACKAGE_MISSING_CLASS_PATTERNS = (
 )
 
 
-def _package_log_missing_class(path: Path, start_offset: int | None) -> str | None:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None
+def _package_missing_class(content: bytes) -> str | None:
     matches = [
         match
         for pattern in PACKAGE_MISSING_CLASS_PATTERNS
@@ -1616,16 +1533,7 @@ PACKAGE_RESOURCE_PATTERNS = (
 )
 
 
-def _package_log_resource(path: Path, start_offset: int | None) -> str:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return "unknown"
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return "unknown"
+def _package_resource(content: bytes) -> str:
     for pattern, resource in PACKAGE_RESOURCE_PATTERNS:
         if pattern.search(content):
             return resource
@@ -1639,16 +1547,7 @@ PACKAGE_EXCEPTION_CLASS = re.compile(
 )
 
 
-def _package_log_exception_class(path: Path, start_offset: int | None) -> str | None:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None
+def _package_exception_class(content: bytes) -> str | None:
     classes = []
     for match in PACKAGE_EXCEPTION_CLASS.finditer(content):
         try:
@@ -1671,16 +1570,7 @@ LINKAGE_MEMBER = re.compile(
 )
 
 
-def _package_log_linkage_member(path: Path, start_offset: int | None) -> str | None:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None
+def _package_linkage_member(content: bytes) -> str | None:
     linkage_start = -1
     for marker in (b"NoSuchMethodError", b"NoSuchFieldError"):
         found = content.find(marker)
@@ -1713,33 +1603,6 @@ def _package_log_linkage_member(path: Path, start_offset: int | None) -> str | N
     return None
 
 
-def _package_log_linkage_detail(path: Path, start_offset: int | None) -> str | None:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None
-    for marker in (b"NoSuchMethodError", b"NoSuchFieldError"):
-        found = content.find(marker)
-        if found < 0:
-            continue
-        line = content[found:].splitlines()[0]
-        colon = line.find(b":")
-        if colon < 0:
-            continue
-        try:
-            detail = line[colon + 1:].decode("utf-8", errors="strict").strip()
-        except UnicodeDecodeError:
-            continue
-        if verify._valid_package_linkage_detail(detail):
-            return detail[:300]
-    return None
-
-
 PACKAGE_IO_PATTERNS = (
     (re.compile(rb"Connection refused", re.IGNORECASE), "connection-refused"),
     (re.compile(rb"Connection reset", re.IGNORECASE), "connection-reset"),
@@ -1752,50 +1615,13 @@ PACKAGE_IO_PATTERNS = (
 )
 
 
-def _package_log_io_category(path: Path, start_offset: int | None) -> str:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return "unknown"
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return "unknown"
+def _package_io_category(content: bytes) -> str:
     matches = [
         (match.start(), category)
         for pattern, category in PACKAGE_IO_PATTERNS
         for match in pattern.finditer(content)
     ]
     return max(matches)[1] if matches else "unknown"
-
-
-def _package_log_io_detail(path: Path, start_offset: int | None) -> str | None:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None
-    lines = content.splitlines()
-    for line in reversed(lines):
-        if b"IOException" not in line:
-            continue
-        marker = line.find(b"IOException")
-        colon = line.find(b":", marker)
-        if colon < 0:
-            continue
-        try:
-            detail = line[colon + 1:].decode("utf-8", errors="strict").strip()
-        except UnicodeDecodeError:
-            continue
-        detail = detail[:300]
-        if verify._valid_package_linkage_detail(detail):
-            return detail
-    return None
 
 
 HBASE_ACCESS_ACTION = re.compile(
@@ -1807,18 +1633,7 @@ HBASE_ACCESS_TABLE = re.compile(
 )
 
 
-def _package_log_hbase_access(
-    path: Path, start_offset: int | None,
-) -> tuple[str | None, str | None]:
-    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
-        return None, None
-    try:
-        with path.open("rb") as log:
-            size = os.fstat(log.fileno()).st_size
-            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
-            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
-    except OSError:
-        return None, None
+def _package_hbase_access(content: bytes) -> tuple[str | None, str | None]:
     action_match = HBASE_ACCESS_ACTION.search(content)
     table_match = HBASE_ACCESS_TABLE.search(content)
     action = None
@@ -2148,62 +1963,64 @@ def _safe_failure_detail(failure: Exception) -> str | None:
     return detail
 
 
+def _failure_package(failure: Exception) -> PackageDiagnostics | None:
+    if (not isinstance(failure, FixtureStageError)
+            or failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS):
+        return None
+    return failure.package
+
+
 def _safe_failure_package_category(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None
-    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
-        return None
-    category = failure.failure_package_category
+    category = package.category
     if not isinstance(category, str) or category not in verify.SAFE_PACKAGE_FAILURE_CATEGORIES:
         return "package.unknown"
     return category
 
 
 def _safe_failure_package_exit_code(failure: Exception) -> int | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None
-    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
-        return None
-    exit_code = failure.failure_package_exit_code
+    exit_code = package.exit_code
     return exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else None
 
 
 def _safe_failure_package_missing_class(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None
-    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
+    if package.category != "package.missing-class":
         return None
-    if failure.failure_package_category != "package.missing-class":
-        return None
-    class_name = failure.failure_package_missing_class
+    class_name = package.missing_class
     return class_name if verify._valid_package_class(class_name) else None
 
 
 def _safe_failure_package_resource(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None
-    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
-        return None
-    if failure.failure_package_category not in {
+    if package.category not in {
             "package.input-missing", "package.permission", "package.tls",
     }:
         return None
-    resource = failure.failure_package_resource
+    resource = package.resource
     return resource if resource in verify.SAFE_PACKAGE_RESOURCES else "unknown"
 
 
 def _safe_failure_package_exception_class(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None
-    if failure.failure_detail not in verify.PACKAGE_FAILURE_DETAILS:
-        return None
-    if failure.failure_package_category not in {
+    if package.category not in {
             "package.authentication", "package.backend-unavailable",
             "package.io", "package.linkage", "package.permission", "package.runtime",
             "package.timeout", "package.tls",
     }:
         return None
-    exception_class = failure.failure_package_exception_class
+    exception_class = package.exception_class
     return (
         exception_class
         if verify._valid_package_exception(exception_class) else None
@@ -2213,13 +2030,14 @@ def _safe_failure_package_exception_class(failure: Exception) -> str | None:
 def _safe_failure_package_hbase_access(
     failure: Exception,
 ) -> tuple[str | None, str | None]:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None:
         return None, None
-    if failure.failure_package_exception_class != \
+    if package.exception_class != \
             "org.apache.hadoop.hbase.security.AccessDeniedException":
         return None, None
-    action = failure.failure_package_hbase_action
-    table = failure.failure_package_hbase_table
+    action = package.hbase_action
+    table = package.hbase_table
     if action not in verify.SAFE_PACKAGE_HBASE_ACTIONS:
         action = "unknown"
     if table not in verify.SAFE_PACKAGE_HBASE_TABLES:
@@ -2228,43 +2046,20 @@ def _safe_failure_package_hbase_access(
 
 
 def _safe_failure_package_linkage_member(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if package is None or package.category != "package.linkage":
         return None
-    if failure.failure_package_category != "package.linkage":
-        return None
-    member = failure.failure_package_linkage_member
+    member = package.linkage_member
     return member if verify._valid_package_linkage_member(member) else None
 
 
-def _safe_failure_package_linkage_detail(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
-        return None
-    if failure.failure_package_exception_class not in {
-            "java.lang.NoSuchMethodError", "java.lang.NoSuchFieldError",
-    }:
-        return None
-    detail = failure.failure_package_linkage_detail
-    return detail if verify._valid_package_linkage_detail(detail) else None
-
-
 def _safe_failure_package_io_category(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
+    package = _failure_package(failure)
+    if (package is None or package.category != "package.io"
+            or package.exception_class != "java.io.IOException"):
         return None
-    if (failure.failure_package_category != "package.io"
-            or failure.failure_package_exception_class != "java.io.IOException"):
-        return None
-    category = failure.failure_package_io_category
+    category = package.io_category
     return category if category in verify.SAFE_PACKAGE_IO_CATEGORIES else "unknown"
-
-
-def _safe_failure_package_io_detail(failure: Exception) -> str | None:
-    if not isinstance(failure, FixtureStageError):
-        return None
-    if (failure.failure_package_category != "package.io"
-            or failure.failure_package_exception_class != "java.io.IOException"):
-        return None
-    detail = failure.failure_package_io_detail
-    return detail if verify._valid_package_linkage_detail(detail) else None
 
 
 def _safe_failure_cause_category(failure: Exception) -> str | None:
@@ -2477,9 +2272,7 @@ def _write_failure_report(
         _safe_failure_package_hbase_access(failure)
     )
     failure_package_linkage_member = _safe_failure_package_linkage_member(failure)
-    failure_package_linkage_detail = _safe_failure_package_linkage_detail(failure)
     failure_package_io_category = _safe_failure_package_io_category(failure)
-    failure_package_io_detail = _safe_failure_package_io_detail(failure)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -2497,9 +2290,7 @@ def _write_failure_report(
             failure_package_hbase_action=failure_package_hbase_action,
             failure_package_hbase_table=failure_package_hbase_table,
             failure_package_linkage_member=failure_package_linkage_member,
-            failure_package_linkage_detail=failure_package_linkage_detail,
             failure_package_io_category=failure_package_io_category,
-            failure_package_io_detail=failure_package_io_detail,
         ),
         0o600,
     )
@@ -2511,9 +2302,7 @@ def _write_failure_report(
         failure_package_exception_class,
         failure_package_hbase_action, failure_package_hbase_table,
         failure_package_linkage_member,
-        failure_package_linkage_detail,
         failure_package_io_category,
-        failure_package_io_detail,
     )
 
 
@@ -2529,9 +2318,7 @@ def _format_failure(
     failure_package_hbase_action: str | None,
     failure_package_hbase_table: str | None,
     failure_package_linkage_member: str | None,
-    failure_package_linkage_detail: str | None,
     failure_package_io_category: str | None,
-    failure_package_io_detail: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -2571,25 +2358,16 @@ def _format_failure(
         f" [package-linkage={failure_package_linkage_member}]"
         if failure_package_linkage_member is not None else ""
     )
-    package_linkage_detail_suffix = (
-        f" [package-linkage-detail={failure_package_linkage_detail}]"
-        if failure_package_linkage_detail is not None else ""
-    )
     package_io_suffix = (
         f" [package-io={failure_package_io_category}]"
         if failure_package_io_category is not None else ""
-    )
-    package_io_detail_suffix = (
-        f" [package-io-detail={failure_package_io_detail}]"
-        if failure_package_io_detail is not None else ""
     )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
         f"{package_missing_suffix}{package_resource_suffix}{package_exception_suffix}"
-        f"{package_hbase_suffix}{package_linkage_suffix}{package_linkage_detail_suffix}"
-        f"{package_io_suffix}{package_io_detail_suffix}"
+        f"{package_hbase_suffix}{package_linkage_suffix}{package_io_suffix}"
     )
 
 
