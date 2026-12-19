@@ -255,7 +255,8 @@ final class M3FreshTableCreator {
     TableDescriptor descriptor = planned.descriptor();
     if (table.recordCategories().contains(
         io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.COMPACTION)) {
-      descriptor = plan.system().withCompactionCapability(descriptor);
+      descriptor = plan.system().withGcFencingCapability(
+          plan.system().withCompactionCapability(descriptor));
     }
     String manifest = SchemaCapabilityManifest.of(capabilities).encode();
     descriptor = TableDescriptorBuilder.newBuilder(descriptor)

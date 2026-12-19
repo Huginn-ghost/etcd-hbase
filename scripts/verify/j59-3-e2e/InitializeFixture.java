@@ -427,7 +427,7 @@ public final class InitializeFixture {
       for (var schema : plan.source().tables()) {
         var table = TableName.valueOf(plan.source().namespace(), schema.tableName());
         grant(admin, table, shortPrincipal(clientPrincipal), Permission.Action.READ, Permission.Action.WRITE,
-            Permission.Action.EXEC);
+            Permission.Action.EXEC, Permission.Action.ADMIN);
         grant(admin, table, shortPrincipal(servicePrincipal),
             Permission.Action.READ, Permission.Action.WRITE,
             Permission.Action.CREATE, Permission.Action.ADMIN);

@@ -64,6 +64,7 @@ class M3FreshTableCreatorTest {
 
     TableDescriptor descriptor = admin.descriptors.get(plan.system().table());
     assertTrue(plan.system().supportsCompaction(descriptor));
+    assertTrue(plan.system().supportsGcFencing(descriptor));
     assertSystemCapabilityManifest(plan, descriptor);
   }
 
