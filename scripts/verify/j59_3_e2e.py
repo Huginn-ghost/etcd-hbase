@@ -1439,9 +1439,7 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_package_hbase_action: str | None = None,
                    failure_package_hbase_table: str | None = None,
                    failure_package_linkage_member: str | None = None,
-                   failure_package_linkage_detail: str | None = None,
-                   failure_package_io_category: str | None = None,
-                   failure_package_io_detail: str | None = None) -> dict[str, object]:
+                   failure_package_io_category: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1521,10 +1519,6 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
         if (failure_package_category == "package.linkage"
                 and _valid_package_linkage_member(failure_package_linkage_member)):
             report["failure_package_linkage_member"] = failure_package_linkage_member
-        if (failure_package_exception_class in {
-                "java.lang.NoSuchMethodError", "java.lang.NoSuchFieldError",
-        } and _valid_package_linkage_detail(failure_package_linkage_detail)):
-            report["failure_package_linkage_detail"] = failure_package_linkage_detail
         if (failure_package_category == "package.io"
                 and failure_package_exception_class == "java.io.IOException"):
             report["failure_package_io_category"] = (
@@ -1532,8 +1526,6 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 if failure_package_io_category in SAFE_PACKAGE_IO_CATEGORIES
                 else "unknown"
             )
-            if _valid_package_linkage_detail(failure_package_io_detail):
-                report["failure_package_io_detail"] = failure_package_io_detail
     return report
 
 
@@ -1598,281 +1590,176 @@ def _valid_package_linkage_member(value: object) -> bool:
     )
 
 
-def _valid_package_linkage_detail(value: object) -> bool:
+def _failure_report_allowed_fields(
+    report: dict[str, object], expected_identity: dict[str, object],
+) -> set[str]:
+    allowed = set(expected_identity) | {
+        "status", "failure_stage", "failure_class", "failure_detail",
+    }
+    if report.get("cleanup_detail") in CLEANUP_FAILURE_DETAILS:
+        allowed.add("cleanup_detail")
+    failure_class = report.get("failure_class")
+    failure_stage = report.get("failure_stage")
+    if failure_class == "java-timeout":
+        allowed.add("failure_cause_category")
+        for field in ("failure_java_exception", "failure_missing_java_class"):
+            if field in report:
+                allowed.add(field)
+        if report.get("failure_detail") == TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
+            allowed.add("failure_hbase_state")
+    if (failure_class == "command-exit"
+            and isinstance(failure_stage, str)
+            and failure_stage in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE):
+        allowed.add("failure_command_category")
+    if report.get("failure_detail") in PACKAGE_FAILURE_DETAILS:
+        allowed.add("failure_package_category")
+        allowed.update(field for field in (
+            "failure_package_exit_code", "failure_package_missing_class",
+            "failure_package_resource", "failure_package_exception_class",
+            "failure_package_hbase_action", "failure_package_hbase_table",
+            "failure_package_linkage_member", "failure_package_io_category",
+        ) if field in report)
+    return allowed
+
+
+def _valid_failure_report_core(report: dict[str, object]) -> bool:
+    failure_stage = report.get("failure_stage")
+    failure_class = report.get("failure_class")
+    failure_detail = report.get("failure_detail")
+    if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
+            or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES):
+        return False
+    if failure_detail is not None and not _valid_failure_detail(failure_class, failure_detail):
+        return False
+    if report.get("cleanup_detail") not in (None, *CLEANUP_FAILURE_DETAILS):
+        return False
+    cause = report.get("failure_cause_category")
+    if failure_class == "java-timeout" and cause not in SAFE_TIMEOUT_CAUSE_CATEGORIES:
+        return False
+    state = report.get("failure_hbase_state")
+    if failure_detail == TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
+        if state not in SAFE_TIMEOUT_HBASE_STATES:
+            return False
+    elif state is not None:
+        return False
+    java_exception = report.get("failure_java_exception")
+    if java_exception is not None and (
+            failure_class != "java-timeout"
+            or not _valid_timeout_exception_class(java_exception)):
+        return False
+    missing_class = report.get("failure_missing_java_class")
+    if missing_class is not None and (
+            failure_class != "java-timeout"
+            or java_exception not in MISSING_CLASS_EXCEPTION_TYPES
+            or not _valid_timeout_missing_java_class(missing_class)):
+        return False
+    command_category = report.get("failure_command_category")
+    if command_category is None:
+        return failure_class != "command-exit" or \
+            failure_stage not in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE
     return (
-        isinstance(value, str)
-        and 1 <= len(value) <= 300
-        and all(
-            character in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-            "0123456789_$./;()[],:<>?' -"
-            for character in value
+        failure_class == "command-exit"
+        and failure_stage in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE
+        and command_category in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE[failure_stage]
+    )
+
+
+def _valid_package_failure_report(report: dict[str, object]) -> bool:
+    package_fields = {
+        "failure_package_category", "failure_package_exit_code",
+        "failure_package_missing_class", "failure_package_resource",
+        "failure_package_exception_class", "failure_package_hbase_action",
+        "failure_package_hbase_table", "failure_package_linkage_member",
+        "failure_package_io_category",
+    }
+    failure_detail = report.get("failure_detail")
+    if failure_detail not in PACKAGE_FAILURE_DETAILS:
+        return not any(field in report for field in package_fields)
+    category = report.get("failure_package_category")
+    if category not in SAFE_PACKAGE_FAILURE_CATEGORIES:
+        return False
+    exit_code = report.get("failure_package_exit_code")
+    if exit_code is not None and (type(exit_code) is not int or not 0 <= exit_code <= 255):
+        return False
+    missing_class = report.get("failure_package_missing_class")
+    if missing_class is not None and (
+            category != "package.missing-class" or not _valid_package_class(missing_class)):
+        return False
+    resource = report.get("failure_package_resource")
+    if resource is not None and (
+            category not in {"package.input-missing", "package.permission", "package.tls"}
+            or resource not in SAFE_PACKAGE_RESOURCES):
+        return False
+    exception = report.get("failure_package_exception_class")
+    exception_categories = {
+        "package.authentication", "package.backend-unavailable", "package.io",
+        "package.linkage", "package.permission", "package.runtime",
+        "package.timeout", "package.tls",
+    }
+    if exception is not None and (
+            category not in exception_categories or not _valid_package_exception(exception)):
+        return False
+    action = report.get("failure_package_hbase_action")
+    table = report.get("failure_package_hbase_table")
+    if (action is None) != (table is None):
+        return False
+    if action is not None and (
+            exception != "org.apache.hadoop.hbase.security.AccessDeniedException"
+            or action not in SAFE_PACKAGE_HBASE_ACTIONS
+            or table not in SAFE_PACKAGE_HBASE_TABLES):
+        return False
+    linkage = report.get("failure_package_linkage_member")
+    if linkage is not None and (
+            category != "package.linkage" or not _valid_package_linkage_member(linkage)):
+        return False
+    io_category = report.get("failure_package_io_category")
+    return io_category is None or (
+        category == "package.io" and exception == "java.io.IOException"
+        and io_category in SAFE_PACKAGE_IO_CATEGORIES
+    )
+
+
+def _failed_report_message(report: dict[str, object]) -> str:
+    labels = (
+        ("cleanup_detail", "cleanup"),
+        ("failure_cause_category", "cause"),
+        ("failure_hbase_state", "hbase-state"),
+        ("failure_java_exception", "exception"),
+        ("failure_missing_java_class", "missing-class"),
+        ("failure_command_category", "command-category"),
+        ("failure_package_category", "package-category"),
+        ("failure_package_exit_code", "package-exit"),
+        ("failure_package_missing_class", "package-missing-class"),
+        ("failure_package_resource", "package-resource"),
+        ("failure_package_exception_class", "package-exception"),
+        ("failure_package_linkage_member", "package-linkage"),
+        ("failure_package_io_category", "package-io"),
+    )
+    suffixes = [
+        f" [{label}={report[field]}]" for field, label in labels if field in report
+    ]
+    if "failure_package_hbase_action" in report:
+        suffixes.append(
+            " [package-hbase="
+            + str(report["failure_package_hbase_action"])
+            + ":"
+            + str(report["failure_package_hbase_table"])
+            + "]"
         )
-        and not any(token in value.casefold() for token in (
-            "password", "secret", "token=", "/home/", "/private/",
-        ))
+    return (
+        f"J59.3 runtime verification failed at {report['failure_stage']} "
+        f"({report['failure_class']})"
+        + (f" [{report['failure_detail']}]" if report.get("failure_detail") else "")
+        + "".join(suffixes)
     )
 
 
 def _reject_failed_report(report: dict[str, object], expected_identity: dict[str, object]) -> None:
-    allowed_fields = set(expected_identity) | {
-        "status", "failure_stage", "failure_class", "failure_detail",
-    }
-    if report.get("cleanup_detail") in CLEANUP_FAILURE_DETAILS:
-        allowed_fields.add("cleanup_detail")
-    failure_class = report.get("failure_class")
-    if failure_class == "java-timeout":
-        allowed_fields.add("failure_cause_category")
-    failure_stage = report.get("failure_stage")
-    if (isinstance(failure_stage, str)
-            and failure_stage in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE
-            and failure_class == "command-exit"):
-        allowed_fields.add("failure_command_category")
-    if "failure_java_exception" in report and failure_class == "java-timeout":
-        allowed_fields.add("failure_java_exception")
-    if "failure_missing_java_class" in report and failure_class == "java-timeout":
-        allowed_fields.add("failure_missing_java_class")
-    if report.get("failure_detail") == TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
-        allowed_fields.add("failure_hbase_state")
-    if report.get("failure_detail") in PACKAGE_FAILURE_DETAILS:
-        allowed_fields.add("failure_package_category")
-        if "failure_package_exit_code" in report:
-            allowed_fields.add("failure_package_exit_code")
-        if "failure_package_missing_class" in report:
-            allowed_fields.add("failure_package_missing_class")
-        if "failure_package_resource" in report:
-            allowed_fields.add("failure_package_resource")
-        if "failure_package_exception_class" in report:
-            allowed_fields.add("failure_package_exception_class")
-        if "failure_package_hbase_action" in report:
-            allowed_fields.add("failure_package_hbase_action")
-        if "failure_package_hbase_table" in report:
-            allowed_fields.add("failure_package_hbase_table")
-        if "failure_package_linkage_member" in report:
-            allowed_fields.add("failure_package_linkage_member")
-        if "failure_package_linkage_detail" in report:
-            allowed_fields.add("failure_package_linkage_detail")
-        if "failure_package_io_category" in report:
-            allowed_fields.add("failure_package_io_category")
-        if "failure_package_io_detail" in report:
-            allowed_fields.add("failure_package_io_detail")
-    if set(report) != allowed_fields:
+    if set(report) != _failure_report_allowed_fields(report, expected_identity):
         raise E2EError("J59.3 failure report has missing or unapproved fields")
-    failure_detail = report.get("failure_detail")
-    cause_category = report.get("failure_cause_category")
-    hbase_state = report.get("failure_hbase_state")
-    command_category = report.get("failure_command_category")
-    valid_detail = failure_detail is None or (
-        isinstance(failure_class, str)
-        and _valid_failure_detail(failure_class, failure_detail)
-    )
-    valid_cause_category = failure_class != "java-timeout" or (
-        isinstance(cause_category, str) and cause_category in SAFE_TIMEOUT_CAUSE_CATEGORIES
-    )
-    valid_hbase_state = failure_detail != TABLE_GROUP_CREATE_TIMEOUT_DETAIL or (
-        isinstance(hbase_state, str) and hbase_state in SAFE_TIMEOUT_HBASE_STATES
-    )
-    valid_java_exception = "failure_java_exception" not in report or (
-        failure_class == "java-timeout"
-        and _valid_timeout_exception_class(report.get("failure_java_exception"))
-    )
-    valid_missing_java_class = "failure_missing_java_class" not in report or (
-        failure_class == "java-timeout"
-        and report.get("failure_java_exception") in MISSING_CLASS_EXCEPTION_TYPES
-        and _valid_timeout_missing_java_class(report.get("failure_missing_java_class"))
-    )
-    allowed_command_categories = (
-        SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE.get(failure_stage)
-        if isinstance(failure_stage, str) else None
-    )
-    valid_command_category = (
-        failure_class != "command-exit"
-        or allowed_command_categories is None
-        or (
-            isinstance(command_category, str)
-            and command_category in allowed_command_categories
-        )
-    )
-    cleanup_detail = report.get("cleanup_detail")
-    valid_cleanup_detail = cleanup_detail is None or cleanup_detail in CLEANUP_FAILURE_DETAILS
-    package_category = report.get("failure_package_category")
-    valid_package_category = (
-        package_category is None
-        or failure_detail not in PACKAGE_FAILURE_DETAILS
-        or (
-            isinstance(package_category, str)
-            and package_category in SAFE_PACKAGE_FAILURE_CATEGORIES
-        )
-    )
-    package_exit_code = report.get("failure_package_exit_code")
-    valid_package_exit_code = (
-        package_exit_code is None
-        or failure_detail not in PACKAGE_FAILURE_DETAILS
-        or (type(package_exit_code) is int and 0 <= package_exit_code <= 255)
-    )
-    package_missing_class = report.get("failure_package_missing_class")
-    valid_package_missing_class = (
-        package_missing_class is None
-        or failure_detail not in PACKAGE_FAILURE_DETAILS
-        or (
-            package_category == "package.missing-class"
-            and _valid_package_class(package_missing_class)
-        )
-    )
-    package_resource = report.get("failure_package_resource")
-    valid_package_resource = (
-        package_resource is None
-        or failure_detail not in PACKAGE_FAILURE_DETAILS
-        or (
-            package_category in {
-                "package.input-missing", "package.permission", "package.tls",
-            }
-            and isinstance(package_resource, str)
-            and package_resource in SAFE_PACKAGE_RESOURCES
-        )
-    )
-    package_exception = report.get("failure_package_exception_class")
-    valid_package_exception = (
-        package_exception is None
-        or failure_detail not in PACKAGE_FAILURE_DETAILS
-        or (
-            package_category in {
-                "package.authentication", "package.backend-unavailable",
-                "package.io", "package.linkage", "package.permission", "package.runtime",
-                "package.timeout", "package.tls",
-            }
-            and _valid_package_exception(package_exception)
-        )
-    )
-    package_hbase_action = report.get("failure_package_hbase_action")
-    package_hbase_table = report.get("failure_package_hbase_table")
-    valid_package_hbase_access = (
-        package_hbase_action is None
-        or (
-            package_exception ==
-                "org.apache.hadoop.hbase.security.AccessDeniedException"
-            and isinstance(package_hbase_action, str)
-            and package_hbase_action in SAFE_PACKAGE_HBASE_ACTIONS
-            and isinstance(package_hbase_table, str)
-            and package_hbase_table in SAFE_PACKAGE_HBASE_TABLES
-        )
-    )
-    package_linkage_member = report.get("failure_package_linkage_member")
-    valid_package_linkage_member = (
-        package_linkage_member is None
-        or (
-            package_category == "package.linkage"
-            and _valid_package_linkage_member(package_linkage_member)
-        )
-    )
-    package_linkage_detail = report.get("failure_package_linkage_detail")
-    valid_package_linkage_detail = (
-        package_linkage_detail is None
-        or (
-            package_exception in {
-                "java.lang.NoSuchMethodError", "java.lang.NoSuchFieldError",
-            }
-            and _valid_package_linkage_detail(package_linkage_detail)
-        )
-    )
-    package_io_category = report.get("failure_package_io_category")
-    valid_package_io_category = (
-        package_io_category is None
-        or (
-            package_category == "package.io"
-            and package_exception == "java.io.IOException"
-            and package_io_category in SAFE_PACKAGE_IO_CATEGORIES
-        )
-    )
-    package_io_detail = report.get("failure_package_io_detail")
-    valid_package_io_detail = (
-        package_io_detail is None
-        or (
-            package_category == "package.io"
-            and package_exception == "java.io.IOException"
-            and _valid_package_linkage_detail(package_io_detail)
-        )
-    )
-    if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
-            or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
-            or not valid_detail or not valid_cause_category or not valid_hbase_state
-            or not valid_java_exception or not valid_missing_java_class
-            or not valid_command_category or not valid_cleanup_detail
-            or not valid_package_category or not valid_package_exit_code):
+    if not _valid_failure_report_core(report) or not _valid_package_failure_report(report):
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_missing_class:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_resource:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_exception:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_hbase_access:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_linkage_member:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_linkage_detail:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_io_category:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    if not valid_package_io_detail:
-        raise E2EError("J59.3 failure diagnostics contain unapproved values")
-    detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
-    cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
-    hbase_state_suffix = f" [hbase-state={hbase_state}]" if hbase_state is not None else ""
-    java_exception = report.get("failure_java_exception")
-    exception_suffix = f" [exception={java_exception}]" if java_exception is not None else ""
-    missing_class = report.get("failure_missing_java_class")
-    missing_class_suffix = f" [missing-class={missing_class}]" if missing_class is not None else ""
-    command_category_suffix = (f" [command-category={command_category}]"
-                               if command_category is not None else "")
-    package_category_suffix = (f" [package-category={package_category}]"
-                               if package_category is not None else "")
-    package_exit_code = report.get("failure_package_exit_code")
-    package_exit_suffix = (f" [package-exit={package_exit_code}]"
-                           if package_exit_code is not None else "")
-    package_missing_suffix = (
-        f" [package-missing-class={report['failure_package_missing_class']}]"
-        if report.get("failure_package_missing_class") else ""
-    )
-    package_resource_suffix = (
-        f" [package-resource={report['failure_package_resource']}]"
-        if report.get("failure_package_resource") else ""
-    )
-    package_exception_suffix = (
-        f" [package-exception={report['failure_package_exception_class']}]"
-        if report.get("failure_package_exception_class") else ""
-    )
-    package_hbase_suffix = (
-        f" [package-hbase={report['failure_package_hbase_action']}:"
-        f"{report['failure_package_hbase_table']}]"
-        if report.get("failure_package_hbase_action") else ""
-    )
-    package_linkage_suffix = (
-        f" [package-linkage={report['failure_package_linkage_member']}]"
-        if report.get("failure_package_linkage_member") else ""
-    )
-    package_linkage_detail_suffix = (
-        f" [package-linkage-detail={report['failure_package_linkage_detail']}]"
-        if report.get("failure_package_linkage_detail") else ""
-    )
-    package_io_suffix = (
-        f" [package-io={report['failure_package_io_category']}]"
-        if report.get("failure_package_io_category") else ""
-    )
-    package_io_detail_suffix = (
-        f" [package-io-detail={report['failure_package_io_detail']}]"
-        if report.get("failure_package_io_detail") else ""
-    )
-    cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
-    raise E2EError(
-        f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
-        f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
-        f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
-        f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
-        f"{package_resource_suffix}{package_exception_suffix}{package_hbase_suffix}"
-        f"{package_linkage_suffix}{package_linkage_detail_suffix}{package_io_suffix}"
-        f"{package_io_detail_suffix}"
-    )
-
+    raise E2EError(_failed_report_message(report))
 
 def _validate_digest_inventory(value: object) -> None:
     if not isinstance(value, dict) or not value:
@@ -1958,9 +1845,6 @@ def run_client(
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=480,
             )
             if completed.returncode != 0:
-                diagnostic = completed.stderr.decode("utf-8", errors="replace").strip()
-                if diagnostic:
-                    print("J59.3 client stderr:", diagnostic[:1024], file=sys.stderr)
                 failed_scenario = _failed_client_scenario(result_file)
                 suffix = f": {failed_scenario}" if failed_scenario else ""
                 raise E2EError("one or more pinned Go client scenarios failed" + suffix)
