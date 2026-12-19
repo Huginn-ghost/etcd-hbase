@@ -597,7 +597,10 @@ class SecureRuntimeFixture:
         log = log_path.open("ab")
         log_offset = _private_log_offset(log)
         environment = dict(os.environ)
-        environment["JAVA_TOOL_OPTIONS"] = f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'}"
+        environment["JAVA_TOOL_OPTIONS"] = (
+            f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
+            "-Xlog:exceptions=info"
+        )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
                    "--m3-config", str(self._activation_path(endpoint))]
         process = self._start_process(command, runtime, environment, log, "published package")
@@ -1207,7 +1210,14 @@ PACKAGE_FAILURE_PATTERNS = (
     (re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)\b"),
      "package.missing-class"),
     (re.compile(rb"\bUnsatisfiedLinkError\b"), "package.native-link"),
+    (re.compile(rb"\b(?:LoginException|GSSException|AuthenticationException)\b"),
+     "package.authentication"),
+    (re.compile(rb"\b(?:ConnectionLossException|NoServerForRegionException|"
+                rb"NotServingRegionException|RegionServerNotOnlineException|"
+                rb"RegionOfflineException)\b"), "package.backend-unavailable"),
     (re.compile(rb"\b(?:BindException|Address already in use)\b"), "package.bind-failed"),
+    (re.compile(rb"\b(?:SocketTimeoutException|TimeoutException|"
+                rb"RetriesExhaustedException|CallTimeoutException)\b"), "package.timeout"),
     (re.compile(rb"\b(?:SSLHandshakeException|SSLException|CertificateException|"
                 rb"CertPathValidatorException)\b"), "package.tls"),
     (re.compile(rb"\b(?:NoSuchFileException|FileNotFoundException)\b"),
@@ -1222,6 +1232,8 @@ PACKAGE_FAILURE_PATTERNS = (
                 rb"IllegalArgumentException|InvalidConfigurationException)\b"),
      "package.config-invalid"),
     (re.compile(rb"\b(?:RuntimeException|IllegalStateException)\b"), "package.runtime"),
+    (re.compile(rb"\b(?:IOException|UncheckedIOException|ExecutionException)\b"),
+     "package.io"),
 )
 
 
