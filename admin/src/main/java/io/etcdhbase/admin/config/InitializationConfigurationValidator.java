@@ -134,8 +134,15 @@ public final class InitializationConfigurationValidator {
     Set<RecordCategory> categories = categorySet(group.systemTable().recordCategories());
     Set<RecordCategory> withResults = EnumSet.copyOf(SYSTEM_CATEGORIES);
     withResults.add(RecordCategory.RESULT);
+    Set<RecordCategory> withCompaction = EnumSet.copyOf(SYSTEM_CATEGORIES);
+    withCompaction.add(RecordCategory.COMPACTION);
+    Set<RecordCategory> withResultsAndCompaction = EnumSet.copyOf(withResults);
+    withResultsAndCompaction.add(RecordCategory.COMPACTION);
     require(
-        categories.equals(SYSTEM_CATEGORIES) || categories.equals(withResults),
+        categories.equals(SYSTEM_CATEGORIES)
+            || categories.equals(withResults)
+            || categories.equals(withCompaction)
+            || categories.equals(withResultsAndCompaction),
         "system table must cover the system record categories");
     require(group.historyCandidates().size() == 2, "both history layout candidates are required");
     Set<HistoryLayout> layouts = EnumSet.noneOf(HistoryLayout.class);

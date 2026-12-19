@@ -1942,7 +1942,11 @@ def run_client(
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=480,
             )
             if completed.returncode != 0:
-                raise E2EError("one or more pinned Go client scenarios failed")
+                detail = completed.stderr.decode("utf-8", errors="replace").strip()
+                raise E2EError(
+                    "one or more pinned Go client scenarios failed"
+                    + (f": {detail[:512]}" if detail else ""),
+                )
             return completed.returncode
     except (OSError, subprocess.SubprocessError) as failure:
         raise E2EError("pinned Go client execution could not be completed") from failure

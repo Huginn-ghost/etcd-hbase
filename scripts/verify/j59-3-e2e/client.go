@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -241,11 +242,29 @@ func keepAlive(client *clientv3.Client, ctx context.Context) error {
 		cancel()
 		_, err = client.Revoke(ctx, lease.ID)
 		revoked = err == nil
-		return err
+		if err != nil {
+			return err
+		}
+		return awaitStreamClosed(ctx, responses)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-keepAliveContext.Done():
 		return keepAliveContext.Err()
+	}
+}
+
+func awaitStreamClosed[T any](ctx context.Context, responses <-chan T) error {
+	closed, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		select {
+		case _, open := <-responses:
+			if !open {
+				return nil
+			}
+		case <-closed.Done():
+			return errors.New("stream did not close within its bound")
+		}
 	}
 }
 
@@ -255,7 +274,7 @@ func authenticateRejected(endpoint string, roots *x509.CertPool, username string
 		return errors.New("temporary rejection credential could not be generated")
 	}
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints: []string{endpoint}, Username: username, Password: invalidPassword,
+		Endpoints:   []string{endpoint},
 		DialTimeout: 5 * time.Second,
 		TLS:         &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 	})
@@ -266,8 +285,8 @@ func authenticateRejected(endpoint string, roots *x509.CertPool, username string
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err = client.Auth.Authenticate(ctx, username, invalidPassword)
-	if err == nil || status.Code(err) != codes.Unauthenticated {
-		return errors.New("invalid credentials did not produce an authentication rejection")
+	if err == nil || rpctypes.Error(err) != rpctypes.ErrAuthFailed {
+		return errors.New("invalid credentials did not produce the etcd authentication rejection")
 	}
 	return nil
 }
@@ -298,8 +317,18 @@ func watch(client *clientv3.Client, ctx context.Context) error {
 	responses := client.Watch(watchCtx, key, clientv3.WithCreatedNotify())
 	select {
 	case response, open := <-responses:
-		if !open || response.Err() != nil || !response.Created {
-			return errors.New("Watch did not confirm creation")
+		if !open {
+			return errors.New("Watch closed before confirming creation")
+		}
+		if response.Err() != nil {
+			return fmt.Errorf("Watch creation failed: %w", response.Err())
+		}
+		if !response.Created {
+			return fmt.Errorf(
+				"Watch did not confirm creation: canceled=%t compact_revision=%d",
+				response.Canceled,
+				response.CompactRevision,
+			)
 		}
 	case <-watchCtx.Done():
 		return watchCtx.Err()

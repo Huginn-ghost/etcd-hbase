@@ -36,9 +36,16 @@ SERVICE_UID = 65532
 SERVICE_GID = 65532
 STARTUP_TIMEOUT_SECONDS = 360
 SHUTDOWN_TIMEOUT_SECONDS = 45
+OWNER_INSTANCE_IDS = ("j59-owner-1", "j59-owner-2")
+OWNER_FORWARDING_PORTS = (23891, 23892)
 MAX_HBASE_DIAGNOSTIC_BYTES = 512 * 1024
 MAX_COMMAND_DIAGNOSTIC_BYTES = 64 * 1024
 MAX_CONTAINER_LOG_LINES = 1000
+HBASE_JAVA21_OPTIONS = (
+    "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED "
+    "--add-opens=java.base/java.nio=ALL-UNNAMED "
+    "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED"
+)
 IO_FAILURE_CLASSES = {
     errno.EACCES: "io-permission",
     errno.EPERM: "io-permission",
@@ -81,6 +88,14 @@ HBASE_FAILURE_CATEGORIES = (
     (re.compile(r"\bOutOfMemoryError\b"), "jvm-resource-exhausted"),
     (re.compile(r"\bIOException\b"), "hbase-io"),
 )
+
+
+def _java_tool_options(krb5_config: Path | str) -> str:
+    return (
+        f"-Djava.security.krb5.conf={krb5_config} "
+        "-Dzookeeper.registry.async.get.timeout=30000 "
+        f"{HBASE_JAVA21_OPTIONS}"
+    )
 
 
 class FixtureError(RuntimeError):
@@ -419,10 +434,21 @@ class SecureRuntimeFixture:
                         self.image_secrets / "tls" / "server.key")
         shutil.copyfile(self.package_secrets / "tls" / "ca.crt",
                         self.image_secrets / "tls" / "ca.crt")
+        for index in (1, 2):
+            for suffix in ("crt", "key"):
+                shutil.copyfile(
+                    self.package_secrets / "tls" / f"owner-{index}.{suffix}",
+                    self.image_secrets / "tls" / f"owner-{index}.{suffix}",
+                )
         for secret_root in (self.package_secrets, self.image_secrets):
             for private_file in _private_files(secret_root):
                 private_file.chmod(0o600)
-            for public_file in (secret_root / "tls" / "server.crt", secret_root / "tls" / "ca.crt"):
+            for public_file in (
+                secret_root / "tls" / "server.crt",
+                secret_root / "tls" / "ca.crt",
+                secret_root / "tls" / "owner-1.crt",
+                secret_root / "tls" / "owner-2.crt",
+            ):
                 public_file.chmod(0o644)
 
     def _secure_initialization(self, values: dict[str, str], namespace: str) -> dict[str, object]:
@@ -441,6 +467,9 @@ class SecureRuntimeFixture:
         })
         group = initialization["table_groups"][0]
         group.update({"hbase_profile_id": "secure-hbase", "identity_provider_id": "hbase"})
+        categories = group["system_table"]["record_categories"]
+        if "COMPACTION" not in categories:
+            categories.append("COMPACTION")
         return initialization
 
     def _server_config(self, values: dict[str, str], endpoint: str, namespace: str,
@@ -452,6 +481,7 @@ class SecureRuntimeFixture:
             "client_port": int(_required(values, "hbase_client_port")),
             "namespace": namespace,
         })
+        config["resources"]["max_concurrent_requests"] = 8
         config["listeners"][0]["port"] = urlsplit_port(endpoint)
         config["listeners"][0]["tls"].update({
             "certificate_file": f"{IMAGE_SECRET_ROOT}/tls/server.crt",
@@ -483,8 +513,30 @@ class SecureRuntimeFixture:
         return config
 
     def _activation(self, member_id: int) -> dict[str, object]:
-        activation = _read_json(ROOT / "config" / "examples" / "j59" / "secure-activation.json")
+        activation = _read_json(ROOT / "config" / "examples" / "m4" / "activation.json")
         activation["member_id"] = str(member_id)
+        slot = (member_id - 1) % len(OWNER_INSTANCE_IDS)
+        peer_base = member_id - slot
+        activation["owner_instance_id"] = OWNER_INSTANCE_IDS[slot]
+        activation["owner_forwarding"] = {
+            "bind_host": "127.0.0.1",
+            "port": OWNER_FORWARDING_PORTS[slot],
+            "certificate_file": f"{IMAGE_SECRET_ROOT}/tls/owner-{slot + 1}.crt",
+            "private_key_file": f"{IMAGE_SECRET_ROOT}/tls/owner-{slot + 1}.key",
+            "trusted_ca_file": f"{IMAGE_SECRET_ROOT}/tls/ca.crt",
+            "peers": [
+                {
+                    "instance_id": owner_instance_id,
+                    "host": "127.0.0.1",
+                    "port": owner_port,
+                    "peer_identity": owner_instance_id,
+                    "member_id": str(peer_base + index),
+                }
+                for index, (owner_instance_id, owner_port) in enumerate(
+                    zip(OWNER_INSTANCE_IDS, OWNER_FORWARDING_PORTS),
+                )
+            ],
+        }
         return activation
 
     def _initialize_real_tables(self) -> None:
@@ -638,10 +690,8 @@ class SecureRuntimeFixture:
         log = log_path.open("ab")
         log_offset = _private_log_offset(log)
         environment = dict(os.environ)
-        environment["JAVA_TOOL_OPTIONS"] = (
-            f"-Djava.security.krb5.conf={self.package_secrets / 'krb5.conf'} "
-            "-Dzookeeper.registry.async.get.timeout=30000 "
-            "-Xlog:exceptions=info"
+        environment["JAVA_TOOL_OPTIONS"] = _java_tool_options(
+            self.package_secrets / "krb5.conf",
         )
         command = [str(binary), "--config", str(self._config_path(endpoint)),
                    "--m3-config", str(self._activation_path(endpoint))]
@@ -706,7 +756,9 @@ class SecureRuntimeFixture:
             "--user", f"{SERVICE_UID}:{SERVICE_GID}", "--security-opt", "no-new-privileges:true",
             "--cap-drop=ALL", "--pids-limit", "128", "--memory", "1g",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-            "--env", f"JAVA_TOOL_OPTIONS=-Djava.security.krb5.conf={IMAGE_SECRET_ROOT}/krb5.conf",
+            "--env", "JAVA_TOOL_OPTIONS=" + _java_tool_options(
+                f"{IMAGE_SECRET_ROOT}/krb5.conf",
+            ),
             "--mount", f"type=bind,src={self.image_secrets},dst={IMAGE_SECRET_ROOT},readonly",
             self.image_id, "--config", f"{IMAGE_SECRET_ROOT}/server-{index}.json",
             "--m3-config", f"{IMAGE_SECRET_ROOT}/activation-{index}.json",
@@ -1275,23 +1327,68 @@ def _terminate_fixture_process(process: subprocess.Popen[bytes]) -> None:
 
 
 def _create_tls_files(directory: Path) -> None:
-    command = [
-        "openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "2",
-        "-subj", "/CN=J59.3 disposable endpoint", "-addext", "subjectAltName=IP:127.0.0.1",
-        "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", str(directory / "server.key"),
-        "-out", str(directory / "server.crt"),
+    ca_key = directory / "ca.key"
+    ca_certificate = directory / "ca.crt"
+    commands = [
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "2",
+            "-subj", "/CN=J59.3 disposable owner CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", str(ca_key), "-out", str(ca_certificate),
+        ],
     ]
+    generated: list[Path] = []
+    for index, identity in enumerate(OWNER_INSTANCE_IDS, start=1):
+        key = directory / f"owner-{index}.key"
+        request = directory / f"owner-{index}.csr"
+        certificate = directory / f"owner-{index}.crt"
+        extensions = directory / f"owner-{index}.ext"
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth,clientAuth\n"
+            f"subjectAltName=DNS:{identity},IP:127.0.0.1\n",
+            encoding="ascii",
+        )
+        commands.extend([
+            [
+                "openssl", "req", "-new", "-newkey", "rsa:3072", "-nodes",
+                "-subj", f"/CN={identity}", "-keyout", str(key),
+                "-out", str(request),
+            ],
+            [
+                "openssl", "x509", "-req", "-sha256", "-days", "2",
+                "-in", str(request), "-CA", str(ca_certificate),
+                "-CAkey", str(ca_key), "-CAcreateserial", "-extfile", str(extensions),
+                "-out", str(certificate),
+            ],
+        ])
+        generated.extend((key, request, extensions, certificate))
     try:
-        result = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, check=False, timeout=60)
+        for command in commands:
+            result = subprocess.run(
+                command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=60,
+            )
+            if result.returncode != 0:
+                raise FixtureError("temporary TLS identity could not be generated")
     except (OSError, subprocess.SubprocessError) as failure:
         raise FixtureError("temporary TLS identity could not be generated") from failure
-    if result.returncode != 0:
-        raise FixtureError("temporary TLS identity could not be generated")
-    shutil.copyfile(directory / "server.crt", directory / "ca.crt")
+    shutil.copyfile(directory / "owner-1.crt", directory / "server.crt")
+    shutil.copyfile(directory / "owner-1.key", directory / "server.key")
+    ca_key.unlink(missing_ok=True)
+    for path in generated:
+        if path.suffix in {".csr", ".ext"}:
+            path.unlink(missing_ok=True)
+    (directory / "ca.srl").unlink(missing_ok=True)
     (directory / "server.key").chmod(0o600)
     (directory / "server.crt").chmod(0o644)
     (directory / "ca.crt").chmod(0o644)
+    (directory / "owner-1.key").chmod(0o600)
+    (directory / "owner-2.key").chmod(0o600)
+    (directory / "owner-1.crt").chmod(0o644)
+    (directory / "owner-2.crt").chmod(0o644)
 
 
 def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:

@@ -708,7 +708,8 @@
         "CANDIDATE",
         "MANIFEST",
         "SNAPSHOT_PIN",
-        "RESULT"
+        "RESULT",
+        "COMPACTION"
       ]
     },
     "TablePermission": {

@@ -126,7 +126,8 @@ public record InitializationConfiguration(
     CANDIDATE,
     MANIFEST,
     SNAPSHOT_PIN,
-    RESULT
+    RESULT,
+    COMPACTION
   }
 
   public enum TablePermission {
