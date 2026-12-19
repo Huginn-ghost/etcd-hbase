@@ -1084,6 +1084,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
             log.write_text(
+                "java.lang.Object[]\n"
                 "java.lang.NoSuchMethodError: "
                 "org.etcdhbase.runtime.Service.run(Ljava/lang/String;)V\n",
                 encoding="ascii",
