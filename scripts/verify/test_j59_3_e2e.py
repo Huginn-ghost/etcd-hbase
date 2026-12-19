@@ -1040,8 +1040,10 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         function = runner["_package_log_failure_category"]
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
+            padding = b"private package output\n" * 5_000
             log.write_bytes(
                 b"previous process java.lang.ClassNotFoundException\n"
+                + padding +
                 b"current process java.lang.NoClassDefFoundError: io/etcdhbase/Missing\n"
                 b"sensitive=/private/backend token=secret\n"
             )
