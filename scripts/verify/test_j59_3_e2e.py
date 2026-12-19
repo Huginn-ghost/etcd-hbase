@@ -1060,17 +1060,22 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             log = Path(temporary) / "package-23791.log"
             log.write_text(
-                "java.nio.file.AccessDeniedException: "
-                "/run/secrets/etcd-hbase/tls/server.key\n",
+                "org.apache.hadoop.hbase.security.AccessDeniedException: "
+                "Insufficient permissions (action=READ, "
+                "table=j59e2e_demo:auth-control)\n",
                 encoding="ascii",
             )
             self.assertEqual(
-                "tls-private-key",
+                "unknown",
                 runner["_package_log_resource"](log, 0),
             )
             self.assertEqual(
-                "java.nio.file.AccessDeniedException",
+                "org.apache.hadoop.hbase.security.AccessDeniedException",
                 runner["_package_log_exception_class"](log, 0),
+            )
+            self.assertEqual(
+                ("READ", "auth-control"),
+                runner["_package_log_hbase_access"](log, 0),
             )
 
     def test_package_exit_report_exposes_only_a_fixed_category(self):
@@ -1079,20 +1084,26 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             "j59-3-fixture:package.tls-exited",
             failure_package_category="package.permission",
             failure_package_exit_code=2,
-            failure_package_resource="tls-private-key",
-            failure_package_exception_class="java.nio.file.AccessDeniedException",
+            failure_package_resource="unknown",
+            failure_package_exception_class=(
+                "org.apache.hadoop.hbase.security.AccessDeniedException"
+            ),
+            failure_package_hbase_action="READ",
+            failure_package_hbase_table="auth-control",
             cleanup_detail="j59-3-fixture:cleanup.services",
         )
         self.assertEqual("package.permission", report["failure_package_category"])
         self.assertEqual(2, report["failure_package_exit_code"])
-        self.assertEqual("tls-private-key", report["failure_package_resource"])
+        self.assertEqual("unknown", report["failure_package_resource"])
         self.assertEqual(
-            "java.nio.file.AccessDeniedException",
+            "org.apache.hadoop.hbase.security.AccessDeniedException",
             report["failure_package_exception_class"],
         )
+        self.assertEqual("READ", report["failure_package_hbase_action"])
+        self.assertEqual("auth-control", report["failure_package_hbase_table"])
         with self.assertRaisesRegex(
                 verify.E2EError,
-                "package.permission.*package-exit=2.*tls-private-key"):
+                "package.permission.*package-exit=2.*AccessDeniedException.*READ:auth-control"):
             verify.validate_report(report, "f" * 40, _provenance())
         unsafe = {**report, "failure_package_category": "private.backend.host"}
         with self.assertRaisesRegex(verify.E2EError, "unapproved"):

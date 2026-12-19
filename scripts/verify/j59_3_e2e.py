@@ -144,6 +144,12 @@ SAFE_PACKAGE_RESOURCES = frozenset({
     "tls-private-key",
     "unknown",
 })
+SAFE_PACKAGE_HBASE_ACTIONS = frozenset({
+    "READ", "WRITE", "EXEC", "CREATE", "ADMIN",
+})
+SAFE_PACKAGE_HBASE_TABLES = frozenset({
+    "auth-control", "history", "member-directory", "system", "other",
+})
 TABLE_GROUP_CREATE_TIMEOUT_DETAIL = (
     "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable"
 )
@@ -1407,7 +1413,9 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                    failure_package_exit_code: int | None = None,
                    failure_package_missing_class: str | None = None,
                    failure_package_resource: str | None = None,
-                   failure_package_exception_class: str | None = None) -> dict[str, object]:
+                   failure_package_exception_class: str | None = None,
+                   failure_package_hbase_action: str | None = None,
+                   failure_package_hbase_table: str | None = None) -> dict[str, object]:
     report = (
         _expected_report_identity(candidate_sha, verified_identity)
         if verified_identity is not None else {"candidate_sha": candidate_sha}
@@ -1472,6 +1480,18 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 "package.timeout", "package.tls",
         } and _valid_package_exception(failure_package_exception_class)):
             report["failure_package_exception_class"] = failure_package_exception_class
+        if failure_package_exception_class == \
+                "org.apache.hadoop.hbase.security.AccessDeniedException":
+            report["failure_package_hbase_action"] = (
+                failure_package_hbase_action
+                if failure_package_hbase_action in SAFE_PACKAGE_HBASE_ACTIONS
+                else "unknown"
+            )
+            report["failure_package_hbase_table"] = (
+                failure_package_hbase_table
+                if failure_package_hbase_table in SAFE_PACKAGE_HBASE_TABLES
+                else "other"
+            )
     return report
 
 
@@ -1555,6 +1575,10 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             allowed_fields.add("failure_package_resource")
         if "failure_package_exception_class" in report:
             allowed_fields.add("failure_package_exception_class")
+        if "failure_package_hbase_action" in report:
+            allowed_fields.add("failure_package_hbase_action")
+        if "failure_package_hbase_table" in report:
+            allowed_fields.add("failure_package_hbase_table")
     if set(report) != allowed_fields:
         raise E2EError("J59.3 failure report has missing or unapproved fields")
     failure_detail = report.get("failure_detail")
@@ -1643,6 +1667,19 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
             and _valid_package_exception(package_exception)
         )
     )
+    package_hbase_action = report.get("failure_package_hbase_action")
+    package_hbase_table = report.get("failure_package_hbase_table")
+    valid_package_hbase_access = (
+        package_hbase_action is None
+        or (
+            package_exception ==
+                "org.apache.hadoop.hbase.security.AccessDeniedException"
+            and isinstance(package_hbase_action, str)
+            and package_hbase_action in SAFE_PACKAGE_HBASE_ACTIONS
+            and isinstance(package_hbase_table, str)
+            and package_hbase_table in SAFE_PACKAGE_HBASE_TABLES
+        )
+    )
     if (not isinstance(failure_stage, str) or failure_stage not in FAILURE_STAGES
             or not isinstance(failure_class, str) or failure_class not in FAILURE_CLASSES
             or not valid_detail or not valid_cause_category or not valid_hbase_state
@@ -1655,6 +1692,8 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
     if not valid_package_resource:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     if not valid_package_exception:
+        raise E2EError("J59.3 failure diagnostics contain unapproved values")
+    if not valid_package_hbase_access:
         raise E2EError("J59.3 failure diagnostics contain unapproved values")
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={cause_category}]" if cause_category is not None else ""
@@ -1682,13 +1721,18 @@ def _reject_failed_report(report: dict[str, object], expected_identity: dict[str
         f" [package-exception={report['failure_package_exception_class']}]"
         if report.get("failure_package_exception_class") else ""
     )
+    package_hbase_suffix = (
+        f" [package-hbase={report['failure_package_hbase_action']}:"
+        f"{report['failure_package_hbase_table']}]"
+        if report.get("failure_package_hbase_action") else ""
+    )
     cleanup_suffix = f" [cleanup={cleanup_detail}]" if cleanup_detail is not None else ""
     raise E2EError(
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{hbase_state_suffix}"
         f"{exception_suffix}{missing_class_suffix}{command_category_suffix}{cleanup_suffix}"
         f"{package_category_suffix}{package_exit_suffix}{package_missing_suffix}"
-        f"{package_resource_suffix}{package_exception_suffix}"
+        f"{package_resource_suffix}{package_exception_suffix}{package_hbase_suffix}"
     )
 
 

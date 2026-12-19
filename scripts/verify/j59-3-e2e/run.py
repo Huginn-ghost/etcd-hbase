@@ -135,7 +135,9 @@ class FixtureStageError(FixtureError):
                  failure_package_exit_code: int | None = None,
                  failure_package_missing_class: str | None = None,
                  failure_package_resource: str | None = None,
-                 failure_package_exception_class: str | None = None):
+                 failure_package_exception_class: str | None = None,
+                 failure_package_hbase_action: str | None = None,
+                 failure_package_hbase_table: str | None = None):
         super().__init__(message)
         self.failure_detail = failure_detail
         self.failure_package_category = failure_package_category
@@ -143,6 +145,8 @@ class FixtureStageError(FixtureError):
         self.failure_package_missing_class = failure_package_missing_class
         self.failure_package_resource = failure_package_resource
         self.failure_package_exception_class = failure_package_exception_class
+        self.failure_package_hbase_action = failure_package_hbase_action
+        self.failure_package_hbase_table = failure_package_hbase_table
 
 
 @dataclass
@@ -827,6 +831,11 @@ class SecureRuntimeFixture:
             self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
         )
 
+    def _package_hbase_access(self, endpoint: str, log_offset: int | None) -> tuple[str | None, str | None]:
+        return _package_log_hbase_access(
+            self.logs / f"package-{urlsplit_port(endpoint)}.log", log_offset,
+        )
+
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
         *, container_name: str | None = None, log_offset: int | None = None,
@@ -842,6 +851,7 @@ class SecureRuntimeFixture:
                     self._package_missing_class(endpoint, log_offset),
                     self._package_resource(endpoint, log_offset),
                     self._package_exception_class(endpoint, log_offset),
+                    *self._package_hbase_access(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before serving TLS")
@@ -870,6 +880,7 @@ class SecureRuntimeFixture:
                     self._package_missing_class(endpoint, log_offset),
                     self._package_resource(endpoint, log_offset),
                     self._package_exception_class(endpoint, log_offset),
+                    *self._package_hbase_access(endpoint, log_offset),
                 )
             if container_name is not None and not self._container_is_running(container_name):
                 raise FixtureError("published runtime container stopped before data readiness")
@@ -1369,6 +1380,55 @@ def _package_log_exception_class(path: Path, start_offset: int | None) -> str | 
     return None
 
 
+HBASE_ACCESS_ACTION = re.compile(
+    rb"\baction[=:]\s*([A-Z]+(?:[,_ ][A-Z]+)*)\b",
+)
+HBASE_ACCESS_TABLE = re.compile(
+    rb"\btable[=:]\s*['\"]?([A-Za-z0-9_.:-]+)",
+    re.IGNORECASE,
+)
+
+
+def _package_log_hbase_access(
+    path: Path, start_offset: int | None,
+) -> tuple[str | None, str | None]:
+    if start_offset is None or start_offset < 0 or not path.is_file() or path.is_symlink():
+        return None, None
+    try:
+        with path.open("rb") as log:
+            size = os.fstat(log.fileno()).st_size
+            log.seek(max(start_offset, size - MAX_COMMAND_DIAGNOSTIC_BYTES))
+            content = log.read(MAX_COMMAND_DIAGNOSTIC_BYTES)
+    except OSError:
+        return None, None
+    action_match = HBASE_ACCESS_ACTION.search(content)
+    table_match = HBASE_ACCESS_TABLE.search(content)
+    action = None
+    if action_match is not None:
+        try:
+            candidate = action_match.group(1).decode("ascii").replace(",", "_").replace(" ", "_")
+        except UnicodeDecodeError:
+            candidate = ""
+        actions = [item for item in candidate.split("_") if item]
+        action = actions[0] if len(actions) == 1 and actions[0] in verify.SAFE_PACKAGE_HBASE_ACTIONS else None
+    table = None
+    if table_match is not None:
+        try:
+            candidate = table_match.group(1).decode("ascii").lower()
+        except UnicodeDecodeError:
+            candidate = ""
+        leaf = re.split(r"[.:]", candidate)[-1]
+        if leaf in {"system", "history"}:
+            table = leaf
+        elif leaf in {"auth-control", "auth_control", "authcontrol"}:
+            table = "auth-control"
+        elif leaf in {"member-directory", "member_directory", "memberdirectory"}:
+            table = "member-directory"
+        elif candidate:
+            table = "other"
+    return action, table
+
+
 def _log_has_data_readiness(path: Path, start_offset: int | None) -> bool:
     if start_offset is None or start_offset < 0:
         return False
@@ -1732,6 +1792,23 @@ def _safe_failure_package_exception_class(failure: Exception) -> str | None:
     )
 
 
+def _safe_failure_package_hbase_access(
+    failure: Exception,
+) -> tuple[str | None, str | None]:
+    if not isinstance(failure, FixtureStageError):
+        return None, None
+    if failure.failure_package_exception_class != \
+            "org.apache.hadoop.hbase.security.AccessDeniedException":
+        return None, None
+    action = failure.failure_package_hbase_action
+    table = failure.failure_package_hbase_table
+    if action not in verify.SAFE_PACKAGE_HBASE_ACTIONS:
+        action = "unknown"
+    if table not in verify.SAFE_PACKAGE_HBASE_TABLES:
+        table = "other"
+    return action, table
+
+
 def _safe_failure_cause_category(failure: Exception) -> str | None:
     if not isinstance(failure, FixtureCommandExitError):
         return None
@@ -1938,6 +2015,9 @@ def _write_failure_report(
     failure_package_missing_class = _safe_failure_package_missing_class(failure)
     failure_package_resource = _safe_failure_package_resource(failure)
     failure_package_exception_class = _safe_failure_package_exception_class(failure)
+    failure_package_hbase_action, failure_package_hbase_table = (
+        _safe_failure_package_hbase_access(failure)
+    )
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(
         report_path,
@@ -1952,6 +2032,8 @@ def _write_failure_report(
             failure_package_missing_class=failure_package_missing_class,
             failure_package_resource=failure_package_resource,
             failure_package_exception_class=failure_package_exception_class,
+            failure_package_hbase_action=failure_package_hbase_action,
+            failure_package_hbase_table=failure_package_hbase_table,
         ),
         0o600,
     )
@@ -1961,6 +2043,7 @@ def _write_failure_report(
         failure_command_category, failure_package_category, failure_package_exit_code,
         failure_package_missing_class, failure_package_resource,
         failure_package_exception_class,
+        failure_package_hbase_action, failure_package_hbase_table,
     )
 
 
@@ -1973,6 +2056,8 @@ def _format_failure(
     failure_package_missing_class: str | None,
     failure_package_resource: str | None,
     failure_package_exception_class: str | None,
+    failure_package_hbase_action: str | None,
+    failure_package_hbase_table: str | None,
 ) -> str:
     detail_suffix = f" [{failure_detail}]" if failure_detail is not None else ""
     cause_suffix = f" [cause={failure_cause_category}]" if failure_cause_category else ""
@@ -2004,11 +2089,16 @@ def _format_failure(
         f" [package-exception={failure_package_exception_class}]"
         if failure_package_exception_class is not None else ""
     )
+    package_hbase_suffix = (
+        f" [package-hbase={failure_package_hbase_action}:{failure_package_hbase_table}]"
+        if failure_package_hbase_action is not None else ""
+    )
     return (
         f"J59.3 runtime verification failed at {failure_stage} ({failure_class})"
         f"{detail_suffix}{cause_suffix}{state_suffix}{exception_suffix}"
         f"{missing_class_suffix}{command_suffix}{package_suffix}{package_exit_suffix}"
         f"{package_missing_suffix}{package_resource_suffix}{package_exception_suffix}"
+        f"{package_hbase_suffix}"
     )
 
 
