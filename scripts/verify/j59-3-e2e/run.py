@@ -100,6 +100,7 @@ def _java_tool_options(krb5_config: Path | str) -> str:
         f"-Djava.security.krb5.conf={krb5_config} "
         "-Dzookeeper.registry.async.get.timeout=30000 "
         "-Detcdhbase.m4.debug.failures=true "
+        "-Xlog:exceptions=info "
         f"{HBASE_JAVA21_OPTIONS}"
     )
 
