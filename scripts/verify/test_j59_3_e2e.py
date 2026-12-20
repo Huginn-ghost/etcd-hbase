@@ -404,7 +404,7 @@ class ArtifactBindingTest(unittest.TestCase):
             mock.patch.object(verify, "candidate_tree_sha", return_value=TEST_CANDIDATE_TREE),
         ):
             resolved, tree = verify._resolve_trusted_source(
-                expected, TEST_CANDIDATE_SHA, Path("."),
+                expected, TEST_CANDIDATE_SHA, Path("."), "read-token",
             )
         self.assertEqual(source, resolved)
         self.assertEqual(TEST_CANDIDATE_TREE, tree)

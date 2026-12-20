@@ -645,9 +645,9 @@ def _api_array(url: str, token: str | None) -> list[object]:
     return parsed
 
 
-def _github_commit_tree(repository: str, revision: str) -> str:
+def _github_commit_tree(repository: str, revision: str, token: str | None = None) -> str:
     value = _api_json(
-        f"https://api.github.com/repos/{repository}/git/commits/{revision}", None,
+        f"https://api.github.com/repos/{repository}/git/commits/{revision}", token,
     )
     tree = value.get("tree")
     tree_sha = tree.get("sha") if isinstance(tree, dict) else None
@@ -656,9 +656,11 @@ def _github_commit_tree(repository: str, revision: str) -> str:
     return tree_sha
 
 
-def _resolve_pull_request(repository: str, number: int) -> PullRequestSource:
+def _resolve_pull_request(
+    repository: str, number: int, token: str | None = None,
+) -> PullRequestSource:
     api = f"https://api.github.com/repos/{repository}"
-    pull_request = _api_json(f"{api}/pulls/{number}", None)
+    pull_request = _api_json(f"{api}/pulls/{number}", token)
     head = pull_request.get("head")
     base = pull_request.get("base")
     base_repository = base.get("repo") if isinstance(base, dict) else None
@@ -694,9 +696,11 @@ def _resolve_pull_request(repository: str, number: int) -> PullRequestSource:
     )
 
 
-def _resolve_merged_pull_request(repository: str, number: int) -> PullRequestSource:
+def _resolve_merged_pull_request(
+    repository: str, number: int, token: str | None = None,
+) -> PullRequestSource:
     api = f"https://api.github.com/repos/{repository}"
-    pull_request = _api_json(f"{api}/pulls/{number}", None)
+    pull_request = _api_json(f"{api}/pulls/{number}", token)
     base = pull_request.get("base")
     base_repository = base.get("repo") if isinstance(base, dict) else None
     merge_commit = pull_request.get("merge_commit_sha")
@@ -772,6 +776,7 @@ def _git_tree_sha(revision: str, repository_root: Path) -> str:
 
 def _resolve_trusted_source(
     expected: ExpectedSource, candidate_sha: str, repository_root: Path,
+    token: str | None = None,
 ) -> tuple[TrustedSource, str]:
     repository = expected.repository
     if expected.candidate_head != candidate_sha:
@@ -779,15 +784,15 @@ def _resolve_trusted_source(
     j591 = expected.j591
     if j591.number != J591_PR or expected.j592.number != J592_PR:
         raise E2EError("J59.3 source descriptor names an unexpected predecessor")
-    current_j591 = _resolve_pull_request(repository, J591_PR)
+    current_j591 = _resolve_pull_request(repository, J591_PR, token)
     if current_j591.head_sha != expected.j591.head_sha or current_j591.base_sha != expected.j591.base_sha:
         raise E2EError("J59.1 PR changed after the source descriptor was created")
-    current_j592 = _resolve_merged_pull_request(repository, J592_PR)
+    current_j592 = _resolve_merged_pull_request(repository, J592_PR, token)
     if current_j592.head_sha != expected.j592.head_sha or current_j592.base_sha != expected.j592.base_sha:
         raise E2EError("J59.2 PR changed after the source descriptor was created")
-    if _github_commit_tree(repository, expected.j591.head_sha) != expected.j591_tree:
+    if _github_commit_tree(repository, expected.j591.head_sha, token) != expected.j591_tree:
         raise E2EError("J59.1 source tree does not match the expected source descriptor")
-    if _github_commit_tree(repository, expected.j592.head_sha) != expected.j592_tree:
+    if _github_commit_tree(repository, expected.j592.head_sha, token) != expected.j592_tree:
         raise E2EError("J59.2 source tree does not match the expected source descriptor")
     if _git_tree_sha(expected.j59_build_head, repository_root) != expected.j59_build_tree:
         raise E2EError("J59 build tree does not match the expected source descriptor")
@@ -917,12 +922,12 @@ def _discover_successful_source(
         raise E2EError("J59.3 source descriptor repository is invalid")
     if _git_output(["rev-parse", "HEAD"], repository_root) != candidate_sha:
         raise E2EError("checked out tree does not match the GitHub candidate SHA")
-    merged_j592 = _resolve_merged_pull_request(repository, J592_PR)
+    merged_j592 = _resolve_merged_pull_request(repository, J592_PR, token)
     prefix = merged_j592.head_sha
-    j591 = _resolve_pull_request(repository, J591_PR)
-    j591_tree = _github_commit_tree(repository, j591.head_sha)
+    j591 = _resolve_pull_request(repository, J591_PR, token)
+    j591_tree = _github_commit_tree(repository, j591.head_sha, token)
     j59_tree = _git_tree_sha(prefix, repository_root)
-    j592_tree = _github_commit_tree(repository, prefix)
+    j592_tree = _github_commit_tree(repository, prefix, token)
     j592 = PullRequestSource(
         J592_PR, merged_j592.head_sha, merged_j592.head_ref,
         merged_j592.head_repository, merged_j592.base_sha,
@@ -1963,7 +1968,7 @@ def fetch_artifact(
         raise E2EError("repository or read-only GitHub token is invalid")
     output.mkdir(parents=True, exist_ok=False)
     source, candidate_tree = _resolve_trusted_source(
-        expected, candidate_sha, repository_root,
+        expected, candidate_sha, repository_root, token,
     )
     artifact = _find_verified_artifact(expected, source, token)
     archive = output / "j59-1-artifact.zip"
@@ -1993,7 +1998,7 @@ def verify_saved_artifact(
     provenance: dict[str, object], repository_root: Path,
 ) -> dict[str, object]:
     source, candidate_tree = _resolve_trusted_source(
-        expected, candidate_sha, repository_root,
+        expected, candidate_sha, repository_root, token,
     )
     artifact = _find_verified_artifact(expected, source, token)
     archive = output / "j59-1-artifact.zip"
