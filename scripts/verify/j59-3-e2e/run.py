@@ -99,6 +99,7 @@ def _java_tool_options(krb5_config: Path | str) -> str:
     return (
         f"-Djava.security.krb5.conf={krb5_config} "
         "-Dzookeeper.registry.async.get.timeout=30000 "
+        "-Detcdhbase.m4.debug.failures=true "
         f"{HBASE_JAVA21_OPTIONS}"
     )
 
@@ -1578,9 +1579,21 @@ PACKAGE_RESOURCE_PATTERNS = (
     (re.compile(rb"/run/secrets/etcd-hbase\b"), "secret-root"),
 )
 PACKAGE_RESOURCE_REJECTION_PATTERN = re.compile(rb"\breason=([A-Z_]+)\b")
+LEASE_GRANT_FAILURE_PATTERN = re.compile(rb"\blease_grant_failure=([A-Z_]+)\b")
 
 
 def _package_resource(content: bytes) -> str:
+    lease_grant_failures = list(LEASE_GRANT_FAILURE_PATTERN.finditer(content))
+    if lease_grant_failures:
+        value = lease_grant_failures[-1].group(1).decode("ascii").lower().replace("_", "-")
+        if value in {
+                "authentication", "permission", "unavailable", "timeout", "cancelled",
+                "resource-limit", "invalid-auth-token", "unknown",
+        }:
+            value = "backend-" + value
+        resource = "lease-grant-" + value
+        if resource in verify.SAFE_PACKAGE_RESOURCES:
+            return resource
     reasons = {
         match.group(1).decode("ascii").lower().replace("_", "-"): match.start()
         for match in PACKAGE_RESOURCE_REJECTION_PATTERN.finditer(content)

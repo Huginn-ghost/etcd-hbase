@@ -1797,6 +1797,18 @@ raise SystemExit(7)
             runner["_package_resource"](content),
             verify.SAFE_PACKAGE_RESOURCES,
         )
+        self.assertEqual(
+            "lease-grant-id-space-exhausted",
+            runner["_package_resource"](
+                b"[M4 diagnostic] lease_grant_failure=ID_SPACE_EXHAUSTED\n"
+            ),
+        )
+        self.assertEqual(
+            "lease-grant-backend-resource-limit",
+            runner["_package_resource"](
+                b"[M4 diagnostic] lease_grant_failure=RESOURCE_LIMIT\n"
+            ),
+        )
 
     def test_auth_registry_command_requests_private_failure_classification(self):
         runner = self._load_runner()
