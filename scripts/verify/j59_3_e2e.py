@@ -953,73 +953,103 @@ def _discover_successful_source(
     if _git_output(["rev-parse", "HEAD"], repository_root) != candidate_sha:
         raise E2EError("checked out tree does not match the GitHub candidate SHA")
     merged_j592 = _resolve_merged_pull_request(repository, J592_PR, token)
-    prefix = merged_j592.head_sha
     j591 = _resolve_pull_request(repository, J591_PR, token)
     j591_tree = _github_commit_tree(repository, j591.head_sha, token)
-    j59_tree = _git_tree_sha(prefix, repository_root)
-    j592_tree = _github_commit_tree(repository, prefix, token)
+    j592_tree = _github_commit_tree(repository, merged_j592.head_sha, token)
     j592 = PullRequestSource(
         J592_PR, merged_j592.head_sha, merged_j592.head_ref,
         merged_j592.head_repository, merged_j592.base_sha,
     )
     api = f"https://api.github.com/repos/{repository}"
-    checks = _api_json(
-        f"{api}/commits/{prefix}/check-runs?check_name={quote(J591_CHECK_NAME, safe='')}"
-        "&per_page=100",
-        None,
-    ).get("check_runs")
-    if not isinstance(checks, list):
-        raise E2EError("J59.1 check run inventory is invalid")
-    matches = [
-        item for item in checks if isinstance(item, dict)
-        and type(item.get("id")) is int
-        and item.get("head_sha") == prefix
-        and item.get("name") == J591_CHECK_NAME
-        and item.get("status") == "completed"
-        and item.get("conclusion") == "success"
-        and isinstance(item.get("app"), dict)
-        and item["app"].get("slug") == "github-actions"
-    ]
-    for check_run in sorted(matches, key=lambda item: item.get("id", 0), reverse=True):
-        run_id, job_id = _action_job_identity(check_run.get("details_url"), repository)
-        run = _api_json(f"{api}/actions/runs/{run_id}", token)
-        validate_run(
-        run, run_id=run_id, attempt=run.get("run_attempt", 0), source=j591,
-        build_head=prefix,
-        )
+    workflow_name = PurePosixPath(J591_WORKFLOW_PATH).name
+    response = _api_json(
+        f"{api}/actions/workflows/{workflow_name}/runs"
+        "?branch=main&event=push&status=success&per_page=50",
+        token,
+    )
+    runs = response.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise E2EError("J59.1 main workflow run inventory is invalid")
+    for run in sorted(
+        (item for item in runs if isinstance(item, dict)),
+        key=lambda item: (item.get("created_at", ""), item.get("id", 0)),
+        reverse=True,
+    ):
+        run_id = run.get("id")
         attempt = run.get("run_attempt")
-        jobs = _api_json(
-            f"{api}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", token,
-        ).get("jobs")
-        if not isinstance(jobs, list) or not any(
-            isinstance(job, dict) and _job_succeeded(job, job_id) for job in jobs
+        build_head = run.get("head_sha")
+        if (
+            type(run_id) is not int or run_id <= 0
+            or type(attempt) is not int or attempt < 1
+            or not _is_git_sha(build_head)
         ):
             continue
+        try:
+            _git_output(
+                ["merge-base", "--is-ancestor", build_head, candidate_sha],
+                repository_root,
+            )
+        except E2EError:
+            continue
+        build_tree = _git_tree_sha(build_head, repository_root)
+        validate_run(
+            run, run_id=run_id, attempt=attempt, source=j591, build_head=build_head,
+        )
+        jobs = _api_json(
+            f"{api}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            token,
+        ).get("jobs")
+        job = next((
+            item for item in jobs
+            if isinstance(item, dict)
+            and item.get("name") == J591_CHECK_NAME
+            and item.get("status") == "completed"
+            and item.get("conclusion") == "success"
+        ), None) if isinstance(jobs, list) else None
+        if job is None or type(job.get("id")) is not int:
+            continue
+        job_id = job["id"]
         name = f"j59-1-public-build-{run_id}-{attempt}"
         artifact_inventory = _api_json(
-            f"{api}/actions/runs/{run_id}/artifacts?per_page=100", token,
+            f"{api}/actions/runs/{run_id}/artifacts?per_page=100",
+            token,
         ).get("artifacts")
-        if not isinstance(artifact_inventory, list):
-            raise E2EError("J59.1 workflow run artifact inventory is invalid")
         artifacts = [
             item for item in artifact_inventory
             if isinstance(item, dict)
             and item.get("name") == name
             and item.get("expired") is False
-        ]
+        ] if isinstance(artifact_inventory, list) else []
         if len(artifacts) != 1:
             continue
         artifact_id, digest = validate_artifact_metadata(
-            artifacts[0], run_id=run_id, head_sha=prefix, name=name,
+            artifacts[0], run_id=run_id, head_sha=build_head, name=name,
         )
+        checks = _api_json(
+            f"{api}/commits/{build_head}/check-runs"
+            f"?check_name={quote(J591_CHECK_NAME, safe='')}&per_page=100",
+            token,
+        ).get("check_runs")
+        check_run = next((
+            item for item in checks
+            if isinstance(item, dict)
+            and item.get("name") == J591_CHECK_NAME
+            and item.get("head_sha") == build_head
+            and item.get("status") == "completed"
+            and item.get("conclusion") == "success"
+            and _action_job_identity(item.get("details_url"), repository)
+                == (run_id, job_id)
+        ), None) if isinstance(checks, list) else None
+        if check_run is None or type(check_run.get("id")) is not int:
+            continue
         return ExpectedSource(
             repository=repository,
             j591=j591,
             j591_tree=j591_tree,
             j592=j592,
             j592_tree=j592_tree,
-            j59_build_head=prefix,
-            j59_build_tree=j59_tree,
+            j59_build_head=build_head,
+            j59_build_tree=build_tree,
             candidate_head=candidate_sha,
             workflow_path=J591_WORKFLOW_PATH,
             check_name=J591_CHECK_NAME,
@@ -1032,8 +1062,7 @@ def _discover_successful_source(
             artifact_name=name,
             artifact_digest=digest,
         )
-    raise E2EError("no unexpired successful J59.1 artifact matches the merged source")
-
+    raise E2EError("no successful main J59.1 artifact is an ancestor of the candidate")
 
 def _download_archive(url: str, token: str, destination: Path) -> None:
     request = urllib.request.Request(
