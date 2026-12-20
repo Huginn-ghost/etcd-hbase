@@ -505,16 +505,19 @@ class RuntimePackageTest(unittest.TestCase):
 class ScenarioReportTest(unittest.TestCase):
     def test_client_failure_diagnostic_is_a_fixed_operation_and_grpc_code(self):
         report = _failure_report("f" * 40, "image-client-initial", "fixture")
+        for diagnostic in (
+            "lease-grant-register.register-put.permission-denied",
+            "lease-expiry.expiry-timeout.unknown",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                report["failure_detail"] = "j59-3-fixture:client.scenario." + diagnostic
+                with self.assertRaisesRegex(verify.E2EError, re.escape(diagnostic)):
+                    verify.validate_report(report, "f" * 40, _provenance())
+
         report["failure_detail"] = (
             "j59-3-fixture:client.scenario.lease-grant-register."
             "register-put.permission-denied"
         )
-        with self.assertRaisesRegex(
-            verify.E2EError,
-            "lease-grant-register\\.register-put\\.permission-denied",
-        ):
-            verify.validate_report(report, "f" * 40, _provenance())
-
         invalid = {**report, "failure_detail": (
             "j59-3-fixture:client.scenario.lease-grant-register."
             "register-put.permission-denied.example.test"

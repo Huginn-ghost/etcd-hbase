@@ -61,7 +61,8 @@ CLIENT_SCENARIO_FAILURE_DETAILS = frozenset(
 CLIENT_SCENARIO_FAILURE = re.compile(
     r"j59-3-fixture:client\.scenario\.(?:"
     + "|".join(re.escape(scenario) for scenario in REQUIRED_SCENARIOS)
-    + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|unknown)"
+    + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|"
+    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
     r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|already-exists|"
     r"permission-denied|resource-exhausted|failed-precondition|aborted|out-of-range|"
     r"unimplemented|internal|unavailable|data-loss|unauthenticated)"
@@ -1884,7 +1885,8 @@ def _failed_client_scenario(result_file: Path) -> str | None:
             return name
         if (not isinstance(failure, str)
                 or re.fullmatch(
-                    r"(?:grant|register-put|register-get|register-mismatch|register-revoke|unknown)"
+                    r"(?:grant|register-put|register-get|register-mismatch|register-revoke|"
+                    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
                     r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|"
                     r"already-exists|permission-denied|resource-exhausted|failed-precondition|"
                     r"aborted|out-of-range|unimplemented|internal|unavailable|data-loss|"

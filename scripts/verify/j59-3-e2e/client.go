@@ -397,11 +397,11 @@ func watch(client *clientv3.Client, ctx context.Context) error {
 func expiry(client *clientv3.Client, ctx context.Context) error {
 	lease, err := client.Grant(ctx, 3)
 	if err != nil {
-		return err
+		return &scenarioFailure{code: "expiry-grant", cause: err}
 	}
 	key := freshKey("lease-expiry")
 	if _, err := client.Put(ctx, key, "expires", clientv3.WithLease(lease.ID)); err != nil {
-		return err
+		return &scenarioFailure{code: "expiry-put", cause: err}
 	}
 	deadline := time.NewTimer(12 * time.Second)
 	defer deadline.Stop()
@@ -412,15 +412,17 @@ func expiry(client *clientv3.Client, ctx context.Context) error {
 		case <-ticker.C:
 			response, getErr := client.Get(ctx, key)
 			if getErr != nil {
-				return getErr
+				return &scenarioFailure{code: "expiry-get", cause: getErr}
 			}
 			if len(response.Kvs) == 0 {
 				return nil
 			}
 		case <-deadline.C:
-			return errors.New("lease-bound key did not expire within its bound")
+			return &scenarioFailure{
+				code: "expiry-timeout", cause: errors.New("lease-bound key did not expire"),
+			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return &scenarioFailure{code: "expiry-context", cause: ctx.Err()}
 		}
 	}
 }
