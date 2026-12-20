@@ -3226,10 +3226,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("actions: read", workflow)
         self.assertNotIn("actions: write", workflow)
         self.assertIn(
-            "\npermissions:\n  contents: read\n  actions: read\n  pull-requests: read\n",
+            "\npermissions:\n  contents: read\n  actions: read\n  checks: read\n"
+            "  pull-requests: read\n",
             workflow,
         )
-        self.assertNotIn("checks: read", workflow)
+        self.assertNotIn("checks: write", workflow)
         self.assertNotIn("pull-requests: write", workflow)
         self.assertNotIn("after_ci", workflow)
         self.assertNotIn("cache: maven", workflow)
