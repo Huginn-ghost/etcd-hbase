@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import xml.etree.ElementTree as ET
 import zipfile
 from unittest import mock
@@ -164,6 +165,32 @@ class ArtifactBindingTest(unittest.TestCase):
             )
             authenticated_request = opener.open.call_args.args[0]
             self.assertEqual("Bearer read-token", authenticated_request.get_header("Authorization"))
+
+    def test_public_metadata_retries_only_transient_github_failures(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"id": 1}'
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            urllib.error.HTTPError(
+                "https://api.github.com/repos/Reidddddd/etcd-hbase",
+                429,
+                "rate limited",
+                {"Retry-After": "0"},
+                None,
+            ),
+            response,
+        ]
+        with mock.patch.object(verify, "_secure_opener", return_value=opener), \
+                mock.patch.object(verify.time, "sleep") as sleep:
+            self.assertEqual(
+                {"id": 1},
+                verify._api_value(
+                    "https://api.github.com/repos/Reidddddd/etcd-hbase",
+                    "read-token",
+                ),
+            )
+        self.assertEqual(2, opener.open.call_count)
+        sleep.assert_called_once_with(2)
 
     def test_new_main_run_attempt_is_bound_to_the_verified_build_head(self):
         source = _trusted_source()

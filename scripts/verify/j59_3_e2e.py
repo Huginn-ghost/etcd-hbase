@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -633,11 +634,29 @@ def _api_value(url: str, token: str | None) -> object:
         url,
         headers=headers,
     )
-    try:
-        with _secure_opener().open(request, timeout=30) as response:
-            return json.loads(response.read())
-    except (OSError, UnicodeDecodeError, urllib.error.URLError, json.JSONDecodeError) as failure:
-        raise E2EError("GitHub artifact provenance request failed") from failure
+    for attempt in range(4):
+        retry_after = None
+        try:
+            with _secure_opener().open(request, timeout=30) as response:
+                try:
+                    return json.loads(response.read())
+                except (UnicodeDecodeError, json.JSONDecodeError) as failure:
+                    raise E2EError(
+                        "GitHub artifact provenance response is invalid") from failure
+        except urllib.error.HTTPError as failure:
+            if failure.code not in {408, 425, 429} and not 500 <= failure.code <= 599:
+                raise E2EError("GitHub artifact provenance request was rejected") from failure
+            retry_after = failure.headers.get("Retry-After")
+        except (OSError, urllib.error.URLError) as failure:
+            if attempt == 3:
+                raise E2EError("GitHub artifact provenance request timed out") from failure
+        if attempt == 3:
+            raise E2EError("GitHub artifact provenance request remained unavailable")
+        delay = (2, 10, 45)[attempt]
+        if isinstance(retry_after, str) and retry_after.isdecimal():
+            delay = min(60, max(delay, int(retry_after)))
+        time.sleep(delay)
+    raise E2EError("GitHub artifact provenance request failed")
 
 
 def _api_json(url: str, token: str | None) -> dict[str, object]:
