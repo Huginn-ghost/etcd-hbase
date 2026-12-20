@@ -102,16 +102,15 @@ public final class LeaseRenewalOwnerProcessor implements MutationForwardReceiver
     if (binding.state() != InvocationBinding.State.PREPARING) {
       return unknown(BackendFailure.Category.UNKNOWN);
     }
-    final BudgetManager.Account account;
-    try {
-      account = budgets.admitReserved(tableGroup, scope, reservation);
-    } catch (BackendFailure failure) {
-      return unknown(failure.category());
-    }
-    return executor.executeNew(command.getID(), binding, activeOwner, identity,
-        authorization.publicationProof(), scope, account, authorization.retireUserIdentity())
-        .handle((id, failure) -> handleOutcome(request, binding, id, failure, scope))
-        .thenCompose(result -> result);
+    var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
+    admission.whenComplete((account, failure) -> debugAdmission("renewal", failure));
+    return admission
+        .thenCompose(account -> executor.executeNew(
+            command.getID(), binding, activeOwner, identity,
+            authorization.publicationProof(), scope, account,
+            authorization.retireUserIdentity())
+            .handle((id, failure) -> handleOutcome(request, binding, id, failure, scope))
+            .thenCompose(result -> result));
   }
 
   private CompletableFuture<OwnerForwarding.Reply> handleOutcome(MutationForwardRequest request,
@@ -144,5 +143,14 @@ public final class LeaseRenewalOwnerProcessor implements MutationForwardReceiver
     if (cause instanceof BackendFailure backend) return new OwnerForwarding.Unknown(backend.category());
     if (cause instanceof CancellationException) return new OwnerForwarding.Unknown(BackendFailure.Category.CANCELLED);
     return new OwnerForwarding.Unknown(BackendFailure.Category.UNKNOWN);
+  }
+
+  private static void debugAdmission(String operation, Throwable failure) {
+    if (failure == null || !Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
+    Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    String category = cause instanceof BackendFailure backend
+        ? backend.category().name() : "UNKNOWN";
+    System.err.println("[M4 diagnostic] lease_owner_admission="
+        + operation + "." + category);
   }
 }

@@ -3,7 +3,9 @@ package io.etcdhbase.core.scan;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StoragePage;
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -128,6 +130,7 @@ public final class BudgetManager {
   private final Counters globalReservedUsage = new Counters();
   private final Map<String, Group> groups;
   private final Counters global = new Counters();
+  private final List<CompletableFuture<Void>> changeWaiters = new ArrayList<>();
   private Runnable wakeup;
 
   public BudgetManager(Limits globalLimits, Map<String, Limits> groupLimits, Limits requestLimits) {
@@ -178,6 +181,49 @@ public final class BudgetManager {
   public Account admit(String groupId, RequestScope scope, Reservation reservation) throws BackendFailure {
     return admit(groupId, scope, reservation,
         new ReadLimits(1_000_000, 1L << 30, 100_000, DEFAULT_PAGE_LIMIT, DEFAULT_POINT_OPERATION_LIMIT));
+  }
+
+  /**
+   * Admits after the current owner releases enough capacity. The wait is released by a real budget
+   * change and ends when the request scope closes.
+   */
+  public CompletableFuture<Account> admitAfterCapacityChange(
+      String groupId, RequestScope scope, Reservation reservation) {
+    var result = new CompletableFuture<Account>();
+    admitAfterCapacityChange(groupId, scope, reservation, result);
+    return result.copy();
+  }
+
+  private void admitAfterCapacityChange(
+      String groupId, RequestScope scope, Reservation reservation,
+      CompletableFuture<Account> result) {
+    if (scope.isClosed() || scope.isDeadlineExceeded()) {
+      try {
+        checkScope(scope);
+      } catch (BackendFailure failure) {
+        result.completeExceptionally(failure);
+      }
+      return;
+    }
+    try {
+      result.complete(admit(groupId, scope, reservation));
+      return;
+    } catch (BackendFailure failure) {
+      if (failure.category() != BackendFailure.Category.RESOURCE_LIMIT) {
+        result.completeExceptionally(failure);
+        return;
+      }
+      if (!scope.hasDeadline()) {
+        result.completeExceptionally(failure);
+        return;
+      }
+    }
+    var closed = new CompletableFuture<Void>();
+    scope.registerCleanup(() -> closed.complete(null));
+    nextChange(scope)
+        .applyToEither(closed, ignored -> null)
+        .whenComplete((ignored, failure) ->
+            admitAfterCapacityChange(groupId, scope, reservation, result));
   }
 
   public Account admit(String groupId, RequestScope scope, Reservation reservation, ReadLimits readLimits) throws BackendFailure {
@@ -458,10 +504,32 @@ public final class BudgetManager {
     };
   }
 
+  /** Completes after any released budget lease changes admission capacity. */
+  public CompletableFuture<Void> nextChange(RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    var changed = new CompletableFuture<Void>();
+    synchronized (this) {
+      changeWaiters.add(changed);
+    }
+    scope.registerCleanup(() -> {
+      synchronized (this) {
+        changeWaiters.remove(changed);
+      }
+      changed.cancel(false);
+    });
+    return changed;
+  }
+
   private void changed() {
     Runnable listener;
-    synchronized (this) { listener = wakeup; }
+    List<CompletableFuture<Void>> changed;
+    synchronized (this) {
+      listener = wakeup;
+      changed = List.copyOf(changeWaiters);
+      changeWaiters.clear();
+    }
     if (listener != null) listener.run();
+    changed.forEach(waiter -> waiter.complete(null));
   }
 
   private static void checkScope(RequestScope scope) throws BackendFailure {

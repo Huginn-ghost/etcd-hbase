@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.storage.StoragePage;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
@@ -58,8 +59,8 @@ class BudgetManagerTest {
   @Test
   void reportsConfiguredMemoryAdmissionFailureAndAllowsAnInLimitReservation() throws Exception {
     var manager = new BudgetManager(GLOBAL, Map.of("alpha", GROUP), REQUEST);
-    var firstScope = RequestScope.withoutDeadline();
-    var secondScope = RequestScope.withoutDeadline();
+    var firstScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    var secondScope = RequestScope.withTimeout(Duration.ofSeconds(5));
     var rejectedScope = RequestScope.withoutDeadline();
     var rejections = new ArrayList<RequestScope.ResourceRejection>();
     rejectedScope.attachResourceRejectionObserver(
@@ -74,6 +75,40 @@ class BudgetManagerTest {
           2, 2, 1);
     }
     assertEquals(0, manager.snapshot().requests());
+  }
+
+  @Test
+  void admissionWaitsForAnActualBudgetRelease() throws Exception {
+    var limits = new BudgetManager.Limits(1, 0, 1, 1, 1, 0, MEMORY.total());
+    var manager = new BudgetManager(limits, Map.of("alpha", limits), limits);
+    var firstScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    var secondScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    try (firstScope; secondScope) {
+      var first = manager.admit("alpha", firstScope, MEMORY);
+      var admitted = manager.admitAfterCapacityChange("alpha", secondScope, MEMORY);
+
+      assertFalse(admitted.isDone());
+      firstScope.close();
+
+      try (var second = admitted.get(5, TimeUnit.SECONDS)) {
+        assertEquals(1, manager.snapshot().requests());
+      }
+    }
+    assertEquals(0, manager.snapshot().requests());
+  }
+
+  @Test
+  void admissionWithoutDeadlineFailsClosedInsteadOfWaitingForever() throws Exception {
+    var limits = new BudgetManager.Limits(1, 0, 1, 1, 1, 0, MEMORY.total());
+    var manager = new BudgetManager(limits, Map.of("alpha", limits), limits);
+    try (var firstScope = RequestScope.withoutDeadline();
+         var waitingScope = RequestScope.withoutDeadline();
+         var first = manager.admit("alpha", firstScope, MEMORY)) {
+      var admitted = manager.admitAfterCapacityChange("alpha", waitingScope, MEMORY);
+      var failure = assertThrows(java.util.concurrent.CompletionException.class, admitted::join);
+      assertTrue(failure.getCause() instanceof BackendFailure backend
+          && backend.category() == BackendFailure.Category.RESOURCE_LIMIT);
+    }
   }
 
   private static void assertRejection(RequestScope.ResourceRejection rejection,

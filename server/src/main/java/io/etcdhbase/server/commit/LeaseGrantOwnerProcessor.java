@@ -90,16 +90,13 @@ public final class LeaseGrantOwnerProcessor implements MutationForwardReceiver.M
               ? receipt(request) : unknownReply(failure));
     }
     if (binding.state() != InvocationBinding.State.PREPARING) return unknown(BackendFailure.Category.UNKNOWN);
-    final BudgetManager.Account account;
-    try {
-      account = budgets.admit(tableGroup, scope, reservation);
-    } catch (BackendFailure failure) {
-      return unknown(failure.category());
-    }
-    return executor.executeNew(command.getID(), command.getTTL(), binding, activeOwner, identity,
-        authorization.publicationProof(), scope, account)
-        .handle((id, failure) -> handleGrantOutcome(request, binding, id, failure, scope))
-        .thenCompose(result -> result);
+    return budgets.admitAfterCapacityChange(tableGroup, scope, reservation)
+        .thenCompose(account -> executor.executeNew(
+            command.getID(), command.getTTL(), binding, activeOwner, identity,
+            authorization.publicationProof(), scope, account)
+            .handle((id, failure) -> handleGrantOutcome(
+                request, binding, id, failure, scope))
+            .thenCompose(result -> result));
   }
 
   private CompletableFuture<OwnerForwarding.Reply> handleGrantOutcome(
