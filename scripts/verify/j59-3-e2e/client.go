@@ -190,7 +190,10 @@ func run() error {
 		{"authenticate-rejection", func() error { return authenticateRejected(endpoint, roots, username) }},
 		{"kv", func() error { return keyValue(client, ctx) }},
 		{"txn", func() error { return transaction(client, ctx) }},
-		{"lease-grant-register", func() error { return registerLease(client, ctx, grant) }},
+		{"lease-grant-register", func() error {
+			time.Sleep(3 * time.Second)
+			return registerLease(client, ctx, grant)
+		}},
 		{"lease-keepalive", func() error { return keepAlive(client, ctx, grant) }},
 		{"watch", func() error { return watch(client, ctx) }},
 		{"lease-expiry", func() error { return expiry(client, ctx, grant) }},
