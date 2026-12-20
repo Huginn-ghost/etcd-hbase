@@ -123,6 +123,7 @@ class ArtifactBindingTest(unittest.TestCase):
                     "status": "completed", "conclusion": "success",
                 }]}
             if url.endswith(f"/check-runs/{expected.check_run_id}"):
+                self.assertEqual("read-token", _token)
                 return check
             if url.endswith(f"/actions/runs/{expected.run_id}/artifacts?per_page=100"):
                 return {"artifacts": [artifact]}

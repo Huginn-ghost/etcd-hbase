@@ -922,7 +922,7 @@ def _find_verified_artifact(
         for job in jobs
     ):
         raise E2EError("J59.1 public runtime package job did not succeed")
-    check_runs = _api_json(f"{api}/check-runs/{expected.check_run_id}", None)
+    check_runs = _api_json(f"{api}/check-runs/{expected.check_run_id}", token)
     run_id, job_id = _action_job_identity(check_runs.get("details_url"), repository)
     if (
         type(check_runs.get("id")) is not int

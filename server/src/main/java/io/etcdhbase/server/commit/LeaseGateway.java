@@ -211,7 +211,10 @@ public final class LeaseGateway {
     var drained = new CompletableFuture<Void>();
     if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(drained))) return;
     var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
-    admission.whenComplete((account, failure) -> debugLeaseAdmission("grant", failure));
+    admission.whenComplete((account, failure) -> {
+      debugLeaseAdmission("grant", failure);
+      if (failure != null) debugLeaseGatewayFailure("admission", failure);
+    });
     admission
         .whenComplete((account, failure) -> {
       if (failure != null) {
@@ -227,7 +230,7 @@ public final class LeaseGateway {
           }
           beginGrant(request, observer, scope, authToken, account, terminal, drained);
         } catch (BackendFailure | RuntimeException rejected) {
-          debugGrantFailure("admission", rejected);
+          debugLeaseGatewayFailure("admission", rejected);
           drained.complete(null);
           signalError(scope, observer, terminal, rejected);
         } catch (Error fatal) {
@@ -248,7 +251,10 @@ public final class LeaseGateway {
     var drained = new CompletableFuture<Void>();
     if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(drained))) return;
     var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
-    admission.whenComplete((account, failure) -> debugLeaseAdmission("revoke", failure));
+    admission.whenComplete((account, failure) -> {
+      debugLeaseAdmission("revoke", failure);
+      if (failure != null) debugLeaseGatewayFailure("admission", failure);
+    });
     admission
         .whenComplete((account, failure) -> {
       if (failure != null) {
@@ -264,6 +270,7 @@ public final class LeaseGateway {
           }
           beginRevoke(request, observer, scope, authToken, account, terminal, drained);
         } catch (BackendFailure | RuntimeException rejected) {
+          debugLeaseGatewayFailure("admission", rejected);
           drained.complete(null);
           signalError(scope, observer, terminal, rejected);
         } catch (Error fatal) {
@@ -624,7 +631,7 @@ public final class LeaseGateway {
                 resolved, failure);
           });
     } catch (RuntimeException | Error failure) {
-      debugGrantFailure("forward", failure);
+      debugLeaseGatewayFailure("forward", failure);
       gatewayDrained.complete(null);
       signalError(scope, observer, terminal, failure);
       if (failure instanceof Error fatal) throw fatal;
@@ -706,7 +713,7 @@ public final class LeaseGateway {
       worker.execute(() -> {
         try {
           if (failure != null) {
-            debugGrantFailure("response", failure);
+            debugLeaseGatewayFailure("response", failure);
             signalError(scope, observer, terminal, CompletionFailures.unwrapCompletion(failure));
             return;
           }
@@ -728,7 +735,7 @@ public final class LeaseGateway {
         }
       });
     } catch (RuntimeException rejected) {
-      debugGrantFailure("worker", rejected);
+      debugLeaseGatewayFailure("worker", rejected);
       if (resolved != null) resolved.close();
       gatewayDrained.complete(null);
       signalError(scope, observer, terminal,
@@ -736,7 +743,7 @@ public final class LeaseGateway {
     }
   }
 
-  private static void debugGrantFailure(String phase, Throwable failure) {
+  private static void debugLeaseGatewayFailure(String phase, Throwable failure) {
     if (!Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
     Throwable cause = CompletionFailures.unwrapCompletion(failure);
     String classification = "unknown";
@@ -791,6 +798,7 @@ public final class LeaseGateway {
       worker.execute(() -> {
         try {
           if (failure != null) {
+            debugLeaseGatewayFailure("response", failure);
             signalError(scope, observer, terminal, CompletionFailures.unwrapCompletion(failure));
             return;
           }
@@ -813,6 +821,7 @@ public final class LeaseGateway {
         }
       });
     } catch (RuntimeException rejected) {
+      debugLeaseGatewayFailure("worker", rejected);
       if (resolved != null) resolved.close();
       gatewayDrained.complete(null);
       signalError(scope, observer, terminal,
