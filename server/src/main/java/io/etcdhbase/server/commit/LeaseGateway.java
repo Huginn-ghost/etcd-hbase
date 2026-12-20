@@ -227,6 +227,7 @@ public final class LeaseGateway {
           }
           beginGrant(request, observer, scope, authToken, account, terminal, drained);
         } catch (BackendFailure | RuntimeException rejected) {
+          debugGrantFailure("admission", rejected);
           drained.complete(null);
           signalError(scope, observer, terminal, rejected);
         } catch (Error fatal) {
@@ -623,6 +624,7 @@ public final class LeaseGateway {
                 resolved, failure);
           });
     } catch (RuntimeException | Error failure) {
+      debugGrantFailure("forward", failure);
       gatewayDrained.complete(null);
       signalError(scope, observer, terminal, failure);
       if (failure instanceof Error fatal) throw fatal;
@@ -704,6 +706,7 @@ public final class LeaseGateway {
       worker.execute(() -> {
         try {
           if (failure != null) {
+            debugGrantFailure("response", failure);
             signalError(scope, observer, terminal, CompletionFailures.unwrapCompletion(failure));
             return;
           }
@@ -725,11 +728,25 @@ public final class LeaseGateway {
         }
       });
     } catch (RuntimeException rejected) {
+      debugGrantFailure("worker", rejected);
       if (resolved != null) resolved.close();
       gatewayDrained.complete(null);
       signalError(scope, observer, terminal,
           new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT, rejected));
     }
+  }
+
+  private static void debugGrantFailure(String phase, Throwable failure) {
+    if (!Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
+    Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    String classification = "unknown";
+    if (cause instanceof BackendFailure backend) {
+      classification = backend.category().name();
+    } else if (cause instanceof LeaseFailure lease) {
+      classification = lease.reason().name();
+    }
+    System.err.println(
+        "[M4 diagnostic] lease_gateway_failure=" + phase + "." + classification);
   }
 
   private CompletableFuture<InvocationResultResolver.ResolvedResult> resolveGrantReply(

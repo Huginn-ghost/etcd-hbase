@@ -191,7 +191,16 @@ SAFE_PACKAGE_RESOURCES = frozenset({
     "tls-certificate",
     "tls-private-key",
     "unknown",
-})
+}) | frozenset(
+    f"lease-grant-gateway-{phase}-{classification}"
+    for phase in ("admission", "forward", "response", "worker")
+    for classification in (
+        "backend-authentication", "backend-cancelled", "backend-invalid-auth-token",
+        "backend-permission", "backend-resource-limit", "backend-timeout",
+        "backend-unavailable", "backend-unknown", "already-exists", "clock-unhealthy",
+        "id-space-exhausted", "not-found", "resource-limit", "ttl-too-large", "unknown",
+    )
+)
 SAFE_PACKAGE_HBASE_ACTIONS = frozenset({
     "READ", "WRITE", "EXEC", "CREATE", "ADMIN",
 })

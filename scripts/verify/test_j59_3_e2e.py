@@ -1811,6 +1811,12 @@ raise SystemExit(7)
                 b"[M4 diagnostic] lease_grant_failure=RESOURCE_LIMIT\n"
             ),
         )
+        self.assertEqual(
+            "lease-grant-gateway-admission-backend-resource-limit",
+            runner["_package_resource"](
+                b"[M4 diagnostic] lease_gateway_failure=admission.RESOURCE_LIMIT\n"
+            ),
+        )
 
     def test_auth_registry_command_requests_private_failure_classification(self):
         runner = self._load_runner()

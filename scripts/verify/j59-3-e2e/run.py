@@ -1589,9 +1589,25 @@ PACKAGE_RESOURCE_PATTERNS = (
 )
 PACKAGE_RESOURCE_REJECTION_PATTERN = re.compile(rb"\breason=([A-Z_]+)\b")
 LEASE_GRANT_FAILURE_PATTERN = re.compile(rb"\blease_grant_failure=([A-Z_]+)\b")
+LEASE_GATEWAY_FAILURE_PATTERN = re.compile(
+    rb"\blease_gateway_failure=(admission|forward|response|worker)\.([A-Z_]+)\b"
+)
 
 
 def _package_resource(content: bytes) -> str:
+    gateway_failures = list(LEASE_GATEWAY_FAILURE_PATTERN.finditer(content))
+    if gateway_failures:
+        match = gateway_failures[-1]
+        phase = match.group(1).decode("ascii")
+        value = match.group(2).decode("ascii").lower().replace("_", "-")
+        if value in {
+                "authentication", "permission", "unavailable", "timeout", "cancelled",
+                "resource-limit", "invalid-auth-token", "unknown",
+        }:
+            value = "backend-" + value
+        resource = f"lease-grant-gateway-{phase}-{value}"
+        if resource in verify.SAFE_PACKAGE_RESOURCES:
+            return resource
     lease_grant_failures = list(LEASE_GRANT_FAILURE_PATTERN.finditer(content))
     if lease_grant_failures:
         value = lease_grant_failures[-1].group(1).decode("ascii").lower().replace("_", "-")
