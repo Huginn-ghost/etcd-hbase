@@ -1492,7 +1492,7 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
             and failure_command_category in allowed_command_categories
             else "unknown"
         )
-    if failure_detail in PACKAGE_FAILURE_DETAILS:
+    if _allows_package_diagnostics(failure_detail):
         report["failure_package_category"] = (
             failure_package_category
             if isinstance(failure_package_category, str)
@@ -1505,7 +1505,8 @@ def failure_report(candidate_sha: str, failure_stage: str, failure_class: str,
                 and _valid_package_class(failure_package_missing_class)):
             report["failure_package_missing_class"] = failure_package_missing_class
         if (failure_package_category in {
-                "package.input-missing", "package.permission", "package.tls",
+                "package.input-missing", "package.permission",
+                "package.resource-exhausted", "package.tls",
         }):
             report["failure_package_resource"] = (
                 failure_package_resource
@@ -1560,6 +1561,17 @@ def _valid_failure_detail(failure_class: str, failure_detail: object) -> bool:
     if SAFE_FAILURE_DETAIL.fullmatch(failure_detail) is None:
         return False
     return True
+
+
+def _allows_package_diagnostics(failure_detail: object) -> bool:
+    return (
+        isinstance(failure_detail, str)
+        and (
+            failure_detail in PACKAGE_FAILURE_DETAILS
+            or failure_detail in CLIENT_SCENARIO_FAILURE_DETAILS
+            or CLIENT_SCENARIO_FAILURE.fullmatch(failure_detail) is not None
+        )
+    )
 
 
 def _valid_failure_hbase_state(value: object) -> bool:
@@ -1627,8 +1639,9 @@ def _failure_report_allowed_fields(
             and isinstance(failure_stage, str)
             and failure_stage in SAFE_COMMAND_FAILURE_CATEGORIES_BY_STAGE):
         allowed.add("failure_command_category")
-    if report.get("failure_detail") in PACKAGE_FAILURE_DETAILS:
-        allowed.add("failure_package_category")
+    if _allows_package_diagnostics(report.get("failure_detail")):
+        if "failure_package_category" in report:
+            allowed.add("failure_package_category")
         allowed.update(field for field in (
             "failure_package_exit_code", "failure_package_missing_class",
             "failure_package_resource", "failure_package_exception_class",
@@ -1689,7 +1702,9 @@ def _valid_package_failure_report(report: dict[str, object]) -> bool:
         "failure_package_io_category",
     }
     failure_detail = report.get("failure_detail")
-    if failure_detail not in PACKAGE_FAILURE_DETAILS:
+    if not _allows_package_diagnostics(failure_detail):
+        return not any(field in report for field in package_fields)
+    if "failure_package_category" not in report:
         return not any(field in report for field in package_fields)
     category = report.get("failure_package_category")
     if category not in SAFE_PACKAGE_FAILURE_CATEGORIES:
@@ -1703,7 +1718,10 @@ def _valid_package_failure_report(report: dict[str, object]) -> bool:
         return False
     resource = report.get("failure_package_resource")
     if resource is not None and (
-            category not in {"package.input-missing", "package.permission", "package.tls"}
+            category not in {
+                "package.input-missing", "package.permission",
+                "package.resource-exhausted", "package.tls",
+            }
             or resource not in SAFE_PACKAGE_RESOURCES):
         return False
     exception = report.get("failure_package_exception_class")

@@ -525,6 +525,24 @@ class ScenarioReportTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
             verify.validate_report(invalid, "f" * 40, _provenance())
 
+        resource_report = _failure_report(
+            "f" * 40,
+            "image-client-initial",
+            "fixture",
+            failure_detail=(
+                "j59-3-fixture:client.scenario."
+                "lease-grant-register.grant.resourceexhausted"
+            ),
+            failure_package_category="package.resource-exhausted",
+            failure_package_resource="grpc-request-bytes-limit",
+        )
+        with self.assertRaisesRegex(verify.E2EError, "resourceexhausted"):
+            verify.validate_report(resource_report, "f" * 40, _provenance())
+        self.assertEqual(
+            "grpc-request-bytes-limit",
+            resource_report["failure_package_resource"],
+        )
+
         with tempfile.TemporaryDirectory() as temporary:
             result = Path(temporary) / "scenario.json"
             result.write_text(json.dumps({
