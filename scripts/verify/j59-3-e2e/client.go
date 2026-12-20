@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +16,14 @@ import (
 	"strings"
 	"time"
 
+	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -41,6 +46,8 @@ var requiredScenarios = []string{
 }
 
 var scenarioRunNonce string
+
+type grantFunc func(context.Context, int64) (*clientv3.LeaseGrantResponse, error)
 
 type scenarioFailure struct {
 	code  string
@@ -112,6 +119,48 @@ func run() error {
 	if err != nil {
 		return errors.New("authenticated etcd client creation failed")
 	}
+	rawDialContext, rawDialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rawDialCancel()
+	rawConnection, err := grpc.DialContext(
+		rawDialContext, strings.TrimPrefix(endpoint, "https://"),
+		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			MinVersion: tls.VersionTLS12, RootCAs: roots,
+		})),
+		grpc.WithBlock(),
+	)
+	if err != nil {
+		_ = client.Close()
+		return errors.New("raw LeaseGrant connection creation failed")
+	}
+	defer rawConnection.Close()
+	rawLease := etcdserverpb.NewLeaseClient(rawConnection)
+	authToken := ""
+	grant := func(grantContext context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
+		if authToken == "" {
+			auth, err := client.Auth.Authenticate(grantContext, username, password)
+			if err != nil {
+				return nil, err
+			}
+			authToken = auth.Token
+		}
+		id, err := freshLeaseID()
+		if err != nil {
+			return nil, err
+		}
+		response, err := rawLease.LeaseGrant(
+			metadata.NewOutgoingContext(grantContext, metadata.Pairs("token", authToken)),
+			&etcdserverpb.LeaseGrantRequest{ID: int64(id), TTL: ttl},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if clientv3.LeaseID(response.ID) != id || response.TTL <= 0 || response.Error != "" {
+			return nil, errors.New("LeaseGrant did not retain the requested lease ID")
+		}
+		return &clientv3.LeaseGrantResponse{
+			ResponseHeader: response.Header, ID: id, TTL: response.TTL,
+		}, nil
+	}
 	clientClosed := false
 	defer func() {
 		if !clientClosed {
@@ -141,11 +190,11 @@ func run() error {
 		{"authenticate-rejection", func() error { return authenticateRejected(endpoint, roots, username) }},
 		{"kv", func() error { return keyValue(client, ctx) }},
 		{"txn", func() error { return transaction(client, ctx) }},
-		{"lease-grant-register", func() error { return registerLease(client, ctx) }},
-		{"lease-keepalive", func() error { return keepAlive(client, ctx) }},
+		{"lease-grant-register", func() error { return registerLease(client, ctx, grant) }},
+		{"lease-keepalive", func() error { return keepAlive(client, ctx, grant) }},
 		{"watch", func() error { return watch(client, ctx) }},
-		{"lease-expiry", func() error { return expiry(client, ctx) }},
-		{"lease-revoke", func() error { return revoke(client, ctx) }},
+		{"lease-expiry", func() error { return expiry(client, ctx, grant) }},
+		{"lease-revoke", func() error { return revoke(client, ctx, grant) }},
 		{"request-timeout", func() error { return requestTimeout(client, ctx) }},
 		{"request-cancellation", func() error { return requestCanceled(client, ctx) }},
 		{"compact", func() error { return compact(client, ctx) }},
@@ -164,6 +213,18 @@ func run() error {
 		}
 	}
 	return writeResult(endpoint, observed)
+}
+
+func freshLeaseID() (clientv3.LeaseID, error) {
+	var material [8]byte
+	if _, err := rand.Read(material[:]); err != nil {
+		return 0, errors.New("lease ID could not be generated")
+	}
+	id := int64(binary.BigEndian.Uint64(material[:]) & 0x7fffffffffffffff)
+	if id == 0 {
+		id = 1
+	}
+	return clientv3.LeaseID(id), nil
 }
 
 func scenarioFailureDiagnostic(err error) string {
@@ -254,8 +315,8 @@ func transaction(client *clientv3.Client, ctx context.Context) error {
 	return nil
 }
 
-func registerLease(client *clientv3.Client, ctx context.Context) error {
-	lease, err := client.Grant(ctx, 30)
+func registerLease(client *clientv3.Client, ctx context.Context, grant grantFunc) error {
+	lease, err := grant(ctx, 30)
 	if err != nil {
 		return &scenarioFailure{code: "grant", cause: err}
 	}
@@ -283,8 +344,8 @@ func registerLease(client *clientv3.Client, ctx context.Context) error {
 	return nil
 }
 
-func keepAlive(client *clientv3.Client, ctx context.Context) error {
-	lease, err := client.Grant(ctx, 30)
+func keepAlive(client *clientv3.Client, ctx context.Context, grant grantFunc) error {
+	lease, err := grant(ctx, 30)
 	if err != nil {
 		return &scenarioFailure{code: "keepalive-grant", cause: err}
 	}
@@ -423,8 +484,8 @@ func watch(client *clientv3.Client, ctx context.Context) error {
 	}
 }
 
-func expiry(client *clientv3.Client, ctx context.Context) error {
-	lease, err := client.Grant(ctx, 3)
+func expiry(client *clientv3.Client, ctx context.Context, grant grantFunc) error {
+	lease, err := grant(ctx, 3)
 	if err != nil {
 		return &scenarioFailure{code: "expiry-grant", cause: err}
 	}
@@ -456,8 +517,8 @@ func expiry(client *clientv3.Client, ctx context.Context) error {
 	}
 }
 
-func revoke(client *clientv3.Client, ctx context.Context) error {
-	lease, err := client.Grant(ctx, 30)
+func revoke(client *clientv3.Client, ctx context.Context, grant grantFunc) error {
+	lease, err := grant(ctx, 30)
 	if err != nil {
 		return err
 	}
