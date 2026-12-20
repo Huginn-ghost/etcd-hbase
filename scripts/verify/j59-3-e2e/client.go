@@ -23,8 +23,9 @@ import (
 )
 
 type scenario struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Failure string `json:"failure,omitempty"`
 }
 
 type result struct {
@@ -40,6 +41,19 @@ var requiredScenarios = []string{
 }
 
 var scenarioRunNonce string
+
+type scenarioFailure struct {
+	code  string
+	cause error
+}
+
+func (failure *scenarioFailure) Error() string {
+	return failure.code
+}
+
+func (failure *scenarioFailure) Unwrap() error {
+	return failure.cause
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -91,7 +105,14 @@ func run() error {
 	observed := make([]scenario, 0, len(requiredScenarios))
 	runStep := func(name string, action func() error) error {
 		if err := action(); err != nil {
-			observed = append(observed, scenario{Name: name, Status: "failed"})
+			failure := "unknown.unknown"
+			var classified *scenarioFailure
+			if errors.As(err, &classified) && classified.code != "" {
+				failure = classified.code + "." + grpcStatusCode(classified.cause)
+			}
+			observed = append(observed, scenario{
+				Name: name, Status: "failed", Failure: failure,
+			})
 			return err
 		}
 		observed = append(observed, scenario{Name: name, Status: "passed"})
@@ -128,6 +149,22 @@ func run() error {
 		}
 	}
 	return writeResult(endpoint, observed)
+}
+
+func grpcStatusCode(err error) string {
+	code := status.Code(err).String()
+	var result strings.Builder
+	for index, value := range strings.ToLower(code) {
+		if value >= 'a' && value <= 'z' || value >= '0' && value <= '9' {
+			result.WriteRune(value)
+		} else if index > 0 {
+			result.WriteByte('-')
+		}
+	}
+	if result.Len() == 0 {
+		return "unknown"
+	}
+	return result.String()
 }
 
 func requiredEnv(name string) string {
@@ -197,22 +234,28 @@ func transaction(client *clientv3.Client, ctx context.Context) error {
 func registerLease(client *clientv3.Client, ctx context.Context) error {
 	lease, err := client.Grant(ctx, 30)
 	if err != nil {
-		return err
+		return &scenarioFailure{code: "grant", cause: err}
 	}
 	key := freshKey("lease-register")
 	_, err = client.Put(ctx, key, "registered", clientv3.WithLease(lease.ID))
 	if err != nil {
 		_ = revokeForCleanup(client, lease.ID)
-		return err
+		return &scenarioFailure{code: "register-put", cause: err}
 	}
 	registered, err := client.Get(ctx, key)
-	if err != nil || len(registered.Kvs) != 1 || registered.Kvs[0].Lease != int64(lease.ID) {
+	if err != nil {
 		_ = revokeForCleanup(client, lease.ID)
-		return errors.New("lease registration did not retain its grant")
+		return &scenarioFailure{code: "register-get", cause: err}
+	}
+	if len(registered.Kvs) != 1 || registered.Kvs[0].Lease != int64(lease.ID) {
+		_ = revokeForCleanup(client, lease.ID)
+		return &scenarioFailure{
+			code: "register-mismatch", cause: errors.New("lease registration did not retain its grant"),
+		}
 	}
 	if _, err := client.Revoke(ctx, lease.ID); err != nil {
 		_ = revokeForCleanup(client, lease.ID)
-		return err
+		return &scenarioFailure{code: "register-revoke", cause: err}
 	}
 	return nil
 }

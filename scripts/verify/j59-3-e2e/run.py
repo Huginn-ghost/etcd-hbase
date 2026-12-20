@@ -869,11 +869,16 @@ class SecureRuntimeFixture:
                     root=ROOT,
                 )
             except verify.E2EError as failure:
-                match = re.search(r"scenarios failed: ([a-z][a-z-]{0,63})", str(failure))
-                if match is not None and match.group(1) in verify.REQUIRED_SCENARIOS:
+                match = re.search(
+                    r"scenarios failed: "
+                    r"([a-z][a-z-]{0,63}(?:\.[a-z][a-z0-9-]{0,63}){0,2})",
+                    str(failure),
+                )
+                diagnostic = match.group(1) if match is not None else ""
+                if diagnostic.split(".", 1)[0] in verify.REQUIRED_SCENARIOS:
                     raise FixtureStageError(
                         "pinned Go client scenario failed",
-                        f"j59-3-fixture:client.scenario.{match.group(1)}",
+                        f"j59-3-fixture:client.scenario.{diagnostic}",
                     ) from failure
                 raise
             if credential.exists():

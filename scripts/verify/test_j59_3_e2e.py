@@ -503,6 +503,45 @@ class RuntimePackageTest(unittest.TestCase):
 
 
 class ScenarioReportTest(unittest.TestCase):
+    def test_client_failure_diagnostic_is_a_fixed_operation_and_grpc_code(self):
+        report = _failure_report("f" * 40, "image-client-initial", "fixture")
+        report["failure_detail"] = (
+            "j59-3-fixture:client.scenario.lease-grant-register."
+            "register-put.permission-denied"
+        )
+        with self.assertRaisesRegex(
+            verify.E2EError,
+            "lease-grant-register\\.register-put\\.permission-denied",
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        invalid = {**report, "failure_detail": (
+            "j59-3-fixture:client.scenario.lease-grant-register."
+            "register-put.permission-denied.example.test"
+        )}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(invalid, "f" * 40, _provenance())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = Path(temporary) / "scenario.json"
+            result.write_text(json.dumps({
+                "client_version": verify.ETCD_CLIENT_VERSION,
+                "endpoint": _endpoints()[0],
+                "scenarios": [{
+                    "name": "lease-grant-register",
+                    "status": "failed",
+                    "failure": "grant.deadline-exceeded",
+                }],
+            }), encoding="utf-8")
+            self.assertEqual(
+                "lease-grant-register.grant.deadline-exceeded",
+                verify._failed_client_scenario(result),
+            )
+            value = json.loads(result.read_text(encoding="utf-8"))
+            value["scenarios"][0]["failure"] = "grant.raw host/path"
+            result.write_text(json.dumps(value), encoding="utf-8")
+            self.assertEqual("lease-grant-register", verify._failed_client_scenario(result))
+
     def test_required_scenarios_must_pass_for_package_and_image_on_both_instances(self):
         evidence = _complete_evidence()
         verify.validate_scenario_evidence(
@@ -891,6 +930,37 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
         self.assertIsNotNone(server_protobuf)
         self.assertEqual(server_protobuf.text, fixture_protobuf[0])
         self.assertEqual("4.36.2", app_protobuf)
+
+    def test_client_failure_detail_reaches_the_fixture_boundary(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.workspace = Path(temporary)
+            fixture.client_principal = "fixture-user"
+            fixture.client_password = "fixture-password"
+            fixture.run_records = []
+            fixture.client_cleanup_ok = True
+            fixture._ca_file = lambda: Path("fixture-ca")
+            fake_verify = mock.Mock(
+                E2EError=verify.E2EError,
+                REQUIRED_SCENARIOS=verify.REQUIRED_SCENARIOS,
+                run_client=mock.Mock(side_effect=verify.E2EError(
+                    "one or more pinned Go client scenarios failed: "
+                    "lease-grant-register.register-put.permission-denied"
+                )),
+            )
+            with mock.patch.dict(
+                fixture_type._record_client_runs.__globals__,
+                {"verify": fake_verify},
+            ):
+                with self.assertRaises(runner["FixtureStageError"]) as raised:
+                    fixture._record_client_runs("image", (_endpoints()[0],), phase="initial")
+        self.assertEqual(
+            "j59-3-fixture:client.scenario."
+            "lease-grant-register.register-put.permission-denied",
+            raised.exception.failure_detail,
+        )
 
     def test_runner_inputs_are_loaded_before_fixture_or_report_steps(self):
         runner = self._load_runner()

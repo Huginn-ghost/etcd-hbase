@@ -58,6 +58,14 @@ REQUIRED_SCENARIOS = (
 CLIENT_SCENARIO_FAILURE_DETAILS = frozenset(
     f"j59-3-fixture:client.scenario.{scenario}" for scenario in REQUIRED_SCENARIOS
 )
+CLIENT_SCENARIO_FAILURE = re.compile(
+    r"j59-3-fixture:client\.scenario\.(?:"
+    + "|".join(re.escape(scenario) for scenario in REQUIRED_SCENARIOS)
+    + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|unknown)"
+    r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|already-exists|"
+    r"permission-denied|resource-exhausted|failed-precondition|aborted|out-of-range|"
+    r"unimplemented|internal|unavailable|data-loss|unauthenticated)"
+)
 REQUIRED_LIFECYCLE_SCENARIOS = (
     "dual-instance", "service-recreation", "graceful-shutdown",
     "container-stop", "credential-cleanup", "cancel-cleanup",
@@ -1536,6 +1544,7 @@ def _valid_failure_detail(failure_class: str, failure_detail: object) -> bool:
         return (
             failure_detail in CLEANUP_FAILURE_DETAILS
             or failure_detail in CLIENT_SCENARIO_FAILURE_DETAILS
+            or CLIENT_SCENARIO_FAILURE.fullmatch(failure_detail) is not None
         )
     if failure_class == "java-timeout":
         return failure_detail in SAFE_TIMEOUT_FAILURE_DETAILS
@@ -1868,8 +1877,22 @@ def _failed_client_scenario(result_file: Path) -> str | None:
         if not isinstance(scenario, dict) or scenario.get("status") != "failed":
             continue
         name = scenario.get("name")
-        if isinstance(name, str) and name in REQUIRED_SCENARIOS:
+        if not isinstance(name, str) or name not in REQUIRED_SCENARIOS:
+            continue
+        failure = scenario.get("failure")
+        if failure is None:
             return name
+        if (not isinstance(failure, str)
+                or re.fullmatch(
+                    r"(?:grant|register-put|register-get|register-mismatch|register-revoke|unknown)"
+                    r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|"
+                    r"already-exists|permission-denied|resource-exhausted|failed-precondition|"
+                    r"aborted|out-of-range|unimplemented|internal|unavailable|data-loss|"
+                    r"unauthenticated)",
+                    failure,
+                ) is None):
+            return name
+        return f"{name}.{failure}"
     return None
 
 
