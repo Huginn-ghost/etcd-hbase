@@ -544,6 +544,16 @@ class ScenarioReportTest(unittest.TestCase):
             value["scenarios"][0]["failure"] = "grant.raw host/path"
             result.write_text(json.dumps(value), encoding="utf-8")
             self.assertEqual("lease-grant-register", verify._failed_client_scenario(result))
+        self.assertEqual(
+            "lease-grant-register.grant.deadline-exceeded",
+            verify._client_failure_from_stderr(
+                b"J59.3 client scenario failed "
+                b"[lease-grant-register.grant.deadline-exceeded]\n"
+            ),
+        )
+        self.assertIsNone(verify._client_failure_from_stderr(
+            b"J59.3 client scenario failed [lease-grant-register.grant.raw host]\n"
+        ))
 
     def test_required_scenarios_must_pass_for_package_and_image_on_both_instances(self):
         evidence = _complete_evidence()

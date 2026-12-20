@@ -47,6 +47,20 @@ type scenarioFailure struct {
 	cause error
 }
 
+type scenarioExecutionFailure struct {
+	name    string
+	failure string
+	cause   error
+}
+
+func (failure *scenarioExecutionFailure) Error() string {
+	return "scenario " + failure.name + " failed"
+}
+
+func (failure *scenarioExecutionFailure) Unwrap() error {
+	return failure.cause
+}
+
 func (failure *scenarioFailure) Error() string {
 	return failure.code
 }
@@ -57,7 +71,12 @@ func (failure *scenarioFailure) Unwrap() error {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "J59.3 client scenario failed")
+		diagnostic := "unknown.unknown"
+		var execution *scenarioExecutionFailure
+		if errors.As(err, &execution) && execution.failure != "" {
+			diagnostic = execution.name + "." + execution.failure
+		}
+		fmt.Fprintln(os.Stderr, "J59.3 client scenario failed ["+diagnostic+"]")
 		os.Exit(1)
 	}
 }
@@ -105,15 +124,11 @@ func run() error {
 	observed := make([]scenario, 0, len(requiredScenarios))
 	runStep := func(name string, action func() error) error {
 		if err := action(); err != nil {
-			failure := "unknown.unknown"
-			var classified *scenarioFailure
-			if errors.As(err, &classified) && classified.code != "" {
-				failure = classified.code + "." + grpcStatusCode(classified.cause)
-			}
+			failure := scenarioFailureDiagnostic(err)
 			observed = append(observed, scenario{
 				Name: name, Status: "failed", Failure: failure,
 			})
-			return err
+			return &scenarioExecutionFailure{name: name, failure: failure, cause: err}
 		}
 		observed = append(observed, scenario{Name: name, Status: "passed"})
 		return nil
@@ -149,6 +164,14 @@ func run() error {
 		}
 	}
 	return writeResult(endpoint, observed)
+}
+
+func scenarioFailureDiagnostic(err error) string {
+	var classified *scenarioFailure
+	if errors.As(err, &classified) && classified.code != "" {
+		return classified.code + "." + grpcStatusCode(classified.cause)
+	}
+	return "unknown.unknown"
 }
 
 func grpcStatusCode(err error) string {

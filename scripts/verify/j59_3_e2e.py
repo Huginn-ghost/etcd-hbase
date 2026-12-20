@@ -63,9 +63,7 @@ CLIENT_SCENARIO_FAILURE = re.compile(
     + "|".join(re.escape(scenario) for scenario in REQUIRED_SCENARIOS)
     + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|"
     r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
-    r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|already-exists|"
-    r"permission-denied|resource-exhausted|failed-precondition|aborted|out-of-range|"
-    r"unimplemented|internal|unavailable|data-loss|unauthenticated)"
+    r"\.[a-z][a-z0-9-]{0,31}"
 )
 REQUIRED_LIFECYCLE_SCENARIOS = (
     "dual-instance", "service-recreation", "graceful-shutdown",
@@ -1855,7 +1853,10 @@ def run_client(
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=480,
             )
             if completed.returncode != 0:
-                failed_scenario = _failed_client_scenario(result_file)
+                failed_scenario = (
+                    _failed_client_scenario(result_file)
+                    or _client_failure_from_stderr(completed.stderr)
+                )
                 suffix = f": {failed_scenario}" if failed_scenario else ""
                 raise E2EError("one or more pinned Go client scenarios failed" + suffix)
             return completed.returncode
@@ -1887,15 +1888,30 @@ def _failed_client_scenario(result_file: Path) -> str | None:
                 or re.fullmatch(
                     r"(?:grant|register-put|register-get|register-mismatch|register-revoke|"
                     r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
-                    r"\.(?:ok|canceled|unknown|invalid-argument|deadline-exceeded|not-found|"
-                    r"already-exists|permission-denied|resource-exhausted|failed-precondition|"
-                    r"aborted|out-of-range|unimplemented|internal|unavailable|data-loss|"
-                    r"unauthenticated)",
+                    r"\.[a-z][a-z0-9-]{0,31}",
                     failure,
                 ) is None):
             return name
         return f"{name}.{failure}"
     return None
+
+
+def _client_failure_from_stderr(stderr: bytes) -> str | None:
+    match = re.search(
+        rb"J59\.3 client scenario failed "
+        rb"\[([a-z][a-z-]{0,63}(?:\.[a-z][a-z0-9-]{0,63}){1,2})\]",
+        stderr,
+    )
+    if match is None:
+        return None
+    try:
+        diagnostic = match.group(1).decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if CLIENT_SCENARIO_FAILURE.fullmatch(
+            "j59-3-fixture:client.scenario." + diagnostic) is None:
+        return None
+    return diagnostic
 
 
 def fetch_artifact(
