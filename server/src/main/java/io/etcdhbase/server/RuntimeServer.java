@@ -494,7 +494,8 @@ public final class RuntimeServer implements AutoCloseable {
       return 2;
     } catch (IOException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-      System.err.println("runtime server failed " + failureDiagnostic(failure));
+      System.err.println("runtime server failed " + failureDiagnostic(failure)
+          + " classes=[" + safeFailureClasses(failure) + "]");
       return 1;
     }
   }
@@ -539,6 +540,18 @@ public final class RuntimeServer implements AutoCloseable {
     }
     if (failure instanceof IOException) return "io";
     return "runtime";
+  }
+
+  static String safeFailureClasses(Throwable failure) {
+    java.util.List<String> classes = new java.util.ArrayList<>();
+    for (int depth = 0; failure != null && depth < 8; depth++, failure = failure.getCause()) {
+      String name = failure.getClass().getName();
+      if (name.matches("(?:java|javax|jdk|sun|com|org|io)\\.[A-Za-z0-9_$.]+")
+          && (name.endsWith("Exception") || name.endsWith("Error"))) {
+        classes.add(name);
+      }
+    }
+    return classes.isEmpty() ? "unknown" : String.join(",", classes);
   }
 
   public static void main(String[] arguments) {

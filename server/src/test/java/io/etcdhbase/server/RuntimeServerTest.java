@@ -30,6 +30,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class RuntimeServerTest {
+  @Test
+  void safeFailureClassesRetainsOnlyBoundedThrowableClassNames() {
+    IOException root = new IOException("private host and path");
+    IllegalStateException failure = new IllegalStateException("private message", root);
+    assertEquals(
+        "java.lang.IllegalStateException,java.io.IOException",
+        RuntimeServer.safeFailureClasses(failure));
+    assertEquals("unknown", RuntimeServer.safeFailureClasses(new Throwable("private message")));
+  }
+
   private final ObjectMapper mapper = new ObjectMapper();
 
   @Test
