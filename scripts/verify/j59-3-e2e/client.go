@@ -189,14 +189,14 @@ func run() error {
 			}
 			return err
 		}},
-		{"authenticate-rejection", func() error { return authenticateRejected(endpoint, roots, username) }},
-		{"kv", func() error { return keyValue(client, ctx) }},
-		{"txn", func() error { return transaction(client, ctx) }},
 		{"lease-grant-register", func() error {
 			time.Sleep(3 * time.Second)
 			return registerLease(client, ctx, grant)
 		}},
 		{"lease-keepalive", func() error { return keepAlive(client, ctx, grant) }},
+		{"authenticate-rejection", func() error { return authenticateRejected(endpoint, roots, username) }},
+		{"kv", func() error { return keyValue(client, ctx) }},
+		{"txn", func() error { return transaction(client, ctx) }},
 		{"watch", func() error { return watch(client, ctx) }},
 		{"lease-expiry", func() error { return expiry(client, ctx, grant) }},
 		{"lease-revoke", func() error { return revoke(client, ctx, grant) }},
