@@ -646,7 +646,7 @@ def _api_value(url: str, token: str | None) -> object:
                     raise E2EError(
                         "GitHub artifact provenance response is invalid") from failure
         except urllib.error.HTTPError as failure:
-            if failure.code not in {408, 425, 429} and not 500 <= failure.code <= 599:
+            if failure.code not in {403, 408, 425, 429} and not 500 <= failure.code <= 599:
                 raise E2EError("GitHub artifact provenance request was rejected") from failure
             retry_after = failure.headers.get("Retry-After")
         except (OSError, urllib.error.URLError) as failure:
