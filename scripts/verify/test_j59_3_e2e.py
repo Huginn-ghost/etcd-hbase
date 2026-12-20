@@ -535,6 +535,7 @@ class ScenarioReportTest(unittest.TestCase):
         for diagnostic in (
             "lease-grant-register.register-put.permission-denied",
             "lease-expiry.expiry-timeout.unknown",
+            "lease-keepalive.keepalive-close.unknown",
         ):
             with self.subTest(diagnostic=diagnostic):
                 report["failure_detail"] = "j59-3-fixture:client.scenario." + diagnostic

@@ -286,7 +286,7 @@ func registerLease(client *clientv3.Client, ctx context.Context) error {
 func keepAlive(client *clientv3.Client, ctx context.Context) error {
 	lease, err := client.Grant(ctx, 30)
 	if err != nil {
-		return err
+		return &scenarioFailure{code: "keepalive-grant", cause: err}
 	}
 	revoked := false
 	defer func() {
@@ -298,24 +298,30 @@ func keepAlive(client *clientv3.Client, ctx context.Context) error {
 	defer cancel()
 	responses, err := client.KeepAlive(keepAliveContext, lease.ID)
 	if err != nil {
-		return err
+		return &scenarioFailure{code: "keepalive-stream", cause: err}
 	}
 	select {
 	case response, open := <-responses:
 		if !open || response == nil || response.TTL <= 0 {
-			return errors.New("KeepAlive stream did not renew the granted lease")
+			return &scenarioFailure{
+				code:  "keepalive-response",
+				cause: errors.New("KeepAlive stream did not renew the granted lease"),
+			}
 		}
 		cancel()
 		_, err = client.Revoke(ctx, lease.ID)
 		revoked = err == nil
 		if err != nil {
-			return err
+			return &scenarioFailure{code: "keepalive-revoke", cause: err}
 		}
-		return awaitStreamClosed(ctx, responses)
+		if err := awaitStreamClosed(ctx, responses); err != nil {
+			return &scenarioFailure{code: "keepalive-close", cause: err}
+		}
+		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return &scenarioFailure{code: "keepalive-context", cause: ctx.Err()}
 	case <-keepAliveContext.Done():
-		return keepAliveContext.Err()
+		return &scenarioFailure{code: "keepalive-context", cause: keepAliveContext.Err()}
 	}
 }
 

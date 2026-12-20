@@ -63,7 +63,9 @@ CLIENT_SCENARIO_FAILURE = re.compile(
     r"j59-3-fixture:client\.scenario\.(?:"
     + "|".join(re.escape(scenario) for scenario in REQUIRED_SCENARIOS)
     + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|"
-    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
+    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|"
+    r"keepalive-grant|keepalive-stream|keepalive-response|keepalive-revoke|"
+    r"keepalive-close|keepalive-context|unknown)"
     r"\.[a-z][a-z0-9-]{0,31}"
 )
 REQUIRED_LIFECYCLE_SCENARIOS = (
@@ -1961,7 +1963,9 @@ def _failed_client_scenario(result_file: Path) -> str | None:
         if (not isinstance(failure, str)
                 or re.fullmatch(
                     r"(?:grant|register-put|register-get|register-mismatch|register-revoke|"
-                    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|unknown)"
+                    r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|"
+                    r"keepalive-grant|keepalive-stream|keepalive-response|keepalive-revoke|"
+                    r"keepalive-close|keepalive-context|unknown)"
                     r"\.[a-z][a-z0-9-]{0,31}",
                     failure,
                 ) is None):
