@@ -41,6 +41,11 @@ OWNER_FORWARDING_PORTS = (23891, 23892)
 MAX_HBASE_DIAGNOSTIC_BYTES = 512 * 1024
 MAX_COMMAND_DIAGNOSTIC_BYTES = 64 * 1024
 MAX_CONTAINER_LOG_LINES = 1000
+FIXTURE_MAVEN_RETRY_DELAYS_SECONDS = (10, 30)
+FIXTURE_MAVEN_RETRYABLE_CATEGORIES = frozenset({
+    "maven-central-rate-limited",
+    "maven-transfer-failure",
+})
 HBASE_JAVA21_OPTIONS = (
     "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED "
     "--add-opens=java.base/java.nio=ALL-UNNAMED "
@@ -348,10 +353,18 @@ class SecureRuntimeFixture:
             "-f", str(FIXTURE_DIR / "pom.xml"), "dependency:build-classpath",
             f"-Dmdep.outputFile={classpath_file}", "-Dmdep.includeScope=runtime",
         ]
-        self._run_private(
-            command, "HBase fixture dependency resolution", timeout=900,
-            classify_maven=True,
-        )
+        for attempt in range(len(FIXTURE_MAVEN_RETRY_DELAYS_SECONDS) + 1):
+            try:
+                self._run_private(
+                    command, "HBase fixture dependency resolution", timeout=900,
+                    classify_maven=True,
+                )
+                break
+            except FixtureCommandExitError as failure:
+                if (failure.failure_command_category not in FIXTURE_MAVEN_RETRYABLE_CATEGORIES
+                        or attempt == len(FIXTURE_MAVEN_RETRY_DELAYS_SECONDS)):
+                    raise
+                time.sleep(FIXTURE_MAVEN_RETRY_DELAYS_SECONDS[attempt])
         if not classpath_file.is_file() or not classpath_file.read_text(encoding="utf-8").strip():
             raise FixtureError("locked HBase fixture dependencies are unavailable")
         self.fixture_classpath = classpath_file.read_text(encoding="utf-8").strip()

@@ -1700,6 +1700,58 @@ raise SystemExit(7)
         self.assertEqual(1, run_private.call_count)
         self.assertTrue(run_private.call_args.kwargs["classify_maven"])
 
+    def test_fixture_dependency_resolution_retries_only_transient_maven_failures(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.workspace = Path(temporary)
+
+            def write_classpath(command, _label, **_kwargs):
+                output_argument = next(
+                    argument for argument in command
+                    if argument.startswith("-Dmdep.outputFile=")
+                )
+                Path(output_argument.split("=", maxsplit=1)[1]).write_text(
+                    "fixture-dependency.jar",
+                    encoding="utf-8",
+                )
+
+            rate_limited = runner["FixtureCommandExitError"](
+                "private",
+                failure_command_category="maven-central-rate-limited",
+            )
+            calls = 0
+
+            def retry_then_write(command, label, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise rate_limited
+                write_classpath(command, label, **kwargs)
+
+            with mock.patch.dict(
+                fixture._resolve_fixture_dependencies.__globals__,
+                {"FIXTURE_MAVEN_RETRY_DELAYS_SECONDS": (0, 0)},
+            ), mock.patch.object(
+                fixture,
+                "_run_private",
+                side_effect=retry_then_write,
+            ) as run_private:
+                fixture._resolve_fixture_dependencies()
+
+            self.assertEqual(2, run_private.call_count)
+            self.assertEqual("fixture-dependency.jar", fixture.fixture_classpath)
+
+            rejected = runner["FixtureCommandExitError"](
+                "private",
+                failure_command_category="maven-checksum-mismatch",
+            )
+            with mock.patch.object(fixture, "_run_private", side_effect=rejected) as run_private:
+                with self.assertRaisesRegex(runner["FixtureCommandExitError"], "private"):
+                    fixture._resolve_fixture_dependencies()
+            self.assertEqual(1, run_private.call_count)
+
     def test_auth_registry_command_requests_private_failure_classification(self):
         runner = self._load_runner()
         fixture_type = runner["SecureRuntimeFixture"]
