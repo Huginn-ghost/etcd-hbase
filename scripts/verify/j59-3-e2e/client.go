@@ -137,11 +137,7 @@ func run() error {
 	authToken := ""
 	grant := func(grantContext context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
 		if authToken == "" {
-			auth, err := client.Auth.Authenticate(grantContext, username, password)
-			if err != nil {
-				return nil, err
-			}
-			authToken = auth.Token
+			return nil, errors.New("lease grant has no authenticated session")
 		}
 		id, err := freshLeaseID()
 		if err != nil {
@@ -186,7 +182,13 @@ func run() error {
 		name   string
 		action func() error
 	}{
-		{"authenticate", func() error { return authenticate(client, ctx, username, password) }},
+		{"authenticate", func() error {
+			auth, err := client.Auth.Authenticate(ctx, username, password)
+			if err == nil {
+				authToken = auth.Token
+			}
+			return err
+		}},
 		{"authenticate-rejection", func() error { return authenticateRejected(endpoint, roots, username) }},
 		{"kv", func() error { return keyValue(client, ctx) }},
 		{"txn", func() error { return transaction(client, ctx) }},
