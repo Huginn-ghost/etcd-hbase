@@ -3223,9 +3223,12 @@ class WorkflowContractTest(unittest.TestCase):
         workflow = (root / ".github" / "workflows" / "j59-3-e2e.yml").read_text(encoding="utf-8")
         self.assertIn("actions: read", workflow)
         self.assertNotIn("actions: write", workflow)
-        self.assertIn("\npermissions:\n  contents: read\n  actions: read\n", workflow)
+        self.assertIn(
+            "\npermissions:\n  contents: read\n  actions: read\n  pull-requests: read\n",
+            workflow,
+        )
         self.assertNotIn("checks: read", workflow)
-        self.assertNotIn("pull-requests: read", workflow)
+        self.assertNotIn("pull-requests: write", workflow)
         self.assertNotIn("after_ci", workflow)
         self.assertNotIn("cache: maven", workflow)
         self.assertNotIn("distribution: jdkfile", workflow)

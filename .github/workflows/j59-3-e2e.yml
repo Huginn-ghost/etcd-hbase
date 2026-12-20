@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 concurrency:
   group: j59-3-${{ github.event.pull_request.number || github.ref }}
