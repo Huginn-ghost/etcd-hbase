@@ -1574,6 +1574,7 @@ raise SystemExit(7)
                 "-Dzookeeper.registry.async.get.timeout=30000",
                 environment["JAVA_TOOL_OPTIONS"],
             )
+            self.assertIn("-Detcdhbase.m4.debug.failures=true", environment["JAVA_TOOL_OPTIONS"])
             for option in (
                 "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED",
@@ -1599,6 +1600,7 @@ raise SystemExit(7)
         for option in (
             "-Djava.security.krb5.conf=/run/secrets/etcd-hbase/krb5.conf",
             "-Dzookeeper.registry.async.get.timeout=30000",
+            "-Detcdhbase.m4.debug.failures=true",
             "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
             "--add-opens=java.base/java.nio=ALL-UNNAMED",
             "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",

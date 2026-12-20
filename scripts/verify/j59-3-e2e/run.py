@@ -981,6 +981,7 @@ class SecureRuntimeFixture:
                 timeout=30,
             )
             _write_private(log_path, output)
+            return _package_diagnostics_from_content(output.encode("utf-8"))
         except FixtureError:
             pass
         return _package_log_diagnostics(log_path, 0)
@@ -1470,6 +1471,8 @@ def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:
 
 PACKAGE_FAILURE_PATTERNS = (
     (re.compile(rb"\bresource_rejection\b"), "package.resource-exhausted"),
+    (re.compile(rb"\blease_grant_failure=(?:RESOURCE_LIMIT|ID_SPACE_EXHAUSTED)\b"),
+     "package.resource-exhausted"),
     (re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)\b"),
      "package.missing-class"),
     (re.compile(rb"\bUnsatisfiedLinkError\b"), "package.native-link"),
@@ -1527,6 +1530,12 @@ def _package_log_diagnostics(
     content = _package_log_snapshot(path, start_offset)
     if content is None:
         return PackageDiagnostics(exit_code=exit_code)
+    return _package_diagnostics_from_content(content, exit_code=exit_code)
+
+
+def _package_diagnostics_from_content(
+    content: bytes, *, exit_code: int | None = None,
+) -> PackageDiagnostics:
     action, table = _package_hbase_access(content)
     return PackageDiagnostics(
         category=_package_failure_category(content),
