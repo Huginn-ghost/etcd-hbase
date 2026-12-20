@@ -954,6 +954,7 @@ class RuntimeFixtureSetupTest(unittest.TestCase):
             fixture.client_password = "fixture-password"
             fixture.run_records = []
             fixture.client_cleanup_ok = True
+            fixture.services = {}
             fixture._ca_file = lambda: Path("fixture-ca")
             fake_verify = mock.Mock(
                 E2EError=verify.E2EError,
@@ -1764,6 +1765,20 @@ raise SystemExit(7)
                 with self.assertRaisesRegex(runner["FixtureCommandExitError"], "private"):
                     fixture._resolve_fixture_dependencies()
             self.assertEqual(1, run_private.call_count)
+
+    def test_resource_rejection_reason_is_a_fixed_package_diagnostic(self):
+        runner = self._load_runner()
+        content = (
+            b"resource_rejection method_class=GRANT trace_id=redacted "
+            b"reason=GRPC_REQUEST_BYTES_LIMIT resource_scope=RPC dimension=REQUEST_BYTES "
+            b"used=1 capacity=0 attempted=2\n"
+        )
+        self.assertEqual("package.resource-exhausted", runner["_package_failure_category"](content))
+        self.assertEqual("grpc-request-bytes-limit", runner["_package_resource"](content))
+        self.assertIn(
+            runner["_package_resource"](content),
+            verify.SAFE_PACKAGE_RESOURCES,
+        )
 
     def test_auth_registry_command_requests_private_failure_classification(self):
         runner = self._load_runner()

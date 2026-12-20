@@ -892,6 +892,7 @@ class SecureRuntimeFixture:
                     raise FixtureStageError(
                         "pinned Go client scenario failed",
                         f"j59-3-fixture:client.scenario.{diagnostic}",
+                        self._client_failure_diagnostics(target, endpoint),
                     ) from failure
                 raise
             if credential.exists():
@@ -956,6 +957,32 @@ class SecureRuntimeFixture:
             log_offset,
             exit_code=exit_code,
         )
+
+    def _client_failure_diagnostics(
+        self, target: str, endpoint: str,
+    ) -> PackageDiagnostics:
+        if target == "package":
+            service = self.services.get(endpoint)
+            return self._package_diagnostics(
+                endpoint,
+                service.log_offset if service is not None else None,
+                service.process.returncode if service is not None else None,
+            )
+        index = PACKAGE_ENDPOINTS.index(endpoint) + 1
+        name = getattr(self, f"_container_{index}", None)
+        if not isinstance(name, str):
+            return PackageDiagnostics()
+        log_path = self.logs / f"{name}.log"
+        try:
+            output = self._run_output(
+                ["docker", "logs", name],
+                "published runtime container logs",
+                timeout=30,
+            )
+            _write_private(log_path, output)
+        except FixtureError:
+            pass
+        return _package_log_diagnostics(log_path, 0)
 
     def _wait_for_tls(
         self, endpoint: str, process: subprocess.Popen[bytes] | None,
@@ -1441,6 +1468,7 @@ def _port_accepts_tls(endpoint: str, ca_file: Path) -> bool:
 
 
 PACKAGE_FAILURE_PATTERNS = (
+    (re.compile(rb"\bresource_rejection\b"), "package.resource-exhausted"),
     (re.compile(rb"\b(?:NoClassDefFoundError|ClassNotFoundException)\b"),
      "package.missing-class"),
     (re.compile(rb"\bUnsatisfiedLinkError\b"), "package.native-link"),
@@ -1549,9 +1577,18 @@ PACKAGE_RESOURCE_PATTERNS = (
     (re.compile(rb"\bserver-\d+\.json\b"), "server-config"),
     (re.compile(rb"/run/secrets/etcd-hbase\b"), "secret-root"),
 )
+PACKAGE_RESOURCE_REJECTION_PATTERN = re.compile(rb"\breason=([A-Z_]+)\b")
 
 
 def _package_resource(content: bytes) -> str:
+    reasons = {
+        match.group(1).decode("ascii").lower().replace("_", "-"): match.start()
+        for match in PACKAGE_RESOURCE_REJECTION_PATTERN.finditer(content)
+    }
+    if reasons:
+        reason = max(reasons, key=reasons.get)
+        if reason in verify.SAFE_PACKAGE_RESOURCES:
+            return reason
     for pattern, resource in PACKAGE_RESOURCE_PATTERNS:
         if pattern.search(content):
             return resource

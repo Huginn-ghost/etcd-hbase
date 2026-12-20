@@ -158,11 +158,19 @@ SAFE_PACKAGE_LINKAGE_MEMBER = re.compile(
     r"#[A-Za-z_$][A-Za-z0-9_$]*"
 )
 SAFE_PACKAGE_RESOURCES = frozenset({
+    "budget-memory-admission",
+    "budget-memory-reservation",
+    "budget-scan-read",
+    "budget-scan-work",
+    "budget-service-memory",
     "client-credential",
     "credential-key",
+    "grpc-concurrent-request-limit",
+    "grpc-request-bytes-limit",
     "hbase-site",
     "keytab",
     "krb5-config",
+    "mutation-owner-queue-capacity",
     "secret-root",
     "server-config",
     "tls-certificate",
