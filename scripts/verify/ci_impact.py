@@ -145,7 +145,9 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/test_j56_kubernetes_cluster.py": frozenset({"j56-kubernetes"}),
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
+J57_1_STANDALONE_COMMAND = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
 J57_1_MANIFEST_PATHS = frozenset({
+    J57_1_STANDALONE_COMMAND,
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifest.java",
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestFileReader.java",
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestJsonReader.java",
@@ -154,7 +156,6 @@ J57_1_MANIFEST_PATHS = frozenset({
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestValidationException.java",
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestValidator.java",
     "admin/src/main/java/io/etcdhbase/admin/backup/BackupPlanCommand.java",
-    "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java",
     "admin/src/main/java/io/etcdhbase/admin/backup/VerifiedBackupManifest.java",
     "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonReaderTest.java",
     "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonWriterTest.java",
@@ -415,6 +416,32 @@ def git_changed_paths(base_sha: str, head_sha: str, root: Path = ROOT) -> list[s
     return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
+def j57_admin_units_only(root: Path, base: str, paths: list[str]) -> bool:
+    # In J57.1's reactor, upstream dependencies cannot load Admin's classes.
+    if paths != [J57_1_STANDALONE_COMMAND]:
+        return False
+    # Check the actual CI checkout as well as the PR diff. Keep the whole reactor
+    # for changes introduced by a stale head, additions, deletions and type changes.
+    try:
+        diff = subprocess.run(
+            ["git", "diff", "--name-status", "--no-renames", "-z", f"{base}..HEAD", "--"],
+            cwd=root, capture_output=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    if diff.split(b"\0") != [b"M", os.fsencode(J57_1_STANDALONE_COMMAND), b""]:
+        return False
+    try:
+        status = subprocess.run(
+            ["git", "grep", "--quiet", "--word-regexp", "--fixed-strings", "BackupStatusCommand",
+             "HEAD", "--", ":(glob)**/*.java", ":(exclude)admin/**"],
+            cwd=root, capture_output=True, check=False,
+        ).returncode
+    except OSError:
+        return False
+    return status == 1  # git grep completed and found no Java consumer outside Admin.
+
+
 def classify_event(
     event_name: str,
     base_sha: str = "",
@@ -437,6 +464,10 @@ def classify_event(
         return selection
     if event_name in {"push", "pull_request"}:
         selection = classify_candidate(base_sha, head_sha, root)
+        if event_name == "pull_request" and selection["groups"] == ["j57-backup"]:
+            paths = git_changed_paths(base_sha, head_sha, root)
+            if paths and j57_admin_units_only(root, base_sha, paths):
+                selection["j57_admin_units_only"] = True
     elif event_name == "merge_group":
         paths = git_changed_paths(base_sha, head_sha, root)
         include_docs = any(path.lower().endswith(".md") for path in paths) if paths is not None else True
@@ -909,6 +940,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         "final_task": str(selection.get("final_task", "")),
         "candidate_sha": str(selection.get("candidate_sha", "")),
         "stage_valid": str(selection.get("stage_valid", True)).lower(),
+        "j57_admin_units_only": str(selection.get("j57_admin_units_only", False)).lower(),
     }
     with output_path.open("a", encoding="utf-8") as output:
         for name, value in values.items():
@@ -931,6 +963,8 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:
             output.write(summary)
+            if selection.get("j57_admin_units_only"):
+                output.write("- J57.1 定向单测范围：`admin`\n")
             tests = selection.get("focused_tests", [])
             if tests:
                 output.write(f"- 定向测试 checkout：`{selection['focused_checkout']}`\n\n")

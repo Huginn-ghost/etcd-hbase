@@ -3,6 +3,10 @@ name: J57.1 backup manifest plan and status
 on:
   workflow_call:
     inputs:
+      admin_units_only:
+        description: Run only Admin unit tests for a verified Admin-only production diff.
+        type: boolean
+        default: false
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -56,4 +60,5 @@ jobs:
       - name: 验证真实打包 CLI 的 J57.1 plan/status 行为
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          J57_ADMIN_UNITS_ONLY: ${{ inputs.admin_units_only }}
         run: bash scripts/verify/j57-backup.sh

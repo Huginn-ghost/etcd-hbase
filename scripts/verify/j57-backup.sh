@@ -53,7 +53,11 @@ cat > "$MANIFEST" <<'JSON'
 JSON
 
 source "$ROOT/scripts/dev/admin-package.sh"
-build_admin_package "$ROOT"
+set --
+if [[ "${J57_ADMIN_UNITS_ONLY:-false}" == true ]]; then
+  set -- clean -Pj57-admin-units
+fi
+build_admin_package "$ROOT" "$@"
 
 PLAN_OUTPUT="$(run_packaged_admin_command "$ROOT" false \
   io.etcdhbase.admin.backup.BackupPlanCommand \

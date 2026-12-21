@@ -38,6 +38,8 @@ EXACT_STAGE_TEST_TASKS = {
     "io.etcdhbase.server.M3HistoryRpcIT": ("m3", {"J28.2"}),
     "io.etcdhbase.server.M3RangeRpcIT": ("m3", {"J34", "J35"}),
     "io.etcdhbase.server.M3SortComparisonIT": ("m3", {"J35"}),
+    "io.etcdhbase.server.M3TxnCommitIT": ("m3", {"J28.2", "J31", "J32", "J33", "J34", "J35"}),
+    "io.etcdhbase.server.M3WorksetIT": ("m3", {"J32", "J33", "J34", "J35"}),
     "io.etcdhbase.server.M4LeaseBindingRpcIT": ("m4", {"J41"}),
     "io.etcdhbase.server.M4LeaseKeepAliveRpcIT": ("m4", {"J42", "J43"}),
     "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),

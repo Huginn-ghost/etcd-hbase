@@ -2,7 +2,8 @@
 # against a single successful build of the packaged reactor.
 build_admin_package() {
   local repo_root="$1"
-  "$repo_root/scripts/dev/mvn21.sh" -B -ntp -pl admin -am package >&2
+  shift
+  "$repo_root/scripts/dev/mvn21.sh" -B -ntp -pl admin -am "$@" package >&2
 }
 
 # The caller runs this as its final action or in a command substitution.

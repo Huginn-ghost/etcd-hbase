@@ -82,6 +82,7 @@ jobs:
       expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}
       docs: ${{ steps.selection.outputs.docs }}
       reason: ${{ steps.selection.outputs.reason }}
+      j57_admin_units_only: ${{ steps.selection.outputs.j57_admin_units_only }}
       stage: ${{ steps.selection.outputs.stage }}
       final_task: ${{ steps.selection.outputs.final_task }}
       candidate_sha: ${{ steps.selection.outputs.candidate_sha }}
@@ -382,6 +383,7 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+      admin_units_only: ${{ needs.plan.outputs.j57_admin_units_only == 'true' }}
 
   docs-validation:
     name: CI · 文档差异校验

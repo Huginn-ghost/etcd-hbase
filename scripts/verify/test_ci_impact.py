@@ -292,6 +292,8 @@ class ImpactSelectionTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/j57-backup.yml").read_text(encoding="utf-8")
         script = (ROOT / "scripts/verify/j57-backup.sh").read_text(encoding="utf-8")
         self.assertIn("bash scripts/verify/j57-backup.sh", workflow)
+        self.assertIn("J57_ADMIN_UNITS_ONLY: ${{ inputs.admin_units_only }}", workflow)
+        self.assertIn("set -- clean -Pj57-admin-units", script)
         self.assertEqual(1, script.count('build_admin_package "$ROOT"'))
         self.assertEqual(2, script.count('run_packaged_admin_command "$ROOT" false'))
         self.assertLess(script.index('build_admin_package "$ROOT"'), script.index('PLAN_OUTPUT='))
@@ -557,6 +559,8 @@ class FocusedSelectionTest(unittest.TestCase):
             "M3DeleteRpcIT": ("m3", ["J33", "J34", "J35"]),
             "M3HistoryFailoverIT": ("m3", ["J28.2"]),
             "M3PutRpcIT": ("m3", ["J30"]),
+            "M3TxnCommitIT": ("m3", ["J28.2", "J31", "J32", "J33", "J34", "J35"]),
+            "M3WorksetIT": ("m3", ["J32", "J33", "J34", "J35"]),
             "M4LeaseBindingRpcIT": ("m4", ["J41"]),
             "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
             "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
@@ -586,7 +590,7 @@ class FocusedSelectionTest(unittest.TestCase):
                 self.assertNotRegex(content, rf"\b{name}\b", str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):
-        for name in ("M3TxnCommitIT", "M3TxnRpcIT"):
+        for name in ("M3ProcessRecoveryIT", "M3TxnRpcIT"):
             with self.subTest(suite=name):
                 self.assertTrue(self.candidate([f"{self.SERVER_TESTS}/{name}.java"])["full"])
 
@@ -826,6 +830,55 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
         statuses["shared-unit-tests"] = "success"
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_j57_production_change_scopes_units_only_for_the_exact_pr_checkout(self):
+        source = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "--quiet")
+            self.git(root, "config", "user.name", "CI fixture")
+            self.git(root, "config", "user.email", "ci@example.invalid")
+            file = root / source
+            file.parent.mkdir(parents=True)
+            file.write_text("baseline")
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "baseline")
+            base = self.git(root, "rev-parse", "HEAD")
+            file.write_text("modified")
+            self.git(root, "commit", "--quiet", "-am", "modify existing Admin Java source")
+            head = self.git(root, "rev-parse", "HEAD")
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head, root)["j57_admin_units_only"])
+            for name in ("BackupManifest", "BackupPlanCommand"):
+                self.assertFalse(CI_IMPACT.j57_admin_units_only(root, base, [
+                    f"admin/src/main/java/io/etcdhbase/admin/backup/{name}.java",
+                ]))
+            self.assertFalse(CI_IMPACT.classify_event("push", base, head, root).get("j57_admin_units_only"))
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, head, root, stage="M5")
+                             .get("j57_admin_units_only"))
+
+            (root / "concurrent-change").write_text("different checkout")
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "concurrent change")
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, head, root).get("j57_admin_units_only"))
+
+            self.git(root, "switch", "--detach", "--quiet", head)
+            file.unlink()
+            self.git(root, "commit", "--quiet", "-am", "remove Admin source")
+            deleted = self.git(root, "rev-parse", "HEAD")
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, deleted, root).get("j57_admin_units_only"))
+
+            self.git(root, "switch", "--detach", "--quiet", base)
+            consumer = root / "server/src/test/java/Consumer.java"
+            consumer.parent.mkdir(parents=True)
+            consumer.write_text("class Consumer { Class<?> command = BackupStatusCommand.class; }")
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "record external consumer")
+            consumer_base = self.git(root, "rev-parse", "HEAD")
+            file.write_text("modified")
+            self.git(root, "commit", "--quiet", "-am", "modify Admin command")
+            consumer_head = self.git(root, "rev-parse", "HEAD")
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", consumer_base, consumer_head, root)
+                             .get("j57_admin_units_only"))
 
     def test_each_planned_report_must_have_executed_and_passed(self):
         selection = self.candidate([self.UNIT_TEST_PATH])
@@ -1609,7 +1662,7 @@ class UnitTestProviderTest(unittest.TestCase):
                               CI_IMPACT.validate_results("success", summary_selection_for_paths(paths), statuses))
 
         launcher = (ROOT / "scripts/dev/admin-package.sh").read_text(encoding="utf-8")
-        self.assertIn('mvn21.sh" -B -ntp -pl admin -am package', launcher)
+        self.assertIn('mvn21.sh" -B -ntp -pl admin -am "$@" package', launcher)
         self.assertNotIn("-DskipTests", launcher)
 
     def test_without_j09_the_shared_job_must_actually_succeed(self):

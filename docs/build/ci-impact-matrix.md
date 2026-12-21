@@ -1,6 +1,6 @@
 # CI 影响范围矩阵
 
-CI 使用 Git 三点差异选择 PR 和 main push 的验证范围。普通 Java 测试走定向计划。Java 实现变更保留原验证组，并根据依赖索引补充测试。未知路径、不完整差异及共享构建变更走全量验证。
+CI 使用 Git 三点差异选择 PR 和 main push 的验证范围。普通 Java 测试走定向计划。Java 实现变更沿用路径规则，静态依赖索引提供对照。未知路径、不完整差异及共享构建变更走全量验证。
 
 merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和通过身份校验的阶段候选 PR 运行所有已登记验证组。普通 PR 继续按完整 base/head 差异选择任务；没有阶段候选记录的 PR 不会被升级成全量候选。普通 main push 不再无条件全量；缺少有效 push 基线时回退全量。CI 不使用 workflow 级 `paths` 过滤，也不在 `codex/**` 分支 push 上重复触发。
 
@@ -27,6 +27,8 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M3PutRpcIT` | J30 |
 | `M3RangeComparisonIT` | J34、J35 |
 | `M3DeleteRpcIT` | J33、J34、J35 |
+| `M3TxnCommitIT` | J28.2、J31–J35 |
+| `M3WorksetIT` | J32–J35 |
 | `M4LeaseBindingRpcIT` | J41 |
 | `M4LeaseKeepAliveRpcIT` | J42、J43 |
 | `M4LeaseRevokeRpcIT` | J43 |
@@ -103,7 +105,7 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 
 - 选择了 `j09`：完整模块单测提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；额外的全模块 `shared-unit-tests` 步骤跳过。已由 J09 覆盖的单测不会再放入定向任务。需要额外定向执行的集成测试仍按原环境运行并核对报告。最终是否通过仍须等 J09 和所有已选任务成功。
 - 未选择 `j09` 且需要 Maven 的任务超出 J57.1 时：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。如果共享单测是提供者，跳过、失败或取消该任务都不能通过汇总。
-- 仅 J57.1 需要 Maven 时，由 `j57-backup` 的完整 `admin -am package` 执行所需 UT，汇总要求实际打包及两次 CLI 校验成功。同时选中其他 Java 组时，按该组原有的完整单测提供者规则执行。
+- 仅 J57.1 需要 Maven 时，由 `j57-backup` 执行所需 UT，汇总要求实际打包及两次 CLI 校验成功。普通 PR 若只修改现有的 `BackupStatusCommand.java`，且 PR 差异与实际检出相对目标基线的差异一致、Admin 之外没有 Java 源码引用该命令，打包时执行全部 Admin UT，上游模块仍编译和打包。`BackupPlanCommand.java` 还被服务端导出集成测试调用。plan、清单模型变更、新增、删除、混合差异、手动运行与阶段验收仍执行完整的 `admin -am package`。同时选中其他 Java 组时，按该组原有的完整单测提供者规则执行。
 - 没有 Java 验证组或定向 suite：提供者为 `none`，不启动 Java 单测。仅有定向 suite 时，Maven 依赖准备和共享 job 只运行这些 suite。
 
 完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。
