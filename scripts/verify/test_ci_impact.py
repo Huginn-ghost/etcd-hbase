@@ -7,11 +7,13 @@ import ast
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -910,6 +912,26 @@ class StableSummaryGateTest(unittest.TestCase):
             with self.subTest(result=result):
                 statuses["m5"] = result
                 self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_m5_summary_requires_the_always_run_j59_4_check(self):
+        workflow = (ROOT / ".github/workflows/m5.yml").read_text(encoding="utf-8")
+        summary = workflow.split("\n  summary:\n", 1)[1]
+        script = textwrap.dedent(summary.split("        run: |\n", 1)[1])
+        business_tasks = tuple(CI_IMPACT.STAGE_TASKS["m5"])
+        for selected in (business_tasks, ("J52", "J58.4")):
+            statuses = {
+                f"{task.replace('.', '_')}_RESULT": "success" if task in selected else "skipped"
+                for task in business_tasks
+            }
+            for j59_4_result in ("success", "failure", "skipped"):
+                with self.subTest(selected=selected, j59_4=j59_4_result):
+                    env = {**os.environ, **statuses, "SELECTED_TASKS": json.dumps(selected),
+                           "J59_4_RESULT": j59_4_result}
+                    result = subprocess.run(["bash", "-c", script], env=env,
+                                            capture_output=True, text=True, check=False)
+                    self.assertEqual(0 if j59_4_result == "success" else 1,
+                                     result.returncode, result.stdout + result.stderr)
+                    self.assertIn(f"j59_4: expected success, received {j59_4_result}", result.stdout)
 
     def test_j53_1_gate_is_selected_and_required_by_the_stable_summary(self):
         cases = (
