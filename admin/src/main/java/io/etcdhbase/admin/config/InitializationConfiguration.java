@@ -126,7 +126,10 @@ public record InitializationConfiguration(
     CANDIDATE,
     MANIFEST,
     SNAPSHOT_PIN,
-    RESULT
+    RESULT,
+    DEPLOYMENT_BINDING,
+    MEMBER_DIRECTORY_ROOT,
+    MEMBER_DIRECTORY_PAGE
   }
 
   public enum TablePermission {

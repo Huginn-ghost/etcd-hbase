@@ -11,13 +11,21 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -161,6 +169,153 @@ class RuntimeServerTest {
         .putArray("keys").addObject().put("key_id", "key")
         .put("secret_reference", "secret://credential-key");
     return tree;
+  }
+
+  @Test
+  void reportsBoundedRuntimeFailureDiagnosticsWithoutMessages(@TempDir Path directory) throws Exception {
+    Path missing = directory.resolve("missing.json");
+    var errors = new ByteArrayOutputStream();
+    var previous = System.err;
+    int result;
+    try {
+      System.setErr(new PrintStream(errors, true, java.nio.charset.StandardCharsets.UTF_8));
+      result = RuntimeServer.run(new String[] {"--config", missing.toString()});
+    } finally {
+      System.setErr(previous);
+    }
+    assertEquals(1, result);
+    String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
+    assertTrue(diagnostic.contains("runtime server failed category=io exception=NoSuchFileException"
+            + " cause=NoSuchFileException"),
+        diagnostic);
+    assertFalse(diagnostic.contains(missing.toString()), diagnostic);
+  }
+
+  @Test
+  void reportsDeepestWrappedIoFailureWithoutMessages() {
+    String outerMessage = "outer credential=secret-outer";
+    String middleMessage = "middle credential=secret-middle";
+    String innerMessage = "inner credential=secret-inner";
+    var failure = new IOException(
+        outerMessage,
+        new ExecutionException(middleMessage, new NoSuchFileException(innerMessage)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertEquals(
+        "category=io exception=IOException cause=NoSuchFileException",
+        diagnostic);
+    assertFalse(diagnostic.contains(outerMessage), diagnostic);
+    assertFalse(diagnostic.contains(middleMessage), diagnostic);
+    assertFalse(diagnostic.contains(innerMessage), diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableBackendIdentityReason() {
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(new BackendIdentityException(
+            BackendIdentityException.Reason.INSUFFICIENT_PERMISSION)));
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION", diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableRuntimeStartupFailure() {
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(new IllegalArgumentException("sensitive")));
+    assertEquals("category=io exception=IOException cause=IllegalArgumentException", diagnostic);
+  }
+
+  @Test
+  void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("sensitive", startup));
+
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION startup_failure=ACTIVATION", diagnostic);
+    assertEquals("ACTIVATION", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("INSUFFICIENT_PERMISSION", diagnosticToken(diagnostic, "identity_reason"));
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
+  }
+
+  @Test
+  void reportsNestedIdentityTimeoutAsTheActivationTimeoutStage() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new IOException(
+            "inner-sensitive",
+            new ExecutionException(
+                "middle-sensitive",
+                new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
+
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=TIMEOUT startup_failure=ACTIVATION_TIMEOUT", diagnostic);
+    assertEquals("ACTIVATION_TIMEOUT", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("TIMEOUT", diagnosticToken(diagnostic, "identity_reason"));
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
+  }
+
+  @Test
+  void reportsBoundedNestedCauseWithoutAnySensitiveMessages() {
+    String sensitive = "sensitive=/private/backend/identity";
+    var failure = new IOException(
+        "outer " + sensitive,
+        new ExecutionException("middle " + sensitive, new RuntimeException(sensitive)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertTrue(diagnostic.contains("cause=RuntimeException"), diagnostic);
+    assertFalse(diagnostic.contains(sensitive), diagnostic);
+  }
+
+  private static String diagnosticToken(String diagnostic, String key) {
+    String prefix = key + "=";
+    for (String token : diagnostic.split(" ")) {
+      if (token.startsWith(prefix)) return token.substring(prefix.length());
+    }
+    throw new AssertionError("missing diagnostic token " + key + " in: " + diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableDeploymentBindingReason() {
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(
+            "config-path",
+            new ExecutionException(
+                "backend-host",
+                new IllegalArgumentException("outer-config", binding))));
+    assertTrue(diagnostic.contains("binding_reason=IDENTITY_MISMATCH"), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+    assertFalse(diagnostic.contains("config-path"), diagnostic);
+    assertFalse(diagnostic.contains("backend-host"), diagnostic);
+  }
+
+  @Test
+  void deploymentBindingReasonStopsAtCyclesAndDepthLimit() {
+    String cyclic = RuntimeServer.failureDiagnostic(causeCycle());
+    assertFalse(cyclic.contains("binding_reason="), cyclic);
+    assertFalse(cyclic.contains("sensitive"), cyclic);
+
+    Throwable beyondBound = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    for (int depth = 0; depth < 8; depth++) {
+      beyondBound = new IOException("wrapper-" + depth, beyondBound);
+    }
+    String diagnostic = RuntimeServer.failureDiagnostic(beyondBound);
+    assertFalse(diagnostic.contains("binding_reason="), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+  }
+
+  private static RuntimeException causeCycle() {
+    var first = new RuntimeException("first-sensitive");
+    var second = new RuntimeException("second-sensitive", first);
+    first.initCause(second);
+    return second;
   }
 
   private ObjectNode example() throws Exception {
