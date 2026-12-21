@@ -65,7 +65,8 @@ CLIENT_SCENARIO_FAILURE = re.compile(
     + r")\.(?:grant|register-put|register-get|register-mismatch|register-revoke|"
     r"expiry-grant|expiry-put|expiry-get|expiry-timeout|expiry-context|"
     r"keepalive-grant|keepalive-stream|keepalive-response|keepalive-revoke|"
-    r"keepalive-close|keepalive-context|unknown)"
+    r"keepalive-close|keepalive-context|watch-create|watch-put|watch-response|"
+    r"watch-close|unknown)"
     r"\.[a-z][a-z0-9-]{0,31}"
 )
 REQUIRED_LIFECYCLE_SCENARIOS = (

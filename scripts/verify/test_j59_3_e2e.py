@@ -537,6 +537,10 @@ class ScenarioReportTest(unittest.TestCase):
             "lease-grant-register.register-put.permission-denied",
             "lease-expiry.expiry-timeout.unknown",
             "lease-keepalive.keepalive-close.unknown",
+            "watch.watch-create.deadline-exceeded",
+            "watch.watch-put.permission-denied",
+            "watch.watch-response.unavailable",
+            "watch.watch-close.canceled",
         ):
             with self.subTest(diagnostic=diagnostic):
                 report["failure_detail"] = "j59-3-fixture:client.scenario." + diagnostic

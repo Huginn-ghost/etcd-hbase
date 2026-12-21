@@ -390,36 +390,60 @@ func watch(client *clientv3.Client, ctx context.Context) error {
 	select {
 	case response, open := <-responses:
 		if !open {
-			return errors.New("Watch closed before confirming creation")
+			return &scenarioFailure{
+				code: "watch-create", cause: errors.New("Watch closed before confirming creation"),
+			}
 		}
 		if response.Err() != nil {
-			return fmt.Errorf("Watch creation failed: %w", response.Err())
+			return &scenarioFailure{code: "watch-create", cause: response.Err()}
 		}
 		if !response.Created {
-			return fmt.Errorf(
-				"Watch did not confirm creation: canceled=%t compact_revision=%d",
-				response.Canceled,
-				response.CompactRevision,
-			)
+			return &scenarioFailure{
+				code: "watch-create",
+				cause: fmt.Errorf(
+					"Watch did not confirm creation: canceled=%t compact_revision=%d",
+					response.Canceled,
+					response.CompactRevision,
+				),
+			}
 		}
 	case <-watchCtx.Done():
-		return watchCtx.Err()
+		return &scenarioFailure{code: "watch-create", cause: watchCtx.Err()}
 	}
 	if _, err := client.Put(ctx, key, "observed"); err != nil {
-		return err
+		return &scenarioFailure{code: "watch-put", cause: err}
 	}
 	select {
 	case response, open := <-responses:
-		if !open || response.Err() != nil || len(response.Events) != 1 {
-			return errors.New("Watch did not return the registered Put")
+		if !open {
+			return &scenarioFailure{
+				code: "watch-response", cause: errors.New("Watch closed before returning the registered Put"),
+			}
+		}
+		if err := response.Err(); err != nil {
+			return &scenarioFailure{code: "watch-response", cause: err}
+		}
+		if len(response.Events) != 1 {
+			return &scenarioFailure{
+				code: "watch-response",
+				cause: fmt.Errorf(
+					"Watch did not return exactly one registered event: events=%d",
+					len(response.Events),
+				),
+			}
 		}
 		if response.Events[0].Type != mvccpb.PUT || string(response.Events[0].Kv.Key) != key {
-			return errors.New("Watch returned a different event")
+			return &scenarioFailure{
+				code: "watch-response", cause: errors.New("Watch returned a different event"),
+			}
 		}
 		cancel()
-		return awaitStreamClosed(ctx, responses)
+		if err := awaitStreamClosed(ctx, responses); err != nil {
+			return &scenarioFailure{code: "watch-close", cause: err}
+		}
+		return nil
 	case <-watchCtx.Done():
-		return watchCtx.Err()
+		return &scenarioFailure{code: "watch-response", cause: watchCtx.Err()}
 	}
 }
 
