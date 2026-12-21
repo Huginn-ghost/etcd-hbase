@@ -300,7 +300,7 @@ else
     IFS=',' read -r -a load_classes <<< "$load_suites"
     excludes='**/*$*'
     for load_class in "${load_classes[@]}"; do
-      excludes+=",${load_class//./\/}.java"
+      excludes+=",$(tr '.' '/' <<< "$load_class").java"
     done
     maven_extra_args+=("-Dfailsafe.excludes=$excludes")
   fi

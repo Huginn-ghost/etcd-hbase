@@ -94,7 +94,7 @@ if [[ "$j28_shard" != full ]]; then
   failover_suite="$(python3 scripts/verify/m3-report.py --j28-failover-suite)"
   if [[ "$j28_shard" == baseline ]]; then
     # Preserve the profile and reactor, including their default integration suites.
-    failover_path="${failover_suite//./\/}.java"
+    failover_path="$(tr '.' '/' <<< "$failover_suite").java"
     maven+=("-Dfailsafe.excludes=**/*\$*,$failover_path")
   else
     maven+=("-Dit.test=$failover_suite" -Dfailsafe.failIfNoSpecifiedTests=false
