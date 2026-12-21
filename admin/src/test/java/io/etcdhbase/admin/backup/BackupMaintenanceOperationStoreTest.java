@@ -26,7 +26,7 @@ class BackupMaintenanceOperationStoreTest {
 
   @Test
   void retryAfterUnknownBeginAcknowledgementReadsBackSameOperation() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     control.unknownAfterWrite = true;
     var operations = new BackupMaintenanceOperationStore(control);
     UUID operationId = UUID.fromString("00000000-0000-0000-0000-000000000071");
@@ -46,7 +46,7 @@ class BackupMaintenanceOperationStoreTest {
 
   @Test
   void drainingWaitsForSelectedPublicationAndOutstandingWriterBeforeClosure() {
-    var ready = readyState();
+    var ready = BackupCommitFixtures.readyState(PROFILE);
     UUID ticketId = UUID.fromString("00000000-0000-0000-0000-000000000075");
     var ticket = new BackupWriterTicket(ticketId, "table-group", PROFILE, 1, "owner", ready.ownerEpoch(),
         BackupWriterTicket.Kind.OWNER_MUTATION);
@@ -82,7 +82,7 @@ class BackupMaintenanceOperationStoreTest {
 
   @Test
   void blockIsDurableAndCannotBeReportedAsACutOrThawed() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     var operations = new BackupMaintenanceOperationStore(control);
     UUID operationId = UUID.fromString("00000000-0000-0000-0000-000000000076");
 
@@ -104,7 +104,7 @@ class BackupMaintenanceOperationStoreTest {
 
   @Test
   void abortRejectsAnOutstandingTicketAndOnlyThawsAfterItsRelease() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     var operations = new BackupMaintenanceOperationStore(control);
     UUID operationId = UUID.fromString("00000000-0000-0000-0000-000000000077");
     UUID ticketId = UUID.fromString("00000000-0000-0000-0000-000000000078");
@@ -128,7 +128,7 @@ class BackupMaintenanceOperationStoreTest {
 
   @Test
   void safeAbortAllowsANewOperationAndKeepsOldOperationIdentityIsolated() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     var operations = new BackupMaintenanceOperationStore(control);
     UUID firstId = UUID.fromString("00000000-0000-0000-0000-00000000007a");
     UUID nextId = UUID.fromString("00000000-0000-0000-0000-00000000007b");
@@ -143,18 +143,6 @@ class BackupMaintenanceOperationStoreTest {
       assertEquals(nextId, next.operationId());
       assertThrows(CompletionException.class, () -> operations.begin(firstId, scope).join());
     }
-  }
-
-  private static CommitState readyState() {
-    var namespace = ByteKey.copyOf(new byte[16]);
-    return CommitState.initial(PROFILE, 7).claimOwner("owner", 10, 100)
-        .upgradeAuxiliaryFormat("owner", 1, 11)
-        .upgradeLeaseBindingFormat("owner", 2, 12)
-        .upgradeLeaseExpiryFormat("owner", 3, 13)
-        .upgradeEventIndexFormat("owner", 4, 14)
-        .reserveEventRegistry("owner", 5, 15, namespace)
-        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
-        .enableAuthorizationBarrier("owner", 7, 17);
   }
 
   private static void mutate(MemoryControl control,

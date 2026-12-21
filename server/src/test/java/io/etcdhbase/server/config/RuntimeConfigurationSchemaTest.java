@@ -76,7 +76,7 @@ class RuntimeConfigurationSchemaTest {
                 java.nio.file.Path.of("../config/schema/server.schema.json")));
     JsonNode hostSchema = schema.path("$defs").path("Listener").path("properties").path("bind_host");
     assertEquals(253, hostSchema.path("maxLength").intValue());
-    var configuration = JSON.readTree(RuntimeConfigurationLoaderTest.example());
+    var configuration = JSON.readTree(RuntimeConfigurationFixtures.example());
     ((ObjectNode) configuration.path("hbase_profiles").path(0))
         .put("authentication_mode", "CREDENTIAL_REFERENCE")
         .put("credential_reference", "env://TEST_REFERENCE");

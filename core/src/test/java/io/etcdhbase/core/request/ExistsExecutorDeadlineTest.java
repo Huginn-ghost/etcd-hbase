@@ -31,21 +31,18 @@ class ExistsExecutorDeadlineTest {
 
   @Test
   void deadlineCrossingWhileClosingPositivePageCannotReturnOne() {
-    var clock = new ManualRequestClock();
-    var scope = clock.scope(Duration.ofSeconds(10));
-    var source = new ControlledSource(page(List.of(live()), true),
-        () -> clock.advance(Duration.ofSeconds(20)));
-    try (scope; var executor = new ExistsExecutor(source, REQUEST, 1, scope)) {
-      var failure = assertThrows(CompletionException.class, () -> executor.execute().join());
-      assertCategory(failure, BackendFailure.Category.TIMEOUT);
-    }
+    assertDeadlineDuringPageClose(List.of(live()));
   }
 
   @Test
   void deadlineCrossingWhileClosingLastEmptyPageCannotReturnZero() {
+    assertDeadlineDuringPageClose(List.of());
+  }
+
+  private static void assertDeadlineDuringPageClose(List<StoredRecord> records) {
     var clock = new ManualRequestClock();
     var scope = clock.scope(Duration.ofSeconds(10));
-    var source = new ControlledSource(page(List.of(), true),
+    var source = new ControlledSource(page(records, true),
         () -> clock.advance(Duration.ofSeconds(20)));
     try (scope; var executor = new ExistsExecutor(source, REQUEST, 1, scope)) {
       var failure = assertThrows(CompletionException.class, () -> executor.execute().join());

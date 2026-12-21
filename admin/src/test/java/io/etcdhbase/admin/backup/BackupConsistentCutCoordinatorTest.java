@@ -26,7 +26,7 @@ class BackupConsistentCutCoordinatorTest {
 
   @Test
   void closureVerifierAbsenceIsPersistedAsBlockedAndNeverReturnedAsSuccess() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     var coordinator = new BackupConsistentCutCoordinator(
         new BackupMaintenanceOperationStore(control), (request, scope) ->
             CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE)),
@@ -59,7 +59,7 @@ class BackupConsistentCutCoordinatorTest {
 
   @Test
   void drainTimeoutIsDurableAndRetainsTheOldWriterTicket() {
-    var state = readyState();
+    var state = BackupCommitFixtures.readyState(PROFILE);
     var control = new MemoryControl(state.admitBackupWriter(new BackupWriterTicket(
         UUID.fromString("00000000-0000-0000-0000-000000000092"), "table-group", PROFILE, 1,
         "owner", state.ownerEpoch(), BackupWriterTicket.Kind.EVENT_BACKFILL)));
@@ -85,7 +85,7 @@ class BackupConsistentCutCoordinatorTest {
 
   @Test
   void cancellationPersistsBlockedAndDoesNotReleaseWriterTicket() throws Exception {
-    var state = readyState();
+    var state = BackupCommitFixtures.readyState(PROFILE);
     var control = new MemoryControl(state.admitBackupWriter(new BackupWriterTicket(
         UUID.fromString("00000000-0000-0000-0000-000000000094"), "table-group", PROFILE, 1,
         "owner", state.ownerEpoch(), BackupWriterTicket.Kind.WATCH_UPDATE)));
@@ -108,18 +108,6 @@ class BackupConsistentCutCoordinatorTest {
     assertEquals(BackupMaintenanceFence.Phase.BLOCKED, status.phase());
     assertEquals("DRAIN_CANCELLED", status.blockedReason());
     assertEquals(1, status.outstandingWriters());
-  }
-
-  private static CommitState readyState() {
-    var namespace = ByteKey.copyOf(new byte[16]);
-    return CommitState.initial(PROFILE, 7).claimOwner("owner", 10, 100)
-        .upgradeAuxiliaryFormat("owner", 1, 11)
-        .upgradeLeaseBindingFormat("owner", 2, 12)
-        .upgradeLeaseExpiryFormat("owner", 3, 13)
-        .upgradeEventIndexFormat("owner", 4, 14)
-        .reserveEventRegistry("owner", 5, 15, namespace)
-        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
-        .enableAuthorizationBarrier("owner", 7, 17);
   }
 
   private static final class MemoryControl implements CommitControlStore {

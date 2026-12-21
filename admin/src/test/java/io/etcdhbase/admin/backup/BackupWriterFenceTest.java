@@ -26,7 +26,7 @@ class BackupWriterFenceTest {
 
   @Test
   void durableOperationFenceRetainsExistingGcTicketAndRejectsNewWatchWriter() {
-    var control = new MemoryControl(readyState());
+    var control = new MemoryControl(BackupCommitFixtures.readyState(PROFILE));
     var tickets = new BackupWriterTicketManager(control);
     var operations = new BackupMaintenanceOperationStore(control);
     UUID ticketId = UUID.fromString("00000000-0000-0000-0000-000000000111");
@@ -60,18 +60,6 @@ class BackupWriterFenceTest {
   private static void assertFalseTicketWasNotCreated(MemoryControl control, UUID originalTicket) {
     assertEquals(1, control.state.get().backupWriterTickets().size());
     assertEquals(originalTicket, control.state.get().backupWriterTickets().getFirst().ticketId());
-  }
-
-  private static CommitState readyState() {
-    var namespace = ByteKey.copyOf(new byte[16]);
-    return CommitState.initial(PROFILE, 7).claimOwner("owner", 10, 100)
-        .upgradeAuxiliaryFormat("owner", 1, 11)
-        .upgradeLeaseBindingFormat("owner", 2, 12)
-        .upgradeLeaseExpiryFormat("owner", 3, 13)
-        .upgradeEventIndexFormat("owner", 4, 14)
-        .reserveEventRegistry("owner", 5, 15, namespace)
-        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
-        .enableAuthorizationBarrier("owner", 7, 17);
   }
 
   private static final class MemoryControl implements CommitControlStore {

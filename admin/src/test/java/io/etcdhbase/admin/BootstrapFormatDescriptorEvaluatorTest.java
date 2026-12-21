@@ -255,7 +255,7 @@ class BootstrapFormatDescriptorEvaluatorTest {
   }
 
   private static Fixture fixture(String file) throws Exception {
-    M3TableGroupPlan plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(file, true));
+    M3TableGroupPlan plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan(file, true));
     BootstrapPlan bootstrapPlan = bootstrapPlanFor(plan, 17);
     return new Fixture(bootstrapPlan, plan, descriptors(plan));
   }

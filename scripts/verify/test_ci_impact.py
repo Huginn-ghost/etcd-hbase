@@ -437,7 +437,7 @@ class FocusedSelectionTest(unittest.TestCase):
     def test_test_classes_used_as_fixtures_keep_existing_validation(self):
         paths = (
             "core/src/test/java/io/etcdhbase/core/maintenance/GenerationRebuildPlanTest.java",
-            "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationLoaderTest.java",
+            "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationFixtures.java",
         )
         for path in paths:
             with self.subTest(path=path):
@@ -445,6 +445,21 @@ class FocusedSelectionTest(unittest.TestCase):
                 self.assertTrue(selection["full"])
                 self.assertIn("j09", selection["groups"])
                 self.assertNotIn("focused_tests", selection)
+
+    def test_test_bodies_are_selectable_after_shared_fixture_extraction(self):
+        paths = (
+            "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationLoaderTest.java",
+            "core/src/test/java/io/etcdhbase/core/scan/SortedMergeCursorTest.java",
+            "core/src/test/java/io/etcdhbase/core/scan/ExistsExecutorTest.java",
+            "admin/src/test/java/io/etcdhbase/admin/M3TableGroupPlanTest.java",
+            "admin/src/test/java/io/etcdhbase/admin/backup/BackupSnapshotExportTest.java",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                selection = self.candidate([path])
+                self.assertEqual([], selection["groups"])
+                self.assertEqual(1, len(selection["focused_tests"]))
+                self.assertEqual("changed-test", selection["focused_tests"][0]["reason"])
 
     def test_shared_provider_removes_only_covered_unit_tests(self):
         test = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"

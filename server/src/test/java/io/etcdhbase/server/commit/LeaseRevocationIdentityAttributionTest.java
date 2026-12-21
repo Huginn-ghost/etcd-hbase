@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.AsyncTable;
@@ -72,13 +73,7 @@ class LeaseRevocationIdentityAttributionTest {
 
   @Test
   void ownerRetiresUserOnPhysicalConnectionPermissionFailure() throws Exception {
-    try (var fixture = new Fixture()) {
-      when(fixture.connections.connectionFor(fixture.identity)).thenReturn(
-          CompletableFuture.failedFuture(new AccessDeniedException("denied")));
-      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, fixture.execute().join());
-      assertEquals(BackendFailure.Category.PERMISSION, reply.category());
-      assertEquals(1, fixture.retirements.get());
-    }
+    assertPhysicalConnectionDenialRetiresUser(Fixture::execute);
   }
 
   @Test
@@ -114,14 +109,7 @@ class LeaseRevocationIdentityAttributionTest {
 
   @Test
   void controlPermissionFailureDoesNotRetireUser() throws Exception {
-    try (var fixture = new Fixture()) {
-      when(fixture.control.read(fixture.scope)).thenReturn(
-          CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION)));
-      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, fixture.execute().join());
-      assertEquals(BackendFailure.Category.PERMISSION, reply.category());
-      assertEquals(0, fixture.retirements.get());
-      verify(fixture.connections, never()).connectionFor(any());
-    }
+    assertControlDenialKeepsUser(Fixture::execute);
   }
 
   @Test
@@ -137,47 +125,53 @@ class LeaseRevocationIdentityAttributionTest {
 
   @Test
   void latePhysicalDenialAfterCancellationRetiresBeforeProducerDrain() throws Exception {
-    try (var fixture = new Fixture()) {
-      var connection = new CompletableFuture<AsyncConnection>();
-      when(fixture.connections.connectionFor(fixture.identity)).thenReturn(connection);
-      fixture.execute();
-      fixture.scope.cancel();
-      assertFalse(fixture.scope.physicalProducersCompletion().toCompletableFuture().isDone());
-      connection.completeExceptionally(new AccessDeniedException("denied"));
-      fixture.scope.cleanupCompletion().toCompletableFuture().get(2, TimeUnit.SECONDS);
-      assertEquals(1, fixture.retirements.get());
-    }
+    assertLateConnectionDenialRetiresUser(Fixture::execute);
   }
 
   @Test
   void expiredKeepAliveRetiresUserOnPhysicalConnectionPermissionFailure() throws Exception {
+    assertPhysicalConnectionDenialRetiresUser(Fixture::executeExpiredKeepAlive);
+  }
+
+  @Test
+  void expiredKeepAliveDoesNotRetireUserForControlPermissionFailure() throws Exception {
+    assertControlDenialKeepsUser(Fixture::executeExpiredKeepAlive);
+  }
+
+  @Test
+  void expiredKeepAliveRetiresUserWhenCancelledConnectionFailsLate() throws Exception {
+    assertLateConnectionDenialRetiresUser(Fixture::executeExpiredKeepAlive);
+  }
+
+  private static void assertPhysicalConnectionDenialRetiresUser(
+      Function<Fixture, CompletableFuture<OwnerForwarding.Reply>> execute) throws Exception {
     try (var fixture = new Fixture()) {
       when(fixture.connections.connectionFor(fixture.identity)).thenReturn(
           CompletableFuture.failedFuture(new AccessDeniedException("denied")));
-      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, fixture.executeExpiredKeepAlive().join());
+      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, execute.apply(fixture).join());
       assertEquals(BackendFailure.Category.PERMISSION, reply.category());
       assertEquals(1, fixture.retirements.get());
     }
   }
 
-  @Test
-  void expiredKeepAliveDoesNotRetireUserForControlPermissionFailure() throws Exception {
+  private static void assertControlDenialKeepsUser(
+      Function<Fixture, CompletableFuture<OwnerForwarding.Reply>> execute) throws Exception {
     try (var fixture = new Fixture()) {
       when(fixture.control.read(fixture.scope)).thenReturn(
           CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.PERMISSION)));
-      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, fixture.executeExpiredKeepAlive().join());
+      var reply = assertInstanceOf(OwnerForwarding.Unknown.class, execute.apply(fixture).join());
       assertEquals(BackendFailure.Category.PERMISSION, reply.category());
       assertEquals(0, fixture.retirements.get());
       verify(fixture.connections, never()).connectionFor(any());
     }
   }
 
-  @Test
-  void expiredKeepAliveRetiresUserWhenCancelledConnectionFailsLate() throws Exception {
+  private static void assertLateConnectionDenialRetiresUser(
+      Function<Fixture, CompletableFuture<OwnerForwarding.Reply>> execute) throws Exception {
     try (var fixture = new Fixture()) {
       var connection = new CompletableFuture<AsyncConnection>();
       when(fixture.connections.connectionFor(fixture.identity)).thenReturn(connection);
-      fixture.executeExpiredKeepAlive();
+      execute.apply(fixture);
       fixture.scope.cancel();
       assertFalse(fixture.scope.physicalProducersCompletion().toCompletableFuture().isDone());
       connection.completeExceptionally(new AccessDeniedException("denied"));

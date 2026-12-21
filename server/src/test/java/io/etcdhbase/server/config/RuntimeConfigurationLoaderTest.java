@@ -11,8 +11,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -21,15 +19,11 @@ class RuntimeConfigurationLoaderTest {
   private final ObjectMapper mapper = new ObjectMapper();
   private final RuntimeConfigurationLoader loader = new RuntimeConfigurationLoader();
 
-  static byte[] example() throws Exception {
-    return Files.readAllBytes(Path.of("../config/examples/j06/server.json"));
-  }
-
   @Test
   void loadsSharedModelsAndAppliesOverridesAfterTheFile() throws Exception {
     var configuration =
         loader.load(
-            new ByteArrayInputStream(example()),
+            new ByteArrayInputStream(RuntimeConfigurationFixtures.example()),
             Map.of("ETCD_HBASE_LISTENER_PORT", "12345", "ETCD_HBASE_JDK21_HOME", "ignored"));
     assertEquals(12345, configuration.listeners().getFirst().port());
     assertEquals(7, configuration.resources().maxQueuedOwnerMutations());
@@ -40,11 +34,11 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void ownerMutationQueueCapacityDefaultsAndAcceptsConfiguredBounds() throws Exception {
-    var zero = mapper.readTree(example());
+    var zero = mapper.readTree(RuntimeConfigurationFixtures.example());
     ((ObjectNode) zero.path("resources")).put("max_queued_owner_mutations", 0);
     assertEquals(0, load(mapper.writeValueAsBytes(zero)).resources().maxQueuedOwnerMutations());
 
-    var maximum = mapper.readTree(example());
+    var maximum = mapper.readTree(RuntimeConfigurationFixtures.example());
     ((ObjectNode) maximum.path("resources")).put("max_queued_owner_mutations", 7);
     assertEquals(7, load(mapper.writeValueAsBytes(maximum)).resources().maxQueuedOwnerMutations());
 
@@ -62,7 +56,7 @@ class RuntimeConfigurationLoaderTest {
     rejects(
         tree -> ((ObjectNode) tree.path("hbase_profiles").path(0)).put("authentication_mode", 0));
     String duplicate =
-        new String(example(), StandardCharsets.UTF_8)
+        new String(RuntimeConfigurationFixtures.example(), StandardCharsets.UTF_8)
             .replace("\"schema_version\": 1", "\"schema_version\": 1, \"schema_version\": 1");
     assertThrows(
         IllegalArgumentException.class, () -> load(duplicate.getBytes(StandardCharsets.UTF_8)));
@@ -72,7 +66,7 @@ class RuntimeConfigurationLoaderTest {
         IllegalArgumentException.class,
         () ->
             load(
-                (new String(example(), StandardCharsets.UTF_8) + "{}")
+                (new String(RuntimeConfigurationFixtures.example(), StandardCharsets.UTF_8) + "{}")
                     .getBytes(StandardCharsets.UTF_8)));
   }
 
@@ -129,7 +123,7 @@ class RuntimeConfigurationLoaderTest {
     rejects(tree -> family(tree).put("max_versions", 1025));
     rejects(tree -> family(tree).put("min_versions", -1));
     rejects(tree -> family(tree).put("ttl_seconds", Integer.MAX_VALUE));
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     family(tree)
         .put("name", "a".repeat(32))
         .put("max_versions", 1024)
@@ -163,7 +157,7 @@ class RuntimeConfigurationLoaderTest {
       var error =
           assertThrows(
               IllegalArgumentException.class,
-              () -> loader.load(new ByteArrayInputStream(example()), environment));
+              () -> loader.load(new ByteArrayInputStream(RuntimeConfigurationFixtures.example()), environment));
       assertFalse(error.toString().contains("private-sentinel"));
       assertNull(error.getCause());
     }
@@ -180,7 +174,7 @@ class RuntimeConfigurationLoaderTest {
   @Test
   void recognizesLoopbackAliasesWithoutResolvingHostnames() throws Exception {
     for (String host : new String[] {"LOCALHOST.", "127.0.0.2", "::1", "[0:0:0:0:0:0:0:1]"}) {
-      var tree = mapper.readTree(example());
+      var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
       ((ObjectNode) tree.path("listeners").path(0)).put("bind_host", host);
       assertEquals(host, load(mapper.writeValueAsBytes(tree)).listeners().getFirst().bindHost());
     }
@@ -191,7 +185,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void loadsOptionalListenerTlsAndRejectsUnsafeMaterialReferences() throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     var tls = ((ObjectNode) tree.path("listeners").path(0)).putObject("tls");
     tls.put("certificate_file", "/run/secrets/server.crt");
     tls.put("private_key_file", "/run/secrets/server.key");
@@ -208,7 +202,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void detectsFixedPortAliasesButAllowsIndependentEphemeralBindings() throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     var listeners = (com.fasterxml.jackson.databind.node.ArrayNode) tree.path("listeners");
     var first = (ObjectNode) listeners.get(0);
     first.put("port", 12345);
@@ -222,7 +216,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void distinguishesActualLoopbackSocketsWhileRejectingEquivalentIpForms() throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     var listeners = (com.fasterxml.jackson.databind.node.ArrayNode) tree.path("listeners");
     var first = (ObjectNode) listeners.get(0);
     first.put("port", 12345);
@@ -240,7 +234,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void detectsPhysicalProfileAliasesAndNamespaceTableCollisions() throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     var profiles = (com.fasterxml.jackson.databind.node.ArrayNode) tree.path("hbase_profiles");
     profiles.add(
         ((ObjectNode) profiles.get(0)).deepCopy().put("id", "alias").put("quorum", "LOCALHOST."));
@@ -262,7 +256,7 @@ class RuntimeConfigurationLoaderTest {
   }
 
   private void rejects(Consumer<JsonNode> change) throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     change.accept(tree);
     assertThrows(IllegalArgumentException.class, () -> load(mapper.writeValueAsBytes(tree)));
   }
