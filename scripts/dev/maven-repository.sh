@@ -51,3 +51,25 @@ m0_parse_maven_repo_local() {
     m0_index=$((m0_index + 1))
   done
 }
+
+m0_parse_maven_offline_args() {
+  M0_MAVEN_OFFLINE_MODE=false
+  case "${MAVEN_CI_OFFLINE:-false}" in
+    true) M0_MAVEN_OFFLINE_MODE=true ;;
+    false|'') ;;
+    *)
+      echo "MAVEN_CI_OFFLINE must be true or false" >&2
+      return 2
+      ;;
+  esac
+}
+
+m0_run_maven() {
+  local maven_wrapper="$1"
+  shift
+  if [[ "$M0_MAVEN_OFFLINE_MODE" == true ]]; then
+    "$maven_wrapper" -o "$@"
+    return
+  fi
+  "$maven_wrapper" "$@"
+}

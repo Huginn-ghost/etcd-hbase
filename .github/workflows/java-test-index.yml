@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: java-test-index-${{ github.sha }}
@@ -41,12 +42,12 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           mode: seed
-          key: maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', '.github/workflows/maven-dependencies.yml') }}
+          key: maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', 'scripts/dev/maven-dependencies-bundle.py', '.github/workflows/maven-dependencies.yml', '.github/workflows/maven-cache-warm.yml') }}
           restore-keys: |
-            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', '.github/workflows/maven-dependencies.yml') }}
+            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', 'scripts/dev/maven-dependencies-bundle.py', '.github/workflows/maven-dependencies.yml', '.github/workflows/maven-cache-warm.yml') }}
             maven-v1-${{ runner.os }}-${{ runner.arch }}-main-
       - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 编译 Maven 测试并生成依赖索引
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}

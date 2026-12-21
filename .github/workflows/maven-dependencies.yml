@@ -2,6 +2,17 @@ name: "CI · Java 21 与 Maven 公共依赖准备"
 
 on:
   workflow_call:
+    inputs:
+      candidate_fingerprint:
+        description: Reviewed Maven input fingerprint for a controlled pre-merge bundle.
+        required: false
+        type: string
+        default: ''
+      candidate_coordinates:
+        description: Reviewed public Maven coordinates, one per line, for a controlled pre-merge bundle.
+        required: false
+        type: string
+        default: ''
     outputs:
       maven_cache_key:
         description: Complete key of the checked Maven repository snapshot.
@@ -9,12 +20,13 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   prepare:
     name: 准备 Java 21 与 Maven 公共依赖缓存
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       maven_cache_key: ${{ steps.verified-snapshot.outputs.key }}
     steps:
@@ -41,7 +53,7 @@ jobs:
         id: snapshot-key
         env:
           CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || format('run-{0}', github.run_id) }}
-          CACHE_FINGERPRINT: ${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', '.github/workflows/maven-dependencies.yml') }}
+          CACHE_FINGERPRINT: ${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', 'scripts/dev/maven-dependencies-bundle.py', '.github/workflows/maven-dependencies.yml', '.github/workflows/maven-cache-warm.yml') }}
         run: |
           prefix="maven-v1-${RUNNER_OS}-${RUNNER_ARCH}-${CACHE_SCOPE}-${CACHE_FINGERPRINT}"
           {
@@ -49,6 +61,7 @@ jobs:
             printf 'key=%s\n' "$prefix"
             printf 'repair_key=%s-repair-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
+          printf 'Maven dependency fingerprint: %s\n' "$CACHE_FINGERPRINT"
       - name: 恢复 Maven Wrapper 发行包缓存
         id: wrapper-cache
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
@@ -64,6 +77,21 @@ jobs:
           restore-keys: |
             maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ steps.snapshot-key.outputs.fingerprint }}
             maven-v1-${{ runner.os }}-${{ runner.arch }}-main-
+      - name: 恢复旧主干 Maven 依赖缓存
+        if: github.repository == 'Reidddddd/etcd-hbase' && github.ref == 'refs/heads/main' && runner.arch == 'X64' && steps.maven-cache.outputs.cache-matched-key == ''
+        id: legacy-maven-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: /home/runner/.m2/repository
+          key: setup-java-${{ runner.os }}-x64-maven-${{ steps.snapshot-key.outputs.fingerprint }}
+          restore-keys: |
+            setup-java-${{ runner.os }}-x64-maven-
+      - name: 恢复旧主干 Maven Wrapper 缓存
+        if: github.repository == 'Reidddddd/etcd-hbase' && github.ref == 'refs/heads/main' && runner.arch == 'X64' && steps.wrapper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: /home/runner/.m2/wrapper/dists
+          key: setup-java-${{ runner.os }}-x64-maven-wrapper-${{ hashFiles('**/.mvn/wrapper/maven-wrapper.properties') }}
       - name: 验证缓存门禁与实际下载退避
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -74,12 +102,20 @@ jobs:
         continue-on-error: true
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
-      - name: 验证并补全 Maven 依赖缓存
-        if: steps.maven-cache.outputs.cache-matched-key != steps.snapshot-key.outputs.key || steps.exact-validation.outcome != 'success'
+        run: python3 -B scripts/dev/maven-dependencies-bundle.py check
+      - name: 准备并校验 Maven 依赖和 Wrapper
+        if: steps.exact-validation.outcome != 'success'
         env:
+          GH_TOKEN: ${{ github.token }}
+          MAVEN_FINGERPRINT: ${{ steps.snapshot-key.outputs.fingerprint }}
+          UPSTREAM_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+        run: |
+          python3 -B scripts/dev/maven-dependencies-bundle.py restore \
+            --repository "$HOME/.m2/repository" \
+            --wrapper-directory "$HOME/.m2/wrapper/dists" \
+            --fingerprint "$MAVEN_FINGERPRINT" --purpose prepare --base "$UPSTREAM_BASE"
+          scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 选择已经验证的 Maven 快照 key
         id: verified-snapshot
         env:
@@ -105,3 +141,77 @@ jobs:
         with:
           path: ~/.m2/repository
           key: ${{ steps.verified-snapshot.outputs.key }}
+      - name: 按审阅输入准备受控 Maven bundle
+        if: github.workflow == 'CI · 主干 Maven 依赖缓存预热'
+        id: bundle
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          CANDIDATE_FINGERPRINT: ${{ inputs.candidate_fingerprint }}
+          CANDIDATE_COORDINATES: ${{ inputs.candidate_coordinates }}
+          CURRENT_FINGERPRINT: ${{ steps.snapshot-key.outputs.fingerprint }}
+          PRODUCER_REPOSITORY: ${{ github.repository }}
+          PRODUCER_REF: ${{ github.ref }}
+          PRODUCER_RUN_ID: ${{ github.run_id }}
+          PRODUCER_WORKFLOW: ${{ github.workflow }}
+          PRODUCER_EVENT: ${{ github.event_name }}
+          PRODUCER_HEAD_SHA: ${{ github.sha }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          fingerprint="$CURRENT_FINGERPRINT"
+          if [[ -n "$CANDIDATE_FINGERPRINT" || -n "$CANDIDATE_COORDINATES" ]]; then
+            test -n "$CANDIDATE_FINGERPRINT"
+            test -n "$CANDIDATE_COORDINATES"
+            fingerprint="$CANDIDATE_FINGERPRINT"
+            python3 -B scripts/dev/maven-dependencies-bundle.py prefetch-candidate \
+              --fingerprint "$CANDIDATE_FINGERPRINT" \
+              --coordinates "$CANDIDATE_COORDINATES"
+          fi
+          bundle_directory="$RUNNER_TEMP/maven-bundle"
+          mkdir -p "$bundle_directory"
+          python3 -B scripts/dev/maven-dependencies-bundle.py pack \
+            --repository "$HOME/.m2/repository" \
+            --wrapper-directory "$HOME/.m2/wrapper/dists" \
+            --fingerprint "$fingerprint" \
+            --output "$bundle_directory/maven-bundle.tar.gz" \
+            --producer-repository "$PRODUCER_REPOSITORY" \
+            --producer-ref "$PRODUCER_REF" \
+            --producer-run-id "$PRODUCER_RUN_ID" \
+            --producer-workflow "$PRODUCER_WORKFLOW" \
+            --producer-event "$PRODUCER_EVENT" \
+            --producer-head-sha "$PRODUCER_HEAD_SHA" \
+            --runner-os "$RUNNER_OS" \
+            --runner-arch "$RUNNER_ARCH"
+          printf 'fingerprint=%s\n' "$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: 在空 Maven 仓库验证 bundle 的离线消费
+        if: github.workflow == 'CI · 主干 Maven 依赖缓存预热'
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          BUNDLE_FINGERPRINT: ${{ steps.bundle.outputs.fingerprint }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          verify_repository="$(mktemp -d "$RUNNER_TEMP/maven-bundle-consumer.XXXXXX")"
+          verify_maven_home="$(mktemp -d "$RUNNER_TEMP/maven-bundle-wrapper.XXXXXX")"
+          export MAVEN_USER_HOME="$verify_maven_home"
+          verify_wrapper_directory="$MAVEN_USER_HOME/wrapper/dists"
+          trap 'rm -rf "$verify_repository" "$verify_maven_home"' EXIT
+          python3 -B scripts/dev/maven-dependencies-bundle.py verify \
+            --bundle "$RUNNER_TEMP/maven-bundle/maven-bundle.tar.gz" \
+            --repository "$verify_repository" \
+            --wrapper-directory "$verify_wrapper_directory" \
+            --fingerprint "$BUNDLE_FINGERPRINT" \
+            --runner-os "$RUNNER_OS" \
+            --runner-arch "$RUNNER_ARCH"
+          ETCD_HBASE_MAVEN_REPOSITORY="$verify_repository" scripts/dev/ensure-maven-dependencies.sh --check-only
+          ETCD_HBASE_MAVEN_REPOSITORY="$verify_repository" scripts/dev/mvn21.sh -B -ntp -o -pl server -am test
+          ETCD_HBASE_MAVEN_REPOSITORY="$verify_repository" scripts/dev/mvn21.sh -B -ntp -o -pl hbase -am -Pj04-hbase-local -DskipTests test-compile
+      - name: 发布可信 Maven bundle Artifact
+        if: github.workflow == 'CI · 主干 Maven 依赖缓存预热'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: maven-bundle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ steps.bundle.outputs.fingerprint }}
+          path: ${{ runner.temp }}/maven-bundle/maven-bundle.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

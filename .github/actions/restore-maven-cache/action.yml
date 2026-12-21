@@ -2,7 +2,7 @@ name: Restore Maven dependency snapshot
 description: Restore a Maven repository snapshot by its producer-issued immutable key.
 inputs:
   mode:
-    description: verified for producer-issued shared snapshots; seed for independent consumers.
+    description: verified for producer-issued shared snapshots; seed for independent consumers and trusted bundle recovery.
     required: false
     default: verified
   key:
@@ -18,6 +18,9 @@ outputs:
   cache-matched-key:
     description: The exact key of the restored snapshot, if any.
     value: ${{ steps.restore.outputs.cache-matched-key }}
+  source:
+    description: Maven repository source that passed the offline check.
+    value: ${{ steps.ready.outputs.source }}
 runs:
   using: composite
   steps:
@@ -45,21 +48,32 @@ runs:
       with:
         path: ~/.m2/wrapper/dists
         key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
-    - name: Require the producer-issued Maven snapshot
-      if: inputs.mode == 'verified'
+    - name: Restore the trusted Maven and Wrapper bundle when either cache is incomplete
+      id: ready
       shell: bash
       env:
+        GH_TOKEN: ${{ github.token }}
+        CACHE_MODE: ${{ inputs.mode }}
         EXPECTED_KEY: ${{ inputs.key }}
         CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
         MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
-      run: |
-        if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then
-          echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-          exit 1
-        fi
-    - name: Verify the shared Maven snapshot offline
-      if: inputs.mode == 'verified'
-      shell: bash
-      env:
+        UPSTREAM_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
         ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-      run: scripts/dev/ensure-maven-dependencies.sh --check-only
+        MAVEN_FINGERPRINT: ${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', 'scripts/dev/maven-dependencies-bundle.py', '.github/workflows/maven-dependencies.yml', '.github/workflows/maven-cache-warm.yml') }}
+      run: |
+        purpose=artifact
+        if [[ "$CACHE_MODE" == seed ]]; then
+          purpose=prepare
+        elif [[ "$CACHE_HIT" == true && "$MATCHED_KEY" == "$EXPECTED_KEY" ]]; then
+          purpose=offline
+        fi
+        python3 -B scripts/dev/maven-dependencies-bundle.py restore \
+          --repository "${ETCD_HBASE_MAVEN_REPOSITORY:-$HOME/.m2/repository}" \
+          --wrapper-directory "$HOME/.m2/wrapper/dists" \
+          --fingerprint "$MAVEN_FINGERPRINT" --purpose "$purpose" --base "$UPSTREAM_BASE" \
+          --source-output "$GITHUB_OUTPUT"
+        scripts/dev/ensure-maven-dependencies.sh --check-only
+    - name: Enforce Maven offline mode for consumers
+      shell: bash
+      # ETCD_HBASE_* variables in the job environment are read as server configuration.
+      run: echo 'MAVEN_CI_OFFLINE=true' >> "$GITHUB_ENV"
