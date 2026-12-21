@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /** Single ledger for global/group/request admission, work and reserved memory lanes. */
@@ -131,7 +132,7 @@ public final class BudgetManager {
   private final Counters globalReservedUsage = new Counters();
   private final Map<String, Group> groups;
   private final Counters global = new Counters();
-  private final List<CompletableFuture<Void>> changeWaiters = new ArrayList<>();
+  private final List<CapacityChangeWaiter> changeWaiters = new ArrayList<>();
   private Runnable wakeup;
 
   public BudgetManager(Limits globalLimits, Map<String, Limits> groupLimits, Limits requestLimits) {
@@ -213,10 +214,14 @@ public final class BudgetManager {
       String groupId, RequestScope scope, Reservation reservation, boolean reserved,
       CompletableFuture<Account> result) {
     var next = nextChange(scope);
+    result.whenComplete((ignored, failure) -> next.close());
     // Retry after registering the waiter so a release between the failed admission and waiter
     // registration cannot be missed.
-    if (!shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) return;
-    next.whenComplete((ignored, failure) ->
+    if (!shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) {
+      next.close();
+      return;
+    }
+    next.completion().whenComplete((ignored, failure) ->
         waitAfterCapacityChange(groupId, scope, reservation, reserved, result));
   }
 
@@ -520,31 +525,60 @@ public final class BudgetManager {
   }
 
   /** Completes after any released budget lease changes admission capacity. */
-  public CompletableFuture<Void> nextChange(RequestScope scope) {
+  private CapacityChangeWaiter nextChange(RequestScope scope) {
     Objects.requireNonNull(scope, "scope");
-    var changed = new CompletableFuture<Void>();
+    var waiter = new CapacityChangeWaiter();
     synchronized (this) {
-      changeWaiters.add(changed);
+      changeWaiters.add(waiter);
     }
-    scope.registerCleanup(() -> {
-      synchronized (this) {
-        changeWaiters.remove(changed);
-      }
-      changed.cancel(false);
-    });
-    return changed;
+    waiter.bind(scope.registerScopedCleanup(waiter, waiter.completion()));
+    return waiter;
   }
 
   private void changed() {
     Runnable listener;
-    List<CompletableFuture<Void>> changed;
+    List<CapacityChangeWaiter> changed;
     synchronized (this) {
       listener = wakeup;
       changed = List.copyOf(changeWaiters);
       changeWaiters.clear();
     }
     if (listener != null) listener.run();
-    changed.forEach(waiter -> waiter.complete(null));
+    changed.forEach(CapacityChangeWaiter::close);
+  }
+
+  private final class CapacityChangeWaiter implements AutoCloseable {
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final CompletableFuture<Void> completion = new CompletableFuture<>();
+    private volatile RequestScope.ScopedCleanup registration;
+
+    private CompletableFuture<Void> completion() {
+      return completion;
+    }
+
+    private void bind(RequestScope.ScopedCleanup registration) {
+      this.registration = registration;
+      if (closed.get()) closeRegistration(registration);
+    }
+
+    @Override
+    public void close() {
+      if (!closed.compareAndSet(false, true)) return;
+      synchronized (BudgetManager.this) {
+        changeWaiters.remove(this);
+      }
+      completion.complete(null);
+      RequestScope.ScopedCleanup current = registration;
+      if (current != null) closeRegistration(current);
+    }
+
+    private void closeRegistration(RequestScope.ScopedCleanup current) {
+      try {
+        current.close();
+      } catch (Exception failure) {
+        throw new IllegalStateException("capacity change waiter cleanup failed", failure);
+      }
+    }
   }
 
   private static void checkScope(RequestScope scope) throws BackendFailure {

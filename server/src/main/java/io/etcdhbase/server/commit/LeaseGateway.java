@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -218,7 +219,7 @@ public final class LeaseGateway {
         signalError(scope, observer, terminal, failure);
         return;
       }
-      worker.execute(() -> {
+      submitLeaseWorker("grant", worker, () -> {
         try {
           retainInput(scope, account, request.getSerializedSize());
           if (request.getSerializedSize() > maximumEtcdRequestBytes) {
@@ -233,7 +234,7 @@ public final class LeaseGateway {
           signalError(scope, observer, terminal, fatal);
           throw fatal;
         }
-      });
+      }, scope, observer, terminal, drained);
     });
   }
 
@@ -254,7 +255,7 @@ public final class LeaseGateway {
         signalError(scope, observer, terminal, failure);
         return;
       }
-      worker.execute(() -> {
+      submitLeaseWorker("revoke", worker, () -> {
         try {
           retainInput(scope, account, request.getSerializedSize());
           if (request.getSerializedSize() > maximumEtcdRequestBytes) {
@@ -269,8 +270,31 @@ public final class LeaseGateway {
           signalError(scope, observer, terminal, fatal);
           throw fatal;
         }
-      });
+      }, scope, observer, terminal, drained);
     });
+  }
+
+  static void submitLeaseWorker(String operation, Executor worker, Runnable work,
+      RequestScope scope, StreamObserver<?> observer, AtomicBoolean terminal,
+      CompletableFuture<Void> drained) {
+    Objects.requireNonNull(worker, "worker");
+    Objects.requireNonNull(work, "work");
+    Objects.requireNonNull(scope, "scope");
+    Objects.requireNonNull(observer, "observer");
+    Objects.requireNonNull(terminal, "terminal");
+    Objects.requireNonNull(drained, "drained");
+    try {
+      worker.execute(work);
+    } catch (RejectedExecutionException rejected) {
+      drained.complete(null);
+      debugRejectedLeaseWorker(operation);
+      signalError(scope, observer, terminal,
+          new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+    } catch (Error fatal) {
+      drained.complete(null);
+      signalError(scope, observer, terminal, fatal);
+      throw fatal;
+    }
   }
 
   private CompletableFuture<LeaseKeepAliveStream.Delivery> keepAlive(
@@ -1023,6 +1047,12 @@ public final class LeaseGateway {
         ? backend.category().name() : "UNKNOWN";
     System.err.println("[M4 diagnostic] lease_gateway_admission="
         + operation + "." + category);
+  }
+
+  private static void debugRejectedLeaseWorker(String operation) {
+    if (!Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
+    System.err.println("[M4 diagnostic] lease_gateway_worker="
+        + operation + "." + BackendFailure.Category.RESOURCE_LIMIT.name());
   }
 
   private static void signalError(RequestScope scope, StreamObserver<?> observer,
