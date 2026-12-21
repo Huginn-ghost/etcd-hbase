@@ -3,13 +3,29 @@ name: "CI · 主干 Maven 依赖缓存预热"
 on:
   schedule:
     - cron: '17 5 * * *'
+  push:
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      candidate_fingerprint:
+        description: Reviewed SHA-256 Maven input fingerprint for a pre-merge bundle.
+        required: false
+        type: string
+      candidate_coordinates:
+        description: Reviewed public Maven coordinates, one per line; no PR workflow or code is executed.
+        required: false
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   warm:
     name: 主干 Maven 公共依赖缓存预热
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/maven-dependencies.yml
+    with:
+      candidate_fingerprint: ${{ inputs.candidate_fingerprint || '' }}
+      candidate_coordinates: ${{ inputs.candidate_coordinates || '' }}

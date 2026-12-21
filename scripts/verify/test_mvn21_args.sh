@@ -7,6 +7,44 @@ source "$ROOT/scripts/dev/maven-repository.sh"
 
 unset ETCD_HBASE_MAVEN_REPOSITORY
 
+assert_offline_args() {
+  local expected="$1"
+  MAVEN_CI_OFFLINE="$2"
+  m0_parse_maven_offline_args
+  if [[ "$M0_MAVEN_OFFLINE_MODE" != "$expected" ]]; then
+    echo "expected offline mode '$expected', got '$M0_MAVEN_OFFLINE_MODE'" >&2
+    return 1
+  fi
+}
+
+assert_offline_args false false
+assert_offline_args true true
+unset MAVEN_CI_OFFLINE
+assert_offline_args false ""
+if MAVEN_CI_OFFLINE=yes m0_parse_maven_offline_args >/dev/null 2>&1; then
+  echo "unsupported Maven offline values must be rejected" >&2
+  exit 1
+fi
+
+capture_wrapper_args() {
+  printf '<%s>\n' "$@"
+}
+
+MAVEN_CI_OFFLINE=true
+m0_parse_maven_offline_args
+offline_arguments="$(m0_run_maven capture_wrapper_args -B validate)"
+if [[ "$offline_arguments" != $'<-o>\n<-B>\n<validate>' ]]; then
+  echo "offline mode did not prepend Maven -o: $offline_arguments" >&2
+  exit 1
+fi
+MAVEN_CI_OFFLINE=false
+m0_parse_maven_offline_args
+online_arguments="$(m0_run_maven capture_wrapper_args -B validate)"
+if [[ "$online_arguments" != $'<-B>\n<validate>' ]]; then
+  echo "default mode changed Maven arguments: $online_arguments" >&2
+  exit 1
+fi
+
 assert_parse() {
   local expected_repository="$1"
   local expected_argument="$2"
@@ -39,4 +77,4 @@ if m0_parse_maven_repo_local "-Dmaven.repo.local=" >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Maven local repository argument tests passed: 8 cases"
+echo "Maven local repository and offline argument tests passed: 12 cases"

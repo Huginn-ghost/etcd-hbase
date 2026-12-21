@@ -16,7 +16,8 @@ MAVEN_CACHE_INPUTS = (
     "**/pom.xml", ".mvn/maven.config", ".mvn/wrapper/maven-wrapper.properties",
     "build/dependency-lock.json", "build/maven-settings-public.xml", "scripts/dev/mvn21.sh",
     "scripts/dev/maven-repository.sh", "scripts/dev/prepare-maven-dependencies.py",
-    "scripts/dev/ensure-maven-dependencies.sh", MAVEN_PREPARATION,
+    "scripts/dev/ensure-maven-dependencies.sh", "scripts/dev/maven-dependencies-bundle.py",
+    MAVEN_PREPARATION, ".github/workflows/maven-cache-warm.yml",
 )
 MAVEN_ORCHESTRATION = ".github/workflows/ci.yml"
 MAVEN_CONSUMER_WORKFLOWS = {
@@ -84,25 +85,31 @@ def maven_restore_action_policy(root=ROOT, content=None):
         "key: ${{ inputs.key }}\n",
         "path: ~/.m2/wrapper/dists\n",
         "hashFiles('.mvn/wrapper/maven-wrapper.properties')",
-        "Unsupported Maven cache restore mode",
-        "if: inputs.mode == 'verified'\n",
+        'purpose=artifact\n',
+        'if [[ "$CACHE_MODE" == seed ]]; then\n',
+        'elif [[ "$CACHE_HIT" == true && "$MATCHED_KEY" == "$EXPECTED_KEY" ]]; then\n',
+        '          purpose=offline\n',
         "EXPECTED_KEY: ${{ inputs.key }}\n",
         "CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}\n",
         "MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}\n",
-        'if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then\n',
-        "run: scripts/dev/ensure-maven-dependencies.sh --check-only\n",
+        '          --source-output "$GITHUB_OUTPUT"\n',
+        "value: ${{ steps.ready.outputs.source }}\n",
+        '--wrapper-directory "$HOME/.m2/wrapper/dists"',
+        "Unsupported Maven cache restore mode",
     )
     if any(item not in content for item in required) or "actions/cache/save@" in content:
         raise ValueError("Maven restore action must restore the repository and Wrapper caches without saving")
-    if content.count("if: inputs.mode == 'verified'\n") != 2:
-        raise ValueError("Maven restore action must gate exact-hit and offline checks to verified mode")
     if content.count("uses: actions/cache/restore@") != 2:
         raise ValueError("Maven repository and Wrapper caches must be restored separately")
-    wrapper = content.find("- name: Restore the independent Maven Wrapper distribution cache\n")
-    exact_gate = content.find("- name: Require the producer-issued Maven snapshot\n")
-    offline_check = content.find("- name: Verify the shared Maven snapshot offline\n")
-    if min(wrapper, exact_gate, offline_check) < 0 or not wrapper < exact_gate < offline_check:
-        raise ValueError("Maven Wrapper must be restored before verified mode runs the offline check")
+    order = (
+        "- name: Restore the independent Maven Wrapper distribution cache",
+        "scripts/dev/maven-dependencies-bundle.py restore",
+        "scripts/dev/ensure-maven-dependencies.sh --check-only",
+        "MAVEN_CI_OFFLINE=true",
+    )
+    positions = [content.find(marker) for marker in order]
+    if -1 in positions or positions != sorted(positions):
+        raise ValueError("Maven and Wrapper bundles must be recovered before offline consumer checks")
     return True
 
 
@@ -255,31 +262,18 @@ MAVEN_EXACT_HIT_GATE = 'echo "The prepared Maven snapshot could not be restored 
 MAVEN_FINGERPRINT_EXPRESSION = "hashFiles(" + ", ".join(f"'{item}'" for item in MAVEN_CACHE_INPUTS) + ")"
 
 
-def _maven_preparation_policy(jobs, content):
-    if len(jobs) != 1 or jobs[0][0] != "prepare":
-        raise ValueError("Maven cache must have exactly one preparation job")
-    block = jobs[0][1]
-    restore = "uses: actions/cache/restore@"
-    save = "uses: actions/cache/save@"
-    expected = (
+def missing_maven_requirements(block, required):
+    return [f"missing {item.strip()!r}" for item in required if item not in block]
+
+
+def maven_snapshot_identity_errors(block):
+    required = (
         "path: ~/.m2/repository\n",
         "path: ~/.m2/wrapper/dists\n",
         "key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}\n",
-        "if: steps.wrapper-cache.outputs.cache-hit != 'true'\n",
-        "CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || format('run-{0}', github.run_id) }}\n",
         f"CACHE_FINGERPRINT: ${{{{ {MAVEN_FINGERPRINT_EXPRESSION} }}}}\n",
         "cache-matched-key",
-        "continue-on-error: true\n",
-        "scripts/dev/ensure-maven-dependencies.sh --check-only",
-        "scripts/dev/ensure-maven-dependencies.sh\n",
-        "steps.verified-snapshot.outputs.key",
         "steps.maven-cache.outputs.cache-matched-key",
-        "REPAIR_KEY: ${{ steps.snapshot-key.outputs.repair_key }}\n",
-        "if: steps.maven-cache.outputs.cache-matched-key == steps.snapshot-key.outputs.key\n",
-        "if: steps.maven-cache.outputs.cache-matched-key != steps.snapshot-key.outputs.key || steps.exact-validation.outcome != 'success'\n",
-        'if [[ "$MATCHED_KEY" == "$EXACT_KEY" && "$EXACT_CHECK" != success ]]; then\n',
-        "if: steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key\n",
-        "key: ${{ steps.verified-snapshot.outputs.key }}\n",
         "  printf 'fingerprint=%s\\n' \"$CACHE_FINGERPRINT\"\n",
         "  printf 'key=%s\\n' \"$prefix\"\n",
         '} >> "$GITHUB_OUTPUT"\n',
@@ -287,26 +281,107 @@ def _maven_preparation_policy(jobs, content):
         "GITHUB_RUN_ID",
         "GITHUB_RUN_ATTEMPT",
         MAVEN_FINGERPRINT_EXPRESSION,
+        "CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || format('run-{0}', github.run_id) }}\n",
     )
+    errors = missing_maven_requirements(block, (*required, "uses: actions/cache/restore@"))
     same_fingerprint_main = (
         "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-"
         "${{ steps.snapshot-key.outputs.fingerprint }}\n"
     )
     compatibility_main = "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-\n"
+    same_fallback_position = block.find(same_fingerprint_main)
+    compatibility_fallback_position = block.find(compatibility_main)
+    if same_fallback_position < 0:
+        errors.append("the same-fingerprint main fallback must be present")
+    if compatibility_fallback_position < 0:
+        errors.append("the compatible main fallback must be present")
+    if block.count(MAVEN_FINGERPRINT_EXPRESSION) != 1:
+        errors.append("the dependency fingerprint must be declared exactly once")
+    if (same_fallback_position >= 0 and compatibility_fallback_position >= 0
+            and same_fallback_position > compatibility_fallback_position):
+        errors.append("the exact main fallback must precede the compatible fallback")
+    if "${{ env.CACHE_SCOPE }}" in block:
+        errors.append("the cache scope must not be indirect")
+    run_specific_key = 'printf \'key=%s-%s-%s\\n\' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"'
+    if run_specific_key in block:
+        errors.append("the complete cache key must be stable across runs")
+    return errors
+
+
+def maven_snapshot_validation_errors(block):
+    save = "uses: actions/cache/save@"
+    required = (
+        "if: steps.wrapper-cache.outputs.cache-hit != 'true'\n",
+        "continue-on-error: true\n",
+        "scripts/dev/ensure-maven-dependencies.sh --check-only",
+        "steps.verified-snapshot.outputs.key",
+        "REPAIR_KEY: ${{ steps.snapshot-key.outputs.repair_key }}\n",
+        "if: steps.maven-cache.outputs.cache-matched-key == steps.snapshot-key.outputs.key\n",
+        'if [[ "$MATCHED_KEY" == "$EXACT_KEY" && "$EXACT_CHECK" != success ]]; then\n',
+        "if: steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key\n",
+        "key: ${{ steps.verified-snapshot.outputs.key }}\n",
+    )
+    errors = missing_maven_requirements(block, required)
+    exact_validation = block.partition("      - name: 验证完整 key 的 Maven 缓存\n")[2].partition(
+        "\n      - name:")[0]
+    pr_validation = block.partition("      - name: 准备并校验 Maven 依赖和 Wrapper\n")[2].partition(
+        "\n      - name:")[0]
     snapshot_save = block.partition("      - name: 保存已验证的 Maven 依赖快照\n")[2].partition(
         "\n      - name:")[0]
-    if (restore not in block or save not in block or any(item not in block for item in expected)
-            or save not in snapshot_save or "path: ~/.m2/repository\n" not in snapshot_save
-            or same_fingerprint_main not in block
-            or block.count(MAVEN_FINGERPRINT_EXPRESSION) != 1
-            or block.index(same_fingerprint_main) > block.index(compatibility_main)
-            or "${{ env.CACHE_SCOPE }}" in block
-            or 'printf \'key=%s-%s-%s\\n\' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"' in block
-            or not block.index("scripts/dev/ensure-maven-dependencies.sh\n") < block.index(save)
-            or "run: python3 scripts/verify/test_maven_resilience.py" not in block):
+    if save not in snapshot_save or "path: ~/.m2/repository\n" not in snapshot_save:
+        errors.append("the verified Maven repository must be saved in its own cache step")
+    if "scripts/dev/maven-dependencies-bundle.py check" not in exact_validation:
+        errors.append("an exact cache hit must pass offline validation")
+    if "scripts/dev/ensure-maven-dependencies.sh --check-only" not in pr_validation:
+        errors.append("a PR bundle must pass offline validation before consumption")
+    validation_position = block.find("scripts/dev/ensure-maven-dependencies.sh --check-only\n")
+    snapshot_save_position = block.find(save)
+    if (validation_position < 0 or snapshot_save_position < 0
+            or validation_position > snapshot_save_position):
+        errors.append("the Maven repository must be validated before saving")
+    if "run: python3 scripts/verify/test_maven_resilience.py" not in block:
+        errors.append("the preparation job must run Maven resilience regressions")
+    return errors
+
+
+def maven_bundle_production_errors(block):
+    required = (
+        "github.ref == 'refs/heads/main' && runner.arch == 'X64'",
+        "path: /home/runner/.m2/repository\n",
+        "path: /home/runner/.m2/wrapper/dists\n",
+        "setup-java-${{ runner.os }}-x64-maven-\n",
+        "setup-java-${{ runner.os }}-x64-maven-wrapper-",
+        ' --purpose prepare --base "$UPSTREAM_BASE"\n',
+        'export MAVEN_USER_HOME="$verify_maven_home"\n',
+        "if: github.workflow == 'CI · 主干 Maven 依赖缓存预热'\n",
+        "scripts/dev/maven-dependencies-bundle.py pack \\\n",
+        "scripts/dev/maven-dependencies-bundle.py verify \\\n",
+        "scripts/dev/mvn21.sh -B -ntp -o -pl server -am test\n",
+        "-Pj04-hbase-local -DskipTests test-compile\n",
+        "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n",
+        "retention-days: 14\n",
+    )
+    marker = "      - name: 按审阅输入准备受控 Maven bundle\n"
+    candidate_step = block.partition(marker)[2].partition("\n      - name:")[0]
+    errors = missing_maven_requirements(block, required)
+    if "ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}" not in candidate_step:
+        errors.append("candidate Maven prefetch must receive the locked JDK")
+    return errors
+
+
+def _maven_preparation_policy(jobs, content):
+    if len(jobs) != 1 or jobs[0][0] != "prepare":
+        raise ValueError("Maven cache must have exactly one preparation job")
+    block = jobs[0][1]
+    policy_failures = [
+        *maven_snapshot_identity_errors(block),
+        *maven_snapshot_validation_errors(block),
+        *maven_bundle_production_errors(block),
+    ]
+    if policy_failures:
         raise ValueError(
             "Maven snapshot keys must be stable, use ordered main fallbacks, "
-            "and save only after validation or repair"
+            "and save only after validation or repair: " + "; ".join(policy_failures)
         )
     if "      maven_cache_key:\n        description: Complete key of the checked Maven repository snapshot.\n        value: ${{ jobs.prepare.outputs.maven_cache_key }}\n" not in content:
         raise ValueError("the preparation workflow must expose its validated snapshot key")
@@ -339,7 +414,7 @@ def _maven_j09_policy(jobs):
         raise ValueError("J09 must use one isolated public-delivery repository")
     block = jobs[0][1]
     seed = 'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"'
-    validate = 'scripts/dev/ensure-maven-dependencies.sh'
+    validate = 'scripts/dev/ensure-maven-dependencies.sh --check-only'
     build = 'scripts/verify/m0.sh --scope public'
     action = _main_seed_action(block)
     wrapper_prepare = block.find("module.prepare_maven_wrapper(output)", action)
@@ -362,7 +437,7 @@ def _maven_focused_policy(jobs):
         raise ValueError("focused regression must use one validated Maven cache")
     block = jobs[0][1]
     action = _main_seed_action(block)
-    validate = block.find('run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh\n')
+    validate = block.find('run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only\n')
     test = block.find("      - name: 验证普通单测定向执行链\n")
     if (validate < action or test < validate or "cache: maven\n" in block):
         raise ValueError("focused regression must locally complete its read-only main seed before tests")
@@ -373,7 +448,7 @@ def _maven_index_policy(jobs):
     blocks = [block for job, block in jobs if job == "index"]
     if (len(jobs) != 1 or len(blocks) != 1
             or "if: github.ref == 'refs/heads/main'" not in blocks[0]
-            or "scripts/dev/ensure-maven-dependencies.sh\n" not in blocks[0]
+            or "scripts/dev/ensure-maven-dependencies.sh --check-only\n" not in blocks[0]
             or "-DskipTests test-compile" not in blocks[0]):
         raise ValueError("the Java index compiler must use and complete the read-only main Maven seed")
     _main_seed_action(blocks[0])
@@ -678,11 +753,17 @@ def maven_cache_warm_schedule_policy(root=ROOT, content=None):
     content = content if content is not None else path.read_text()
     required = (
         "  schedule:\n    - cron: '17 5 * * *'\n",
+        "  push:\n    branches:\n      - main\n",
         "  workflow_dispatch:\n",
+        "      candidate_fingerprint:\n",
+        "      candidate_coordinates:\n",
         "    if: github.ref == 'refs/heads/main'\n",
         f"    uses: ./{MAVEN_PREPARATION}\n",
+        "      candidate_fingerprint: ${{ inputs.candidate_fingerprint || '' }}\n",
+        "      candidate_coordinates: ${{ inputs.candidate_coordinates || '' }}\n",
     )
-    if any(item not in content for item in required) or "pull_request" in content:
+    if (any(item not in content for item in required) or "pull_request" in content
+            or "actions: read\n" not in content):
         raise ValueError("Maven cache warm schedule must run only the shared producer on main")
     return True
 
@@ -712,7 +793,8 @@ def static_policy(root=ROOT):
     locked_jdk_jobs = 0
     for workflow in workflows:
         content = workflow.read_text()
-        if "pull_request_target" in content or re.search(r"secrets\s*[.\[]", content) or re.search(r"permissions\s*:\s*(?:write-all|[\s\S]*?contents\s*:\s*write)", content):
+        if ("pull_request_target" in content or re.search(r"secrets\s*[.\[]", content)
+                or re.search(r"permissions\s*:\s*(?:write-all|[\s\S]*?\b[A-Za-z-]+\s*:\s*write\b)", content)):
             raise ValueError("M0 public CI must not request target secrets or write access")
         workflow_actions(content, root, action_pins)
         cache_jobs = maven_cache_policy(workflow, content)
@@ -737,6 +819,17 @@ def static_policy(root=ROOT):
                 block.append(next_line)
             if "persist-credentials: false" not in "\n".join(block):
                 raise ValueError("checkout credentials must not persist")
+    actions_read_workflows = {
+        ".github/workflows/ci.yml",
+        ".github/workflows/j09.yml",
+        ".github/workflows/ci-focused-regression.yml",
+        ".github/workflows/java-test-index.yml",
+        ".github/workflows/maven-dependencies.yml",
+        ".github/workflows/maven-cache-warm.yml",
+    }
+    for relative_path in actions_read_workflows:
+        if "  actions: read\n" not in (root / relative_path).read_text():
+            raise ValueError(f"{relative_path} must request actions: read for bundle recovery")
     if preparation_jobs != 1 or consumer_jobs != MAVEN_VALIDATION_JOB_COUNT:
         raise ValueError(f"CI must keep one Maven preparation job and all {MAVEN_VALIDATION_JOB_COUNT} Maven validation jobs")
     if locked_jdk_jobs != MAVEN_VALIDATION_JOB_COUNT + 4:

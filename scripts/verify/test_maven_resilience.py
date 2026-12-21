@@ -16,8 +16,12 @@ import textwrap
 import threading
 import time
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -29,6 +33,10 @@ PREP_SPEC = importlib.util.spec_from_file_location(
     "maven_preparation", ROOT / "scripts/dev/prepare-maven-dependencies.py")
 PREPARATION = importlib.util.module_from_spec(PREP_SPEC)
 PREP_SPEC.loader.exec_module(PREPARATION)
+BUNDLE_SPEC = importlib.util.spec_from_file_location(
+    "maven_dependencies_bundle", ROOT / "scripts/dev/maven-dependencies-bundle.py")
+BUNDLE = importlib.util.module_from_spec(BUNDLE_SPEC)
+BUNDLE_SPEC.loader.exec_module(BUNDLE)
 REPRO_SPEC = importlib.util.spec_from_file_location(
     "maven_reproducible_build", ROOT / "scripts/verify/maven-reproducible-build.py")
 REPRO = importlib.util.module_from_spec(REPRO_SPEC)
@@ -42,6 +50,461 @@ PARENT = b"""<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion><groupId>resilience.fixture</groupId>
   <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>
 </project>"""
+
+
+def workflow_step(content, step_id, indent):
+    marker = " " * (indent + 2) + f"id: {step_id}\n"
+    return content.split(marker, 1)[1].split("\n" + " " * indent + "- name:", 1)[0]
+
+
+class MavenBundleIntegrityTest(unittest.TestCase):
+    def create_bundle_inputs(self, root):
+        repository = root / "repository"
+        wrapper_directory = root / "wrapper-dists"
+        files = {
+            "org/example/dependency/1/dependency-1.pom": b"<project/>\n",
+            "org/example/dependency/1/dependency-1.jar": b"public jar bytes",
+            "org/example/dependency/1/maven-metadata-central.xml": b"ignored metadata",
+            "org/example/dependency/1/dependency-1.pom.lastUpdated": b"ignored failure state",
+            "org/example/dependency/1-SNAPSHOT/dependency-1-SNAPSHOT.jar": b"ignored snapshot",
+            "io/etcdhbase/core/1/core-1.jar": b"ignored reactor artifact",
+        }
+        for relative_path, content in files.items():
+            target = repository / relative_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        archive_name = "apache-maven-fixture-bin.zip"
+        archive = wrapper_directory / Path(archive_name).stem / "4200fbc6" / archive_name
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"fixture wrapper distribution")
+        patcher = patch.object(BUNDLE, "wrapper_pin", return_value=(archive_name, BUNDLE.sha256_file(archive)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return repository, wrapper_directory
+
+    @staticmethod
+    def producer():
+        return {
+            "repository": BUNDLE.TRUSTED_REPOSITORY,
+            "ref": "refs/heads/main",
+            "run_id": "4242",
+            "workflow": "CI · 主干 Maven 依赖缓存预热",
+            "event": "schedule",
+            "head_sha": "a" * 40,
+            "runner_os": "Linux",
+            "runner_arch": "X64",
+        }
+
+    def test_bundle_round_trip_keeps_public_files_and_pinned_wrapper_zip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, wrapper = self.create_bundle_inputs(root)
+            output = root / "maven-bundle.tar.gz"
+            fingerprint = "a" * 64
+            BUNDLE.pack_bundle(repository, wrapper, fingerprint, output, self.producer())
+            restored_repository = root / "restored-repository"
+            restored_wrapper = root / "restored-wrapper"
+            BUNDLE.verify_bundle(output, restored_repository, restored_wrapper,
+                                 fingerprint, "Linux", "X64")
+
+            self.assertEqual(
+                b"public jar bytes",
+                (restored_repository / "org/example/dependency/1/dependency-1.jar").read_bytes(),
+            )
+            self.assertFalse((restored_repository / "io/etcdhbase").exists())
+            self.assertFalse((restored_repository / "org/example/dependency/1-SNAPSHOT").exists())
+            self.assertFalse((restored_repository / "org/example/dependency/1/dependency-1.pom.lastUpdated").exists())
+            archives = list(restored_wrapper.rglob("*.zip"))
+            self.assertEqual(1, len(archives))
+            self.assertEqual(b"fixture wrapper distribution", archives[0].read_bytes())
+            archives[0].write_bytes(b"wrong distribution")
+            self.assertFalse(BUNDLE.wrapper_distribution_ready(restored_wrapper))
+
+    def test_bundle_rejects_wrong_fingerprint_and_unsafe_archive_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, wrapper = self.create_bundle_inputs(root)
+            bundle = root / "maven-bundle.tar.gz"
+            BUNDLE.pack_bundle(repository, wrapper, "b" * 64, bundle, self.producer())
+            with self.assertRaisesRegex(BUNDLE.BundleError, "dependency identity"):
+                BUNDLE.verify_bundle(bundle, root / "target", root / "target-wrapper",
+                                     "c" * 64, "Linux", "X64")
+
+        unsafe_manifest = {
+            "schemaVersion": 1,
+            "fingerprint": "d" * 64,
+            "repository": BUNDLE.TRUSTED_REPOSITORY,
+            "jdkMajor": 21,
+            "runnerOs": "Linux",
+            "runnerArch": "X64",
+            "wrapperPropertiesSha256": BUNDLE.sha256_file(ROOT / ".mvn/wrapper/maven-wrapper.properties"),
+            "producer": {},
+            "files": [{
+                "root": "repository", "path": "../escape.jar", "size": 1,
+                "mode": 0o644, "sha256": "e" * 64,
+            }],
+        }
+        with self.assertRaisesRegex(BUNDLE.BundleError, "unsafe"):
+            BUNDLE.validate_manifest(unsafe_manifest, "d" * 64,
+                                     {"runner_os": "Linux", "runner_arch": "X64"})
+
+    def test_bundle_publication_rejects_a_fork_producer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, wrapper = self.create_bundle_inputs(root)
+            producer = self.producer() | {"repository": "someone/etcd-hbase"}
+            with self.assertRaisesRegex(BUNDLE.BundleError, "Only the upstream main"):
+                BUNDLE.pack_bundle(repository, wrapper, "f" * 64, root / "bundle.tar.gz", producer)
+
+    def test_candidate_prefetch_rejects_invalid_fingerprint_before_maven_download(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/dev/maven-dependencies-bundle.py"),
+             "prefetch-candidate", "--fingerprint", "invalid", "--coordinates", "org.example:dependency:1"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("full lowercase SHA-256", result.stderr)
+
+    def test_candidate_workflow_passes_java_home_to_the_real_launcher(self):
+        workflow = (ROOT / POLICY.MAVEN_PREPARATION).read_text()
+        step = workflow_step(workflow, "bundle", indent=6)
+        run = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        prefetch = run.split('bundle_directory=', 1)[0]
+        coordinate = "org.example:dependency:1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative_path in (
+                "scripts/dev/maven-dependencies-bundle.py",
+                "scripts/dev/mvn21.sh",
+                "scripts/dev/maven-repository.sh",
+            ):
+                copied = root / relative_path
+                copied.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative_path, copied)
+            (root / "scripts/verify").mkdir()
+            for relative_path in (
+                "scripts/verify/maven-lock.py",
+                "scripts/dev/configure-toolchain.py",
+                "scripts/verify/test_maven_lock.py",
+                "scripts/verify/test_mvn21_args.sh",
+            ):
+                stub = root / relative_path
+                stub.write_text("#!/bin/sh\n")
+                stub.chmod(0o755)
+            wrapper = root / "mvnw"
+            wrapper.write_text('#!/bin/sh\nprintf "%s\\n" "$JAVA_HOME" "$@" > "$LAUNCH_LOG"\n')
+            wrapper.chmod(0o755)
+            java_home = (root / "jdk21").resolve()
+            java_home.mkdir()
+            log = root / "launcher.log"
+            env = dict(os.environ, JAVA_HOME=str(java_home), LAUNCH_LOG=str(log),
+                       CANDIDATE_COORDINATES=coordinate, CANDIDATE_FINGERPRINT="a" * 64,
+                       CURRENT_FINGERPRINT="b" * 64)
+            env.pop("ETCD_HBASE_JDK21_HOME", None)
+            if "          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}\n" in step:
+                env["ETCD_HBASE_JDK21_HOME"] = env["JAVA_HOME"]
+            result = subprocess.run(["bash", "-e", "-c", prefetch], cwd=root, env=env,
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode, result.stderr)
+            launcher_output = log.read_text().splitlines()
+            self.assertEqual(str(java_home), launcher_output[0])
+            self.assertIn(f"-Dartifact={coordinate}", launcher_output)
+
+    def test_verified_action_recovers_a_trusted_artifact_on_cache_miss(self):
+        action = (ROOT / ".github/actions/restore-maven-cache/action.yml").read_text()
+        step = workflow_step(action, "ready", indent=4)
+        run = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        fingerprint = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, wrapper = self.create_bundle_inputs(root)
+            producer = self.producer()
+            bundle = root / "maven-bundle.tar.gz"
+            BUNDLE.pack_bundle(repository, wrapper, fingerprint, bundle, producer)
+            artifact = root / "artifact.zip"
+            with zipfile.ZipFile(artifact, "w") as archive:
+                archive.write(bundle, bundle.name)
+            dev = root / "scripts/dev"
+            dev.mkdir(parents=True)
+            cli = dev / "maven-dependencies-bundle.py"
+            cli.write_text(textwrap.dedent(f"""\
+                import importlib.util
+                import json
+                import os
+                from pathlib import Path
+                from unittest.mock import patch
+
+                spec = importlib.util.spec_from_file_location("bundle", {BUNDLE_SPEC.origin!r})
+                bundle = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(bundle)
+                client = bundle.ArtifactClient(bundle.TRUSTED_REPOSITORY, "fixture", "https://api.github.com")
+                producer = {producer!r}
+                run = dict(id=int(producer["run_id"]), name=producer["workflow"], event=producer["event"],
+                           head_sha=producer["head_sha"], workflow_id=42, status="completed",
+                           conclusion="success", head_branch="main",
+                           head_repository={{"full_name": bundle.TRUSTED_REPOSITORY}})
+                archive = Path({str(artifact)!r})
+                digest = "sha256:" + bundle.sha256_file(archive)
+                name = bundle.artifact_name("Linux", "X64", os.environ["MAVEN_FINGERPRINT"])
+                artifact_info = dict(
+                    id=1, name=name, digest=digest, expired=False,
+                    workflow_run=dict(id=run["id"], head_branch="main", repository_id=1, head_repository_id=1),
+                )
+
+                def request(url, _accept, destination=None):
+                    if url.endswith("/actions/workflows/maven-cache-warm.yml"):
+                        return json.dumps({{"id": 42}}).encode(), {{}}
+                    if f"/actions/artifacts?name={{name}}&" in url:
+                        return json.dumps({{"artifacts": [artifact_info]}}).encode(), {{}}
+                    if url.endswith(f"/actions/runs/{{run['id']}}"):
+                        return json.dumps(run).encode(), {{}}
+                    if url.endswith("/actions/artifacts/1/zip"):
+                        destination.write_bytes(archive.read_bytes())
+                        return None, {{}}
+                    raise AssertionError(url)
+
+                with patch.object(bundle, "ArtifactClient", return_value=client), \\
+                     patch.object(client, "_open", side_effect=request), \\
+                     patch.object(bundle, "wrapper_pin", return_value={BUNDLE.wrapper_pin()!r}), \\
+                     patch.object(bundle, "repository_ready", side_effect=AssertionError("non-exact cache")), \\
+                     patch.object(bundle, "prepare_online", side_effect=AssertionError("online preparation")), \\
+                     patch.object(bundle.LOCK, "verify_artifacts"):
+                    bundle.main()
+                """))
+            offline_check = dev / "ensure-maven-dependencies.sh"
+            offline_check.write_text(textwrap.dedent("""\
+                #!/bin/sh
+                set -e
+                test "$1" = --check-only
+                test -f "$HOME/.m2/repository/org/example/dependency/1/dependency-1.jar"
+                test -n "$(find "$HOME/.m2/wrapper/dists" -name '*.zip' -print)"
+                touch "$HOME/offline-check-ran"
+                """))
+            offline_check.chmod(0o755)
+            env = dict(os.environ, HOME=str(root), GITHUB_OUTPUT=str(root / "outputs"),
+                       CACHE_MODE="verified", CACHE_HIT="false", MATCHED_KEY="", EXPECTED_KEY="producer",
+                       MAVEN_FINGERPRINT=fingerprint, UPSTREAM_BASE="", GH_TOKEN="fixture",
+                       RUNNER_OS="Linux", RUNNER_ARCH="X64")
+            env.pop("ETCD_HBASE_MAVEN_REPOSITORY", None)
+            result = subprocess.run(["bash", "-e", "-c", run], cwd=root, env=env,
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("source=artifact\n", (root / "outputs").read_text())
+            self.assertTrue((root / "offline-check-ran").exists())
+
+
+class MavenArtifactTrustTest(unittest.TestCase):
+    def test_only_a_confirmed_pre_rollout_base_allows_online_preparation(self):
+        client = BUNDLE.ArtifactClient(BUNDLE.TRUSTED_REPOSITORY, "test-token", "https://api.github.com")
+        base = "a" * 40
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": BUNDLE.TRUSTED_REPOSITORY,
+                                     "GITHUB_REF": "refs/pull/158/merge", "GH_TOKEN": "test-token"}), \
+             patch.object(BUNDLE, "wrapper_distribution_ready", return_value=False), \
+             patch.object(BUNDLE, "ArtifactClient", return_value=client), \
+             patch.object(BUNDLE, "prepare_online") as online:
+            def missing_marker(path):
+                if "/git/commits/" in path:
+                    return {"sha": base}
+                try:
+                    raise BUNDLE.HTTPError(path, 404, "Not Found", {}, None)
+                except BUNDLE.HTTPError as error:
+                    raise BUNDLE.BundleError("GitHub artifact API returned HTTP 404") from error
+
+            with patch.object(client, "json", side_effect=missing_marker) as api:
+                BUNDLE.restore_bundle("repo", "wrapper", "b" * 64, "Linux", "X64",
+                                      purpose="prepare", base=base)
+            online.assert_called_once_with("repo")
+            self.assertIn(f"/git/commits/{base}", api.call_args.args[0])
+
+            online.reset_mock()
+            marker = {"type": "file", "path": "scripts/dev/maven-dependencies-bundle.py"}
+            with patch.object(client, "json", return_value=marker), \
+                 patch.object(client, "trusted_artifact", side_effect=BUNDLE.BundleError("bundle expired")):
+                with self.assertRaisesRegex(BUNDLE.BundleError, "bundle expired"):
+                    BUNDLE.restore_bundle("repo", "wrapper", "b" * 64, "Linux", "X64",
+                                          purpose="prepare", base=base)
+            online.assert_not_called()
+
+    class FakeClient(BUNDLE.ArtifactClient):
+        def __init__(self):
+            super().__init__(BUNDLE.TRUSTED_REPOSITORY, "test-token", "https://api.github.com")
+            self.runs = {
+                10: {"workflow_id": 99, "status": "completed", "conclusion": "success",
+                     "head_branch": "main", "event": "push",
+                     "head_repository": {"full_name": BUNDLE.TRUSTED_REPOSITORY}},
+                11: {"workflow_id": 42, "status": "completed", "conclusion": "success",
+                     "head_branch": "main", "event": "push",
+                     "head_repository": {"full_name": BUNDLE.TRUSTED_REPOSITORY}},
+                12: {"workflow_id": 42, "status": "completed", "conclusion": "success",
+                     "head_branch": "main", "event": "pull_request",
+                     "head_repository": {"full_name": BUNDLE.TRUSTED_REPOSITORY}},
+            }
+
+            self.pages = [[
+                self.artifact(4, 11, head_repository_id=2),
+                self.artifact(5, 11, expired=True),
+                self.artifact(6, 10),
+                self.artifact(7, 11),
+                self.artifact(8, 12),
+            ]]
+            self.pages_requested = []
+            self.runs_requested = []
+
+        @staticmethod
+        def artifact(artifact_id, run_id, *, expired=False, head_repository_id=1):
+            return {
+                "id": artifact_id, "name": "bundle", "expired": expired,
+                "created_at": f"2026-01-{31 - artifact_id:02d}",
+                "workflow_run": {"id": run_id, "head_branch": "main", "repository_id": 1,
+                                 "head_repository_id": head_repository_id},
+            }
+
+        def _open(self, url, _accept, output=None):
+            request = urlsplit(url)
+            headers = {}
+            if request.path.endswith("/actions/workflows/maven-cache-warm.yml"):
+                payload = {"id": 42}
+            elif request.path.endswith("/actions/artifacts"):
+                page = int(parse_qs(request.query).get("page", ["1"])[0])
+                self.pages_requested.append(page)
+                payload = {"artifacts": self.pages[page - 1]}
+                if page < len(self.pages):
+                    headers["Link"] = f'<https://api.github.com/actions/artifacts?page={page + 1}>; rel="next"'
+            else:
+                run_id = int(request.path.rsplit("/", 1)[1])
+                self.runs_requested.append(run_id)
+                payload = self.runs[run_id]
+            return json.dumps(payload).encode(), headers
+
+    def test_only_successful_main_runs_from_the_locked_workflow_are_trusted(self):
+        client = self.FakeClient()
+        client.pages[0][-1]["created_at"] = "2026-01-28T12:30:00Z"
+        artifact, run, workflow_id = client.trusted_artifact("bundle")
+        self.assertEqual(7, artifact["id"])
+        self.assertEqual("main", run["head_branch"])
+        self.assertEqual(42, workflow_id)
+        self.assertEqual([12, 10, 11], client.runs_requested)
+
+    def test_finds_a_successful_run_after_five_unusable_candidates(self):
+        for next_page in (False, True):
+            with self.subTest(next_page=next_page):
+                client = self.FakeClient()
+                for run_id, status, conclusion in (
+                    (13, "in_progress", None), (14, "completed", "failure"),
+                    (15, "completed", "cancelled"), (16, "queued", None),
+                    (17, "completed", "failure"),
+                ):
+                    client.runs[run_id] = dict(client.runs[11], status=status, conclusion=conclusion)
+                unusable = [client.artifact(run_id - 12, run_id) for run_id in range(13, 18)]
+                trusted = client.artifact(7, 11)
+                client.pages = [unusable, [trusted]] if next_page else [unusable + [trusted]]
+                artifact, _run, _workflow_id = client.trusted_artifact("bundle")
+                self.assertEqual(7, artifact["id"])
+                self.assertEqual([13, 14, 15, 16, 17, 11], client.runs_requested)
+                self.assertEqual([1, 2] if next_page else [1], client.pages_requested)
+
+    def test_missing_or_untrusted_bundle_fails_closed(self):
+        client = self.FakeClient()
+        with self.assertRaisesRegex(BUNDLE.BundleError, "No unexpired Maven bundle"):
+            client.trusted_artifact("missing-fingerprint")
+
+    def test_search_limits_report_an_incomplete_search(self):
+        client = self.FakeClient()
+        client.pages = [[], [client.artifact(7, 11)]]
+        with patch.object(BUNDLE, "MAX_ARTIFACT_SEARCH_PAGES", 1), \
+             self.assertRaisesRegex(BUNDLE.BundleError, "search incomplete: artifact page limit"):
+            client.trusted_artifact("bundle")
+        self.assertEqual([1], client.pages_requested)
+
+        client = self.FakeClient()
+        client.pages = [[client.artifact(6, 10)], [client.artifact(7, 11)]]
+        with patch.object(BUNDLE, "MAX_ARTIFACT_RUN_CHECKS", 1), \
+             self.assertRaisesRegex(BUNDLE.BundleError, "search incomplete: producer run check limit"):
+            client.trusted_artifact("bundle")
+        self.assertEqual([1, 2], client.pages_requested)
+        self.assertEqual([10], client.runs_requested)
+
+    def test_artifact_download_digest_is_checked_before_unzipping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_path = Path(directory) / "bundle.zip"
+            archive_bytes = io.BytesIO()
+            with zipfile.ZipFile(archive_bytes, "w") as archive:
+                archive.writestr("maven-bundle.tar.gz", b"bundle bytes")
+            content = archive_bytes.getvalue()
+            client = self.FakeClient()
+
+            def write_archive(_url, _accept, output):
+                output.write_bytes(content)
+                return None, {}
+
+            with patch.object(client, "_open", side_effect=write_archive):
+                client.download_artifact(
+                    {"id": 44, "digest": "sha256:" + hashlib.sha256(content).hexdigest()},
+                    artifact_path,
+                )
+            self.assertEqual(content, artifact_path.read_bytes())
+            with patch.object(client, "_open", side_effect=write_archive):
+                with self.assertRaisesRegex(BUNDLE.BundleError, "digest"):
+                    client.download_artifact({"id": 44, "digest": "sha256:" + "0" * 64}, artifact_path)
+
+    def test_artifact_api_retries_transient_failures_to_the_fixed_bound(self):
+        class FakeResponse(io.BytesIO):
+            def __init__(self, content):
+                super().__init__(content)
+                self.headers = {"Content-Length": str(len(content))}
+
+        class FakeOpener:
+            def __init__(self, outcomes):
+                self.outcomes = iter(outcomes)
+                self.calls = 0
+
+            def open(self, _request, timeout):
+                self.calls += 1
+                self.last_timeout = timeout
+                outcome = next(self.outcomes)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        def rate_limited():
+            return HTTPError("https://api.github.com", 429, "limited", {}, io.BytesIO())
+
+        delays = []
+        recovered = BUNDLE.ArtifactClient(BUNDLE.TRUSTED_REPOSITORY, "test-token", "https://api.github.com")
+        recovered._sleep = delays.append
+        recovered._opener = FakeOpener([rate_limited(), rate_limited(), FakeResponse(b"ok")])
+        content, _headers = recovered._open("https://api.github.com/test", "application/json")
+        self.assertEqual(b"ok", content)
+        self.assertEqual([1, 2], delays)
+        self.assertEqual(3, recovered._opener.calls)
+        self.assertEqual(30, recovered._opener.last_timeout)
+
+        delays.clear()
+        blocked = BUNDLE.ArtifactClient(BUNDLE.TRUSTED_REPOSITORY, "test-token", "https://api.github.com")
+        blocked._sleep = delays.append
+        blocked._opener = FakeOpener([rate_limited(), rate_limited(), rate_limited()])
+        with self.assertRaisesRegex(BUNDLE.BundleError, "HTTP 429"):
+            blocked._open("https://api.github.com/test", "application/json")
+        self.assertEqual([1, 2], delays)
+        self.assertEqual(3, blocked._opener.calls)
+
+    def test_artifact_api_drops_authorization_on_untrusted_redirects(self):
+        handler = BUNDLE.SafeRedirectHandler()
+        request = Request("https://api.github.com/repos/example", headers={
+            "Authorization": "Bearer test-token",
+        })
+        same_host = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://api.github.com/repos/example/next"
+        )
+        cross_host = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://objects.githubusercontent.com/archive"
+        )
+        downgrade = handler.redirect_request(
+            request, None, 302, "Found", {}, "http://api.github.com/repos/example/next"
+        )
+        self.assertEqual("Bearer test-token", same_host.get_header("Authorization"))
+        self.assertIsNone(cross_host.get_header("Authorization"))
+        self.assertIsNone(downgrade.get_header("Authorization"))
 
 
 class MavenCachePolicyTest(unittest.TestCase):
@@ -133,7 +596,7 @@ class MavenCachePolicyTest(unittest.TestCase):
                 self.assertNotIn("github.run_id", key)
                 self.assertNotIn("github.run_attempt", key)
                 self.assertIn("          mode: seed\n", job)
-                self.assertNotIn("--check-only", job)
+                self.assertIn("--check-only", job)
 
     def test_restore_action_keeps_maven_and_wrapper_caches_separate_and_read_only(self):
         path = ROOT / ".github/actions/restore-maven-cache/action.yml"
@@ -143,23 +606,50 @@ class MavenCachePolicyTest(unittest.TestCase):
             content.replace("path: ~/.m2/wrapper/dists\n", "path: ~/.m2/repository\n", 1),
             content.replace("key: ${{ inputs.key }}\n", "key: ${{ github.sha }}\n", 1),
             content.replace("actions/cache/restore@", "actions/cache/save@", 1),
-            content.replace("if: inputs.mode == 'verified'\n", "if: always()\n", 1),
+            content.replace("purpose=artifact\n", "purpose=offline\n", 1),
         )
         for index, damaged in enumerate(damaged_actions):
             self.assertNotEqual(content, damaged)
             with self.subTest(damage=index), self.assertRaises(ValueError):
                 POLICY.maven_restore_action_policy(ROOT, damaged)
-        self.assertEqual(2, content.count("if: inputs.mode == 'verified'\n"))
-        self.assertIn('MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}\n', content)
-        self.assertIn('if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then\n',
-                      content)
-        self.assertIn("run: scripts/dev/ensure-maven-dependencies.sh --check-only\n", content)
         self.assertLess(
             content.index("- name: Restore the independent Maven Wrapper distribution cache\n"),
-            content.index("- name: Verify the shared Maven snapshot offline\n"),
+            content.index("- name: Restore the trusted Maven and Wrapper bundle when either cache is incomplete\n"),
         )
 
-    def test_j09_seed_copies_only_external_releases_without_replacing_local_files(self):
+    def test_cold_wrapper_cache_restores_before_any_maven_offline_probe(self):
+        content = (ROOT / ".github/actions/restore-maven-cache/action.yml").read_text()
+        restore = content.index("scripts/dev/maven-dependencies-bundle.py restore")
+        first_probe = content.index("scripts/dev/ensure-maven-dependencies.sh --check-only")
+        self.assertLess(restore, first_probe)
+        self.assertIn('--wrapper-directory "$HOME/.m2/wrapper/dists"', content)
+        self.assertIn("MAVEN_CI_OFFLINE=true", content)
+        self.assertNotIn("ETCD_HBASE_MAVEN_OFFLINE=", content)
+        shell_test = subprocess.run(
+            ["bash", str(ROOT / "scripts/verify/test_mvn21_args.sh")],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, shell_test.returncode, shell_test.stderr)
+        self.assertIn("offline argument tests passed", shell_test.stdout)
+
+    def test_setup_java_legacy_cache_is_main_only_and_follows_both_new_cache_misses(self):
+        content = (ROOT / POLICY.MAVEN_PREPARATION).read_text()
+        producer = POLICY.workflow_job_blocks(content)["prepare"]
+        new_restore = producer.index("id: maven-cache\n")
+        legacy_restore = producer.index("id: legacy-maven-cache\n")
+        online_repair = producer.index("--purpose prepare")
+        legacy_start = producer.rfind("- name: 恢复旧主干 Maven 依赖缓存", new_restore, legacy_restore)
+        legacy = producer[legacy_start:online_repair]
+        self.assertLess(new_restore, legacy_restore)
+        self.assertIn("github.ref == 'refs/heads/main'", legacy)
+        self.assertIn("runner.arch == 'X64'", legacy)
+        self.assertIn("steps.maven-cache.outputs.cache-matched-key == ''", legacy)
+        self.assertIn("path: /home/runner/.m2/repository", legacy)
+        self.assertIn("setup-java-${{ runner.os }}-x64-maven-", legacy)
+        self.assertIn("setup-java-${{ runner.os }}-x64-maven-wrapper-", legacy)
+        self.assertLess(legacy_restore, online_repair)
+
+    def test_shared_seed_copies_only_external_releases_without_sharing_local_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, target = root / "shared", root / "isolated"
@@ -169,6 +659,8 @@ class MavenCachePolicyTest(unittest.TestCase):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("cached")
+            metadata = source / "org/example/b/1/_remote.repositories"
+            metadata.write_text("metadata")
             preserved = target / "io/grpc/grpc-bom/1/grpc-bom-1.pom"
             preserved.parent.mkdir(parents=True)
             preserved.write_text("local")
@@ -176,6 +668,9 @@ class MavenCachePolicyTest(unittest.TestCase):
             SEED.seed(source, target)
             self.assertEqual("local", preserved.read_text())
             self.assertEqual("cached", (target / "org/example/b/1/b.pom").read_text())
+            isolated_metadata = target / metadata.relative_to(source)
+            isolated_metadata.write_text("isolated update")
+            self.assertEqual("metadata", metadata.read_text())
             self.assertFalse((target / "io/etcdhbase").exists())
             self.assertFalse((target / "org/example/a/1-SNAPSHOT").exists())
             self.assertFalse((target / "org/example/b/1/b.pom.lastUpdated").exists())
@@ -208,7 +703,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("module.prepare_maven_wrapper(output)", workflow)
         self.assertIn("'j09-maven-wrapper'", workflow)
         self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
-                        workflow.index("          scripts/dev/ensure-maven-dependencies.sh\n"))
+                        workflow.index("          scripts/dev/ensure-maven-dependencies.sh --check-only\n"))
         self.assertIn("if: failure()", workflow)
         self.assertIn("maven-wrapper-startup-*.log", workflow)
         self.assertIn("go-interop-*/go-build.log", workflow)
@@ -225,7 +720,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         for old in ("uses: ./.github/actions/restore-maven-cache\n", "restore-keys: |\n",
                     "module.prepare_maven_wrapper(output)",
                     'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"',
-                    "          scripts/dev/ensure-maven-dependencies.sh\n",
+                    "          scripts/dev/ensure-maven-dependencies.sh --check-only\n",
                     "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository"):
             with self.subTest(missing=old), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
@@ -246,7 +741,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         workflow = path.read_text()
         POLICY.maven_cache_policy(path, workflow)
         for old in ("uses: ./.github/actions/restore-maven-cache\n", "restore-keys: |\n",
-                    'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh'):
+                    'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only'):
             with self.subTest(missing=old), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
 
@@ -415,6 +910,10 @@ class MavenCachePolicyTest(unittest.TestCase):
         path = Path(POLICY.MAVEN_PREPARATION)
         content = (ROOT / path).read_text()
         damages = (
+            content.replace(
+                "        id: bundle\n        env:\n          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}\n",
+                "        id: bundle\n        env:\n", 1,
+            ),
             content.replace("scripts/dev/ensure-maven-dependencies.sh --check-only",
                             "scripts/dev/prepare-maven-dependencies.py", 1),
             content.replace("continue-on-error: true\n", "continue-on-error: false\n", 1),
@@ -422,6 +921,11 @@ class MavenCachePolicyTest(unittest.TestCase):
             content.replace("steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key",
                             "always()", 1),
             content.replace("REPAIR_KEY: ${{ steps.snapshot-key.outputs.repair_key }}\n", "", 1),
+            content.replace(
+                "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ steps.snapshot-key.outputs.fingerprint }}\n",
+                "", 1,
+            ),
+            content.replace("maven-v1-${{ runner.os }}-${{ runner.arch }}-main-\n", "", 1),
             content.replace("  printf 'fingerprint=%s\\n' \"$CACHE_FINGERPRINT\"\n", "", 1),
             content.replace('printf \'key=%s\\n\' "$prefix"',
                             'printf \'key=%s-%s\\n\' "$prefix" "$GITHUB_RUN_ID"', 1),

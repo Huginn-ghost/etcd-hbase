@@ -176,6 +176,27 @@ class J58ExamplePolicyTest(unittest.TestCase):
         self.assertIn("-pl", command)
         self.assertEqual("server,hbase,testkit", command[command.index("-pl") + 1])
 
+    def test_isolated_repository_is_seeded_without_reactor_snapshots(self):
+        source = self.directory / "shared"
+        destination = self.directory / "isolated"
+        public = source / "io/grpc/grpc-bom/1.84.1/grpc-bom-1.84.1.pom"
+        metadata = source / "io/grpc/grpc-bom/1.84.1/_remote.repositories"
+        reactor = source / "io/etcdhbase/server/0.1.0-SNAPSHOT/server.jar"
+        snapshot = source / "org/example/demo/1.0-SNAPSHOT/demo.pom"
+        for path in (public, metadata, reactor, snapshot):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(path.name.encode())
+
+        copied = VERIFY.SEED.seed(source, destination)
+
+        self.assertEqual(2, copied)
+        self.assertEqual(public.read_bytes(),
+                         (destination / public.relative_to(source)).read_bytes())
+        self.assertEqual(metadata.read_bytes(),
+                         (destination / metadata.relative_to(source)).read_bytes())
+        self.assertFalse((destination / reactor.relative_to(source)).exists())
+        self.assertFalse((destination / snapshot.relative_to(source)).exists())
+
     def test_hbase_server_protobuf_is_staged_next_to_the_installed_fixture_jar(self):
         repository = self.directory / "repository"
         artifact_directory = repository / "io/etcdhbase/hbase/0.1.0-SNAPSHOT"
