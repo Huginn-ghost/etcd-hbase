@@ -110,6 +110,14 @@
       ]
     },
     {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M3TableGroupRuntimeIT",
+      "methods": [
+        "configuredMemberAdvertisementUpgradesJ54CapabilitiesBeforeAssembly"
+      ]
+    },
+    {
       "module": "hbase",
       "kind": "surefire",
       "class": "io.etcdhbase.hbase.storage.SystemTableBindingTest",

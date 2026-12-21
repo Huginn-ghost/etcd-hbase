@@ -62,6 +62,7 @@ import io.etcdhbase.hbase.storage.HBaseDeploymentBindingStore;
 import io.etcdhbase.hbase.storage.HBaseMemberDirectoryStore;
 import io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordClosure;
+import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.observability.RequestMetrics;
@@ -97,6 +98,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import org.apache.hadoop.hbase.client.AsyncAdmin;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 
 /** Owns the local KV runtime for one validated table group; the caller owns its HBase factory. */
 public final class M3TableGroupRuntime implements AutoCloseable {
@@ -368,19 +371,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       var stores = await(TableGroupStores.openConfigured(connections, identity, plan,
           activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
       long memberClusterId = stores.clusterId();
-      MemberDirectoryComponents memberComponents = memberDirectoryComponents(stores);
       Optional<DeploymentMemberConfiguration> configuredMember =
           memberConfiguration.map(configFactory -> configFactory.apply(memberClusterId));
-      MemberDirectoryService memberAdvertisement = configuredMember.map(configuration -> {
-        MemberDirectoryLifecycle directory = memberComponents.directory().orElseThrow(() ->
-            new IllegalStateException("member directory storage capabilities are not available"));
-        if (memberAuthorizer == null) {
-          throw new IllegalStateException("member advertisement identity provider is not configured");
-        }
-        var bindingLifecycle = new DeploymentBindingLifecycle(memberComponents.bindings().orElseThrow(),
-            new J50DeploymentBindingAuthorizer(memberAuthorizer), configuration);
-        return new MemberDirectoryService(configuration, bindingLifecycle, directory);
-      }).orElse(null);
       AuthSessionService authSessions;
       if (!activation.m4LeaseApiEnabled()) {
         verifyLeaseDisabledFormat(stores, startup);
@@ -422,6 +414,28 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         }
         pending.eventPins = openEventRegistry(stores, activation, owner, startup);
       }
+      if (configuredMember.isPresent()) {
+        if (owner.isOwner()) {
+          ensureMemberDirectoryFormat(plan, connections, identity, owner, startup);
+          stores = await(TableGroupStores.openConfigured(connections, identity, plan,
+              activation.pinConfiguration(), startup, authControlBindingFingerprint), startup);
+        } else {
+          verifyMemberDirectoryFormat(stores, startup);
+        }
+      }
+      MemberDirectoryComponents memberComponents =
+          configuredMember.isPresent()
+              ? requireMemberDirectoryComponents(stores)
+              : memberDirectoryComponents(stores);
+      MemberDirectoryService memberAdvertisement = configuredMember.map(configuration -> {
+        if (memberAuthorizer == null) {
+          throw new IllegalStateException("member advertisement identity provider is not configured");
+        }
+        var bindingLifecycle = new DeploymentBindingLifecycle(memberComponents.bindings().orElseThrow(),
+            new J50DeploymentBindingAuthorizer(memberAuthorizer), configuration);
+        return new MemberDirectoryService(configuration, bindingLifecycle,
+            memberComponents.directory().orElseThrow());
+      }).orElse(null);
       ensureAuthorizationBarrier(stores, owner, startup);
       authSessions = authSessionFactory == null ? null
           : Objects.requireNonNull(authSessionFactory.create(stores.clusterId(), stores.control()),
@@ -774,6 +788,78 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         || !stores.records().supportsEventRevisionIndex()) {
       throw new IllegalStateException("J44 event index format is not fenced and available");
     }
+  }
+
+  /** J54 adds member records without changing the control-row format or existing data rows. */
+  private static void ensureMemberDirectoryFormat(M3TableGroupPlan plan,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      M3OwnerLease ownerLease, RequestScope startup) throws Exception {
+    if (!ownerLease.isReady()) throw new BackendFailure(BackendFailure.Category.UNAVAILABLE);
+    HBaseCommitControlStore control = await(
+        HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
+    CommitOwnerService owners = new CommitOwnerService(control);
+    await(ownerLease.transitionFence(owners,
+        owner -> ensureMemberDirectoryDescriptor(plan, connections, identity, startup)
+            .thenApply(ignored -> owner), startup), startup);
+    HBaseCommitControlStore verifiedControl = await(
+        HBaseCommitControlStore.open(connections, identity, plan.system(), startup), startup);
+    HBaseSystemRecordStore records = await(
+        HBaseSystemRecordStore.open(connections, identity, plan.system(), startup), startup);
+    CommitState verified = await(verifiedControl.read(startup), startup)
+        .orElseThrow(() -> new IllegalStateException("table-group control state is not initialized"))
+        .state();
+    CommitOwnerService.OwnerToken owner = ownerLease.token();
+    if (!records.supportsDeploymentBindings() || !records.supportsMemberDirectory()
+        || verified.ownerInstance().filter(owner.instance()::equals).isEmpty()
+        || verified.ownerEpoch() != owner.epoch()
+        || verified.ownerLeaseExpired(Clock.systemUTC().millis()) || !ownerLease.isReady()) {
+      throw new IllegalStateException("J54 member-directory upgrade lost its owner fence");
+    }
+  }
+
+  private static CompletableFuture<Void> ensureMemberDirectoryDescriptor(M3TableGroupPlan plan,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity, RequestScope scope) {
+    var request = new HBaseRequestContext(scope);
+    return request.borrowConnection(connections, identity).thenCompose(connection -> {
+      var admin = connection.getAdmin();
+      return request.execute(() -> admin.getDescriptor(plan.system().table()))
+          .thenCompose(descriptor -> ensureMemberDirectoryCapabilities(plan, request, admin, descriptor));
+    }).exceptionallyCompose(failure -> CompletableFuture.failedFuture(HBaseFailures.classify(failure)));
+  }
+
+  private static CompletableFuture<Void> ensureMemberDirectoryCapabilities(M3TableGroupPlan plan,
+      HBaseRequestContext request, AsyncAdmin admin, TableDescriptor descriptor) {
+    if (supportsMemberDirectoryCapabilities(plan, descriptor)) {
+      return CompletableFuture.completedFuture(null);
+    }
+    TableDescriptor replacement = memberDirectoryReplacement(plan, descriptor);
+    return request.execute(() -> admin.modifyTable(replacement))
+        .thenCompose(ignored -> request.execute(() -> admin.getDescriptor(plan.system().table())))
+        .thenAccept(verified -> verifyMemberDirectoryCapabilities(plan, verified));
+  }
+
+  private static boolean supportsMemberDirectoryCapabilities(
+      M3TableGroupPlan plan, TableDescriptor descriptor) {
+    return plan.system().supportsDeploymentBindings(descriptor)
+        && plan.system().supportsMemberDirectory(descriptor);
+  }
+
+  private static TableDescriptor memberDirectoryReplacement(
+      M3TableGroupPlan plan, TableDescriptor descriptor) {
+    TableDescriptor replacement = plan.system().withDeploymentBindingCapability(descriptor);
+    return plan.system().withMemberDirectoryCapability(replacement);
+  }
+
+  private static void verifyMemberDirectoryCapabilities(
+      M3TableGroupPlan plan, TableDescriptor verified) {
+    if (!supportsMemberDirectoryCapabilities(plan, verified)) {
+      throw new IllegalStateException("J54 system-table capability was not persisted");
+    }
+  }
+
+  private static void verifyMemberDirectoryFormat(TableGroupStores stores, RequestScope scope)
+      throws Exception {
+    requireMemberDirectoryComponents(stores);
   }
 
   /** Selects a fully staged protection registry before the runtime can consume event history. */
@@ -1171,6 +1257,14 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     return new MemberDirectoryComponents(Optional.of(new MemberDirectoryLifecycle(
         new HBaseMemberDirectoryStore(records), bindings, Clock.systemUTC())),
         Optional.of(bindings));
+  }
+
+  private static MemberDirectoryComponents requireMemberDirectoryComponents(TableGroupStores stores) {
+    var components = memberDirectoryComponents(stores);
+    if (components.directory().isEmpty() || components.bindings().isEmpty()) {
+      throw new IllegalStateException("member advertisement requires J54 system-table capabilities");
+    }
+    return components;
   }
 
   private static java.util.List<org.apache.hadoop.hbase.TableName> tableGroupTables(

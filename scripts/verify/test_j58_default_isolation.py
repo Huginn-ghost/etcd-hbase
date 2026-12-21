@@ -190,6 +190,17 @@ class J58DefaultIsolationTest(unittest.TestCase):
 
         self.assertFalse(temporary_path.exists())
 
+    def test_context_copies_the_ci_event_into_the_removed_temporary_directory(self):
+        event = self.directory / "event.json"
+        event.write_text("{}\n")
+        temporary = self.directory / "temporary"
+        temporary.mkdir()
+        environment = {"GITHUB_EVENT_PATH": str(event)}
+        copied = VERIFY._copy_github_event(environment, temporary)
+        self.assertEqual(temporary / "github-event.json", copied)
+        self.assertEqual("{}\n", copied.read_text())
+        self.assertEqual(str(copied), environment["GITHUB_EVENT_PATH"])
+
     def test_default_runtime_rejects_example_classes_and_test_identity_files(self):
         for path in ("io/etcdhbase/example/minimal/MinimalProvider.class",
                      "credentials/test-account.keytab"):
@@ -243,7 +254,7 @@ class J58DefaultIsolationTest(unittest.TestCase):
 
     def test_full_candidate_does_not_require_historical_evidence(self):
         context = VERIFY.RunContext("full", 1, self.directory, self.directory, self.directory,
-                                    {}, {})
+                                    {}, {}, None)
         with patch.object(VERIFY, "verify_release_artifact") as historical, \
              patch.object(VERIFY, "run_phase"), \
              patch.object(VERIFY, "_find_extension_jar", return_value=self.directory / "provider.jar"), \

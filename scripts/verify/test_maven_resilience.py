@@ -567,6 +567,42 @@ class MavenConsumerRepairTest(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(["prepare", "consumer"], log.read_text().splitlines())
 
+    def test_consumer_probe_uses_the_same_serial_offline_resolution_as_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/dev").mkdir(parents=True)
+            (root / "scripts/verify").mkdir(parents=True)
+            (root / "bin").mkdir()
+            script = root / "scripts/dev/ensure-maven-dependencies.sh"
+            shutil.copyfile(ROOT / "scripts/dev/ensure-maven-dependencies.sh", script)
+            python = root / "bin/python3"
+            python.write_text('#!/bin/sh\nexit 0\n')
+            python.chmod(0o755)
+            maven = root / "scripts/dev/mvn21.sh"
+            maven.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" >> "$TASK_MAVEN_ARGS"\n'
+            )
+            maven.chmod(0o755)
+            arguments = root / "maven-args"
+            env = dict(
+                os.environ,
+                PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                TASK_MAVEN_ARGS=str(arguments),
+            )
+            result = subprocess.run(
+                ["bash", str(script)], cwd=root, env=env,
+                capture_output=True, text=True, timeout=10,
+            )
+            commands = arguments.read_text().splitlines()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(2, len(commands))
+        self.assertIn("-Dmaven.artifact.threads=1", commands[1])
+        self.assertIn(
+            "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline",
+            commands[1],
+        )
+
 
 class MavenOfflineCacheRepairTest(unittest.TestCase):
     def test_cache_repair_revalidates_negative_repository_results(self):
@@ -616,6 +652,27 @@ class MavenOfflineCacheRepairTest(unittest.TestCase):
                 self.assertEqual(3, fetch.call_count)
                 fetch.assert_called_with("-N", PREPARATION.GOAL + "get",
                                          "-Dartifact=net.bytebuddy:byte-buddy:1.18.3:jar")
+
+    def test_transient_maven_rate_limit_is_retried_with_a_fixed_bound(self):
+        rate_limited = subprocess.CompletedProcess(
+            [], 1, "status code: 429, reason phrase: Too Many Requests",
+        )
+        with patch.object(PREPARATION.subprocess, "run",
+                          side_effect=[rate_limited, rate_limited, rate_limited, rate_limited]) as run, \
+                patch.object(PREPARATION.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                PREPARATION.run_maven("validate")
+        self.assertEqual(4, run.call_count)
+        self.assertEqual([2, 4, 8], [call.args[0] for call in sleep.call_args_list])
+
+    def test_non_transient_maven_failure_is_not_retried(self):
+        failure = subprocess.CompletedProcess([], 1, "model validation failed")
+        with patch.object(PREPARATION.subprocess, "run", return_value=failure) as run, \
+                patch.object(PREPARATION.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                PREPARATION.run_maven("validate")
+        self.assertEqual(1, run.call_count)
+        sleep.assert_not_called()
 
 
 class MavenWrapperStartupRetryTest(unittest.TestCase):

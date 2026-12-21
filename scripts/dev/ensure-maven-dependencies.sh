@@ -7,7 +7,9 @@ complete() {
   python3 scripts/verify/maven-lock.py --mode artifacts --require-all \
     --repository "${ETCD_HBASE_MAVEN_REPOSITORY:-$HOME/.m2/repository}" &&
     scripts/dev/mvn21.sh -o -N validate &&
-    scripts/dev/mvn21.sh -o org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline -DexcludeReactor=true
+    scripts/dev/mvn21.sh -B -ntp -U -Dmaven.artifact.threads=1 -o \
+      org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline \
+      -DexcludeReactor=true
 }
 if ! complete; then
   echo 'Maven cache incomplete; repairing this runner repository' >&2

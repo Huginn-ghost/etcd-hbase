@@ -103,6 +103,7 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.server.M3TableGroupRuntimeIT",
       "methods": [
+        "configuredMemberAdvertisementUpgradesJ54CapabilitiesBeforeAssembly",
         "activeV4RuntimeUpgradesEventIndexAndRegistryOnBothLayouts",
         "configuredRuntimeRequiresAndReadsBackActiveMarkerForBothLayouts"
       ]

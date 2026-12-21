@@ -24,6 +24,59 @@ def revision(value):
     return value
 
 
+def remote_target_ref(root, base_ref):
+    if not isinstance(base_ref, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._/-]*", base_ref) or ".." in base_ref:
+        raise ValueError("pull request base ref is invalid")
+    remote_ref = f"refs/remotes/origin/{base_ref}"
+    target = git(root, "rev-parse", "--verify", "-q", remote_ref, optional=True)
+    if target is not None:
+        return target
+    result = subprocess.run(
+        ["git", "-C", str(root), "fetch", "--quiet", "--no-tags", "origin",
+         f"+refs/heads/{base_ref}:{remote_ref}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        raise ValueError("pull request integration target cannot be fetched")
+    target = git(root, "rev-parse", "--verify", "-q", remote_ref, optional=True)
+    if target is None:
+        raise ValueError("pull request integration target cannot be fetched")
+    return target
+
+
+def git_ancestor(root, base, descendant):
+    result = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", base, descendant],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def require_ancestor(root, base, descendant):
+    if not git_ancestor(root, base, descendant):
+        raise ValueError("pull request integration base does not follow the event base")
+
+
+def matches_pull_request_integration(root, checkout, head, parents, event_base, event_base_ref):
+    if checkout == head:
+        return "pr-head"
+    if len(parents) != 2 or parents[1] != head:
+        raise ValueError("checkout does not match the pull request integration")
+    integration_base = parents[0]
+    if integration_base == event_base:
+        return "pr-merge"
+    if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is not None:
+        require_ancestor(root, event_base, integration_base)
+        return "pr-merge"
+    target = remote_target_ref(root, event_base_ref)
+    if git(root, "cat-file", "-e", f"{event_base}^{{commit}}", optional=True) is not None:
+        require_ancestor(root, event_base, integration_base)
+    else:
+        require_ancestor(root, integration_base, target)
+    return "pr-merge"
+
+
 def capture(root, event=None):
     checkout = revision(git(root, "rev-parse", "HEAD"))
     parents = [revision(line.split()[1]) for line in git(root, "cat-file", "-p", checkout).split("\n\n", 1)[0].splitlines() if line.startswith("parent ")]
@@ -31,9 +84,9 @@ def capture(root, event=None):
     if pull_request is not None:
         base = revision(pull_request["base"]["sha"])
         head = revision(pull_request["head"]["sha"])
-        if checkout != head and parents != [base, head]:
-            raise ValueError("checkout does not match the pull request integration")
-        checkout_kind = "pr-head" if checkout == head else "pr-merge"
+        checkout_kind = matches_pull_request_integration(
+            root, checkout, head, parents, base, pull_request["base"].get("ref"),
+        )
     else:
         base = git(root, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", optional=True) if event is None else None
         head = checkout

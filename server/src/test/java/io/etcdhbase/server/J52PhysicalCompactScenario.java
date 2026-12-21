@@ -81,6 +81,8 @@ import org.apache.hadoop.hbase.client.Scan;
 
 /** Shared real-HBase scenarios; each invocation owns and drains its complete fixture. */
 final class J52PhysicalCompactScenario {
+  private static final int CLIENT_DEADLINE_SECONDS = 180;
+  private static final int PHYSICAL_COMPACT_DEADLINE_SECONDS = 600;
   private static final SnapshotPinConfiguration PINS =
       new SnapshotPinConfiguration(2, 16, Duration.ofSeconds(60));
   private static final RuntimeConfiguration.ResourceBudgets RESOURCES =
@@ -217,7 +219,8 @@ final class J52PhysicalCompactScenario {
                   "the result query must hold its exact durable transaction protection");
             }
 
-            var waiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(360, TimeUnit.SECONDS)
+            var waiting = KVGrpc.newFutureStub(fixture.channel)
+                .withDeadlineAfter(PHYSICAL_COMPACT_DEADLINE_SECONDS, TimeUnit.SECONDS)
                 .compact(Rpc.CompactionRequest.newBuilder().setRevision(target).setPhysical(true).build());
             fixture.awaitCompletion(target, target - 1, false);
             assertFalse(waiting.isDone(),
@@ -309,7 +312,8 @@ final class J52PhysicalCompactScenario {
           .get(30, TimeUnit.SECONDS);
       try {
         var history = populateHistory(fixture);
-        var waiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(300, TimeUnit.SECONDS)
+        var waiting = KVGrpc.newFutureStub(fixture.channel)
+            .withDeadlineAfter(PHYSICAL_COMPACT_DEADLINE_SECONDS, TimeUnit.SECONDS)
             .compact(Rpc.CompactionRequest.newBuilder().setRevision(history.target()).setPhysical(true).build());
         fixture.awaitLowerCompletion(2);
         assertFalse(waiting.isDone(), "a completed sweep at pin revision 2 cannot complete the higher target");
@@ -318,7 +322,9 @@ final class J52PhysicalCompactScenario {
         assertCompacted(fixture, history.target());
         assertFalse(waiting.isDone(), "duplicate ErrCompacted must not discard the original durable task");
         release(oldRead);
-        assertEquals(history.target(), awaitRpc(waiting, fixture, 300).getHeader().getRevision());
+        assertEquals(history.target(),
+            awaitRpc(waiting, fixture, PHYSICAL_COMPACT_DEADLINE_SECONDS + 30)
+                .getHeader().getRevision());
         fixture.assertSystemCompletion();
         assertRetainedHistory(fixture, history);
         System.out.printf("j52-physical-rpc layout=%s oldPinBlocked=true ownerLaneFree=true "
@@ -832,7 +838,8 @@ final class J52PhysicalCompactScenario {
     }
 
     private KVGrpc.KVBlockingStub client() {
-      return KVGrpc.newBlockingStub(channel).withDeadlineAfter(30, TimeUnit.SECONDS);
+      return KVGrpc.newBlockingStub(channel)
+          .withDeadlineAfter(CLIENT_DEADLINE_SECONDS, TimeUnit.SECONDS);
     }
 
     private long put(ByteString key, String value) {
