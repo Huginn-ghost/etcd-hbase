@@ -40,6 +40,11 @@ runs:
         path: ~/.m2/repository
         key: ${{ inputs.key }}
         restore-keys: ${{ inputs.restore-keys }}
+    - name: Restore the independent Maven Wrapper distribution cache
+      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+      with:
+        path: ~/.m2/wrapper/dists
+        key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
     - name: Require the producer-issued Maven snapshot
       if: inputs.mode == 'verified'
       shell: bash
@@ -58,8 +63,3 @@ runs:
       env:
         ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
       run: scripts/dev/ensure-maven-dependencies.sh --check-only
-    - name: Restore the independent Maven Wrapper distribution cache
-      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
-      with:
-        path: ~/.m2/wrapper/dists
-        key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}

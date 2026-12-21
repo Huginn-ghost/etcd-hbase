@@ -154,6 +154,10 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn('if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then\n',
                       content)
         self.assertIn("run: scripts/dev/ensure-maven-dependencies.sh --check-only\n", content)
+        self.assertLess(
+            content.index("- name: Restore the independent Maven Wrapper distribution cache\n"),
+            content.index("- name: Verify the shared Maven snapshot offline\n"),
+        )
 
     def test_j09_seed_copies_only_external_releases_without_replacing_local_files(self):
         with tempfile.TemporaryDirectory() as directory:

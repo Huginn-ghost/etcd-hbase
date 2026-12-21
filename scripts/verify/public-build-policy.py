@@ -98,6 +98,11 @@ def maven_restore_action_policy(root=ROOT, content=None):
         raise ValueError("Maven restore action must gate exact-hit and offline checks to verified mode")
     if content.count("uses: actions/cache/restore@") != 2:
         raise ValueError("Maven repository and Wrapper caches must be restored separately")
+    wrapper = content.find("- name: Restore the independent Maven Wrapper distribution cache\n")
+    exact_gate = content.find("- name: Require the producer-issued Maven snapshot\n")
+    offline_check = content.find("- name: Verify the shared Maven snapshot offline\n")
+    if min(wrapper, exact_gate, offline_check) < 0 or not wrapper < exact_gate < offline_check:
+        raise ValueError("Maven Wrapper must be restored before verified mode runs the offline check")
     return True
 
 
