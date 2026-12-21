@@ -43,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -209,22 +210,32 @@ public final class LeaseGateway {
     var terminal = new AtomicBoolean();
     var drained = new CompletableFuture<Void>();
     if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(drained))) return;
-    BudgetManager.Account account;
-    try {
-      account = budgets.admit(tableGroup, scope, reservation);
-      retainInput(scope, account, request.getSerializedSize());
-      if (request.getSerializedSize() > maximumEtcdRequestBytes) {
-        throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+    var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
+    admission.whenComplete((account, failure) -> debugLeaseAdmission("grant", failure));
+    admission
+        .whenComplete((account, failure) -> {
+      if (failure != null) {
+        drained.complete(null);
+        signalError(scope, observer, terminal, failure);
+        return;
       }
-      worker.execute(() -> beginGrant(request, observer, scope, authToken, account, terminal, drained));
-    } catch (BackendFailure | RuntimeException failure) {
-      drained.complete(null);
-      signalError(scope, observer, terminal, failure);
-    } catch (Error fatal) {
-      drained.complete(null);
-      signalError(scope, observer, terminal, fatal);
-      throw fatal;
-    }
+      submitLeaseWorker("grant", worker, () -> {
+        try {
+          retainInput(scope, account, request.getSerializedSize());
+          if (request.getSerializedSize() > maximumEtcdRequestBytes) {
+            throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+          }
+          beginGrant(request, observer, scope, authToken, account, terminal, drained);
+        } catch (BackendFailure | RuntimeException rejected) {
+          drained.complete(null);
+          signalError(scope, observer, terminal, rejected);
+        } catch (Error fatal) {
+          drained.complete(null);
+          signalError(scope, observer, terminal, fatal);
+          throw fatal;
+        }
+      }, scope, observer, terminal, drained);
+    });
   }
 
   private void revoke(Rpc.LeaseRevokeRequest request, StreamObserver<Rpc.LeaseRevokeResponse> observer) {
@@ -235,17 +246,50 @@ public final class LeaseGateway {
     var terminal = new AtomicBoolean();
     var drained = new CompletableFuture<Void>();
     if (!scope.startIfOpen(() -> scope.trackPhysicalProducer(drained))) return;
-    BudgetManager.Account account;
-    try {
-      account = budgets.admit(tableGroup, scope, reservation);
-      retainInput(scope, account, request.getSerializedSize());
-      if (request.getSerializedSize() > maximumEtcdRequestBytes) {
-        throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+    var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
+    admission.whenComplete((account, failure) -> debugLeaseAdmission("revoke", failure));
+    admission
+        .whenComplete((account, failure) -> {
+      if (failure != null) {
+        drained.complete(null);
+        signalError(scope, observer, terminal, failure);
+        return;
       }
-      worker.execute(() -> beginRevoke(request, observer, scope, authToken, account, terminal, drained));
-    } catch (BackendFailure | RuntimeException failure) {
+      submitLeaseWorker("revoke", worker, () -> {
+        try {
+          retainInput(scope, account, request.getSerializedSize());
+          if (request.getSerializedSize() > maximumEtcdRequestBytes) {
+            throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
+          }
+          beginRevoke(request, observer, scope, authToken, account, terminal, drained);
+        } catch (BackendFailure | RuntimeException rejected) {
+          drained.complete(null);
+          signalError(scope, observer, terminal, rejected);
+        } catch (Error fatal) {
+          drained.complete(null);
+          signalError(scope, observer, terminal, fatal);
+          throw fatal;
+        }
+      }, scope, observer, terminal, drained);
+    });
+  }
+
+  static void submitLeaseWorker(String operation, Executor worker, Runnable work,
+      RequestScope scope, StreamObserver<?> observer, AtomicBoolean terminal,
+      CompletableFuture<Void> drained) {
+    Objects.requireNonNull(worker, "worker");
+    Objects.requireNonNull(work, "work");
+    Objects.requireNonNull(scope, "scope");
+    Objects.requireNonNull(observer, "observer");
+    Objects.requireNonNull(terminal, "terminal");
+    Objects.requireNonNull(drained, "drained");
+    try {
+      worker.execute(work);
+    } catch (RejectedExecutionException rejected) {
       drained.complete(null);
-      signalError(scope, observer, terminal, failure);
+      debugRejectedLeaseWorker(operation);
+      signalError(scope, observer, terminal,
+          new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
     } catch (Error fatal) {
       drained.complete(null);
       signalError(scope, observer, terminal, fatal);
@@ -994,6 +1038,21 @@ public final class LeaseGateway {
 
   private static CompletionException resourceLimit() {
     return new CompletionException(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
+  }
+
+  private static void debugLeaseAdmission(String operation, Throwable failure) {
+    if (failure == null || !Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
+    Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    String category = cause instanceof BackendFailure backend
+        ? backend.category().name() : "UNKNOWN";
+    System.err.println("[M4 diagnostic] lease_gateway_admission="
+        + operation + "." + category);
+  }
+
+  private static void debugRejectedLeaseWorker(String operation) {
+    if (!Boolean.getBoolean("etcdhbase.m4.debug.failures")) return;
+    System.err.println("[M4 diagnostic] lease_gateway_worker="
+        + operation + "." + BackendFailure.Category.RESOURCE_LIMIT.name());
   }
 
   private static void signalError(RequestScope scope, StreamObserver<?> observer,

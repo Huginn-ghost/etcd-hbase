@@ -399,7 +399,7 @@ class J591PublicBuildTest(unittest.TestCase):
             calls = run.call_args_list
             self.assertEqual(6, len(calls))
             self.assertEqual(
-                [1200, 600, 3600, 1200, 900, 1800],
+                [1200, 600, 7200, 1200, 900, 1800],
                 [call.kwargs["timeout"] for call in calls],
             )
             self.assertEqual(

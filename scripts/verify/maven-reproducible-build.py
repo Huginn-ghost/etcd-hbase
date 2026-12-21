@@ -91,12 +91,15 @@ def prepare_maven_wrapper(output):
         time.sleep(delay)
 
 
-def build_once(output, run, command, source, artifact_only=False):
+def build_once(output, run, command, source, artifact_only=False, timeout=None):
     if artifact_only and not _is_artifact_only_command(command):
         raise ValueError("artifact-only Maven build must skip Surefire and Failsafe execution")
     directory = output / f"run-{run}"
     directory.mkdir()
-    code = run_logged(command, directory / "maven.log", ROOT)
+    if timeout is None:
+        code = run_logged(command, directory / "maven.log", ROOT)
+    else:
+        code = run_logged(command, directory / "maven.log", ROOT, timeout=timeout)
     if code:
         print("\n".join((directory / "maven.log").read_text().splitlines()[-70:]), file=sys.stderr)
         raise ValueError(f"clean Maven build {run} failed")
@@ -124,11 +127,14 @@ def build_once(output, run, command, source, artifact_only=False):
     return summary
 
 
-def build_pair(output, profiles, phase, source, artifact_only=False):
+def build_pair(output, profiles, phase, source, artifact_only=False, timeout=None):
     command = maven_command(profiles, phase, artifact_only=artifact_only)
-    first = build_once(output, 1, command, source, artifact_only=artifact_only)
+    timeout_argument = {} if timeout is None else {"timeout": timeout}
+    first = build_once(output, 1, command, source,
+        artifact_only=artifact_only, **timeout_argument)
     comparison = maven_command(profiles, phase, artifact_only=True)
-    second = build_once(output, 2, comparison, source, artifact_only=True)
+    second = build_once(output, 2, comparison, source,
+        artifact_only=True, **timeout_argument)
     compare_jars(first["jars"], second["jars"])
     if artifact_only:
         return dict(source, phase="J09-artifact-only", command=command[1:], jars=second["jars"],
@@ -165,7 +171,9 @@ def main():
     # The tested build includes the complete m0-public unit and integration suites.
     profiles = args.profile or ["m0-public"]
     prepare_maven_wrapper(output)
-    summary = build_pair(output, profiles, args.phase, source, artifact_only=args.artifact_only)
+    # Full public integration suites can legitimately exceed the generic 20-minute build budget.
+    summary = build_pair(output, profiles, args.phase, source,
+        artifact_only=args.artifact_only, timeout=7200)
     summary["ended_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"reproducibility passed: {len(summary['jars'])} JARs have identical SHA-256; {output}")
