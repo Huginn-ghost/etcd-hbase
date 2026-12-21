@@ -7,6 +7,7 @@ import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.security.User;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -83,8 +84,37 @@ public final class HBaseAuthenticators {
       String expectedClusterId, Configuration configuration) {
     if (expectedClusterId != null) return digestPassword(expectedClusterId);
     Configuration snapshot = new Configuration(Objects.requireNonNull(configuration, "configuration"));
-    return (credentials, scope) ->
-        DigestPasswordUser.create(credentials, ZookeeperClusterId.discover(snapshot));
+    var clusterId = new CachedClusterId(() -> ZookeeperClusterId.discover(snapshot));
+    return (credentials, scope) -> DigestPasswordUser.create(credentials, clusterId.resolve());
+  }
+
+  @FunctionalInterface
+  interface ClusterIdResolver {
+    String resolve() throws Exception;
+  }
+
+  /** Keeps the discovered backend ID for the lifetime of the configured authenticator. */
+  static final class CachedClusterId implements ClusterIdResolver {
+    private final ClusterIdResolver discovery;
+    private final ReentrantLock discoveryLock = new ReentrantLock();
+    private volatile String clusterId;
+
+    CachedClusterId(ClusterIdResolver discovery) {
+      this.discovery = discovery;
+    }
+
+    @Override
+    public String resolve() throws Exception {
+      String observed = clusterId;
+      if (observed != null) return observed;
+      discoveryLock.lockInterruptibly();
+      try {
+        if (clusterId == null) clusterId = discovery.resolve();
+        return clusterId;
+      } finally {
+        discoveryLock.unlock();
+      }
+    }
   }
 
   static void requirePrincipal(String principal) {

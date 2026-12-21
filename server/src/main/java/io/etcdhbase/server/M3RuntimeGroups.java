@@ -781,11 +781,11 @@ final class M3RuntimeGroups implements AutoCloseable {
     HBaseConnectionRouter router = new HBaseConnectionRouter(hbaseConnections(backend));
     resources.router = router;
     ClientProfile endpointClient = clientProfile(auth, endpoint.clientProfileId());
+    var endpointProviders = secureProviderFactory(configuration, endpointClient, endpoint.providerId(),
+        scope, dataAccess, activation, providerFactories, true, auth.secretDirectory(),
+        roleCapabilities(false, true));
     ProviderSessionIdentityManager identities = new ProviderSessionIdentityManager(
-        () -> createSecureProvider(configuration, endpointClient, endpoint.providerId(),
-            scope, dataAccess, activation, providerFactories, true, auth.secretDirectory(),
-            roleCapabilities(false, true)),
-        router, scope, endpoint.providerId(),
+        endpointProviders, router, scope, endpoint.providerId(),
         auth.maximumIdentityContainers());
     resources.sessionIdentities = identities;
     return new SecureBusinessIdentity(router, serviceIdentity, identities, scope,
@@ -956,16 +956,27 @@ final class M3RuntimeGroups implements AutoCloseable {
       AuthenticationScope scope, List<HBaseAccessVerifiers.TableAccess> access,
       M3RuntimeConfiguration activation, BackendIdentityProviderFactories providerFactories,
       boolean userCredentials, String secretDirectory, Set<Capability> required) {
+    return secureProviderFactory(runtime, client, providerId, scope, access, activation,
+        providerFactories, userCredentials, secretDirectory, required).get();
+  }
+
+  private static Supplier<BackendIdentityProvider> secureProviderFactory(
+      RuntimeConfiguration runtime, ClientProfile client, String providerId,
+      AuthenticationScope scope, List<HBaseAccessVerifiers.TableAccess> access,
+      M3RuntimeConfiguration activation, BackendIdentityProviderFactories providerFactories,
+      boolean userCredentials, String secretDirectory, Set<Capability> required) {
     HBaseProfile profile = hbaseProfile(runtime, client.hbaseProfileId());
     if (profile.authenticationMode() != AuthenticationMode.CREDENTIAL_REFERENCE) {
       throw new IllegalArgumentException("secure client profile does not select a credentialed backend");
     }
     Configuration configuration = secureHBaseConfiguration(profile, client);
-    HBaseCredentialAuthenticator authenticator = authenticator(client, configuration);
-    if (userCredentials && !client.credentialVersions().isEmpty()) {
-      authenticator = new VersionedHBaseAuthenticator(authenticator,
-          client.credentialVersions(), secretDirectory, System.getenv());
-    }
+    // Providers isolate user sessions. They can share discovery metadata for the same profile.
+    HBaseCredentialAuthenticator backendAuthenticator = authenticator(client, configuration);
+    HBaseCredentialAuthenticator authenticator =
+        userCredentials && !client.credentialVersions().isEmpty()
+            ? new VersionedHBaseAuthenticator(backendAuthenticator,
+                client.credentialVersions(), secretDirectory, System.getenv())
+            : backendAuthenticator;
     HBaseAccessVerifier permissions = HBaseAccessVerifiers.tablePermissions(access);
     HBaseAccessVerifier verifiedAccess = (connection, requestedScope) ->
         permissions.verify(connection, requestedScope).thenCompose(ignored -> {
@@ -980,9 +991,11 @@ final class M3RuntimeGroups implements AutoCloseable {
               });
         });
     var timeout = Duration.ofMillis(Math.min(activation.startupTimeoutMs(), 300_000));
-    return createIdentityProvider(providerFactories, providerId, scope,
-        new HBaseProviderConstruction(configuration, authenticator, verifiedAccess, 1, 1, timeout),
-        secureProviderConfiguration(client), required);
+    var construction = new HBaseProviderConstruction(
+        configuration, authenticator, verifiedAccess, 1, 1, timeout);
+    var settings = secureProviderConfiguration(client);
+    return () -> createIdentityProvider(providerFactories, providerId, scope, construction,
+        settings, required);
   }
 
   private static Map<String, String> secureProviderConfiguration(ClientProfile client) {
