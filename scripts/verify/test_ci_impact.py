@@ -1683,8 +1683,16 @@ class UnitTestProviderTest(unittest.TestCase):
                     ROOT, stage, task, {profile, "other"}, "shared-unit-tests"))
                 if stage == "m4":
                     self.assertIn(specialized_units.WATCH_GO_INTEROP, selected)
-        self.assertEqual([], specialized_units.select_units(
-            ROOT, "m3", "J30", {"m3-public", "m3-hbase-local", "m3-init-local"}, "j09"))
+
+    def test_j30_reuses_full_unit_provider_only_for_the_equivalent_profile_set(self):
+        profiles = {"m3-public", "m3-hbase-local", "m3-init-local"}
+        for provider in ("j09", "shared-unit-tests"):
+            with self.subTest(provider=provider):
+                self.assertEqual(["!*"], specialized_units.select_units(ROOT, "m3", "J30", profiles, provider))
+        self.assertEqual([], specialized_units.select_units(ROOT, "m3", "J30", profiles, "none"))
+        self.assertEqual([], specialized_units.select_units(ROOT, "m3", "J30", {"m3-public"}, "j09"))
+        with patch.object(specialized_units, "equivalent_unit_profiles", return_value=False):
+            self.assertEqual([], specialized_units.select_units(ROOT, "m3", "J30", profiles, "shared-unit-tests"))
 
     def test_specialized_unit_profile_rejects_changes_beyond_failsafe(self):
         namespace = 'xmlns="http://maven.apache.org/POM/4.0.0"'

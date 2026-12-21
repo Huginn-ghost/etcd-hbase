@@ -68,16 +68,25 @@ def required_units(root: Path, stage: str, task: str) -> set[str]:
 def select_units(root: Path, stage: str, task: str, profiles: set[str], provider: str) -> list[str]:
     if provider not in {"j09", "shared-unit-tests"}:
         return []
-    expected = f"{stage}-{task.lower()}-public"
-    if task == "J28.2" and stage == "m3":
-        expected = "m3-j28-history-public"
-    supported = ({"J28.2", "J31", "J32", "J33", "J34", "J35"} if stage == "m3"
+    supported = ({"J28.2", "J30", "J31", "J32", "J33", "J34", "J35"} if stage == "m3"
                  else {"J40", "J41", "J42", "J43", "J44", "J45"})
-    if task not in supported or profiles != {expected} or not equivalent_unit_profiles(root, profiles):
+    if task not in supported:
+        return []
+    if task == "J28.2":
+        expected = {"m3-j28-history-public"}
+    elif task == "J30":
+        expected = {"m3-hbase-local", "m3-init-local", "m3-public"}
+    else:
+        expected = {f"{stage}-{task.lower()}-public"}
+    if profiles != expected or not equivalent_unit_profiles(root, profiles):
         return []
     if provider == "j09" and not equivalent_unit_profiles(root, {"m0-public"}):
         return []
     units = required_units(root, stage, task)
+    if task == "J30" and not units:
+        # J30's evidence only requires Failsafe. Surefire's exclusion keeps
+        # test compilation and Failsafe execution active in the same reactor.
+        return ["!*"]
     if not units or not all(re.fullmatch(r"(?:[\w$]+\.)+[\w$]+", suite) for suite in units):
         raise ValueError(f"{stage}/{task} has invalid required unit-test suites")
     return sorted(units)
