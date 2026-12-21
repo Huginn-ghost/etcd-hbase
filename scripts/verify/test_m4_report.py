@@ -747,6 +747,8 @@ class M4ReportTest(unittest.TestCase):
                         m4_report.validate_artifact(m4_report.REPO, artifact, self.registry)
                 result = m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, shard)
                 counts[shard] = result["java_test_count"]
+                if shard != "full":
+                    self.assertEqual(shard, result["j43_shard"])
                 if shard == "load":
                     (artifact / "j43/mixed-lease-load.json").unlink()
                     with self.assertRaisesRegex(m4_report.ReportError, "mixed-lease-load.json"):

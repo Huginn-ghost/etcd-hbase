@@ -3071,6 +3071,8 @@ def validate_artifact(
         "native_trace_cases": len(task["trace_cases"]),
         "target_layouts": sorted(layouts),
     }
+    if j43_shard != "full":
+        summary["j43_shard"] = j43_shard
     if task["id"] == "J42":
         summary.update(_validate_j42_runtime_metrics(artifact))
     if j29_4 is not None:
