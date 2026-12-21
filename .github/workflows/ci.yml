@@ -159,20 +159,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       - name: 执行并核对定向 Maven 测试
         id: focused
         if: needs.plan.outputs.focused_tests != '[]'
@@ -218,6 +208,7 @@ jobs:
     uses: ./.github/workflows/j03.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j04:
     name: J04 · HBase 认证、令牌与 ACL 访问
@@ -226,6 +217,7 @@ jobs:
     uses: ./.github/workflows/j04.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j05:
     name: J05 · 盐配置、路由与 HBase 初始化
@@ -234,6 +226,7 @@ jobs:
     uses: ./.github/workflows/j05.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j06:
     name: J06 · 服务配置、请求生命周期与 HBase
@@ -242,6 +235,7 @@ jobs:
     uses: ./.github/workflows/j06.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j07:
     name: J07 · 原生 etcd 对照与 Go/Java 协议互通
@@ -250,6 +244,7 @@ jobs:
     uses: ./.github/workflows/j07.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j08:
     name: J08 · SPI 契约、模块边界与 HBase 回归
@@ -258,6 +253,7 @@ jobs:
     uses: ./.github/workflows/j08.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j09:
     name: J09 · 公开构建、运行包与镜像验证
@@ -272,6 +268,7 @@ jobs:
     uses: ./.github/workflows/j10.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j11:
     name: J11 · HBase 访问与历史原型契约
@@ -280,6 +277,7 @@ jobs:
     uses: ./.github/workflows/j11.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j23:
     name: J23 · 提交发布、未知结果与服务交接
@@ -288,6 +286,7 @@ jobs:
     uses: ./.github/workflows/j23.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j24:
     name: J24 · 提交物化与迟到写隔离
@@ -296,6 +295,7 @@ jobs:
     uses: ./.github/workflows/j24.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j36-proof:
     name: J36 · 缓存组件隔离与 HBase 验证
@@ -304,6 +304,7 @@ jobs:
     uses: ./.github/workflows/j36-proof.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       stage_tests: ${{ needs.plan.outputs.stage_tests }}
 
   m1:
@@ -313,6 +314,7 @@ jobs:
     uses: ./.github/workflows/m1.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   m3:
     name: M3 · KV/Range/Txn 与恢复集成
@@ -321,6 +323,7 @@ jobs:
     uses: ./.github/workflows/m3.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m3_tasks }}
 
   m4:
@@ -330,6 +333,7 @@ jobs:
     uses: ./.github/workflows/m4.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m4_tasks }}
 
   m5:
@@ -339,6 +343,7 @@ jobs:
     uses: ./.github/workflows/m5.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m5_tasks }}
       packaged_tests: ${{ needs.plan.outputs.packaged_tests }}
       stage_tests: ${{ needs.plan.outputs.stage_tests }}
@@ -350,6 +355,7 @@ jobs:
     uses: ./.github/workflows/j53-1.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j56-kubernetes:
     name: J56 · Kubernetes chart 与 runner guard 验证
@@ -364,6 +370,7 @@ jobs:
     uses: ./.github/workflows/j57-backup.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   docs-validation:
     name: CI · 文档差异校验

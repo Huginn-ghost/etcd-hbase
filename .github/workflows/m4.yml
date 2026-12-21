@@ -6,6 +6,10 @@ on:
         description: Result of the shared Maven preparation job.
         required: true
         type: string
+      maven_cache_key:
+        description: Complete key of the checked Maven repository snapshot.
+        required: true
+        type: string
       selected_tasks:
         description: JSON task IDs selected by the shared CI impact map.
         required: true
@@ -47,20 +51,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J40
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -95,20 +89,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J41
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -143,20 +127,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J42
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -191,20 +165,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J43
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -239,20 +203,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J44
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -287,20 +241,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J45
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -335,20 +279,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J46
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -383,20 +317,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复并验证 Maven 依赖快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
       - name: 验证 J47
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}

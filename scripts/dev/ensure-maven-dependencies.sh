@@ -11,6 +11,21 @@ complete() {
       org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline \
       -DexcludeReactor=true
 }
+if [[ "${1:-}" == --check-only ]]; then
+  if [[ "$#" -ne 1 ]]; then
+    echo 'Usage: ensure-maven-dependencies.sh [--check-only]' >&2
+    exit 2
+  fi
+  if complete; then
+    exit 0
+  fi
+  echo 'Maven repository is incomplete; check-only mode did not repair it' >&2
+  exit 1
+fi
+if [[ "$#" -ne 0 ]]; then
+  echo 'Usage: ensure-maven-dependencies.sh [--check-only]' >&2
+  exit 2
+fi
 if ! complete; then
   echo 'Maven cache incomplete; repairing this runner repository' >&2
   python3 scripts/dev/prepare-maven-dependencies.py

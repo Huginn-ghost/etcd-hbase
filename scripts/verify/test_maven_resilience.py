@@ -45,6 +45,120 @@ PARENT = b"""<project xmlns="http://maven.apache.org/POM/4.0.0">
 
 
 class MavenCachePolicyTest(unittest.TestCase):
+    def run_snapshot_key_step(self, scope, fingerprint, architecture, run_id, run_attempt):
+        workflow = (ROOT / POLICY.MAVEN_PREPARATION).read_text()
+        section = workflow.partition("      - name: 生成不可变 Maven 快照 key\n")[2]
+        step = section.partition("      - name: 恢复 Maven Wrapper 发行包缓存\n")[0]
+        script = textwrap.dedent(step.partition("        run: |\n")[2])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            environment = dict(
+                os.environ,
+                CACHE_SCOPE=scope,
+                CACHE_FINGERPRINT=fingerprint,
+                RUNNER_OS="Linux",
+                RUNNER_ARCH=architecture,
+                GITHUB_RUN_ID=str(run_id),
+                GITHUB_RUN_ATTEMPT=str(run_attempt),
+                GITHUB_OUTPUT=str(output),
+            )
+            subprocess.run(["bash", "-euo", "pipefail", "-c", script],
+                           env=environment, check=True, capture_output=True, text=True)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_snapshot_key_step_reuses_exact_keys_and_isolates_repairs(self):
+        first = self.run_snapshot_key_step("main", "abc123", "X64", 101, 1)
+        repeated = self.run_snapshot_key_step("main", "abc123", "X64", 102, 2)
+        changed_fingerprint = self.run_snapshot_key_step("main", "def456", "X64", 101, 1)
+        changed_architecture = self.run_snapshot_key_step("main", "abc123", "ARM64", 101, 1)
+        changed_scope = self.run_snapshot_key_step("pr-42", "abc123", "X64", 101, 1)
+
+        self.assertEqual("abc123", first["fingerprint"])
+        self.assertEqual("maven-v1-Linux-X64-main-abc123", first["key"])
+        self.assertEqual(first["key"], repeated["key"])
+        self.assertNotEqual(first["key"], changed_fingerprint["key"])
+        self.assertNotEqual(first["key"], changed_architecture["key"])
+        self.assertNotEqual(first["key"], changed_scope["key"])
+        self.assertEqual("maven-v1-Linux-X64-main-abc123-repair-101-1", first["repair_key"])
+        self.assertEqual("maven-v1-Linux-X64-main-abc123-repair-102-2", repeated["repair_key"])
+        self.assertNotEqual(first["repair_key"], repeated["repair_key"])
+
+    def test_producer_fallback_prefers_same_fingerprint_before_a_newer_compatible_cache(self):
+        content = (ROOT / POLICY.MAVEN_PREPARATION).read_text()
+        prefix = ("maven-v1-${{ runner.os }}-${{ runner.arch }}-main-"
+                  "${{ steps.snapshot-key.outputs.fingerprint }}")
+        self.assertIn(prefix + "\n", content)
+        self.assertNotIn(prefix + "-\n", content)
+
+        same_fingerprint = "maven-v1-Linux-X64-main-abc123"
+        compatible = "maven-v1-Linux-X64-main-"
+        normal_same = (10, same_fingerprint)
+        newer_different = (30, "maven-v1-Linux-X64-main-def456")
+        self.assertEqual(
+            normal_same[1],
+            self.select_newest_prefix(
+                (same_fingerprint, compatible), (normal_same, newer_different)
+            )[1],
+        )
+        repaired_same = (20, same_fingerprint + "-repair-101-1")
+        self.assertEqual(
+            repaired_same[1],
+            self.select_newest_prefix(
+                (same_fingerprint, compatible), (newer_different, repaired_same)
+            )[1],
+        )
+
+    @staticmethod
+    def select_newest_prefix(restore_keys, caches):
+        for restore_key in restore_keys:
+            matches = [cache for cache in caches if cache[1].startswith(restore_key)]
+            if matches:
+                return max(matches)
+        return None
+
+    def test_independent_consumers_request_stable_exact_main_key(self):
+        workflows = (
+            ".github/workflows/j09.yml",
+            ".github/workflows/ci-focused-regression.yml",
+            ".github/workflows/java-test-index.yml",
+        )
+        for workflow in workflows:
+            path = Path(workflow)
+            content = (ROOT / path).read_text()
+            with self.subTest(workflow=workflow):
+                POLICY.maven_cache_policy(path, content)
+                job = next(block for block in POLICY.workflow_job_blocks(content).values()
+                           if POLICY.MAVEN_RESTORE_ACTION in block)
+                key = next(line.strip() for line in job.splitlines() if line.strip().startswith("key: "))
+                self.assertNotIn("github.run_id", key)
+                self.assertNotIn("github.run_attempt", key)
+                self.assertIn("          mode: seed\n", job)
+                self.assertNotIn("--check-only", job)
+
+    def test_restore_action_keeps_maven_and_wrapper_caches_separate_and_read_only(self):
+        path = ROOT / ".github/actions/restore-maven-cache/action.yml"
+        content = path.read_text()
+        self.assertTrue(POLICY.maven_restore_action_policy(ROOT, content))
+        damaged_actions = (
+            content.replace("path: ~/.m2/wrapper/dists\n", "path: ~/.m2/repository\n", 1),
+            content.replace("key: ${{ inputs.key }}\n", "key: ${{ github.sha }}\n", 1),
+            content.replace("actions/cache/restore@", "actions/cache/save@", 1),
+            content.replace("if: inputs.mode == 'verified'\n", "if: always()\n", 1),
+        )
+        for index, damaged in enumerate(damaged_actions):
+            self.assertNotEqual(content, damaged)
+            with self.subTest(damage=index), self.assertRaises(ValueError):
+                POLICY.maven_restore_action_policy(ROOT, damaged)
+        self.assertEqual(2, content.count("if: inputs.mode == 'verified'\n"))
+        self.assertIn('MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}\n', content)
+        self.assertIn('if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then\n',
+                      content)
+        self.assertIn("run: scripts/dev/ensure-maven-dependencies.sh --check-only\n", content)
+        self.assertLess(
+            content.index("- name: Restore the independent Maven Wrapper distribution cache\n"),
+            content.index("- name: Verify the shared Maven snapshot offline\n"),
+        )
+
     def test_j09_seed_copies_only_external_releases_without_replacing_local_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -84,12 +198,17 @@ class MavenCachePolicyTest(unittest.TestCase):
 
     def test_j09_wrapper_cache_and_failure_diagnostics_are_locked(self):
         workflow = (ROOT / ".github/workflows/j09.yml").read_text()
+        restore_action = (ROOT / ".github/actions/restore-maven-cache/action.yml").read_text()
         pins = POLICY.approved_action_pins(ROOT, json.loads((ROOT / "build/dependency-lock.json").read_text()))
         self.assertIn("actions/cache", pins)
         self.assertIn("actions/upload-artifact", pins)
         POLICY.workflow_actions(workflow, ROOT, pins)
-        self.assertIn("path: ~/.m2/wrapper/dists", workflow)
-        self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", workflow)
+        self.assertIn("path: ~/.m2/wrapper/dists", restore_action)
+        self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", restore_action)
+        self.assertIn("module.prepare_maven_wrapper(output)", workflow)
+        self.assertIn("'j09-maven-wrapper'", workflow)
+        self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
+                        workflow.index("          scripts/dev/ensure-maven-dependencies.sh\n"))
         self.assertIn("if: failure()", workflow)
         self.assertIn("maven-wrapper-startup-*.log", workflow)
         self.assertIn("go-interop-*/go-build.log", workflow)
@@ -103,19 +222,21 @@ class MavenCachePolicyTest(unittest.TestCase):
     def test_j09_cache_policy_rejects_missing_isolation_or_validation(self):
         path = ROOT / ".github/workflows/j09.yml"
         workflow = path.read_text()
-        for old in ("          cache: maven\n", "          cache-read-only: true\n",
+        for old in ("uses: ./.github/actions/restore-maven-cache\n", "restore-keys: |\n",
+                    "module.prepare_maven_wrapper(output)",
                     'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"',
-                    "scripts/dev/ensure-maven-dependencies.sh",
+                    "          scripts/dev/ensure-maven-dependencies.sh\n",
                     "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository"):
             with self.subTest(missing=old), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
 
     def test_focused_regression_warms_locked_wrapper_before_testing(self):
         workflow = (ROOT / ".github/workflows/ci-focused-regression.yml").read_text()
+        restore_action = (ROOT / ".github/actions/restore-maven-cache/action.yml").read_text()
         pins = POLICY.approved_action_pins(ROOT, json.loads((ROOT / "build/dependency-lock.json").read_text()))
         POLICY.workflow_actions(workflow, ROOT, pins)
-        self.assertIn("path: ~/.m2/wrapper/dists", workflow)
-        self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", workflow)
+        self.assertIn("path: ~/.m2/wrapper/dists", restore_action)
+        self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", restore_action)
         self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
                         workflow.index("--run-focused-tests"))
         self.assertIn("ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}", workflow)
@@ -124,7 +245,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         path = ROOT / ".github/workflows/ci-focused-regression.yml"
         workflow = path.read_text()
         POLICY.maven_cache_policy(path, workflow)
-        for old in ("          cache: maven\n", "          cache-read-only: true\n",
+        for old in ("uses: ./.github/actions/restore-maven-cache\n", "restore-keys: |\n",
                     'run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh'):
             with self.subTest(missing=old), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(path, workflow.replace(old, "removed", 1))
@@ -210,7 +331,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         workflow = ROOT / ".github/workflows/m3.yml"
         content = workflow.read_text()
         damages = (
-            content.replace("            build/dependency-lock.json\n", "", 1),
+            content.replace("          key: ${{ inputs.maven_cache_key }}\n", "", 1),
             content.replace(
                 "    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}\n",
                 "    if: ${{ always() }}\n",
@@ -233,7 +354,12 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace('        run: test "$PREPARATION_RESULT" = success\n', "", 1),
-            content.replace("          cache-read-only: true\n", "", 1),
+            content.replace("uses: ./.github/actions/restore-maven-cache\n", "uses: actions/cache@pin\n", 1),
+            content.replace(
+                "          key: ${{ inputs.maven_cache_key }}\n",
+                "          key: ${{ inputs.maven_cache_key }}\n          mode: seed\n",
+                1,
+            ),
             content.replace(
                 "  j28-history:\n",
                 "  j28-history:\n    needs: maven-dependencies\n",
@@ -250,23 +376,30 @@ class MavenCachePolicyTest(unittest.TestCase):
         content = workflow.read_text()
         damages = (
             content.replace('        run: test "$PREPARATION_RESULT" = success\n', "", 1),
-            content.replace("          cache-read-only: true\n", "", 1),
-            content.replace("            build/dependency-lock.json\n", "", 1),
+            content.replace("          key: ${{ inputs.maven_cache_key }}\n", "", 1),
+            content.replace("uses: ./.github/actions/restore-maven-cache\n", "uses: actions/cache@pin\n", 1),
+            content.replace(
+                "          key: ${{ inputs.maven_cache_key }}\n",
+                "          key: ${{ inputs.maven_cache_key }}\n          mode: seed\n",
+                1,
+            ),
         )
         for index, damaged in enumerate(damages):
             self.assertNotEqual(content, damaged)
             with self.subTest(damage=index), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(workflow, damaged)
 
-    def test_j58_4_requires_its_own_cache_validation(self):
+    def test_j58_4_uses_the_shared_verified_cache_gate(self):
         path = ROOT / ".github/workflows/m5.yml"
         content = path.read_text()
         start = content.index("  j58_4:\n")
         end = content.index("  summary:\n", start)
         job = content[start:end]
-        self.assertIn(POLICY.MAVEN_CONSUMER_CHECK, job)
-        damaged = content[:start] + job.replace(POLICY.MAVEN_CONSUMER_CHECK, "", 1) + content[end:]
-        with self.assertRaisesRegex(ValueError, "each Maven cache consumer"):
+        self.assertIn(POLICY.MAVEN_RESTORE_ACTION, job)
+        self.assertNotIn(POLICY.MAVEN_CONSUMER_CHECK, job)
+        self.assertNotIn(POLICY.MAVEN_EXACT_HIT_GATE, job)
+        damaged = content[:start] + job.replace(POLICY.MAVEN_RESTORE_ACTION, "", 1) + content[end:]
+        with self.assertRaises(ValueError):
             POLICY.maven_cache_policy(path, damaged)
 
     def test_j56_passes_setup_java_home_to_the_runtime_gate(self):
@@ -281,17 +414,43 @@ class MavenCachePolicyTest(unittest.TestCase):
     def test_maven_preparation_requires_cache_validation(self):
         path = Path(POLICY.MAVEN_PREPARATION)
         content = (ROOT / path).read_text()
-        damaged = content.replace("scripts/dev/ensure-maven-dependencies.sh", "scripts/dev/prepare-maven-dependencies.py")
-        self.assertNotEqual(content, damaged)
-        with self.assertRaises(ValueError):
-            POLICY.maven_cache_policy(path, damaged)
+        damages = (
+            content.replace("scripts/dev/ensure-maven-dependencies.sh --check-only",
+                            "scripts/dev/prepare-maven-dependencies.py", 1),
+            content.replace("continue-on-error: true\n", "continue-on-error: false\n", 1),
+            content.replace("      - name: 保存已验证的 Maven 依赖快照\n", "", 1),
+            content.replace("steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key",
+                            "always()", 1),
+            content.replace("REPAIR_KEY: ${{ steps.snapshot-key.outputs.repair_key }}\n", "", 1),
+            content.replace("  printf 'fingerprint=%s\\n' \"$CACHE_FINGERPRINT\"\n", "", 1),
+            content.replace('printf \'key=%s\\n\' "$prefix"',
+                            'printf \'key=%s-%s\\n\' "$prefix" "$GITHUB_RUN_ID"', 1),
+        )
+        for index, damaged in enumerate(damages):
+            self.assertNotEqual(content, damaged)
+            with self.subTest(damage=index), self.assertRaises(ValueError):
+                POLICY.maven_cache_policy(path, damaged)
         self.assertEqual(1, POLICY.maven_cache_policy(path, content))
 
-    def test_consumer_cannot_skip_local_cache_validation(self):
+    def test_maven_cache_warm_schedule_is_main_only_and_reuses_the_producer(self):
+        path = ROOT / ".github/workflows/maven-cache-warm.yml"
+        content = path.read_text()
+        self.assertTrue(POLICY.maven_cache_warm_schedule_policy(ROOT, content))
+        damaged_schedules = (
+            content.replace("    if: github.ref == 'refs/heads/main'\n", "    if: always()\n", 1),
+            content.replace("uses: ./.github/workflows/maven-dependencies.yml", "runs-on: ubuntu-24.04", 1),
+            content.replace("    - cron: '17 5 * * *'\n", "    - cron: '0 5 * * *'\n", 1),
+        )
+        for index, damaged in enumerate(damaged_schedules):
+            self.assertNotEqual(content, damaged)
+            with self.subTest(damage=index), self.assertRaises(ValueError):
+                POLICY.maven_cache_warm_schedule_policy(ROOT, damaged)
+
+    def test_consumer_cannot_skip_the_shared_cache_validation(self):
         path = Path(".github/workflows/j08.yml")
         content = (ROOT / path).read_text()
-        damaged = content.replace("      - name: 验证当前 runner 的 Maven 缓存\n",
-                                  "      - name: 验证当前 runner 的 Maven 缓存\n        if: false\n", 1)
+        damaged = content.replace("uses: ./.github/actions/restore-maven-cache\n",
+                                  "uses: actions/cache@pin\n", 1)
         self.assertNotEqual(content, damaged)
         with self.assertRaises(ValueError):
             POLICY.maven_cache_policy(path, damaged)
@@ -478,7 +637,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         lock = json.loads((ROOT / "build/dependency-lock.json").read_text())
         pins = POLICY.approved_action_pins(ROOT, lock)
         for workflow in (POLICY.MAVEN_PREPARATION, ".github/workflows/j03.yml",
-                         POLICY.INDEPENDENT_CI_WORKFLOWS["j09"]):
+                         POLICY.INDEPENDENT_CI_WORKFLOWS["j09"],
+                         ".github/actions/restore-maven-cache/action.yml"):
             POLICY.workflow_actions("    uses: ./" + workflow, ROOT, pins)
         for action in ("actions/setup-java@main", "./../unexpected.yml", "./.github/workflows/other.yml"):
             with self.subTest(action=action), self.assertRaises(ValueError):
@@ -486,7 +646,7 @@ class MavenCachePolicyTest(unittest.TestCase):
 
 
 class MavenConsumerRepairTest(unittest.TestCase):
-    def run_consumer(self, *, initially_complete, repair_succeeds):
+    def run_consumer(self, *, initially_complete, repair_succeeds, arguments=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts/dev").mkdir(parents=True)
@@ -516,7 +676,7 @@ class MavenConsumerRepairTest(unittest.TestCase):
             env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                        TASK_CACHE_MARKER=str(marker), TASK_CACHE_LOG=str(log),
                        TASK_CACHE_REPAIR="yes" if repair_succeeds else "no")
-            result = subprocess.run(["bash", str(script)], cwd=root, env=env,
+            result = subprocess.run(["bash", str(script), *arguments], cwd=root, env=env,
                                     capture_output=True, text=True, timeout=10)
             return result.returncode, log.read_text().splitlines() if log.exists() else []
 
@@ -534,6 +694,24 @@ class MavenConsumerRepairTest(unittest.TestCase):
         code, repairs = self.run_consumer(initially_complete=False, repair_succeeds=False)
         self.assertNotEqual(0, code)
         self.assertEqual(["repair"], repairs)
+
+    def test_check_only_accepts_complete_repository_without_repair(self):
+        code, repairs = self.run_consumer(initially_complete=True, repair_succeeds=True,
+                                          arguments=("--check-only",))
+        self.assertEqual(0, code)
+        self.assertEqual([], repairs)
+
+    def test_check_only_rejects_incomplete_repository_without_repair(self):
+        code, repairs = self.run_consumer(initially_complete=False, repair_succeeds=True,
+                                          arguments=("--check-only",))
+        self.assertNotEqual(0, code)
+        self.assertEqual([], repairs)
+
+    def test_unsupported_check_only_arguments_fail_closed(self):
+        code, repairs = self.run_consumer(initially_complete=True, repair_succeeds=True,
+                                          arguments=("--check-only", "unexpected"))
+        self.assertEqual(2, code)
+        self.assertEqual([], repairs)
 
     def test_post_preparation_consumer_gap_is_repaired_and_rechecked(self):
         with tempfile.TemporaryDirectory() as directory:
