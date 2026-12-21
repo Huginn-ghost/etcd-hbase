@@ -19,7 +19,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 
-from ci_focused_tests import EXACT_M3_TEST_TASKS
+from ci_focused_tests import EXACT_STAGE_TEST_TASKS
 import ci_impact_observation as observation
 import ci_specialized_units as specialized_units
 
@@ -547,23 +547,26 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual(["j10", "j11", "m1", "m3", "m4", "m5"], expected["groups"])
         self.assertEqual(expected["groups"], self.candidate([fixture])["groups"])
 
-    def test_exact_m3_suites_keep_every_registered_runner(self):
+    def test_exact_stage_suites_keep_every_registered_runner(self):
         suites = {
-            "M3SortComparisonIT": ["J35"],
-            "M3NestedRpcIT": ["J32"],
-            "M3HistoryRpcIT": ["J28.2"],
-            "M3RangeRpcIT": ["J34", "J35"],
-            "M3RangeComparisonIT": ["J34", "J35"],
-            "M3DeleteRpcIT": ["J33", "J34", "J35"],
-            "M3HistoryFailoverIT": ["J28.2"],
-            "M3PutRpcIT": ["J30"],
+            "M3SortComparisonIT": ("m3", ["J35"]),
+            "M3NestedRpcIT": ("m3", ["J32"]),
+            "M3HistoryRpcIT": ("m3", ["J28.2"]),
+            "M3RangeRpcIT": ("m3", ["J34", "J35"]),
+            "M3RangeComparisonIT": ("m3", ["J34", "J35"]),
+            "M3DeleteRpcIT": ("m3", ["J33", "J34", "J35"]),
+            "M3HistoryFailoverIT": ("m3", ["J28.2"]),
+            "M3PutRpcIT": ("m3", ["J30"]),
+            "M4LeaseBindingRpcIT": ("m4", ["J41"]),
+            "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
+            "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
         }
-        for name, tasks in suites.items():
+        for name, (group, tasks) in suites.items():
             with self.subTest(suite=name):
                 path = f"{self.SERVER_TESTS}/{name}.java"
                 selection = self.candidate([path])
-                self.assertEqual(["m3"], selection["groups"])
-                self.assertEqual(tasks, selection["tasks"]["m3"])
+                self.assertEqual([group], selection["groups"])
+                self.assertEqual(tasks, selection["tasks"][group])
                 self.assertNotIn("focused_tests", selection)
                 self.assertEqual([], selection["stage_tests"])
                 # Keep the broad fallback if a test starts supplying another suite.
@@ -571,14 +574,14 @@ class FocusedSelectionTest(unittest.TestCase):
                     self.assertTrue(self.candidate([path])["full"])
                 self.assertTrue(self.candidate([path, self.OWNER_CONTRACT])["full"])
 
-    def test_exact_m3_suites_have_no_direct_shell_or_workflow_consumers(self):
+    def test_exact_stage_suites_have_no_direct_shell_or_workflow_consumers(self):
         consumer_files = [
             *(ROOT / "scripts").rglob("*.sh"),
             *(ROOT / ".github/workflows").glob("*.yml"),
         ]
         for consumer in consumer_files:
             content = consumer.read_text(encoding="utf-8")
-            for suite in EXACT_M3_TEST_TASKS:
+            for suite in EXACT_STAGE_TEST_TASKS:
                 name = suite.rsplit(".", 1)[-1]
                 self.assertNotRegex(content, rf"\b{name}\b", str(consumer))
 

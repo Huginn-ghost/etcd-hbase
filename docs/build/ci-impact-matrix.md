@@ -27,6 +27,9 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M3PutRpcIT` | J30 |
 | `M3RangeComparisonIT` | J34、J35 |
 | `M3DeleteRpcIT` | J33、J34、J35 |
+| `M4LeaseBindingRpcIT` | J41 |
+| `M4LeaseKeepAliveRpcIT` | J42、J43 |
+| `M4LeaseRevokeRpcIT` | J43 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |

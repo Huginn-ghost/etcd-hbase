@@ -27,17 +27,20 @@ RUNNER_PATTERNS = {
 }
 
 
-# These independent IT suites have reviewed consumers. The M3 profiles run
+# These independent IT suites have reviewed consumers. Their profiles run
 # the complete classes and validate their evidence on the real backend.
-EXACT_M3_TEST_TASKS = {
-    "io.etcdhbase.server.M3DeleteRpcIT": {"J33", "J34", "J35"},
-    "io.etcdhbase.server.M3HistoryFailoverIT": {"J28.2"},
-    "io.etcdhbase.server.M3NestedRpcIT": {"J32"},
-    "io.etcdhbase.server.M3PutRpcIT": {"J30"},
-    "io.etcdhbase.server.M3RangeComparisonIT": {"J34", "J35"},
-    "io.etcdhbase.server.M3HistoryRpcIT": {"J28.2"},
-    "io.etcdhbase.server.M3RangeRpcIT": {"J34", "J35"},
-    "io.etcdhbase.server.M3SortComparisonIT": {"J35"},
+EXACT_STAGE_TEST_TASKS = {
+    "io.etcdhbase.server.M3DeleteRpcIT": ("m3", {"J33", "J34", "J35"}),
+    "io.etcdhbase.server.M3HistoryFailoverIT": ("m3", {"J28.2"}),
+    "io.etcdhbase.server.M3NestedRpcIT": ("m3", {"J32"}),
+    "io.etcdhbase.server.M3PutRpcIT": ("m3", {"J30"}),
+    "io.etcdhbase.server.M3RangeComparisonIT": ("m3", {"J34", "J35"}),
+    "io.etcdhbase.server.M3HistoryRpcIT": ("m3", {"J28.2"}),
+    "io.etcdhbase.server.M3RangeRpcIT": ("m3", {"J34", "J35"}),
+    "io.etcdhbase.server.M3SortComparisonIT": ("m3", {"J35"}),
+    "io.etcdhbase.server.M4LeaseBindingRpcIT": ("m4", {"J41"}),
+    "io.etcdhbase.server.M4LeaseKeepAliveRpcIT": ("m4", {"J42", "J43"}),
+    "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),
 }
 
 
@@ -208,13 +211,16 @@ def existing_runner_covers_full_suite(path: str, test: JavaTest, includes: Maven
     return False
 
 
-def has_exact_m3_route(root: Path, path: str, test: JavaTest, includes: MavenIncludes,
-                       routes: set[tuple[str, str]]) -> bool:
-    tasks = EXACT_M3_TEST_TASKS.get(test.classname)
-    if test.module != "server" or not tasks or routes != {("m3", task) for task in tasks}:
+def has_exact_stage_route(root: Path, path: str, test: JavaTest, includes: MavenIncludes,
+                          routes: set[tuple[str, str]]) -> bool:
+    registration = EXACT_STAGE_TEST_TASKS.get(test.classname)
+    if test.module != "server" or registration is None:
+        return False
+    group, tasks = registration
+    if routes != {(group, task) for task in tasks}:
         return False
     profile_overrides = {"J28.2": "m3-j28-history-public", "J30": "m3-public"}
-    expected_profiles = {profile_overrides.get(task, f"m3-{task.lower()}-public") for task in tasks}
+    expected_profiles = {profile_overrides.get(task, f"{group}-{task.lower()}-public") for task in tasks}
     return (includes.profiles(path, test.module, test.runner) == expected_profiles
             and not referenced_by_other_test(root, test, path))
 
@@ -239,7 +245,7 @@ def discover_direct_tests(
                 stage_checks.add(("m5", "J56.3"))
                 packaged.setdefault(test, set()).add("changed-packaged-integration-test")
             elif existing_runner_covers_full_suite(path, test, includes, routes):
-                if has_exact_m3_route(root, path, test, includes, routes):
+                if has_exact_stage_route(root, path, test, includes, routes):
                     covered.add(path)
             elif routes and all((group == "m5" and task in {"J50", "J52", "J53", "J54", "J55", "J57"})
                                 or group == "j36-proof" for group, task in routes):
