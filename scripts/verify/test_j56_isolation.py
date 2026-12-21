@@ -24,6 +24,9 @@ class J56IsolationTest(unittest.TestCase):
         scripts.mkdir(parents=True)
         for filename in ("m5.sh", "j09-locked.py", "build_process.py"):
             shutil.copyfile(SOURCE / "scripts/verify" / filename, scripts / filename)
+        seed = root / "scripts/dev/seed-j09-maven-cache.py"
+        seed.parent.mkdir(parents=True)
+        shutil.copyfile(SOURCE / "scripts/dev/seed-j09-maven-cache.py", seed)
         for filename in ("m5-report.py", "test_m5_report.py", "packaged-runtime.py", "runtime-image.py"):
             (scripts / filename).write_text("pass\n")
         (scripts / "maven-reproducible-build.py").write_text('''
@@ -37,6 +40,9 @@ with (root / ".artifacts/m0/j09/m0.lock").open("a") as lock:
     else:
         raise SystemExit("build ran without worktree lock")
 (root / "build-repository").write_text(os.environ["ETCD_HBASE_MAVEN_REPOSITORY"])
+seeded = root / ".artifacts/m0/j09/maven-repository/io/grpc/grpc-bom/1.84.1/grpc-bom-1.84.1.pom"
+if not seeded.is_file():
+    raise SystemExit("isolated repository was not seeded")
 barrier = pathlib.Path(os.environ["J56_TEST_BARRIER"])
 (barrier / root.name).touch()
 deadline = time.monotonic() + 15
@@ -66,7 +72,11 @@ with (root / ".artifacts/m0/j09/m0.lock").open("a") as lock:
         return root
 
     def start(self, root):
-        env = dict(os.environ, ETCD_HBASE_JDK21_HOME=str(root),
+        home = self.root / "home"
+        bom = home / ".m2/repository/io/grpc/grpc-bom/1.84.1/grpc-bom-1.84.1.pom"
+        bom.parent.mkdir(parents=True, exist_ok=True)
+        bom.write_text("shared")
+        env = dict(os.environ, HOME=str(home), ETCD_HBASE_JDK21_HOME=str(root),
                    ETCD_HBASE_MAVEN_REPOSITORY=str(self.root / "shared-unsafe"),
                    J56_TEST_BARRIER=str(self.barrier), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
         return subprocess.Popen(["bash", str(root / "scripts/verify/m5.sh"), "--scope", "public", "--task", "J56",
