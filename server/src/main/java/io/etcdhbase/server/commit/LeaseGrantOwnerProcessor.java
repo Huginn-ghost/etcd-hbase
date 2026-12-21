@@ -108,8 +108,13 @@ public final class LeaseGrantOwnerProcessor implements MutationForwardReceiver.M
     }
     Throwable cause = CompletionFailures.unwrapCompletion(failure);
     if (Boolean.getBoolean("etcdhbase.m4.debug.failures")) {
-      System.err.println("[M4 diagnostic] Lease Grant owner failure: " + cause.getClass().getName());
-      cause.printStackTrace(System.err);
+      String classification = "UNKNOWN";
+      if (cause instanceof LeaseGrantExecutor.RejectedBeforePreparation semantic) {
+        classification = semantic.reason().name();
+      } else if (cause instanceof BackendFailure backend) {
+        classification = backend.category().name();
+      }
+      System.err.println("[M4 diagnostic] lease_grant_failure=" + classification);
     }
     if (cause instanceof LeaseGrantExecutor.RejectedBeforePreparation semantic) {
       return persistSemanticRejection(binding, semantic.reason(), scope);

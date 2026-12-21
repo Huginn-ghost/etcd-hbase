@@ -5,5 +5,8 @@ COPY lib/ /app/lib/
 COPY --chmod=0644 classpath.txt runtime-dependencies.json release-status.json /app/
 COPY --chmod=0644 container.json /app/server.json
 COPY --chmod=0755 etcd-hbase /app/etcd-hbase
+RUN groupadd --gid 65532 etcd-hbase \
+    && useradd --uid 65532 --gid 65532 --no-create-home \
+        --home-dir /nonexistent --shell /usr/sbin/nologin --no-log-init etcd-hbase
 USER 65532:65532
 ENTRYPOINT ["/app/etcd-hbase"]

@@ -225,7 +225,7 @@ final class M3FreshTableCreator {
       if (!name.equals(plan.system().table())) {
         throw new IllegalArgumentException("unexpected M3 table");
       }
-      return withSystemCapabilityManifest(base, table);
+      return withSystemCapabilityManifest(plan, base, table);
     }
 
     TableDescriptorBuilder descriptor = TableDescriptorBuilder.newBuilder(base.descriptor());
@@ -242,7 +242,7 @@ final class M3FreshTableCreator {
   }
 
   private static PlannedHBaseTable withSystemCapabilityManifest(
-      PlannedHBaseTable planned, TableSchemaCandidate table) {
+      M3TableGroupPlan plan, PlannedHBaseTable planned, TableSchemaCandidate table) {
     List<SchemaCapability> capabilities =
         table.recordCategories().stream()
             .map(
@@ -252,11 +252,16 @@ final class M3FreshTableCreator {
                         SYSTEM_RECORD_CAPABILITY_VERSION,
                         OptionalInt.of(SYSTEM_RECORD_CAPABILITY_VERSION)))
             .toList();
+    TableDescriptor descriptor = planned.descriptor();
+    if (table.recordCategories().contains(
+        io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.COMPACTION)) {
+      descriptor = plan.system().withGcFencingCapability(
+          plan.system().withCompactionCapability(descriptor));
+    }
     String manifest = SchemaCapabilityManifest.of(capabilities).encode();
-    TableDescriptor descriptor =
-        TableDescriptorBuilder.newBuilder(planned.descriptor())
-            .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, manifest)
-            .build();
+    descriptor = TableDescriptorBuilder.newBuilder(descriptor)
+        .setValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE, manifest)
+        .build();
     return new PlannedHBaseTable(descriptor, planned.splitKeys());
   }
 

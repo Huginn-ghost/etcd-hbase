@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import tempfile
 import time
 
 
@@ -84,3 +85,100 @@ def run_logged(command, log_path, cwd, timeout=1200, environment=None, stderr_pa
                 failure = subprocess.CalledProcessError(code, command)
                 raise failure from cleanup_failure
         return code
+
+
+def run_captured(
+    command, cwd, timeout=1200, environment=None, *, capture_stdout=False,
+    capture_stderr=False, capture_combined=False, decode_text=False,
+    termination_grace=None,
+):
+    """Run one owned process group and return captured output."""
+    with ExitStack() as resources, termination_is_exception():
+        stdout = (
+            resources.enter_context(tempfile.TemporaryFile(mode="w+b"))
+            if capture_stdout else subprocess.DEVNULL
+        )
+        stderr = (
+            resources.enter_context(tempfile.TemporaryFile(mode="w+b"))
+            if capture_stderr else subprocess.DEVNULL
+        )
+        if capture_combined:
+            stdout = resources.enter_context(tempfile.TemporaryFile(mode="w+b"))
+            stderr = subprocess.STDOUT
+        if termination_grace is None:
+            termination_grace = min(5, max(0, timeout))
+        process = subprocess.Popen(
+            command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+            stdout=stdout, stderr=stderr, start_new_session=True,
+        )
+        try:
+            code = process.wait(timeout=timeout)
+        except BaseException as failure:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                raise failure from cleanup_failure
+            raise
+        stdout_value, stderr_value = _captured_output(stdout, stderr, decode_text)
+        cleanup_failure = None
+        if code:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as failure:
+                cleanup_failure = failure
+        result = subprocess.CompletedProcess(
+            command, code,
+            stdout_value if capture_stdout or capture_combined else None,
+            stderr_value if capture_stderr else None,
+        )
+        if cleanup_failure is not None:
+            raise _command_failure(result) from cleanup_failure
+        return result
+
+
+def run_to_stream(
+    command, cwd, output, timeout=1200, environment=None, termination_grace=None,
+):
+    """Run one owned process group with stdout and stderr captured in a stream."""
+    if termination_grace is None:
+        termination_grace = min(5, max(0, timeout))
+    with termination_is_exception():
+        process = subprocess.Popen(
+            command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            code = process.wait(timeout=timeout)
+        except BaseException as failure:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                raise failure from cleanup_failure
+            raise
+        if code:
+            try:
+                stop_group(process, grace=termination_grace)
+            except BaseException as cleanup_failure:
+                raise _command_failure(
+                    subprocess.CompletedProcess(command, code),
+                ) from cleanup_failure
+        return subprocess.CompletedProcess(command, code)
+
+
+def _command_failure(result):
+    failure = subprocess.CalledProcessError(result.returncode, result.args)
+    failure.stdout = result.stdout
+    failure.stderr = result.stderr
+    return failure
+
+
+def _captured_output(stdout, stderr, decode_text):
+    values = []
+    for stream in (stdout, stderr):
+        if not hasattr(stream, "seek"):
+            values.append(None)
+            continue
+        stream.seek(0)
+        value = stream.read()
+        values.append(value.decode("utf-8", errors="replace") if decode_text else value)
+    return tuple(values)

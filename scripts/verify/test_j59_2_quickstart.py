@@ -246,6 +246,17 @@ class J59QuickstartTest(unittest.TestCase):
         self.assertTrue(endpoint["credential_versions"])
         self.assertEqual("local", auth["endpoint_bindings"][0]["table_group_id"])
 
+    def test_secure_profile_binds_only_builtin_provider_factories(self) -> None:
+        server = parse_json(CONFIGS / "secure-server.json")
+        auth = server["authentication"]
+        selected = {
+            server["table_groups"][0]["identity_provider_id"],
+            auth["auth_control"]["provider_id"],
+            *(binding["provider_id"] for binding in auth["endpoint_bindings"]),
+            *(identity["provider_id"] for identity in auth["background_identities"]),
+        }
+        self.assertEqual({"hbase"}, selected)
+
     def test_secure_inventory_uses_durable_table_group_identity(self) -> None:
         server = parse_json(CONFIGS / "secure-server.json")
         endpoint_cluster_id = server["authentication"]["client_profiles"][0]["cluster_id"]

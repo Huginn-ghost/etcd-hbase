@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryConfiguration;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapRegistryRecord;
 import io.etcdhbase.admin.bootstrap.registry.BootstrapTargetBinding;
@@ -46,6 +47,25 @@ class M3FreshTableCreatorTest {
               .getValue(SchemaCapabilityManifest.DESCRIPTOR_ATTRIBUTE));
       assertEquals(plan.source().fingerprint(), created.planFingerprint());
     }
+  }
+
+  @Test
+  void freshCompactionCategoryAlsoWritesTheRequiredDescriptorFormat() throws Exception {
+    ObjectNode tree = InitializationFixtures.example("native-cell-versions.json", "m3_plan");
+    ObjectNode group = (ObjectNode) tree.withArray("table_groups").get(0);
+    ((ObjectNode) group.get("system_table")).withArray("record_categories")
+        .add("RESULT")
+        .add("COMPACTION");
+    var plan = M3TableGroupPlan.from(
+        TableGroupPlanFactory.create(InitializationFixtures.load(tree), "local", null));
+    var admin = new MemoryAdmin();
+
+    M3FreshTableCreator.create(plan, admin);
+
+    TableDescriptor descriptor = admin.descriptors.get(plan.system().table());
+    assertTrue(plan.system().supportsCompaction(descriptor));
+    assertTrue(plan.system().supportsGcFencing(descriptor));
+    assertSystemCapabilityManifest(plan, descriptor);
   }
 
   @Test
