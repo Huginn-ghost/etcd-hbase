@@ -16,34 +16,53 @@ SEED = importlib.util.module_from_spec(SEED_SPEC)
 SEED_SPEC.loader.exec_module(SEED)
 
 
+def run_locked(command, environment, lock):
+    process = subprocess.Popen(command, cwd=ROOT, env=environment, start_new_session=True,
+                               pass_fds=(lock.fileno(),))
+    try:
+        code = process.wait()
+    except BaseException:
+        stop_group(process, grace=45)
+        raise
+    if code:
+        stop_group(process, grace=45)
+    return code
+
+
+def prepare_offline_repository(source, repository, lock_path, environment, lock):
+    target = repository.resolve()
+    if repository.is_symlink() and target != lock_path.resolve().with_name(repository.name):
+        raise ValueError("linked Maven repository must share its worktree lock")
+    if not source.is_dir():
+        raise ValueError("offline J56 build has no restored Maven repository")
+    if source != target:
+        SEED.seed(source, target)
+    environment["ETCD_HBASE_MAVEN_REPOSITORY"] = str(target)
+    check = [str(ROOT / "scripts/dev/ensure-maven-dependencies.sh"), "--check-only"]
+    if run_locked(check, environment, lock):
+        raise ValueError("isolated Maven repository failed offline completeness verification")
+
+
 def main(command):
     if not command:
         raise ValueError("a locked command is required")
     directory = ROOT / ".artifacts/m0/j09"
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "m0.lock").open("a") as lock, termination_is_exception():
+    lock_path = directory / "m0.lock"
+    with lock_path.open("a") as lock, termination_is_exception():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("another public M0 build owns this worktree") from None
-        isolated_repository = directory / "maven-repository"
-        shared_repository = Path.home() / ".m2/repository"
-        if shared_repository.is_dir():
-            SEED.seed(shared_repository, isolated_repository)
-        elif os.environ.get("MAVEN_CI_OFFLINE", "false") == "true":
-            raise ValueError("offline J56 build has no restored Maven repository")
-        environment = dict(os.environ,
-                           ETCD_HBASE_MAVEN_REPOSITORY=str(isolated_repository))
-        process = subprocess.Popen(command, cwd=ROOT, env=environment, start_new_session=True,
-                                   pass_fds=(lock.fileno(),))
-        try:
-            code = process.wait()
-        except BaseException:
-            stop_group(process, grace=45)
-            raise
-        if code:
-            stop_group(process, grace=45)
-        return code
+        repository = directory / "maven-repository"
+        environment = os.environ.copy()
+        if environment.get("MAVEN_CI_OFFLINE") == "true":
+            source = Path(environment.get("ETCD_HBASE_MAVEN_REPOSITORY")
+                          or Path.home() / ".m2/repository").resolve()
+            prepare_offline_repository(source, repository, lock_path, environment, lock)
+        else:
+            environment["ETCD_HBASE_MAVEN_REPOSITORY"] = str(repository)
+        return run_locked(command, environment, lock)
 
 
 if __name__ == "__main__":
