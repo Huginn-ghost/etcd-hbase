@@ -68,7 +68,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     this(providerFactory, connections, scope, providerId, maximumContainers, 0);
   }
 
-  public ProviderSessionIdentityManager(Supplier<HBaseBackendIdentityProvider> providerFactory,
+  public ProviderSessionIdentityManager(Supplier<? extends BackendIdentityProvider> providerFactory,
       HBaseConnectionRouter connections, AuthenticationScope scope, String providerId,
       int maximumContainers, int maximumIdleActivations) {
     this.providerFactory = Objects.requireNonNull(providerFactory, "providerFactory");
