@@ -571,7 +571,11 @@ def static_policy(root=ROOT):
     settings = ET.parse(root / "build/maven-settings-public.xml").getroot()
     namespace = {"m": "http://maven.apache.org/SETTINGS/1.2.0"}
     mirrors = settings.findall("m:mirrors/m:mirror", namespace)
-    if len(mirrors) != 1 or mirrors[0].findtext("m:url", "", namespace) != "https://repo.maven.apache.org/maven2" or mirrors[0].findtext("m:mirrorOf", "", namespace) != "*" or settings.findall("m:servers", namespace):
+    if (len(mirrors) != 1
+            or mirrors[0].findtext("m:url", "", namespace)
+                != "https://maven-central.storage-download.googleapis.com/maven2"
+            or mirrors[0].findtext("m:mirrorOf", "", namespace) != "*"
+            or settings.findall("m:servers", namespace)):
         raise ValueError("public Maven settings must use only Central without credentials")
     runtime = lock["runtimeImage"]
     if runtime["javaRelease"] != lock["jdk"]["release"] or runtime["platform"] != "linux/amd64" or not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime["platformDigest"]) or not runtime["reference"].endswith("@" + runtime["platformDigest"]):
