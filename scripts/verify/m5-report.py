@@ -1674,6 +1674,31 @@ def _validate_all(registered: dict[str, dict[str, object]]) -> None:
         raise ReportError("M5 --all is unavailable; missing task profiles: " + ", ".join(missing))
 
 
+J52_SHARD_SUITES = {
+    "physical": "io.etcdhbase.server.J52PhysicalCompactIT",
+    "recovery": "io.etcdhbase.server.J52PhysicalCompactRecoveryIT",
+}
+
+
+def j52_shard_task(task: dict[str, object], shard: str) -> dict[str, object]:
+    if shard == "full":
+        return task
+    if task.get("task") != "J52" or not isinstance(shard, str) or shard not in {"storage", *J52_SHARD_SUITES}:
+        raise ReportError("invalid J52 validation shard")
+    tests = task["tests"]
+    for classname in J52_SHARD_SUITES.values():
+        matching = [entry for entry in tests if entry["class"] == classname]
+        if len(matching) != 1 or matching[0]["module"] != "server" or matching[0]["kind"] != "failsafe":
+            raise ReportError(f"J52 shard requires a registered server Failsafe suite: {classname}")
+    if shard == "storage":
+        selected = [entry for entry in tests if entry["class"] not in J52_SHARD_SUITES.values()]
+        if not any(entry["module"] == "hbase" and entry["kind"] == "failsafe" for entry in selected):
+            raise ReportError("J52 storage shard must cover the HBase module")
+    else:
+        selected = [entry for entry in tests if entry["class"] == J52_SHARD_SUITES[shard]]
+    return {**task, "tests": selected}
+
+
 def _maven_selectors(task: dict[str, object]) -> tuple[str, str]:
     if task.get("task") == "J56":
         raise ReportError("J56 is package-only and has no Maven test selectors")
@@ -1745,8 +1770,8 @@ def _java_version(repo: Path) -> str:
     return (result.stderr or result.stdout).strip().splitlines()[0]
 
 
-def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
-    task = _load_task(task_id, repo / "testkit/cases/m5")
+def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path, shard: str = "full") -> None:
+    task = j52_shard_task(_load_task(task_id, repo / "testkit/cases/m5"), shard)
     if scope != "public":
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
@@ -1807,6 +1832,8 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "real cross-process cache invalidation and target-environment acceptance",
         ]
     if task_id == "J52":
+        if shard != "full":
+            run["j52_shard"] = shard
         run["unverified"] = [
             "production-environment management authorization and deployment-specific mTLS configuration",
             "target-environment acceptance and HFile space reclamation",
@@ -2286,7 +2313,9 @@ def verify_reports(repo: Path, task_id: str, artifact_root: Path,
         raise ReportError("M5 test reports cannot be accepted without a successful Maven command")
     if task_id == "J57":
         run["rpo_rto_measurements"] = _verify_j57_measurements(repo, run, artifact_root)
-    if task_id == "J52":
+    shard = run.get("j52_shard", "full")
+    task = j52_shard_task(task, shard)
+    if task_id == "J52" and shard in {"full", "storage"}:
         _verify_j52_oracle(commands, artifact_root)
     reports_root = artifact_root / "reports"
     if reports_root.exists():
@@ -2367,8 +2396,13 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
         if exit_code == 0 and not succeeded:
             raise ReportError("J56 package run cannot pass with missing or misleading evidence")
         return
+    shard = run.get("j52_shard", "full")
+    if shard != "full" and (task_id != "J52" or not isinstance(shard, str)
+                            or shard not in {"storage", *J52_SHARD_SUITES}):
+        raise ReportError("invalid J52 run shard")
+    requires_native_oracle = task_id == "J52" and shard in {"full", "storage"}
     required_commands = (J57_COMMANDS if task_id == "J57" else
-                         COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set()))
+                         COMMANDS | ({"native-oracle"} if requires_native_oracle else set()))
     if run.get("task") == "J54":
         required_commands |= {"etcdctl-install", "etcdctl-version"}
     if task_id in J56_RUNTIME_PACKAGE_TASKS:
@@ -2391,7 +2425,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
         and (task_id not in J56_RUNTIME_PACKAGE_TASKS
              or isinstance(run.get("package_input"), dict))
     )
-    run["status"] = "passed" if succeeded else "failed"
+    success_status = "passed" if shard == "full" else "shard-passed"
+    run["status"] = success_status if succeeded else "failed"
     run["process_exit_code"] = exit_code
     run["missing_commands"] = missing
     run["failed_commands"] = failed
@@ -2417,6 +2452,7 @@ def main() -> int:
     parser.add_argument("--scope")
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--package-root", type=Path)
+    parser.add_argument("--j52-shard", choices=("full", "storage", *J52_SHARD_SUITES), default="full")
     parser.add_argument("--run-file", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--exit-code", type=int)
@@ -2440,13 +2476,13 @@ def main() -> int:
             print("All M5 task profiles are registered")
         elif arguments.maven_selectors:
             task = _load_task(_legal_task(arguments.maven_selectors), REGISTRY)
-            surefire, failsafe = _maven_selectors(task)
+            surefire, failsafe = _maven_selectors(j52_shard_task(task, arguments.j52_shard))
             print(f"{surefire}\t{failsafe}")
         elif arguments.init_run:
             if not arguments.task or not arguments.scope or not arguments.artifact_root:
                 raise ReportError("--init-run needs --task, --scope, and --artifact-root")
             init_run(REPO, _legal_task(arguments.task), arguments.scope,
-                     arguments.artifact_root.resolve())
+                     arguments.artifact_root.resolve(), arguments.j52_shard)
         elif arguments.record_command:
             required = (arguments.run_file, arguments.name, arguments.exit_code,
                         arguments.started_at, arguments.finished_at, arguments.stdout,

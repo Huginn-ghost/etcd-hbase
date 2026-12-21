@@ -2,6 +2,10 @@ name: "M3 · KV/Range/Txn 与恢复集成"
 on:
   workflow_call:
     inputs:
+      unit_test_provider:
+        description: Full Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -56,6 +60,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J28.2
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J28.2 --artifact-root .artifacts/m3/ci
   j30:
@@ -93,6 +98,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J30
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J30 --artifact-root .artifacts/m3/ci
   j31:
@@ -130,6 +136,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J31
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J31 --artifact-root .artifacts/m3/ci
   j32:
@@ -167,6 +174,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J32
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J32 --artifact-root .artifacts/m3/ci
   j33:
@@ -204,6 +212,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J33
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J33 --artifact-root .artifacts/m3/ci
   j34:
@@ -241,6 +250,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J34
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J34 --artifact-root .artifacts/m3/ci
   j35:
@@ -278,6 +288,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J35
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J35 --artifact-root .artifacts/m3/ci
 

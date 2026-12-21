@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 
 
 import ci_impact_observation as observation
+import ci_specialized_units as specialized_units
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -532,6 +533,8 @@ class FocusedSelectionTest(unittest.TestCase):
     def test_exact_m3_suites_keep_every_registered_runner(self):
         suites = {
             "M3SortComparisonIT": ["J35"],
+            "M3NestedRpcIT": ["J32"],
+            "M3HistoryRpcIT": ["J28.2"],
             "M3RangeRpcIT": ["J34", "J35"],
         }
         for name, tasks in suites.items():
@@ -554,7 +557,7 @@ class FocusedSelectionTest(unittest.TestCase):
         ]
         for consumer in consumer_files:
             content = consumer.read_text(encoding="utf-8")
-            for name in ("M3SortComparisonIT", "M3RangeRpcIT"):
+            for name in ("M3SortComparisonIT", "M3RangeRpcIT", "M3NestedRpcIT", "M3HistoryRpcIT"):
                 self.assertNotRegex(content, rf"\b{name}\b", str(consumer))
 
     def test_unreviewed_m3_integration_test_keeps_full_scope(self):
@@ -1611,6 +1614,41 @@ class UnitTestProviderTest(unittest.TestCase):
         self.assertIn("needs: plan", j09)
         self.assertNotIn("shared-unit-tests", j09)
         self.assertNotIn("maven_cache_key:", j09)
+
+    def test_specialized_unit_plan_preserves_registry_and_m4_environment_test(self):
+        cases = [
+            ("m3", "J28.2", "m3-j28-history-public", 1),
+            ("m3", "J31", "m3-j31-public", 8),
+            ("m3", "J32", "m3-j32-public", 12),
+            ("m3", "J33", "m3-j33-public", 16),
+            ("m3", "J34", "m3-j34-public", 20),
+            ("m3", "J35", "m3-j35-public", 23),
+            *(( "m4", f"J{task}", f"m4-j{task}-public", count)
+              for task, count in zip(range(40, 46), (19, 17, 16, 8, 11, 5))),
+        ]
+        for stage, task, profile, count in cases:
+            with self.subTest(stage=stage, task=task):
+                selected = specialized_units.select_units(ROOT, stage, task, {profile}, "j09")
+                self.assertEqual(count, len(selected))
+                self.assertEqual([], specialized_units.select_units(ROOT, stage, task, {profile}, "none"))
+                self.assertEqual([], specialized_units.select_units(
+                    ROOT, stage, task, {profile, "other"}, "shared-unit-tests"))
+                if stage == "m4":
+                    self.assertIn(specialized_units.WATCH_GO_INTEROP, selected)
+        self.assertEqual([], specialized_units.select_units(
+            ROOT, "m3", "J30", {"m3-public", "m3-hbase-local", "m3-init-local"}, "j09"))
+
+    def test_specialized_unit_profile_rejects_changes_beyond_failsafe(self):
+        namespace = 'xmlns="http://maven.apache.org/POM/4.0.0"'
+        for other_settings in (
+            "<dependencies/>",
+            "<activation/>",
+            "<properties><caseFlag>true</caseFlag></properties>",
+            "<build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId></plugin></plugins></build>",
+        ):
+            with self.subTest(profile=other_settings):
+                profile = ET.fromstring(f"<profile {namespace}><id>test</id>{other_settings}</profile>")
+                self.assertFalse(specialized_units.profile_only_configures_failsafe(profile))
 
     def test_j10_narrows_only_when_the_summary_requires_a_full_unit_provider(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

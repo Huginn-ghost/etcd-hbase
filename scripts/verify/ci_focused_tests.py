@@ -30,6 +30,8 @@ RUNNER_PATTERNS = {
 # These independent IT suites have reviewed consumers. The M3 profiles run
 # the complete classes and validate their evidence on the real backend.
 EXACT_M3_TEST_TASKS = {
+    "io.etcdhbase.server.M3NestedRpcIT": {"J32"},
+    "io.etcdhbase.server.M3HistoryRpcIT": {"J28.2"},
     "io.etcdhbase.server.M3RangeRpcIT": {"J34", "J35"},
     "io.etcdhbase.server.M3SortComparisonIT": {"J35"},
 }
@@ -207,7 +209,8 @@ def has_exact_m3_route(root: Path, path: str, test: JavaTest, includes: MavenInc
     tasks = EXACT_M3_TEST_TASKS.get(test.classname)
     if test.module != "server" or not tasks or routes != {("m3", task) for task in tasks}:
         return False
-    expected_profiles = {f"m3-{task.lower()}-public" for task in tasks}
+    expected_profiles = {"m3-j28-history-public" if task == "J28.2"
+                         else f"m3-{task.lower()}-public" for task in tasks}
     return (includes.profiles(path, test.module, test.runner) == expected_profiles
             and not referenced_by_other_test(root, test, path))
 

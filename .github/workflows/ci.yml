@@ -331,6 +331,7 @@ jobs:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m3_tasks }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   m4:
     name: M4 · Lease 生命周期与 Watch 流
@@ -341,6 +342,7 @@ jobs:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m4_tasks }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   m5:
     name: M5 · 认证、回收与生命周期
@@ -353,6 +355,7 @@ jobs:
       selected_tasks: ${{ needs.plan.outputs.m5_tasks }}
       packaged_tests: ${{ needs.plan.outputs.packaged_tests }}
       stage_tests: ${{ needs.plan.outputs.stage_tests }}
+      parallel_j52: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
 
   j53-1:
     name: J53.1 · 后台 GC 调度与准备闭包回收

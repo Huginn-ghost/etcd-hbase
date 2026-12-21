@@ -276,6 +276,10 @@ elif [[ "$task" == J47 ]]; then
   maven_command=maven-verify
   maven_extra_args=(-Dtest=WatchHistoryReplayTest,WatchStreamTest,WatchGatewayTest,EventHistoryWorkerTest,M3TableGroupRuntimeWorkerLifecycleTest,SealedEventCursorTest,M3RuntimeConfigurationTest -Dit.test=J47WatchReplayGcIT,M4WatchRpcIT#pinnedGoClientVerifiesHalfCloseAndDeadlineLifecycleOnBothLayouts+pinnedGoClientVerifiesRuntimeShutdownCancelsHalfClosedWatchOnBothLayouts+pinnedGoClientVerifiesRegistrationDiscoveryLifecycleOnBothLayouts+pinnedGoClientVerifiesCombinedLeaseAndWatchReplayLoadOnBothLayouts -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false)
 fi
+unit_selector="$(python3 scripts/verify/ci_specialized_units.py m4 "$task" "$maven_profile" "${CI_FULL_UNIT_PROVIDER:-none}")"
+if [[ -n "$unit_selector" ]]; then
+  maven_extra_args+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
 run_logged "$maven_command" maven.log maven.stderr.log scripts/dev/mvn21.sh -B -ntp \
   -pl server -am clean "$maven_goal" -P"$maven_profile" "${maven_extra_args[@]}"
 

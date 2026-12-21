@@ -22,6 +22,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
 | `M3SortComparisonIT`、`M3RangeRpcIT` | 分别执行 J35、J34 与 J35。要求报告登记和 Maven profile 均与预期一致，且无其他 Java 测试引用该类。共享引用、配置变更与不完整差异继续使用原回退规则。 |
+| `M3NestedRpcIT`、`M3HistoryRpcIT` | 分别执行 J32 和 J28.2。共享引用、配置变更与不完整差异继续使用原回退规则。 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
@@ -100,6 +101,10 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。
 
 已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。部分重复工作可以在保留完整门禁的前提下合并。J10 在汇总要求 J09 或共享任务提供完整 UT 时只执行四个必选 UT 类，仍运行并校验 HBase 探针。手动运行 J10 默认执行完整原命令。J11 和 M1 同时被选中时共用一次相同 profile 的干净 Maven 执行，各自校验其报告。M1 的独立门禁要求共用任务成功，并且报告对应当前 checkout。任一任务单独选中时仍可独立执行。J57.1 一次打包后启动两个独立的真实 CLI 进程，分别核对 plan、status 和文件副作用。
+
+M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。M4 仍在这些任务中执行依赖任务运行目录的 Go 互通测试。J30、J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
+
+普通 PR 如果选中 J52，且没有额外整类测试计划，会将既有 J52 套件分别放在 storage、physical 和 recovery 三个 runner。三份报告各自校验实际运行的方法，任一分片失败、取消或缺失都阻止 J52 通过。阶段验收、合并队列和附带额外测试计划仍使用完整 J52 runner。
 
 整轮耗时取决于 J09、慢任务和 runner 排队，收益以 CI 实测为准。
 

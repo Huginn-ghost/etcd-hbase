@@ -715,10 +715,24 @@ def ci_orchestration_policy(root, content=None):
 
     _shared_storage_validation_policy(root, jobs)
 
+    for group in ("m3", "m4"):
+        workflow = (root / CI_WORKFLOW_CALLS[group]).read_text()
+        consumers = workflow_job_blocks(workflow)
+        if ("unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}" not in jobs[group]
+                or any("CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}" not in block
+                       for block in consumers.values() if f"scripts/verify/{group}.sh" in block)):
+            raise ValueError(f"{group} must derive its complete UT provider from the CI plan")
+
     m5 = jobs["m5"]
     if "      packaged_tests: " + dollar + "{{ needs.plan.outputs.packaged_tests }}\n" not in m5:
         raise ValueError("M5 must receive the planned packaged test list")
     m5_workflow = workflow_job_blocks((root / CI_WORKFLOW_CALLS["m5"]).read_text())
+    j52 = m5_workflow["j52"]
+    if ("""shard: ${{ fromJSON(inputs.parallel_j52 && inputs.stage_tests == '[]' && '["storage","physical","recovery"]' || '["full"]') }}"""
+            not in j52 or "fail-fast: false" not in j52 or 'J52_SHARD: ${{ matrix.shard }}' not in j52
+            or "parallel_j52: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}" not in m5
+            or '--j52-shard "$J52_SHARD"' not in j52):
+        raise ValueError("J52 must execute all registered shards or use the full runner for additional suites")
     packaged_job = m5_workflow["j56_3"]
     if ("PACKAGED_TESTS: " + dollar + "{{ inputs.packaged_tests }}" not in packaged_job
             or "--j56-package-root" not in packaged_job

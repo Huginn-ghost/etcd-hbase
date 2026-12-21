@@ -81,7 +81,12 @@ elif [[ "$M3_TASK" == J28.2 ]]; then
 else
   profiles='m3-j35-public'
 fi
-scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -P"$profiles" \
+maven=(scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -P"$profiles")
+unit_selector="$(python3 scripts/verify/ci_specialized_units.py m3 "$M3_TASK" "$profiles" "${CI_FULL_UNIT_PROVIDER:-none}")"
+if [[ -n "$unit_selector" ]]; then
+  maven+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}" \
   > "$artifact_root/maven.log" 2>&1 || {
   tail -n 120 "$artifact_root/maven.log" >&2
   exit 1

@@ -529,6 +529,9 @@
     </profile>
     <profile>
       <id>m5-j52-public</id>
+      <properties>
+        <j52.hbase.requireTests>true</j52.hbase.requireTests>
+      </properties>
       <build>
         <plugins>
           <plugin>
@@ -536,7 +539,7 @@
             <artifactId>maven-failsafe-plugin</artifactId>
             <configuration>
               <skipITs>false</skipITs>
-              <failIfNoTests>true</failIfNoTests>
+              <failIfNoTests>${j52.hbase.requireTests}</failIfNoTests>
               <includes combine.self="override">
                 <include>**/J52HistoryCollectionIT.java</include>
                 <include>**/HBaseSystemRecordRetirementIT.java</include>
