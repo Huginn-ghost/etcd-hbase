@@ -1,0 +1,31 @@
+name: Restore Maven dependency snapshot
+description: Restore a Maven repository snapshot by its producer-issued immutable key.
+inputs:
+  key:
+    description: Complete Maven snapshot key from the preparation job.
+    required: true
+  restore-keys:
+    description: Optional ordered restore prefixes for independent Maven consumers.
+    required: false
+outputs:
+  cache-hit:
+    description: Whether the exact Maven snapshot was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-matched-key:
+    description: The exact key of the restored snapshot, if any.
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+runs:
+  using: composite
+  steps:
+    - name: Restore exact Maven dependency snapshot
+      id: restore
+      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+      with:
+        path: ~/.m2/repository
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - name: Restore the independent Maven Wrapper distribution cache
+      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+      with:
+        path: ~/.m2/wrapper/dists
+        key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}

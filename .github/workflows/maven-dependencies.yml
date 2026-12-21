@@ -2,6 +2,10 @@ name: "CI · Java 21 与 Maven 公共依赖准备"
 
 on:
   workflow_call:
+    outputs:
+      maven_cache_key:
+        description: Complete key of the checked Maven repository snapshot.
+        value: ${{ jobs.prepare.outputs.maven_cache_key }}
 
 permissions:
   contents: read
@@ -11,6 +15,8 @@ jobs:
     name: 准备 Java 21 与 Maven 公共依赖缓存
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      maven_cache_key: ${{ steps.verified-snapshot.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,25 +33,73 @@ jobs:
       - name: Verify the locked Temurin JDK archive checksum
         run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
-        id: java-cache
         with:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
+      - name: 生成不可变 Maven 快照 key
+        id: snapshot-key
+        env:
+          CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || format('run-{0}', github.run_id) }}
+          CACHE_FINGERPRINT: ${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', '.github/workflows/maven-dependencies.yml') }}
+        run: |
+          prefix="maven-v1-${RUNNER_OS}-${RUNNER_ARCH}-${CACHE_SCOPE}-${CACHE_FINGERPRINT}"
+          printf 'fingerprint=%s\n' "$CACHE_FINGERPRINT" >> "$GITHUB_OUTPUT"
+          printf 'key=%s\n' "$prefix" >> "$GITHUB_OUTPUT"
+          printf 'repair_key=%s-repair-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: 恢复 Maven Wrapper 发行包缓存
+        id: wrapper-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.m2/wrapper/dists
+          key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+      - name: 恢复 Maven 公共依赖快照
+        id: maven-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.snapshot-key.outputs.key }}
+          restore-keys: |
+            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ steps.snapshot-key.outputs.fingerprint }}-
+            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-
       - name: 验证缓存门禁与实际下载退避
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: python3 scripts/verify/test_maven_resilience.py
+      - name: 验证完整 key 的 Maven 缓存
+        id: exact-validation
+        if: steps.maven-cache.outputs.cache-matched-key == steps.snapshot-key.outputs.key
+        continue-on-error: true
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证并补全 Maven 依赖缓存
+        if: steps.maven-cache.outputs.cache-matched-key != steps.snapshot-key.outputs.key || steps.exact-validation.outcome != 'success'
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 选择已经验证的 Maven 快照 key
+        id: verified-snapshot
+        env:
+          EXACT_KEY: ${{ steps.snapshot-key.outputs.key }}
+          REPAIR_KEY: ${{ steps.snapshot-key.outputs.repair_key }}
+          MATCHED_KEY: ${{ steps.maven-cache.outputs.cache-matched-key }}
+          EXACT_CHECK: ${{ steps.exact-validation.outcome }}
+        run: |
+          verified_key="$EXACT_KEY"
+          if [[ "$MATCHED_KEY" == "$EXACT_KEY" && "$EXACT_CHECK" != success ]]; then
+            verified_key="$REPAIR_KEY"
+          fi
+          printf 'key=%s\n' "$verified_key" >> "$GITHUB_OUTPUT"
+      - name: 保存 Maven Wrapper 发行包缓存
+        if: steps.wrapper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.m2/wrapper/dists
+          key: maven-wrapper-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+      - name: 保存已验证的 Maven 依赖快照
+        if: steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.verified-snapshot.outputs.key }}

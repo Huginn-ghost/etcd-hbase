@@ -7,6 +7,10 @@ on:
         description: Result of the shared Maven preparation job.
         required: true
         type: string
+      maven_cache_key:
+        description: Complete key of the checked Maven repository snapshot.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -45,20 +49,21 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-          cache: maven
-          cache-read-only: true
-          cache-dependency-path: |
-            **/pom.xml
-            .mvn/maven.config
-            .mvn/wrapper/maven-wrapper.properties
-            build/dependency-lock.json
-            build/maven-settings-public.xml
-            scripts/dev/mvn21.sh
-            scripts/dev/maven-repository.sh
-            scripts/dev/prepare-maven-dependencies.py
-            .github/workflows/maven-dependencies.yml
-      - name: 验证当前 runner 的 Maven 缓存
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh
+      - name: 恢复已验证的 Maven 依赖快照
+        id: maven-cache
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
+      - name: 要求完整 Maven 快照命中
+        env:
+          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
+        run: |
+          if [[ "$CACHE_HIT" != true ]]; then
+            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
+            exit 1
+          fi
+      - name: 只读验证 Maven 快照完整度
+        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J08 契约及已编译 SPI 边界
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/j08.sh
       - name: 验证 J58.1 公共 API 边界检查器
