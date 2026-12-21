@@ -2,6 +2,7 @@
 """Build and verify the minimal provider outside the Maven reactor."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,10 @@ from build_process import stop_group, termination_is_exception
 ROOT = Path(__file__).resolve().parents[2]
 PROVIDER = ROOT / "examples/extensions/minimal-provider"
 CONSUMER = PROVIDER / "consumer"
+SEED_SPEC = importlib.util.spec_from_file_location(
+    "j09_maven_seed", ROOT / "scripts/dev/seed-j09-maven-cache.py")
+SEED = importlib.util.module_from_spec(SEED_SPEC)
+SEED_SPEC.loader.exec_module(SEED)
 SERVICE_PATH = "META-INF/services/io.etcdhbase.spi.identity.BackendIdentityProviderFactory"
 FACTORY_CLASS = "io.etcdhbase.example.minimal.MinimalProviderFactory"
 EXPECTED_TEST = "packagedProviderLoadsInForkedJvmAndPassesTckWithSecureHBase"
@@ -134,30 +139,6 @@ def provider_fixture_install_command(mvn, repository):
             "-DskipTests", "-DskipITs", f"-Dmaven.repo.local={repository}"]
 
 
-def seed_isolated_repository(source, destination):
-    source = source.expanduser().resolve(strict=True)
-    destination = destination.resolve(strict=False)
-    if not source.is_dir():
-        raise VerificationError("shared Maven repository is not a directory")
-    destination.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for path in source.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        relative = path.relative_to(source)
-        parts = tuple(part.lower() for part in relative.parts)
-        if parts[:2] == ("io", "etcdhbase") or any("snapshot" in part for part in parts):
-            continue
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(path, target)
-        except OSError:
-            shutil.copy2(path, target)
-        copied += 1
-    return copied
-
-
 def run(args):
     artifact_root = args.artifact_root.resolve()
     artifact_root.mkdir(parents=True, exist_ok=True)
@@ -176,7 +157,7 @@ def run(args):
     try:
         shared_repository = Path.home() / ".m2/repository"
         if shared_repository.is_dir():
-            seeded = seed_isolated_repository(shared_repository, repository)
+            seeded = SEED.seed(shared_repository, repository)
             print(f"PASS isolated Maven repository seed: files={seeded}", flush=True)
         elif os.environ.get("MAVEN_CI_OFFLINE", "false") == "true":
             raise VerificationError("offline isolated verification has no restored Maven repository")

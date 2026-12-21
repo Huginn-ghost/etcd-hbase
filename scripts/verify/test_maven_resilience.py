@@ -649,7 +649,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         self.assertIn("setup-java-${{ runner.os }}-x64-maven-wrapper-", legacy)
         self.assertLess(legacy_restore, online_repair)
 
-    def test_j09_seed_copies_only_external_releases_without_replacing_local_files(self):
+    def test_shared_seed_copies_only_external_releases_without_sharing_local_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, target = root / "shared", root / "isolated"
@@ -659,6 +659,8 @@ class MavenCachePolicyTest(unittest.TestCase):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("cached")
+            metadata = source / "org/example/b/1/_remote.repositories"
+            metadata.write_text("metadata")
             preserved = target / "io/grpc/grpc-bom/1/grpc-bom-1.pom"
             preserved.parent.mkdir(parents=True)
             preserved.write_text("local")
@@ -666,6 +668,9 @@ class MavenCachePolicyTest(unittest.TestCase):
             SEED.seed(source, target)
             self.assertEqual("local", preserved.read_text())
             self.assertEqual("cached", (target / "org/example/b/1/b.pom").read_text())
+            isolated_metadata = target / metadata.relative_to(source)
+            isolated_metadata.write_text("isolated update")
+            self.assertEqual("metadata", metadata.read_text())
             self.assertFalse((target / "io/etcdhbase").exists())
             self.assertFalse((target / "org/example/a/1-SNAPSHOT").exists())
             self.assertFalse((target / "org/example/b/1/b.pom.lastUpdated").exists())

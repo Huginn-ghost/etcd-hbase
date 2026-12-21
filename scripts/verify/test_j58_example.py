@@ -187,7 +187,7 @@ class J58ExamplePolicyTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(path.name.encode())
 
-        copied = VERIFY.seed_isolated_repository(source, destination)
+        copied = VERIFY.SEED.seed(source, destination)
 
         self.assertEqual(2, copied)
         self.assertEqual(public.read_bytes(),
