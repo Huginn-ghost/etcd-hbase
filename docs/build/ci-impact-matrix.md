@@ -109,6 +109,8 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 
 M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。M4 仍在这些任务中执行依赖任务运行目录的 Go 互通测试。J30 的报告只要求 Failsafe。在 J09 或共享任务提供完整 UT，且三个 J30 profile 均通过等价检查时，J30 保留测试编译、完整 Failsafe 和原生对照，由完整提供者执行 UT。J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
 
+同一 CI 选中多个 M3 专项时，锁定 Go 执行的完整测试报告通过当前运行的制品共享。每个专项核对报告所属 checkout，并继续验证分别登记的 Go 用例和各自的 Java、原生 etcd 与故障恢复证据。单个专项和手动运行仍独立执行 Go 测试。
+
 J28.2 在核对全部 fixture 及来源后，只构建一次锁定版本的历史校验工具，仍逐份重查全部历史。校验工具只用于当前运行，失败会阻断任务。
 
 普通 PR 如果选中 J52，且没有额外整类测试计划，会将既有 J52 套件分别放在 storage、physical 和 recovery 三个 runner。三份报告各自校验实际运行的方法，任一分片失败、取消或缺失都阻止 J52 通过。阶段验收、合并队列和附带额外测试计划仍使用完整 J52 runner。

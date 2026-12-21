@@ -45,18 +45,13 @@ PY
 )"
 run_id="$(basename "$artifact_root")"
 prefix="etcd-hbase-m3-test/$run_id/"
-export M3_ARTIFACT_ROOT="$artifact_root" M3_RUN_ID="$run_id" M3_SOURCE_COMMIT="$source_commit" M3_TASK="${tasks[0]}"
-if [[ "$M3_TASK" == J28.2 ]]; then export M3_HISTORY_ARTIFACT_ROOT="$artifact_root"; fi
-
 python3 scripts/verify/test_m3_report.py
 python3 scripts/verify/m3-report.py --validate-registry
 python3 scripts/verify/test_evidence.py
-python3 scripts/verify/go-module-lock.py
-scripts/dev/go-m0.sh test -count=1 -json ./... > "$artifact_root/go-test.jsonl" 2> "$artifact_root/go-test.stderr" || {
-  tail -n 100 "$artifact_root/go-test.jsonl" >&2
-  tail -n 100 "$artifact_root/go-test.stderr" >&2
-  exit 1
-}
+scripts/verify/m3-go-tests.sh "$artifact_root" "${M3_SHARED_GO_REPORT_DIR:-}"
+
+export M3_ARTIFACT_ROOT="$artifact_root" M3_RUN_ID="$run_id" M3_SOURCE_COMMIT="$source_commit" M3_TASK="${tasks[0]}"
+if [[ "$M3_TASK" == J28.2 ]]; then export M3_HISTORY_ARTIFACT_ROOT="$artifact_root"; fi
 if [[ "$M3_TASK" == J30 ]]; then
   scripts/dev/go-program.sh m3driver --scenario testkit/scenarios/m3-put.yaml \
     --native-data-dir "$artifact_root/native-data" --scope native-etcd --prefix "$prefix" \

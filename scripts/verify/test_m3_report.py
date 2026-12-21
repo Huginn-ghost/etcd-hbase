@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -33,6 +34,26 @@ def metadata(scope, layout=""):
 
 
 class M3ReportTest(unittest.TestCase):
+    def test_shared_go_report_requires_the_current_checkout_and_report_file(self):
+        repository = SCRIPT.resolve().parents[2]
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository)
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / "shared"
+            shared.mkdir()
+            output = Path(directory) / "task"
+            command = [str(SCRIPT.with_name("m3-go-tests.sh").resolve()), str(output), str(shared)]
+            checkout = shared / "checkout"
+            report = shared / "go-test.jsonl"
+            checkout.write_bytes(source)
+            self.assertNotEqual(0, subprocess.run(command, capture_output=True).returncode)
+            report.write_text('{"Action":"pass"}\n', encoding="utf-8")
+            checkout.write_bytes(b"0" * 40 + b"\n")
+            self.assertNotEqual(0, subprocess.run(command, capture_output=True).returncode)
+            self.assertFalse((output / report.name).exists())
+            checkout.write_bytes(source)
+            subprocess.run(command, check=True)
+            self.assertEqual(report.read_bytes(), (output / report.name).read_bytes())
+
     def test_history_gate_rejects_missing_cases_and_invalid_failover_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):

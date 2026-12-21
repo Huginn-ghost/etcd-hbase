@@ -474,6 +474,8 @@ def _maven_orchestration_policy(jobs):
 def _maven_group_job_policy(group, job_id, block):
     m5_dependencies = {"j56_2": ("j56",), "j56_3": ("j56", "j56_2")}
     dependency = m5_dependencies.get(job_id) if group == "m5" else None
+    if group == "m3":
+        dependency = ("shared-go",)
     condition_match = re.search(r"^    if: (.+)$", block, re.MULTILINE)
     condition = condition_match.group(1) if condition_match else ""
     needs_match = re.search(r"^    needs:\n((?:      - [^\n]+\n)+)", block, re.MULTILINE)
@@ -489,6 +491,14 @@ def _maven_group_job_policy(group, job_id, block):
     selection_condition = f"contains(fromJSON(inputs.selected_tasks), '{selected_task}')" if selected_task else None
     dependency_conditions = (("success()", *(f"needs.{name}.result == 'success'" for name in dependency))
                              if dependency else ())
+    if group == "m3":
+        dependency_conditions = (
+            "needs.shared-go.result == (fromJSON(inputs.selected_tasks)[1] != null && 'success' || 'skipped')",
+        )
+        required += (
+            "          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}\n",
+            "          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success'",
+        )
     gate = block.find(MAVEN_PREPARATION_GATE)
     restore = block.find(MAVEN_RESTORE_ACTION)
     checkout = block.find("uses: actions/checkout@")
