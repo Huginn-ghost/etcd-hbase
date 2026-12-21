@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from scripts.verify.m6.fault_proxy import FaultMode, FaultProxy, FaultRule, _ConnectionState
 

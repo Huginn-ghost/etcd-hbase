@@ -66,15 +66,14 @@ def _resolve_reference(schema: Mapping[str, Any], reference: str) -> Mapping[str
     return current
 
 
-def _validate_value(value: Any, rule: Mapping[str, Any], root: Mapping[str, Any], location: str) -> None:
+def _require_supported_rule(rule: Mapping[str, Any]) -> None:
     if set(rule) - _SUPPORTED_KEYWORDS:
         raise M6VerificationError("M6 schema contains an unsupported validation keyword")
+
+
+def _validate_scalar(value: Any, rule: Mapping[str, Any], location: str) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise M6VerificationError(f"{location} is not a finite number")
-    reference = rule.get("$ref")
-    if reference is not None:
-        _validate_value(value, _resolve_reference(root, reference), root, location)
-
     expected = rule.get("type")
     if expected is not None:
         types = expected if isinstance(expected, list) else [expected]
@@ -85,13 +84,6 @@ def _validate_value(value: Any, rule: Mapping[str, Any], root: Mapping[str, Any]
         raise M6VerificationError(f"{location} has an invalid value")
     if "enum" in rule and value not in rule["enum"]:
         raise M6VerificationError(f"{location} has an invalid value")
-    if "not" in rule:
-        try:
-            _validate_value(value, rule["not"], root, location)
-        except M6VerificationError:
-            pass
-        else:
-            raise M6VerificationError(f"{location} has a forbidden value")
     if "pattern" in rule and (not isinstance(value, str) or re.fullmatch(rule["pattern"], value) is None):
         raise M6VerificationError(f"{location} has an invalid format")
     if isinstance(value, str):
@@ -103,25 +95,44 @@ def _validate_value(value: Any, rule: Mapping[str, Any], root: Mapping[str, Any]
         if value < rule.get("minimum", float("-inf")) or value > rule.get("maximum", float("inf")):
             raise M6VerificationError(f"{location} is outside its allowed range")
 
-    if isinstance(value, dict):
-        required = rule.get("required", [])
-        missing = [key for key in required if key not in value]
-        if missing:
-            raise M6VerificationError(f"{location} is missing required fields")
-        properties = rule.get("properties", {})
-        if rule.get("additionalProperties") is False and set(value) - set(properties):
-            raise M6VerificationError(f"{location} contains unknown fields")
-        for key, member in value.items():
-            child_rule = properties.get(key)
-            if child_rule is not None:
-                _validate_value(member, child_rule, root, f"{location}.{key}")
-    if isinstance(value, list):
-        if len(value) < rule.get("minItems", 0) or len(value) > rule.get("maxItems", float("inf")):
-            raise M6VerificationError(f"{location} has an invalid number of items")
-        item_rule = rule.get("items")
-        if isinstance(item_rule, dict):
-            for index, item in enumerate(value):
-                _validate_value(item, item_rule, root, f"{location}[{index}]")
+
+def _validate_object_members(
+    value: dict[str, Any], rule: Mapping[str, Any], root: Mapping[str, Any], location: str
+) -> None:
+    required = rule.get("required", [])
+    missing = [key for key in required if key not in value]
+    if missing:
+        raise M6VerificationError(f"{location} is missing required fields")
+    properties = rule.get("properties", {})
+    if rule.get("additionalProperties") is False and set(value) - set(properties):
+        raise M6VerificationError(f"{location} contains unknown fields")
+    for key, member in value.items():
+        child_rule = properties.get(key)
+        if child_rule is not None:
+            _validate_value(member, child_rule, root, f"{location}.{key}")
+
+
+def _validate_array_items(
+    value: list[Any], rule: Mapping[str, Any], root: Mapping[str, Any], location: str
+) -> None:
+    if len(value) < rule.get("minItems", 0) or len(value) > rule.get("maxItems", float("inf")):
+        raise M6VerificationError(f"{location} has an invalid number of items")
+    item_rule = rule.get("items")
+    if isinstance(item_rule, dict):
+        for index, item in enumerate(value):
+            _validate_value(item, item_rule, root, f"{location}[{index}]")
+
+
+def _validate_composition(
+    value: Any, rule: Mapping[str, Any], root: Mapping[str, Any], location: str
+) -> None:
+    if "not" in rule:
+        try:
+            _validate_value(value, rule["not"], root, location)
+        except M6VerificationError:
+            pass
+        else:
+            raise M6VerificationError(f"{location} has a forbidden value")
 
     for alternative in rule.get("anyOf", []):
         try:
@@ -145,6 +156,23 @@ def _validate_value(value: Any, rule: Mapping[str, Any], root: Mapping[str, Any]
         then_rule = condition.get("then")
         if then_rule is not None:
             _validate_value(value, then_rule, root, location)
+
+
+def _validate_value(
+    value: Any, rule: Mapping[str, Any], root: Mapping[str, Any], location: str
+) -> None:
+    """Validate one value while dispatching scalar, collection and composition rules."""
+    _require_supported_rule(rule)
+    reference = rule.get("$ref")
+    if reference is not None:
+        _validate_value(value, _resolve_reference(root, reference), root, location)
+
+    _validate_scalar(value, rule, location)
+    if isinstance(value, dict):
+        _validate_object_members(value, rule, root, location)
+    if isinstance(value, list):
+        _validate_array_items(value, rule, root, location)
+    _validate_composition(value, rule, root, location)
 
 
 def _validate(kind: str, document: Any) -> dict[str, Any]:

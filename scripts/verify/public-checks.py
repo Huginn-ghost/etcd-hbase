@@ -10,7 +10,8 @@ from build_process import run_logged
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ("test_maven_lock.py", "test_j06_source.py", "test_j06_report.py", "test_evidence.py",
          "test_j25_report.py", "test_j26_report.py",
-         "test_go_module_lock.py", "test_api_matrix.py", "test_m0_spi.py", "test_delivery.py", "test_m0_delivery.py")
+         "test_go_module_lock.py", "test_api_matrix.py", "test_m0_spi.py", "test_delivery.py",
+         "test_m0_delivery.py", "m6/test_m6_common.py", "m6/test_m6_fault_proxy.py")
 
 
 def main():
@@ -20,6 +21,7 @@ def main():
     arguments.output.mkdir(parents=True, exist_ok=False)
     for name in TESTS:
         log = arguments.output / (name + ".log")
+        log.parent.mkdir(parents=True, exist_ok=True)
         if run_logged([sys.executable, str(ROOT / "scripts/verify" / name)], log, ROOT, timeout=60):
             print(log.read_text(), file=sys.stderr)
             raise ValueError("a public verification guard failed")

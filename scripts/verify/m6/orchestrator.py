@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import threading
@@ -60,7 +61,10 @@ class _StreamCapture:
 
     def drain(self, stream) -> None:
         while True:
-            chunk = stream.read(65536)
+            try:
+                chunk = stream.read(65536)
+            except (OSError, ValueError):
+                return
             if not chunk:
                 return
             self._total_bytes += len(chunk)
@@ -106,31 +110,100 @@ class SubprocessCommandRunner:
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       close_fds=True)
+                                       close_fds=True, start_new_session=os.name == "posix")
         except OSError as error:
             raise M6VerificationError("external command could not be started") from error
 
+        deadline = time.monotonic() + timeout
         stdout_capture = _StreamCapture(self._max_output_bytes)
         stderr_capture = _StreamCapture(self._max_output_bytes)
         stdout_thread = threading.Thread(target=stdout_capture.drain, args=(process.stdout,), daemon=True)
         stderr_thread = threading.Thread(target=stderr_capture.drain, args=(process.stderr,), daemon=True)
         stdout_thread.start()
         stderr_thread.start()
+        timed_out: subprocess.TimeoutExpired | None = None
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as error:
-            process.kill()
-            process.wait()
-            raise M6VerificationError("external command exceeded its deadline") from error
+            timed_out = error
+            self._terminate_process_group(process)
+            self._wait_after_termination(process)
+        except BaseException as error:
+            self._terminate_process_group(process)
+            self._wait_after_termination(process)
+            self._settle_capture(process, (stdout_thread, stderr_thread), deadline)
+            error.add_note("Subprocess command was interrupted and its process group was terminated.")
+            raise
         finally:
-            stdout_thread.join()
-            stderr_thread.join()
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.stderr is not None:
-                process.stderr.close()
+            if process.poll() is None or stdout_thread.is_alive() or stderr_thread.is_alive():
+                self._terminate_process_group(process)
+            self._settle_capture(process, (stdout_thread, stderr_thread), deadline)
+        if timed_out is not None:
+            raise M6VerificationError("external command exceeded its deadline") from timed_out
         return CommandResult(returncode, stdout_capture.bytes(), stderr_capture.bytes(),
                              stdout_capture.truncated or stderr_capture.truncated)
+
+    @staticmethod
+    def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                # Fall back to the direct process when the group has already been detached.
+                try:
+                    process.kill()
+                except (OSError, ProcessLookupError):
+                    pass
+        else:
+            try:
+                process.kill()
+            except (OSError, ProcessLookupError):
+                pass
+
+    @staticmethod
+    def _wait_after_termination(process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except (OSError, ProcessLookupError):
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    @classmethod
+    def _settle_capture(
+        cls,
+        process: subprocess.Popen[bytes],
+        threads: Sequence[threading.Thread],
+        deadline: float,
+    ) -> None:
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads):
+            if process.poll() is None:
+                cls._terminate_process_group(process)
+                cls._wait_after_termination(process)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            cleanup_deadline = time.monotonic() + 0.25
+            for thread in threads:
+                thread.join(max(0.0, cleanup_deadline - time.monotonic()))
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _validate_resource_name(value: str, label: str) -> str:
@@ -196,11 +269,11 @@ class ClusterHandle:
 
     def __init__(self, namespace: str, context: str, command_runner: CommandRunner | None = None,
                  *, command_timeout: float = 60.0, kubectl: str = "kubectl", helm: str = "helm") -> None:
-        self.namespace = _validate_namespace(namespace)
+        self._namespace = _validate_namespace(namespace)
         if (not isinstance(context, str) or not context.strip() or context.startswith("-") or
                 any(char.isspace() or ord(char) < 32 for char in context)):
             raise M6VerificationError("an explicit Kubernetes context is required")
-        self.context = context
+        self._context = context
         self._runner = command_runner or SubprocessCommandRunner()
         if (isinstance(command_timeout, bool) or not isinstance(command_timeout, (int, float)) or
                 not math.isfinite(command_timeout) or command_timeout <= 0):
@@ -232,6 +305,14 @@ class ClusterHandle:
                 "actions": list(self._cleanup_record["actions"]),
                 "errors": list(self._cleanup_record["errors"])}
 
+    @property
+    def namespace(self) -> str:
+        return self._namespace
+
+    @property
+    def context(self) -> str:
+        return self._context
+
     def _run(self, command: Sequence[str], *, timeout: float | None = None) -> bytes:
         actual_timeout = self._command_timeout if timeout is None else timeout
         if (isinstance(actual_timeout, bool) or not isinstance(actual_timeout, (int, float)) or
@@ -245,15 +326,15 @@ class ClusterHandle:
             raise M6VerificationError("cluster handle is closed")
 
     def _kubectl_command(self, arguments: Sequence[str]) -> list[str]:
-        return [self._kubectl, "--context", self.context, "--namespace", self.namespace, *arguments]
-
-    def _namespace_command(self) -> list[str]:
-        return [self._kubectl, "--context", self.context, "get", "namespace", self.namespace,
-                "--output=json"]
+        return [self._kubectl, "--context", self._context, "--namespace", self._namespace, *arguments]
 
     def verify_temporary_namespace(self) -> dict[str, object]:
+        return self._verify_temporary_namespace(self._namespace, self._context)
+
+    def _verify_temporary_namespace(self, namespace: str, context: str) -> dict[str, object]:
+        command = [self._kubectl, "--context", context, "get", "namespace", namespace, "--output=json"]
         try:
-            data = json.loads(self._run(self._namespace_command()))
+            data = json.loads(self._run(command))
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise M6VerificationError("namespace preflight returned invalid JSON") from error
         if not isinstance(data, dict):
@@ -261,7 +342,7 @@ class ClusterHandle:
         metadata = data.get("metadata", {})
         labels = metadata.get("labels", {}) if isinstance(metadata, dict) else {}
         status = data.get("status", {})
-        if not isinstance(metadata, dict) or metadata.get("name") != self.namespace:
+        if not isinstance(metadata, dict) or metadata.get("name") != namespace:
             raise M6VerificationError("namespace preflight returned the wrong resource")
         if not isinstance(labels, dict) or labels.get(NAMESPACE_LABEL) != NAMESPACE_LABEL_VALUE:
             raise M6VerificationError("namespace is not marked for temporary M6 use")
@@ -285,9 +366,14 @@ class ClusterHandle:
             raise M6VerificationError("values file contains sensitive content")
         timeout_text = f"{_timeout_seconds(timeout, 'deployment timeout')}s"
         self.verify_temporary_namespace()
-        self.register_cleanup("helm-release", partial(self._uninstall_helm_release, release))
+        namespace = self._namespace
+        context = self._context
+        self.register_cleanup(
+            "helm-release",
+            partial(self._uninstall_helm_release, release, namespace=namespace, context=context),
+        )
         command = [self._helm, "upgrade", "--install", release, str(chart_path),
-                   "--kube-context", self.context, "--namespace", self.namespace,
+                   "--kube-context", context, "--namespace", namespace,
                    "--values", str(values_path), "--wait", "--timeout", timeout_text]
         self._run(command, timeout=timeout)
 
@@ -330,10 +416,12 @@ class ClusterHandle:
             raise M6VerificationError(f"{label} must be a regular file")
         return candidate
 
-    def _uninstall_helm_release(self, release: str, timeout: float) -> None:
-        self.verify_temporary_namespace()
-        command = [self._helm, "uninstall", release, "--kube-context", self.context,
-                   "--namespace", self.namespace, "--wait", "--timeout",
+    def _uninstall_helm_release(
+        self, release: str, timeout: float, *, namespace: str, context: str
+    ) -> None:
+        self._verify_temporary_namespace(namespace, context)
+        command = [self._helm, "uninstall", release, "--kube-context", context,
+                   "--namespace", namespace, "--wait", "--timeout",
                    f"{_timeout_seconds(timeout, 'cleanup timeout')}s"]
         self._run(command, timeout=timeout)
 

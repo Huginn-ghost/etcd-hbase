@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import json
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from scripts.verify.m6.audit_client import (
     ERROR_CHAIN_FIELDS,
@@ -373,9 +380,53 @@ class M6CommonTest(unittest.TestCase):
         self.assertLessEqual(len(large.stdout), 1024)
         self.assertIn(b"output truncated", large.stdout)
 
+    def test_subprocess_timeout_terminates_descendants_holding_the_pipe(self) -> None:
+        runner = SubprocessCommandRunner(max_output_bytes=1024)
+        script = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print('started', flush=True); time.sleep(30)"
+        )
+        started = time.monotonic()
+        with self.assertRaisesRegex(M6VerificationError, "deadline"):
+            runner.run([sys.executable, "-c", script], timeout=0.2)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_subprocess_interrupt_terminates_its_process_group(self) -> None:
+        runner = SubprocessCommandRunner(max_output_bytes=1024)
+        real_popen = subprocess.Popen
+        first_wait = True
+
+        def start_then_interrupt(*args, **kwargs):
+            nonlocal first_wait
+            process = real_popen(*args, **kwargs)
+            original_wait = process.wait
+
+            def interrupt_once(timeout=None):
+                nonlocal first_wait
+                if first_wait:
+                    first_wait = False
+                    raise KeyboardInterrupt()
+                return original_wait(timeout=timeout)
+
+            process.wait = interrupt_once
+            return process
+
+        started = time.monotonic()
+        with patch("scripts.verify.m6.orchestrator.subprocess.Popen",
+                   side_effect=start_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt) as interrupted:
+                runner.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=10)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertTrue(any("terminated" in note for note in interrupted.exception.__notes__))
+
     def test_helm_deployment_is_removed_from_finally_cleanup(self) -> None:
         runner = FakeCommandRunner({NAMESPACE_LABEL: "true"})
         cluster = ClusterHandle("temporary", "local-test-context", runner)
+        with self.assertRaises(AttributeError):
+            cluster.namespace = "other"
+        with self.assertRaises(AttributeError):
+            cluster.context = "other-context"
         with tempfile.TemporaryDirectory() as temporary_directory:
             chart = Path(temporary_directory) / "chart.tgz"
             values = Path(temporary_directory) / "values.yaml"
