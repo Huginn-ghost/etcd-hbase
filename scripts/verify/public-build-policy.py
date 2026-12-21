@@ -499,6 +499,17 @@ def _maven_group_job_policy(group, job_id, block):
             "          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}\n",
             "          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success'",
         )
+    shard_job = {
+        ("m3", "j28-history"): ("parallel_j28", '["baseline","failover"]', "J28_SHARD", "j28"),
+        ("m4", "j43"): ("parallel_j43", '["revoke","load"]', "J43_SHARD", "j43"),
+    }.get((group, job_id))
+    if shard_job:
+        parallel_input, shards, shard_env, shard_option = shard_job
+        required += (
+            "      fail-fast: false\n",
+            f"        shard: ${{{{ fromJSON(inputs.{parallel_input} && '{shards}' || '[\"full\"]') }}}}\n",
+            f'--{shard_option}-shard "${shard_env}"',
+        )
     gate = block.find(MAVEN_PREPARATION_GATE)
     restore = block.find(MAVEN_RESTORE_ACTION)
     checkout = block.find("uses: actions/checkout@")

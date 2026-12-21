@@ -877,6 +877,21 @@ class MavenCachePolicyTest(unittest.TestCase):
             with self.subTest(damage=index), self.assertRaises(ValueError):
                 POLICY.maven_cache_policy(workflow, damaged)
 
+    def test_m3_and_m4_shard_jobs_require_both_suites_and_the_full_fallback(self):
+        shard_sets = {"m3": ("baseline", "failover", "j28"), "m4": ("revoke", "load", "j43")}
+        for group, (first, second, task) in shard_sets.items():
+            workflow = ROOT / f".github/workflows/{group}.yml"
+            content = workflow.read_text()
+            matrix = f'["{first}","{second}"]'
+            for damaged in (
+                content.replace(matrix, f'["{first}"]', 1),
+                content.replace(""" || '["full"]'""", "", 1),
+                content.replace(f'--{task}-shard "${task.upper()}_SHARD"', "", 1),
+            ):
+                self.assertNotEqual(content, damaged)
+                with self.subTest(workflow=group), self.assertRaises(ValueError):
+                    POLICY.maven_cache_policy(workflow, damaged)
+
     def test_m5_consumer_rejects_failed_preparation_bypass(self):
         workflow = ROOT / ".github/workflows/m5.yml"
         content = workflow.read_text()
