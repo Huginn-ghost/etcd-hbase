@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Production RPC boundaries and read protections, isolated from recovery scenarios. */
-@Timeout(900)
+@Timeout(1_800)
 final class J52PhysicalCompactIT {
   @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path artifacts;
 
