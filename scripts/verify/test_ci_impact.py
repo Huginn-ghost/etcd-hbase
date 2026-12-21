@@ -19,6 +19,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 
+from ci_focused_tests import EXACT_M3_TEST_TASKS
 import ci_impact_observation as observation
 import ci_specialized_units as specialized_units
 
@@ -552,6 +553,10 @@ class FocusedSelectionTest(unittest.TestCase):
             "M3NestedRpcIT": ["J32"],
             "M3HistoryRpcIT": ["J28.2"],
             "M3RangeRpcIT": ["J34", "J35"],
+            "M3RangeComparisonIT": ["J34", "J35"],
+            "M3DeleteRpcIT": ["J33", "J34", "J35"],
+            "M3HistoryFailoverIT": ["J28.2"],
+            "M3PutRpcIT": ["J30"],
         }
         for name, tasks in suites.items():
             with self.subTest(suite=name):
@@ -573,11 +578,14 @@ class FocusedSelectionTest(unittest.TestCase):
         ]
         for consumer in consumer_files:
             content = consumer.read_text(encoding="utf-8")
-            for name in ("M3SortComparisonIT", "M3RangeRpcIT", "M3NestedRpcIT", "M3HistoryRpcIT"):
+            for suite in EXACT_M3_TEST_TASKS:
+                name = suite.rsplit(".", 1)[-1]
                 self.assertNotRegex(content, rf"\b{name}\b", str(consumer))
 
-    def test_unreviewed_m3_integration_test_keeps_full_scope(self):
-        self.assertTrue(self.candidate([f"{self.SERVER_TESTS}/M3TxnCommitIT.java"])["full"])
+    def test_shared_m3_integration_tests_keep_full_scope(self):
+        for name in ("M3TxnCommitIT", "M3TxnRpcIT"):
+            with self.subTest(suite=name):
+                self.assertTrue(self.candidate([f"{self.SERVER_TESTS}/{name}.java"])["full"])
 
     def test_shared_provider_removes_only_covered_unit_tests(self):
         test = "core/src/test/java/io/etcdhbase/core/commit/MutationForwardRequestTest.java"

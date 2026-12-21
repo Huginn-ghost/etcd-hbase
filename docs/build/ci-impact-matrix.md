@@ -22,7 +22,11 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
 | `M3SortComparisonIT`、`M3RangeRpcIT` | 分别执行 J35、J34 与 J35。要求报告登记和 Maven profile 均与预期一致，且无其他 Java 测试引用该类。共享引用、配置变更与不完整差异继续使用原回退规则。 |
-| `M3NestedRpcIT`、`M3HistoryRpcIT` | 分别执行 J32 和 J28.2。共享引用、配置变更与不完整差异继续使用原回退规则。 |
+| `M3NestedRpcIT` | J32 |
+| `M3HistoryRpcIT`、`M3HistoryFailoverIT` | J28.2 |
+| `M3PutRpcIT` | J30 |
+| `M3RangeComparisonIT` | J34、J35 |
+| `M3DeleteRpcIT` | J33、J34、J35 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
