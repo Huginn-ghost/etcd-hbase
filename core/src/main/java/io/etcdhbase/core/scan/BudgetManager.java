@@ -213,16 +213,7 @@ public final class BudgetManager {
   private void waitAfterCapacityChange(
       String groupId, RequestScope scope, Reservation reservation, boolean reserved,
       CompletableFuture<Account> result) {
-    var next = nextChange(scope);
-    result.whenComplete((ignored, failure) -> next.close());
-    // Retry after registering the waiter so a release between the failed admission and waiter
-    // registration cannot be missed.
-    if (!shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) {
-      next.close();
-      return;
-    }
-    next.completion().whenComplete((ignored, failure) ->
-        waitAfterCapacityChange(groupId, scope, reservation, reserved, result));
+    new CapacityWait(groupId, scope, reservation, reserved, result).start();
   }
 
   private boolean shouldWaitForCapacity(
@@ -525,13 +516,11 @@ public final class BudgetManager {
   }
 
   /** Completes after any released budget lease changes admission capacity. */
-  private CapacityChangeWaiter nextChange(RequestScope scope) {
-    Objects.requireNonNull(scope, "scope");
+  private CapacityChangeWaiter nextChange() {
     var waiter = new CapacityChangeWaiter();
     synchronized (this) {
       changeWaiters.add(waiter);
     }
-    waiter.bind(scope.registerScopedCleanup(waiter, waiter.completion()));
     return waiter;
   }
 
@@ -547,18 +536,79 @@ public final class BudgetManager {
     changed.forEach(CapacityChangeWaiter::close);
   }
 
+  /**
+   * One admission owns every retry and has exactly one terminal callback on its result. Each
+   * capacity change replaces the current waiter instead of retaining the old wait chain.
+   */
+  private final class CapacityWait implements AutoCloseable {
+    private final String groupId;
+    private final RequestScope scope;
+    private final Reservation reservation;
+    private final boolean reserved;
+    private final CompletableFuture<Account> result;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile CapacityChangeWaiter current;
+    private volatile RequestScope.ScopedCleanup registration;
+
+    private CapacityWait(String groupId, RequestScope scope, Reservation reservation, boolean reserved,
+        CompletableFuture<Account> result) {
+      this.groupId = groupId;
+      this.scope = scope;
+      this.reservation = reservation;
+      this.reserved = reserved;
+      this.result = result;
+    }
+
+    private void start() {
+      result.whenComplete((ignored, failure) -> close());
+      var cleanup = scope.registerScopedCleanup(this);
+      registration = cleanup;
+      if (closed.get()) closeRegistration(cleanup);
+      retry();
+    }
+
+    private void retry() {
+      if (closed.get() || result.isDone()) return;
+      var next = nextChange();
+      current = next;
+      // Retry after registering the waiter so a release between the failed admission and waiter
+      // registration cannot be missed.
+      if (!shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) {
+        next.close();
+        return;
+      }
+      next.completion().whenComplete((ignored, failure) -> {
+        next.close();
+        retry();
+      });
+    }
+
+    @Override
+    public void close() {
+      if (!closed.compareAndSet(false, true)) return;
+      var waiter = current;
+      current = null;
+      if (waiter != null) waiter.close();
+      result.completeExceptionally(new BackendFailure(BackendFailure.Category.CANCELLED));
+      var cleanup = registration;
+      if (cleanup != null) closeRegistration(cleanup);
+    }
+
+    private void closeRegistration(RequestScope.ScopedCleanup current) {
+      try {
+        current.close();
+      } catch (Exception failure) {
+        throw new IllegalStateException("capacity wait cleanup failed", failure);
+      }
+    }
+  }
+
   private final class CapacityChangeWaiter implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final CompletableFuture<Void> completion = new CompletableFuture<>();
-    private volatile RequestScope.ScopedCleanup registration;
 
     private CompletableFuture<Void> completion() {
       return completion;
-    }
-
-    private void bind(RequestScope.ScopedCleanup registration) {
-      this.registration = registration;
-      if (closed.get()) closeRegistration(registration);
     }
 
     @Override
@@ -568,16 +618,6 @@ public final class BudgetManager {
         changeWaiters.remove(this);
       }
       completion.complete(null);
-      RequestScope.ScopedCleanup current = registration;
-      if (current != null) closeRegistration(current);
-    }
-
-    private void closeRegistration(RequestScope.ScopedCleanup current) {
-      try {
-        current.close();
-      } catch (Exception failure) {
-        throw new IllegalStateException("capacity change waiter cleanup failed", failure);
-      }
     }
   }
 
