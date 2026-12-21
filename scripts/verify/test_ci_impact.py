@@ -1456,9 +1456,23 @@ class UnitTestProviderTest(unittest.TestCase):
                 self.assertIn(
                     "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
                     block)
+                if group not in ("j09", "j56-kubernetes"):
+                    self.assertIn(
+                        "maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}",
+                        block,
+                    )
+        self.assertIn(
+            "value: ${{ jobs.prepare.outputs.maven_cache_key }}",
+            (ROOT / ".github/workflows/maven-dependencies.yml").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}",
+            shared,
+        )
         j09 = workflow.split("\n  j09:\n", 1)[1].split("\n  j10:\n", 1)[0]
         self.assertIn("needs: plan", j09)
         self.assertNotIn("shared-unit-tests", j09)
+        self.assertNotIn("maven_cache_key:", j09)
 
     def test_j09_builds_all_modules_without_test_filters_or_skip_arguments(self):
         spec = importlib.util.spec_from_file_location(
