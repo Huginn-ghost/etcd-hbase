@@ -70,6 +70,7 @@ public final class HBaseBackendIdentityProvider
   private final ConnectionOpener opener;
   private final int maximumContexts;
   private final int maximumNotifications;
+  private final int maximumAccessChecks;
   private final Duration timeout;
   private final Map<String, Attempt> contexts = new HashMap<>();
   private final LinkedHashMap<String, AuthorizedBackendIdentity> retiredIdentities =
@@ -94,6 +95,20 @@ public final class HBaseBackendIdentityProvider
       int maximumContexts,
       int authenticationWorkers,
       Duration timeout) {
+    this(providerId, scope, configuration, authenticator, verifier, maximumContexts,
+        authenticationWorkers, authenticationWorkers, timeout);
+  }
+
+  public HBaseBackendIdentityProvider(
+      String providerId,
+      AuthenticationScope scope,
+      Configuration configuration,
+      HBaseCredentialAuthenticator authenticator,
+      HBaseAccessVerifier verifier,
+      int maximumContexts,
+      int authenticationWorkers,
+      int maximumAccessChecks,
+      Duration timeout) {
     this(
         providerId,
         scope,
@@ -102,6 +117,7 @@ public final class HBaseBackendIdentityProvider
         verifier,
         maximumContexts,
         authenticationWorkers,
+        maximumAccessChecks,
         timeout,
         ConnectionFactory::createAsyncConnection);
   }
@@ -116,13 +132,29 @@ public final class HBaseBackendIdentityProvider
       int authenticationWorkers,
       Duration timeout,
       ConnectionOpener opener) {
+    this(providerId, scope, configuration, authenticator, verifier, maximumContexts,
+        authenticationWorkers, authenticationWorkers, timeout, opener);
+  }
+
+  HBaseBackendIdentityProvider(
+      String providerId,
+      AuthenticationScope scope,
+      Configuration configuration,
+      HBaseCredentialAuthenticator authenticator,
+      HBaseAccessVerifier verifier,
+      int maximumContexts,
+      int authenticationWorkers,
+      int maximumAccessChecks,
+      Duration timeout,
+      ConnectionOpener opener) {
     if (providerId == null || !providerId.matches("[A-Za-z][A-Za-z0-9._-]{0,63}")) {
       throw new IllegalArgumentException("backend provider ID must be a configured identifier");
     }
     if (maximumContexts < 1
         || maximumContexts > 1024
         || authenticationWorkers < 1
-        || authenticationWorkers > Math.min(maximumContexts, 32)) {
+        || authenticationWorkers > Math.min(maximumContexts, 32)
+        || maximumAccessChecks < 1 || maximumAccessChecks > 32) {
       throw new IllegalArgumentException("backend authentication capacity is invalid");
     }
     Objects.requireNonNull(timeout, "timeout");
@@ -139,15 +171,17 @@ public final class HBaseBackendIdentityProvider
     this.opener = Objects.requireNonNull(opener, "opener");
     this.maximumContexts = maximumContexts;
     this.maximumNotifications = authenticationWorkers;
+    this.maximumAccessChecks = maximumAccessChecks;
     this.timeout = timeout;
     workers = pool(authenticationWorkers, maximumContexts, "hbase-auth-");
-    completions = pool(1, maximumContexts * 3, "hbase-auth-completion-");
+    completions = pool(1, maximumContexts * 3 + maximumAccessChecks, "hbase-auth-completion-");
     // Reserve one notification slot before accepting backend work. A blocked caller callback must
     // not occupy the thread reserved for another accepted attempt's result or deadline.
     notifications =
         pool(authenticationWorkers, authenticationWorkers, "hbase-auth-notification-");
     accessNotifications =
-        pool(authenticationWorkers, authenticationWorkers, "hbase-access-notification-");
+        pool(Math.max(authenticationWorkers, Math.min(maximumAccessChecks, 4)),
+            maximumAccessChecks, "hbase-access-notification-");
     deadlines =
         new ScheduledThreadPoolExecutor(
             1, Thread.ofPlatform().daemon().name("hbase-auth-deadline-", 0).factory());
@@ -321,7 +355,7 @@ public final class HBaseBackendIdentityProvider
     Objects.requireNonNull(identity, "identity");
     synchronized (gate) {
       if (closed) return rejected(Reason.BACKEND_UNAVAILABLE);
-      if (pendingAccessChecks >= maximumNotifications) return rejected(Reason.RESOURCE_LIMIT);
+      if (pendingAccessChecks >= maximumAccessChecks) return rejected(Reason.RESOURCE_LIMIT);
       Attempt attempt = contexts.get(identity.contextRef());
       if (attempt == null) return rejected(Reason.INSUFFICIENT_PERMISSION);
       final BackendIdentityBorrow held;

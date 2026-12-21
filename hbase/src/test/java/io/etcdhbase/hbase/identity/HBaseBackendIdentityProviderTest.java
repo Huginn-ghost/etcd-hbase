@@ -131,6 +131,34 @@ class HBaseBackendIdentityProviderTest {
   }
 
   @Test
+  void accessChecksHaveCapacityIndependentOfAuthenticationWorkers() throws Exception {
+    var checksStarted = new CountDownLatch(2);
+    var pending = new CompletableFuture<Void>();
+    var checks = new AtomicInteger();
+    var context = context("alice");
+    var connection = mock(AsyncConnection.class);
+    try (var provider = new HBaseBackendIdentityProvider("provider", SCOPE, secureConfiguration(),
+        (credentials, scope) -> context, (backend, scope) -> {
+          assertSame(connection, backend);
+          if (checks.getAndIncrement() == 0) return CompletableFuture.completedFuture(null);
+          checksStarted.countDown();
+          return pending;
+        }, 1, 1, 2, TIMEOUT, (configuration, user) -> CompletableFuture.completedFuture(connection))) {
+      var identity = authenticate(provider).get(5, TimeUnit.SECONDS);
+      var first = provider.verifyCurrentAccess(identity).toCompletableFuture();
+      var second = provider.verifyCurrentAccess(identity).toCompletableFuture();
+      assertTrue(checksStarted.await(5, TimeUnit.SECONDS));
+      assertReason(Reason.RESOURCE_LIMIT, provider.verifyCurrentAccess(identity).toCompletableFuture());
+      pending.complete(null);
+      CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+      provider.accessChecksDrained().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      assertEquals(3, checks.get());
+    } finally {
+      pending.complete(null);
+    }
+  }
+
+  @Test
   void accessRecheckKeepsCapacityWhileItsResultCallbackIsBlocked() throws Exception {
     var pending = new CompletableFuture<Void>();
     var callbackEntered = new CountDownLatch(1);

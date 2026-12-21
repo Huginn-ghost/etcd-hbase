@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
-/** Owns one isolated HBase provider container per authentication or request activation. */
+/** Owns isolated authentication providers and reusable providers for matching session identities. */
 public final class ProviderSessionIdentityManager implements SessionIdentityManager {
   private static final long NEGATIVE_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(1);
   private static final int MAX_NEGATIVE_CACHE_ENTRIES = 1024;
@@ -40,6 +40,14 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   private final AuthenticationScope scope;
   private final String providerId;
   private final int maximumContainers;
+  private final int maximumIdleActivations;
+  // Release order is LRU because borrowing removes an entry before it becomes active.
+  private final LinkedHashMap<ActivationKey, ActivationEntry> idle = new LinkedHashMap<>();
+  private BackendIdentityProvider pressureVictim;
+  private long opened;
+  private long reused;
+  private long evicted;
+  private long retired;
   private final Set<BackendIdentityProvider> containers =
       Collections.newSetFromMap(new IdentityHashMap<>());
   private final Set<CompletableFuture<Void>> rejectedProviderDrains =
@@ -57,6 +65,12 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   public ProviderSessionIdentityManager(Supplier<? extends BackendIdentityProvider> providerFactory,
       HBaseConnectionRouter connections, AuthenticationScope scope, String providerId,
       int maximumContainers) {
+    this(providerFactory, connections, scope, providerId, maximumContainers, 0);
+  }
+
+  public ProviderSessionIdentityManager(Supplier<HBaseBackendIdentityProvider> providerFactory,
+      HBaseConnectionRouter connections, AuthenticationScope scope, String providerId,
+      int maximumContainers, int maximumIdleActivations) {
     this.providerFactory = Objects.requireNonNull(providerFactory, "providerFactory");
     this.connections = Objects.requireNonNull(connections, "connections");
     this.scope = Objects.requireNonNull(scope, "scope");
@@ -69,6 +83,19 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     }
     this.maximumContainers = maximumContainers;
     this.maximumNegativeEntries = Math.min(maximumContainers, MAX_NEGATIVE_CACHE_ENTRIES);
+    if (maximumIdleActivations < 0 || maximumIdleActivations > maximumContainers) {
+      throw new IllegalArgumentException("idle identity limit exceeds container capacity");
+    }
+    this.maximumIdleActivations = maximumIdleActivations;
+  }
+
+  /** Local session providers only. Counters exclude login probes and underlying socket reconnects. */
+  public record ConnectionStats(long opened, long reused, long evicted, long retired, int idle) {}
+
+  public ConnectionStats connectionStats() {
+    synchronized (gate) {
+      return new ConnectionStats(opened, reused, evicted, retired, idle.size());
+    }
   }
 
   @Override
@@ -150,35 +177,49 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     ActivationEntry entry;
     BorrowRequest borrow;
     boolean startActivation;
-    synchronized (gate) {
-      if (closed) return rejected(Reason.CANCELLED);
-      NegativeActivation negative = negativeActivationLocked(key, System.nanoTime());
-      if (negative != null) return rejected(negative.reason());
+    boolean triedEviction = false;
+    while (true) {
+      ActivationEntry victim;
+      synchronized (gate) {
+        if (closed) return rejected(Reason.CANCELLED);
+        NegativeActivation negative = negativeActivationLocked(key, System.nanoTime());
+        if (negative != null) return rejected(negative.reason());
 
-      entry = activations.get(key);
-      if (entry == null) {
-        BackendIdentityProvider provider = acquireContainerLocked();
-        if (provider == null) return rejected(Reason.RESOURCE_LIMIT);
-        entry = new ActivationEntry(key, provider);
-        activations.put(key, entry);
-        startActivation = true;
-      } else {
-        if (entry.state == ActivationState.RETIRING || entry.state == ActivationState.CLOSE_FAILED) {
+        entry = activations.get(key);
+        startActivation = entry == null;
+        if (startActivation) {
+          BackendIdentityProvider provider = acquireContainerLocked();
+          if (provider != null) {
+            entry = new ActivationEntry(key, provider);
+            activations.put(key, entry);
+          }
+        } else if (entry.state != ActivationState.ACTIVE && entry.state != ActivationState.LOADING) {
           return rejected(Reason.RESOURCE_LIMIT);
         }
-        startActivation = false;
+        if (entry != null) {
+          idle.remove(key);
+          entry.pendingBorrowers++;
+          borrow = new BorrowRequest(entry);
+          break;
+        }
+        if (triedEviction || (victim = selectPressureVictimLocked()) == null) {
+          return rejected(Reason.RESOURCE_LIMIT);
+        }
       }
-      entry.pendingBorrowers++;
-      borrow = new BorrowRequest(entry);
+      retireEntry(victim);
+      triedEviction = true;
     }
+    return awaitBorrow(entry, borrow, credentials, startActivation);
+  }
 
-    ActivationEntry selectedEntry = entry;
-    selectedEntry.activation.whenComplete((owned, failure) ->
+  private CompletionStage<SessionIdentityLease> awaitBorrow(ActivationEntry entry,
+      BorrowRequest borrow, BackendCredentials credentials, boolean startActivation) {
+    entry.activation.whenComplete((owned, failure) ->
         completeBorrow(borrow, owned, failure));
     borrow.result.whenComplete((ignored, failure) -> {
       if (borrow.result.isCancelled()) cancelBorrow(borrow);
     });
-    if (startActivation) startActivation(selectedEntry, credentials);
+    if (startActivation) startActivation(entry, credentials);
     return borrow.result;
   }
 
@@ -208,6 +249,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     ArrayList<CompletableFuture<Void>> rejectedDrains;
     synchronized (gate) {
       closed = true;
+      idle.clear();
       snapshot = new ArrayList<>(containers);
       ownedIdentities = new ArrayList<>(active.values());
       rejectedDrains = new ArrayList<>(rejectedProviderDrains);
@@ -262,7 +304,31 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     if (first instanceof RuntimeException failure) throw failure;
   }
 
+  // Try one eviction outside the lock. If physical cleanup is still in progress,
+  // admission fails fast instead of queuing credentials or exceeding the hard limit.
+  private ActivationEntry selectPressureVictimLocked() {
+    if (closed || pressureVictim != null || idle.isEmpty()) return null;
+    ActivationEntry victim = evictOldestLocked();
+    pressureVictim = victim.provider;
+    return victim;
+  }
+
+  private ActivationEntry evictOldestLocked() {
+    ActivationEntry victim = idle.pollFirstEntry().getValue();
+    victim.state = ActivationState.RETIRING;
+    evicted++;
+    return victim;
+  }
+
   private BackendIdentityProvider acquireContainer() {
+    ActivationEntry victim;
+    synchronized (gate) {
+      BackendIdentityProvider provider = acquireContainerLocked();
+      if (provider != null) return provider;
+      victim = selectPressureVictimLocked();
+      if (victim == null) return null;
+    }
+    retireEntry(victim);
     synchronized (gate) {
       return acquireContainerLocked();
     }
@@ -369,6 +435,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
           owned = candidate;
           active.put(identity.contextRef(), owned);
           entry.state = ActivationState.ACTIVE;
+          opened++;
         } catch (RuntimeException | Error registrationFailure) {
           rejection = registrationFailure;
         }
@@ -445,6 +512,8 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
           failure = borrowFailure;
         }
         if (failure == null) {
+          if (entry.borrowedBefore) reused++;
+          entry.borrowedBefore = true;
           entry.borrowers++;
           BackendIdentityBorrow selectedBorrow = providerBorrow;
           lease = new SessionIdentityLease(selected.identity(),
@@ -489,6 +558,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
         if (failure != null && !(failure instanceof BackendIdentityException backend
             && backend.reason() == Reason.RESOURCE_LIMIT)
             && borrow.entry.state == ActivationState.ACTIVE) {
+          idle.remove(borrow.entry.key, borrow.entry);
           borrow.entry.state = ActivationState.RETIRING;
           retire = true;
         }
@@ -533,7 +603,10 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     synchronized (gate) {
       if (entry.owned != owned) return rejected(Reason.INSUFFICIENT_PERMISSION);
       if (entry.state == ActivationState.CLOSED) return CompletableFuture.completedFuture(null);
-      if (entry.state == ActivationState.ACTIVE) entry.state = ActivationState.RETIRING;
+      if (entry.state == ActivationState.ACTIVE) {
+        idle.remove(entry.key, entry);
+        entry.state = ActivationState.RETIRING;
+      }
       if (entry.state != ActivationState.RETIRING && entry.state != ActivationState.CLOSE_FAILED) {
         return rejected(Reason.CANCELLED);
       }
@@ -542,7 +615,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private CompletionStage<Void> releaseManagedBorrow(ActivationEntry entry, OwnedIdentity owned) {
-    boolean retire = false;
+    ActivationEntry retire = null;
     synchronized (gate) {
       if (entry.state == ActivationState.CLOSED) return CompletableFuture.completedFuture(null);
       if (entry.owned != owned || entry.borrowers <= 0) {
@@ -551,15 +624,23 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
       entry.borrowers--;
       if (entry.state == ActivationState.ACTIVE
           && entry.pendingBorrowers == 0 && entry.borrowers == 0) {
-        entry.state = ActivationState.RETIRING;
-        retire = true;
+        if (!closed && maximumIdleActivations > 0) {
+          idle.put(entry.key, entry);
+          if (idle.size() > maximumIdleActivations) retire = evictOldestLocked();
+        } else {
+          entry.state = ActivationState.RETIRING;
+          retire = entry;
+        }
       } else if (closed && entry.state == ActivationState.CLOSE_FAILED
           && entry.pendingBorrowers == 0 && entry.borrowers == 0) {
         entry.state = ActivationState.RETIRING;
-        retire = true;
+        retire = entry;
       }
     }
-    return retire ? retireEntry(entry) : CompletableFuture.completedFuture(null);
+    if (retire == null) return CompletableFuture.completedFuture(null);
+    CompletionStage<Void> cleanup = retireEntry(retire);
+    // A previous idle identity's cleanup does not belong to this caller.
+    return retire == entry ? cleanup : CompletableFuture.completedFuture(null);
   }
 
   private CompletionStage<Void> retireEntry(ActivationEntry entry) {
@@ -567,6 +648,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     if (owned == null) return CompletableFuture.completedFuture(null);
     CompletableFuture<Void> retirement;
     synchronized (gate) {
+      idle.remove(entry.key, entry);
       if (entry.retirement != null) return entry.retirement.minimalCompletionStage();
       retirement = new CompletableFuture<>();
       entry.retirement = retirement;
@@ -575,11 +657,13 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
       Throwable cause = failure == null ? null : unwrap(failure);
       synchronized (gate) {
         if (cause == null) {
+          retired++;
           active.remove(owned.identity().contextRef(), owned);
           activations.remove(entry.key, entry);
           entry.state = ActivationState.CLOSED;
         } else {
           entry.state = ActivationState.CLOSE_FAILED;
+          if (pressureVictim == entry.provider) pressureVictim = null;
         }
       }
       if (cause == null) retirement.complete(null);
@@ -682,6 +766,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   private void releaseProviderReservation(BackendIdentityProvider provider) {
     synchronized (gate) {
       containers.remove(provider);
+      if (pressureVictim == provider) pressureVictim = null;
       unpublished.values().removeIf(value -> value.provider() == provider);
     }
   }
@@ -793,6 +878,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     private int pendingBorrowers;
     private int borrowers;
     private OwnedIdentity owned;
+    private boolean borrowedBefore;
     private CompletableFuture<Void> retirement;
 
     private ActivationEntry(ActivationKey key, BackendIdentityProvider provider) {

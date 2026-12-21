@@ -8,6 +8,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.grpc.RequestCompletionRecorder;
 import io.etcdhbase.grpc.RequestScopeInterceptor;
+import io.etcdhbase.server.auth.ProviderSessionIdentityManager.ConnectionStats;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.EnumMap;
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -108,6 +110,17 @@ public final class RequestMetrics implements RequestCompletionRecorder,
   private final Consumer<FailureSummary> warnings;
   private final AtomicLong lastWarningNanos;
   private final AtomicLong lastResourceRejectionWarningNanos;
+
+  private volatile Supplier<ConnectionStats> identityConnections =
+      () -> new ConnectionStats(0, 0, 0, 0, 0);
+
+  public void bindIdentityConnections(Supplier<ConnectionStats> source) {
+    identityConnections = Objects.requireNonNull(source);
+  }
+
+  public ConnectionStats identityConnections() {
+    return identityConnections.get();
+  }
 
   public RequestMetrics() {
     this(System::nanoTime, RequestMetrics::logSummary);

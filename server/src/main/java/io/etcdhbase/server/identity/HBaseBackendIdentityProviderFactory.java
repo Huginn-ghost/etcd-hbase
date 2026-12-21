@@ -24,6 +24,7 @@ public final class HBaseBackendIdentityProviderFactory implements BackendIdentit
     HBaseProviderConstruction construction = context.requireService(HBaseProviderConstruction.class);
     return new HBaseBackendIdentityProvider(context.providerId(), context.scope(),
         construction.configuration(), construction.authenticator(), construction.verifier(),
-        construction.maximumContexts(), construction.authenticationWorkers(), construction.timeout());
+        construction.maximumContexts(), construction.authenticationWorkers(),
+        construction.maximumAccessChecks(), construction.timeout());
   }
 }
