@@ -81,6 +81,24 @@ def test_edges(outputs: list[Path], project_classes: set[str]) -> dict[str, set[
     return reverse
 
 
+def service_loader_edges(
+    root: Path, modules: set[str], production: set[str], reverse: dict[str, set[str]],
+) -> None:
+    """Treat consumers of a registered service as potential consumers of its providers."""
+    for module in sorted(modules):
+        providers = root / module / "src/main/resources/META-INF/services"
+        if not providers.is_dir() or not providers.resolve().is_relative_to(root.resolve()):
+            continue
+        for registration in sorted(providers.iterdir()):
+            service = registration.name
+            if registration.is_symlink() or not registration.is_file() or not JAVA_TYPE.fullmatch(service):
+                continue
+            for line in registration.read_text(encoding="utf-8").splitlines():
+                provider = line.partition("#")[0].strip()
+                if provider in production and provider != service:
+                    reverse.setdefault(provider, set()).add(service)
+
+
 def dependent_tests(start: str, reverse: dict[str, set[str]], suites: dict[str, set[str]]) -> set[str]:
     visited = {start}
     pending = [start]
@@ -106,6 +124,7 @@ def build_dependencies(root: Path, output: Path) -> None:
         for name, paths in test_sources.items()
     }
     reverse = test_edges(production_outputs + outputs, set(test_sources) | set(production))
+    service_loader_edges(root, modules, set(production), reverse)
     tests_by_source = {}
     for name, paths in production.items():
         tests = sorted(dependent_tests(name, reverse, suites))

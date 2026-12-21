@@ -460,6 +460,22 @@ class FocusedSelectionTest(unittest.TestCase):
                          {candidate["runner"] for candidate in result["indexed_candidates"]})
         self.assertEqual([production, "pom.xml"], [entry["path"] for entry in result["changed_paths"]])
 
+    def test_observed_service_loader_consumers_do_not_shrink_the_production_gate(self):
+        from ci_test_index import dependent_tests, service_loader_edges
+
+        service = "io.etcdhbase.spi.identity.BackendIdentityProviderFactory"
+        provider = "io.etcdhbase.server.identity.HBaseBackendIdentityProviderFactory"
+        unregistered = "io.etcdhbase.server.identity.UnregisteredFactory"
+        path = f"server/src/main/java/{provider.replace('.', '/')}.java"
+        consumer = "io.etcdhbase.server.identity.BackendIdentityProviderTckTest"
+        reverse = {service: {consumer}}
+        suites = {consumer: {f"{self.SERVER_TESTS}/identity/BackendIdentityProviderTckTest.java"}}
+        self.assertEqual(set(), dependent_tests(provider, reverse, suites))
+        service_loader_edges(ROOT, {"server"}, {provider, unregistered}, reverse)
+        self.assertEqual(suites[consumer], dependent_tests(provider, reverse, suites))
+        self.assertEqual(set(), dependent_tests(unregistered, reverse, suites))
+        self.assertTrue(self.candidate([path])["full"])
+
     def test_observation_distinguishes_empty_unsafe_and_wrong_checkout_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             index = Path(directory) / "index.json"
