@@ -47,6 +47,20 @@ jobs:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
           ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository
         run: |
+          python3 -B - <<'PYCODE'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, 'scripts/verify')
+          spec = importlib.util.spec_from_file_location('reproducible', 'scripts/verify/maven-reproducible-build.py')
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          output = Path(os.environ['RUNNER_TEMP']) / 'j09-maven-wrapper'
+          output.mkdir()
+          module.prepare_maven_wrapper(output)
+          PYCODE
           python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"
           scripts/dev/ensure-maven-dependencies.sh
       - name: 完整公开验证及索引复核

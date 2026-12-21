@@ -324,14 +324,18 @@ def _maven_j09_policy(jobs):
     validate = 'scripts/dev/ensure-maven-dependencies.sh'
     build = 'scripts/verify/m0.sh --scope public'
     action = _main_seed_action(block)
+    wrapper_prepare = block.find("module.prepare_maven_wrapper(output)", action)
     seed_position = block.find(seed, action)
     validation_position = block.find(validate, seed_position)
     build_position = block.find(build, validation_position)
     if ("ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository" not in block
             or any(text not in block for text in (seed, validate, build))
-            or not action < seed_position < validation_position < build_position
+            or "'j09-maven-wrapper'" not in block
+            or not action < wrapper_prepare < seed_position < validation_position < build_position
             or "cache: maven\n" in block):
-        raise ValueError("J09 must seed and validate its isolated repository before the public build")
+        raise ValueError(
+            "J09 must retry transient Wrapper startup before seeding and validating its isolated repository"
+        )
     return 0
 
 

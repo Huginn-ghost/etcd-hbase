@@ -160,6 +160,10 @@ class MavenCachePolicyTest(unittest.TestCase):
         POLICY.workflow_actions(workflow, ROOT, pins)
         self.assertIn("path: ~/.m2/wrapper/dists", restore_action)
         self.assertIn("hashFiles('.mvn/wrapper/maven-wrapper.properties')", restore_action)
+        self.assertIn("module.prepare_maven_wrapper(output)", workflow)
+        self.assertIn("'j09-maven-wrapper'", workflow)
+        self.assertLess(workflow.index("module.prepare_maven_wrapper(output)"),
+                        workflow.index("          scripts/dev/ensure-maven-dependencies.sh\n"))
         self.assertIn("if: failure()", workflow)
         self.assertIn("maven-wrapper-startup-*.log", workflow)
         self.assertIn("go-interop-*/go-build.log", workflow)
@@ -174,6 +178,7 @@ class MavenCachePolicyTest(unittest.TestCase):
         path = ROOT / ".github/workflows/j09.yml"
         workflow = path.read_text()
         for old in ("uses: ./.github/actions/restore-maven-cache\n", "restore-keys: |\n",
+                    "module.prepare_maven_wrapper(output)",
                     'python3 scripts/dev/seed-j09-maven-cache.py "$HOME/.m2/repository" "$ETCD_HBASE_MAVEN_REPOSITORY"',
                     "          scripts/dev/ensure-maven-dependencies.sh\n",
                     "ETCD_HBASE_MAVEN_REPOSITORY: ${{ github.workspace }}/.artifacts/m0/j09/maven-repository"):
