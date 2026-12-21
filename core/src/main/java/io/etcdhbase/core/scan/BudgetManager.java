@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Single ledger for global/group/request admission, work and reserved memory lanes. */
@@ -189,41 +190,55 @@ public final class BudgetManager {
    */
   public CompletableFuture<Account> admitAfterCapacityChange(
       String groupId, RequestScope scope, Reservation reservation) {
+    return admitAfterCapacityChange(groupId, scope, reservation, false);
+  }
+
+  /** Reserved-lane counterpart to {@link #admitAfterCapacityChange}. */
+  public CompletableFuture<Account> admitReservedAfterCapacityChange(
+      String groupId, RequestScope scope, Reservation reservation) {
+    return admitAfterCapacityChange(groupId, scope, reservation, true);
+  }
+
+  private CompletableFuture<Account> admitAfterCapacityChange(
+      String groupId, RequestScope scope, Reservation reservation, boolean reserved) {
     var result = new CompletableFuture<Account>();
-    admitAfterCapacityChange(groupId, scope, reservation, result);
+    if (shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) {
+      scheduleDeadline(scope, result);
+      waitAfterCapacityChange(groupId, scope, reservation, reserved, result);
+    }
     return result.copy();
   }
 
-  private void admitAfterCapacityChange(
-      String groupId, RequestScope scope, Reservation reservation,
+  private void waitAfterCapacityChange(
+      String groupId, RequestScope scope, Reservation reservation, boolean reserved,
       CompletableFuture<Account> result) {
-    if (scope.isClosed() || scope.isDeadlineExceeded()) {
-      try {
-        checkScope(scope);
-      } catch (BackendFailure failure) {
-        result.completeExceptionally(failure);
-      }
-      return;
-    }
+    var next = nextChange(scope);
+    // Retry after registering the waiter so a release between the failed admission and waiter
+    // registration cannot be missed.
+    if (!shouldWaitForCapacity(groupId, scope, reservation, reserved, result)) return;
+    next.whenComplete((ignored, failure) ->
+        waitAfterCapacityChange(groupId, scope, reservation, reserved, result));
+  }
+
+  private boolean shouldWaitForCapacity(
+      String groupId, RequestScope scope, Reservation reservation, boolean reserved,
+      CompletableFuture<Account> result) {
+    if (result.isDone()) return false;
     try {
-      result.complete(admit(groupId, scope, reservation));
-      return;
+      checkScope(scope);
+      var account = admit(groupId, scope, reservation, defaultReadLimits(), reserved);
+      if (!result.complete(account)) account.close();
+      return false;
     } catch (BackendFailure failure) {
-      if (failure.category() != BackendFailure.Category.RESOURCE_LIMIT) {
+      if (failure.category() != BackendFailure.Category.RESOURCE_LIMIT || !scope.hasDeadline()) {
         result.completeExceptionally(failure);
-        return;
+        return false;
       }
-      if (!scope.hasDeadline()) {
-        result.completeExceptionally(failure);
-        return;
-      }
+      return true;
+    } catch (RuntimeException failure) {
+      result.completeExceptionally(failure);
+      return false;
     }
-    var closed = new CompletableFuture<Void>();
-    scope.registerCleanup(() -> closed.complete(null));
-    nextChange(scope)
-        .applyToEither(closed, ignored -> null)
-        .whenComplete((ignored, failure) ->
-            admitAfterCapacityChange(groupId, scope, reservation, result));
   }
 
   public Account admit(String groupId, RequestScope scope, Reservation reservation, ReadLimits readLimits) throws BackendFailure {
@@ -535,6 +550,25 @@ public final class BudgetManager {
   private static void checkScope(RequestScope scope) throws BackendFailure {
     if (scope.isClosed()) throw new BackendFailure(BackendFailure.Category.CANCELLED);
     if (scope.isDeadlineExceeded()) throw new BackendFailure(BackendFailure.Category.TIMEOUT);
+  }
+
+  private static ReadLimits defaultReadLimits() {
+    return new ReadLimits(1_000_000, 1L << 30, 100_000, DEFAULT_PAGE_LIMIT,
+        DEFAULT_POINT_OPERATION_LIMIT);
+  }
+
+  private static void scheduleDeadline(RequestScope scope, CompletableFuture<Account> result) {
+    if (!scope.hasDeadline()) return;
+    long remaining = scope.remainingDeadlineNanos();
+    if (remaining == 0) {
+      result.completeExceptionally(new BackendFailure(BackendFailure.Category.TIMEOUT));
+      return;
+    }
+    CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS).execute(() -> {
+      if (result.isDone()) return;
+      result.completeExceptionally(new BackendFailure(scope.isClosed()
+          ? BackendFailure.Category.CANCELLED : BackendFailure.Category.TIMEOUT));
+    });
   }
 
   public final class Account implements AutoCloseable {

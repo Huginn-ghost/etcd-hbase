@@ -98,6 +98,43 @@ class BudgetManagerTest {
   }
 
   @Test
+  void reservedAdmissionWaitsForAnActualReservedBudgetRelease() throws Exception {
+    var limits = new BudgetManager.Limits(2, 0, 2, 2, 2, 0, MEMORY.total());
+    var reserved = new BudgetManager.ReservedCapacity(1, 0, 1, 1, 1, 0, MEMORY.total());
+    var manager = new BudgetManager(limits, Map.of("alpha", limits), limits, reserved,
+        Map.of("alpha", reserved));
+    var firstScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    var secondScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    try (firstScope; secondScope) {
+      var first = manager.admitReserved("alpha", firstScope, MEMORY);
+      var admitted = manager.admitReservedAfterCapacityChange("alpha", secondScope, MEMORY);
+
+      assertFalse(admitted.isDone());
+      firstScope.close();
+
+      try (var second = admitted.get(5, TimeUnit.SECONDS)) {
+        assertEquals(1, manager.snapshot().requests());
+      }
+    }
+    assertEquals(0, manager.snapshot().requests());
+  }
+
+  @Test
+  void admissionTimesOutWithoutWaitingForAnUnrelatedBudgetChange() throws Exception {
+    var limits = new BudgetManager.Limits(1, 0, 1, 1, 1, 0, MEMORY.total());
+    var manager = new BudgetManager(limits, Map.of("alpha", limits), limits);
+    try (var firstScope = RequestScope.withTimeout(Duration.ofSeconds(5));
+         var waitingScope = RequestScope.withTimeout(Duration.ofMillis(50));
+         var first = manager.admit("alpha", firstScope, MEMORY)) {
+      var admitted = manager.admitAfterCapacityChange("alpha", waitingScope, MEMORY);
+      var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> admitted.get(2, TimeUnit.SECONDS));
+      assertTrue(failure.getCause() instanceof BackendFailure backend
+          && backend.category() == BackendFailure.Category.TIMEOUT);
+    }
+  }
+
+  @Test
   void admissionWithoutDeadlineFailsClosedInsteadOfWaitingForever() throws Exception {
     var limits = new BudgetManager.Limits(1, 0, 1, 1, 1, 0, MEMORY.total());
     var manager = new BudgetManager(limits, Map.of("alpha", limits), limits);

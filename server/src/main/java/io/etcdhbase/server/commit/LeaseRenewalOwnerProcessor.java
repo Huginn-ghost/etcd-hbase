@@ -102,7 +102,7 @@ public final class LeaseRenewalOwnerProcessor implements MutationForwardReceiver
     if (binding.state() != InvocationBinding.State.PREPARING) {
       return unknown(BackendFailure.Category.UNKNOWN);
     }
-    var admission = budgets.admitAfterCapacityChange(tableGroup, scope, reservation);
+    var admission = budgets.admitReservedAfterCapacityChange(tableGroup, scope, reservation);
     admission.whenComplete((account, failure) -> debugAdmission("renewal", failure));
     return admission
         .thenCompose(account -> executor.executeNew(
