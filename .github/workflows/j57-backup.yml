@@ -7,6 +7,10 @@ on:
         description: Run only Admin unit tests for a verified Admin-only production diff.
         type: boolean
         default: false
+      units_already_covered:
+        description: Reuse the complete unit tests required by the caller for this checkout.
+        type: boolean
+        default: false
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -61,4 +65,5 @@ jobs:
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
           J57_ADMIN_UNITS_ONLY: ${{ inputs.admin_units_only }}
+          J57_UNITS_ALREADY_COVERED: ${{ inputs.units_already_covered }}
         run: bash scripts/verify/j57-backup.sh

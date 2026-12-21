@@ -54,7 +54,9 @@ JSON
 
 source "$ROOT/scripts/dev/admin-package.sh"
 set --
-if [[ "${J57_ADMIN_UNITS_ONLY:-false}" == true ]]; then
+if [[ "${J57_UNITS_ALREADY_COVERED:-false}" == true ]]; then
+  set -- clean -DskipTests
+elif [[ "${J57_ADMIN_UNITS_ONLY:-false}" == true ]]; then
   set -- clean -Pj57-admin-units
 fi
 build_admin_package "$ROOT" "$@"

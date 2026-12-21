@@ -223,8 +223,8 @@ class ImpactSelectionTest(unittest.TestCase):
             "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonReaderTest.java",
             "docs/admin/j57-backup-plan-status.md",
         ))
-        self.assertEqual(["j57-backup"], selection["groups"])
-        self.assertEqual([], selection["tasks"]["m5"])
+        self.assertEqual(["m5", "j57-backup"], selection["groups"])
+        self.assertEqual(["J57"], selection["tasks"]["m5"])
         self.assertIn("admin", selection["modules"])
         self.assertTrue(selection["docs"])
         self.assertFalse(selection["full"])
@@ -1645,7 +1645,7 @@ class UnitTestProviderTest(unittest.TestCase):
 
     def test_j57_package_owns_full_units_only_for_the_admin_scope(self):
         paths = [
-            "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestJsonReader.java",
+            "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java",
             "admin/src/test/java/io/etcdhbase/admin/backup/BackupStatusCommandTest.java",
         ]
         with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
@@ -1664,6 +1664,37 @@ class UnitTestProviderTest(unittest.TestCase):
         launcher = (ROOT / "scripts/dev/admin-package.sh").read_text(encoding="utf-8")
         self.assertIn('mvn21.sh" -B -ntp -pl admin -am "$@" package', launcher)
         self.assertNotIn("-DskipTests", launcher)
+
+    def test_shared_backup_production_paths_require_both_export_and_restore(self):
+        for path in sorted(CI_IMPACT.J57_SHARED_MANIFEST_SOURCES):
+            with self.subTest(path=path), patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]):
+                selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+                self.assertEqual(["m5", "j57-backup"], selection["groups"])
+                self.assertEqual(["J57"], selection["tasks"]["m5"])
+                self.assertTrue(selection["j57_units_already_covered"])
+                self.assertEqual([dict(CI_IMPACT.J57_EXPORT_TEST._asdict(), reason="backup-manifest-consumer")],
+                                 selection["focused_tests"])
+                command = CI_IMPACT.maven_command(ROOT, selection["focused_tests"])
+                self.assertIn("-Pj57.3-backup-export-it", command)
+                self.assertIn("-Dit.test=" + CI_IMPACT.J57_EXPORT_TEST.classname, command)
+
+    def test_j57_reuses_only_the_required_complete_unit_provider_in_ordinary_prs(self):
+        paths = ["pom.xml"]
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
+            args = ("a" * 40, "b" * 40)
+            selection = CI_IMPACT.classify_event("pull_request", *args)
+            self.assertTrue(selection["j57_units_already_covered"])
+            self.assertFalse(CI_IMPACT.classify_event("push", *args).get("j57_units_already_covered"))
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", *args, stage="M5")
+                             .get("j57_units_already_covered"))
+            with patch.object(CI_IMPACT, "equivalent_unit_profiles", return_value=False):
+                self.assertFalse(CI_IMPACT.classify_event("pull_request", *args).get("j57_units_already_covered"))
+        statuses = completed_group_statuses(selection["groups"], "skipped")
+        summary = summary_selection(selection["groups"])
+        self.assertEqual([], CI_IMPACT.validate_results("success", summary, statuses))
+        statuses["j09"] = "failure"
+        self.assertIn("j09: expected success, received failure",
+                      CI_IMPACT.validate_results("success", summary, statuses))
 
     def test_without_j09_the_shared_job_must_actually_succeed(self):
         groups = ["m5"]

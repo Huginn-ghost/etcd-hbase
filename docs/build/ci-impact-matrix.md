@@ -34,7 +34,8 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M4LeaseRevokeRpcIT` | J43 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
-| J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
+| J57.1 status 命令与登记的普通单测 | 独立 `j57-backup` 任务组与 Admin 单测 |
+| J57.1 清单模型及 plan 实现 | J57.1 打包 CLI、完整共享单测、J57.3 服务端导出 IT 和 J57.6 双布局恢复；其它 backup 路径全量回退 |
 | `scripts/dev/admin-command.sh` | J09、M3 与独立 J57.1 任务组；不以缺少 J57 的 M5/J50–J56 任务清单代替 backup 检查 |
 | 已登记的 M5 runner、报告脚本和报告测试；M0 报告索引 | M5 全任务或 J09；跨任务使用的构建策略和证据读取脚本全量回退 |
 | `deploy/kubernetes/**`、J56 chart 检查脚本/任务专用 workflow | J56 Kubernetes chart、runner guard 与 Go 客户端检查 |
@@ -82,7 +83,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | --- | --- |
 | 新增、修改或同模块改名的普通 Java 单测 | 根据 Git 差异、Maven 模块、包名及测试类命名点名执行。无需为每个类加 Tag 或登记到 POM。 |
 | 修改集成测试 | 保留原有验证组并检查完整类。需要 J56 运行包的测试复用 J56.3 任务已下载并验证的包，再执行完整类。 |
-| 修改已有 Java 实现 | 保留原路径选择的验证组，观察索引不增加 PR 测试或减少原有测试。 |
+| 修改已有 Java 实现 | 用已核对的路径规则选择验证组。J57 清单与 plan 实现关联真实导出和恢复集成测试。观察索引只提供候选及缺失证据。 |
 | 已有专用 runner 中的集成测试 | 从 M3、M4、M5 和 J36 的报告要求确定对应任务，沿用这些任务的环境、profile 和证据校验。 |
 | 测试删除或共享接口与存储变更 | 原路径规则继续决定验证范围。 |
 
@@ -105,7 +106,7 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 
 - 选择了 `j09`：完整模块单测提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；额外的全模块 `shared-unit-tests` 步骤跳过。已由 J09 覆盖的单测不会再放入定向任务。需要额外定向执行的集成测试仍按原环境运行并核对报告。最终是否通过仍须等 J09 和所有已选任务成功。
 - 未选择 `j09` 且需要 Maven 的任务超出 J57.1 时：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。如果共享单测是提供者，跳过、失败或取消该任务都不能通过汇总。
-- 仅 J57.1 需要 Maven 时，由 `j57-backup` 执行所需 UT，汇总要求实际打包及两次 CLI 校验成功。普通 PR 若只修改现有的 `BackupStatusCommand.java`，且 PR 差异与实际检出相对目标基线的差异一致、Admin 之外没有 Java 源码引用该命令，打包时执行全部 Admin UT，上游模块仍编译和打包。`BackupPlanCommand.java` 还被服务端导出集成测试调用。plan、清单模型变更、新增、删除、混合差异、手动运行与阶段验收仍执行完整的 `admin -am package`。同时选中其他 Java 组时，按该组原有的完整单测提供者规则执行。
+- 仅 J57.1 需要 Maven 时，由 `j57-backup` 执行所需 UT，汇总要求实际打包及两次 CLI 校验成功。普通 PR 若只修改现有的 `BackupStatusCommand.java`，且 PR 差异与实际检出相对目标基线的差异一致、Admin 之外没有 Java 源码引用该命令，打包时执行全部 Admin UT，上游模块仍编译和打包。`BackupPlanCommand.java` 还被服务端导出集成测试调用。新增、删除、混合差异、手动运行与阶段验收继续走原范围，除非同轮已安排等价的完整单测。清单模型和 plan 实现经由服务端导出 IT 及 Admin 的实际导出与恢复路径消费，额外选择 J57.3 与 J57.6。普通 PR 同时选中完整单测提供者且 Surefire 配置等价时，J57.1 复用同一轮已要求的单测，仍独立编译打包并运行两条真实 CLI。
 - 没有 Java 验证组或定向 suite：提供者为 `none`，不启动 Java 单测。仅有定向 suite 时，Maven 依赖准备和共享 job 只运行这些 suite。
 
 完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。

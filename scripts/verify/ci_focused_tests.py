@@ -52,6 +52,9 @@ class JavaTest(NamedTuple):
     classname: str
 
 
+J57_EXPORT_TEST = JavaTest("server", "failsafe", "io.etcdhbase.admin.backup.BackupSnapshotExportRunIT")
+
+
 class MavenIncludes:
     """Read the test patterns that already belong to specialized Maven profiles."""
 
@@ -313,6 +316,8 @@ def required_runtime_profiles(root: Path, plan: list[dict[str, str]]) -> set[str
         path = f'{entry["module"]}/src/test/java/{entry["classname"].replace(".", "/")}.java'
         suite = JavaTest(entry["module"], entry["runner"], entry["classname"])
         routes = includes.routes(suite)
+        if suite == J57_EXPORT_TEST:
+            profiles.add("j57.3-backup-export-it")
         if ("m5", "J56.2") in routes or ("m5", "J56.3") in routes:
             profiles.add("m5-j56.2-public")
     return profiles

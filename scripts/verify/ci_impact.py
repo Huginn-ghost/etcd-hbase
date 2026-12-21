@@ -12,8 +12,12 @@ import re
 import subprocess
 import sys
 import uuid
+from xml.etree.ElementTree import ParseError
 
-from ci_focused_tests import MavenIncludes, discover_test, maven_command, plan_tests, require_reports, valid_plan
+from ci_focused_tests import (
+    J57_EXPORT_TEST, MavenIncludes, discover_test, maven_command, plan_tests, require_reports, valid_plan,
+)
+from ci_specialized_units import equivalent_unit_profiles
 from ci_test_index import maven_modules
 
 import stage_acceptance as STAGE_ACCEPTANCE
@@ -165,6 +169,13 @@ J57_1_MANIFEST_PATHS = frozenset({
 })
 
 
+# The manifest model and plan are shared by the packaged CLI and export/restore.
+J57_SHARED_MANIFEST_SOURCES = frozenset(
+    path for path in J57_1_MANIFEST_PATHS
+    if "/src/main/" in path and path != J57_1_STANDALONE_COMMAND
+)
+
+
 def all_checks(reason: str, include_docs: bool = False) -> dict[str, object]:
     return {
         "full": True,
@@ -218,6 +229,8 @@ def _groups_for_path(path: str) -> frozenset[str] | None:
         return frozenset({"j08"})
     if path.startswith("testkit/cases/m5/"):
         return frozenset({"m5"})
+    if path in J57_SHARED_MANIFEST_SOURCES:
+        return frozenset({"j57-backup", "m5"})
     if path in J57_1_MANIFEST_PATHS:
         return frozenset({"j57-backup"})
     if path.startswith(("deploy/kubernetes/", "testkit/go/cmd/j56k8s/")):
@@ -348,6 +361,8 @@ def _task_ids_for_path(path: str, stage: str) -> list[str] | None:
                 or "m4_watch" in file_name):
             return ["J44", "J45", "J46", "J47"]
         return None
+    if stage == "m5" and path in J57_SHARED_MANIFEST_SOURCES:
+        return ["J57"]
     if stage == "m5" and path in M5_TEST_TASKS:
         return list(M5_TEST_TASKS[path])
     if stage == "m5" and path.startswith("testkit/cases/m5/") and file_name.endswith(".json"):
@@ -442,6 +457,19 @@ def j57_admin_units_only(root: Path, base: str, paths: list[str]) -> bool:
     return status == 1  # git grep completed and found no Java consumer outside Admin.
 
 
+def j57_units_already_covered(root: Path, selection: dict[str, object]) -> bool:
+    if "j57-backup" not in selection["groups"] or "admin" not in selection["modules"]:
+        return False
+    provider = unit_test_provider(selection["groups"])
+    if provider not in {"j09", "shared-unit-tests"}:
+        return False
+    profiles = {"m0-public"} if provider == "j09" else set()
+    try:
+        return equivalent_unit_profiles(root, profiles)
+    except (OSError, ParseError):
+        return False
+
+
 def classify_event(
     event_name: str,
     base_sha: str = "",
@@ -468,6 +496,8 @@ def classify_event(
             paths = git_changed_paths(base_sha, head_sha, root)
             if paths and j57_admin_units_only(root, base_sha, paths):
                 selection["j57_admin_units_only"] = True
+        if event_name == "pull_request" and j57_units_already_covered(root, selection):
+            selection["j57_units_already_covered"] = True
     elif event_name == "merge_group":
         paths = git_changed_paths(base_sha, head_sha, root)
         include_docs = any(path.lower().endswith(".md") for path in paths) if paths is not None else True
@@ -497,6 +527,10 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
                        set(selection["modules"]) if provider in {"shared-unit-tests", "j57-backup"} else set())
     tests = [test for test in plan.tests
              if test["runner"] != "surefire" or test["module"] not in covered_modules]
+    if J57_SHARED_MANIFEST_SOURCES.intersection(paths) and not any(
+        (test["module"], test["runner"], test["classname"]) == J57_EXPORT_TEST for test in tests
+    ):
+        tests.append(dict(J57_EXPORT_TEST._asdict(), reason="backup-manifest-consumer"))
     if tests:
         selection["focused_tests"] = tests
         selection["focused_checkout"] = git_checkout(root)
@@ -941,6 +975,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         "candidate_sha": str(selection.get("candidate_sha", "")),
         "stage_valid": str(selection.get("stage_valid", True)).lower(),
         "j57_admin_units_only": str(selection.get("j57_admin_units_only", False)).lower(),
+        "j57_units_already_covered": str(selection.get("j57_units_already_covered", False)).lower(),
     }
     with output_path.open("a", encoding="utf-8") as output:
         for name, value in values.items():
@@ -965,6 +1000,8 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
             output.write(summary)
             if selection.get("j57_admin_units_only"):
                 output.write("- J57.1 定向单测范围：`admin`\n")
+            if selection.get("j57_units_already_covered"):
+                output.write(f"- J57.1 单测由 `{provider}` 执行，J57.1 仍验证真实打包 CLI。\n")
             tests = selection.get("focused_tests", [])
             if tests:
                 output.write(f"- 定向测试 checkout：`{selection['focused_checkout']}`\n\n")
