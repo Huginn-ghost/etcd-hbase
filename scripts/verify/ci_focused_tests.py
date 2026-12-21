@@ -44,6 +44,7 @@ EXACT_STAGE_TEST_TASKS = {
     "io.etcdhbase.server.M4LeaseBindingRpcIT": ("m4", {"J41"}),
     "io.etcdhbase.server.M4LeaseKeepAliveRpcIT": ("m4", {"J42", "J43"}),
     "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),
+    "io.etcdhbase.server.M4WatchRpcIT": ("m4", {"J46", "J47"}),
 }
 
 

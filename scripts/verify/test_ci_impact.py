@@ -630,6 +630,7 @@ class FocusedSelectionTest(unittest.TestCase):
             "M4LeaseBindingRpcIT": ("m4", ["J41"]),
             "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
             "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
+            "M4WatchRpcIT": ("m4", ["J46", "J47"]),
         }
         for name, (group, tasks) in suites.items():
             with self.subTest(suite=name):
@@ -644,7 +645,7 @@ class FocusedSelectionTest(unittest.TestCase):
                     self.assertTrue(self.candidate([path])["full"])
                 self.assertTrue(self.candidate([path, self.OWNER_CONTRACT])["full"])
 
-    def test_exact_stage_suites_have_no_direct_shell_or_workflow_consumers(self):
+    def test_exact_stage_suites_have_only_registered_shell_consumers(self):
         consumer_files = [
             *(ROOT / "scripts").rglob("*.sh"),
             *(ROOT / ".github/workflows").glob("*.yml"),
@@ -653,7 +654,9 @@ class FocusedSelectionTest(unittest.TestCase):
             content = consumer.read_text(encoding="utf-8")
             for suite in EXACT_STAGE_TEST_TASKS:
                 name = suite.rsplit(".", 1)[-1]
-                self.assertNotRegex(content, rf"\b{name}\b", str(consumer))
+                matches = re.findall(rf"\b{name}\b", content)
+                expected = 2 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
+                self.assertEqual(expected, len(matches), str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):
         for name in ("M3ProcessRecoveryIT", "M3TxnRpcIT"):
@@ -1818,7 +1821,7 @@ class UnitTestProviderTest(unittest.TestCase):
         self.assertNotIn("shared-unit-tests", j09)
         self.assertNotIn("maven_cache_key:", j09)
 
-    def test_specialized_unit_plan_preserves_registry_and_m4_environment_test(self):
+    def test_specialized_unit_plan_preserves_registry_and_j45_owns_watch_interop(self):
         cases = [
             ("m3", "J28.2", "m3-j28-history-public", 1),
             ("m3", "J31", "m3-j31-public", 8),
@@ -1827,7 +1830,7 @@ class UnitTestProviderTest(unittest.TestCase):
             ("m3", "J34", "m3-j34-public", 20),
             ("m3", "J35", "m3-j35-public", 23),
             *(( "m4", f"J{task}", f"m4-j{task}-public", count)
-              for task, count in zip(range(40, 46), (19, 17, 16, 8, 11, 5))),
+              for task, count in zip(range(40, 46), (18, 16, 15, 7, 10, 5))),
         ]
         for stage, task, profile, count in cases:
             with self.subTest(stage=stage, task=task):
@@ -1837,7 +1840,8 @@ class UnitTestProviderTest(unittest.TestCase):
                 self.assertEqual([], specialized_units.select_units(
                     ROOT, stage, task, {profile, "other"}, "shared-unit-tests"))
                 if stage == "m4":
-                    self.assertIn(specialized_units.WATCH_GO_INTEROP, selected)
+                    self.assertEqual(task == "J45",
+                                     "io.etcdhbase.server.commit.WatchGoInteropTest" in selected)
 
     def test_j05_preserves_the_report_units_only_with_complete_provider(self):
         from ci_specialized_units import J05_REQUIRED_UNITS, select_units

@@ -10,7 +10,6 @@ import xml.etree.ElementTree as ET
 from ci_test_index import MAVEN_XML, maven_modules
 
 ROOT = Path(__file__).resolve().parents[2]
-WATCH_GO_INTEROP = "io.etcdhbase.server.commit.WatchGoInteropTest"
 
 J05_REQUIRED_UNITS = frozenset({
     "io.etcdhbase.spi.salt.HashSaltStrategyTest",
@@ -73,9 +72,7 @@ def required_units(root: Path, stage: str, task: str) -> set[str]:
         return set(report["RUN_TASKS"][task]["units"] or ())
     registry = report["load_registry"](root / "testkit/cases/m4-cases.json")
     record = next(entry for entry in registry["tasks"] if entry["id"] == task)
-    units = {entry["class"] for entry in record["maven_tests"] if entry["kind"] == "surefire"}
-    # This suite consumes the per-run M4 artifact directory and trace identity.
-    return units | {WATCH_GO_INTEROP}
+    return {entry["class"] for entry in record["maven_tests"] if entry["kind"] == "surefire"}
 
 
 def select_units(root: Path, stage: str, task: str, profiles: set[str], provider: str) -> list[str]:

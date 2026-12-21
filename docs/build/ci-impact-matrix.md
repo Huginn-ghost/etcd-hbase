@@ -32,6 +32,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M4LeaseBindingRpcIT` | J41 |
 | `M4LeaseKeepAliveRpcIT` | J42、J43 |
 | `M4LeaseRevokeRpcIT` | J43 |
+| `M4WatchRpcIT` | J46 整类、J47 登记方法 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 status 命令与登记的普通单测 | 独立 `j57-backup` 任务组与 Admin 单测 |
@@ -115,7 +116,7 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 
 已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。部分重复工作可以在保留完整门禁的前提下合并。J10 在汇总要求 J09 或共享任务提供完整 UT 时只执行四个必选 UT 类，仍运行并校验 HBase 探针。J05 在同轮完整提供者的 Surefire 配置等价时只重复运行 6 个报告必选 UT 类，同时保留真实初始化、盐分布、HBase 探针与打包 CLI 的完整证据。手动运行 J05 和 J10 默认执行完整原命令。J11 和 M1 同时被选中时共用一次相同 profile 的干净 Maven 执行，各自校验其报告。M1 的独立门禁要求共用任务成功，并且报告对应当前 checkout。任一任务单独选中时仍可独立执行。J57.1 一次打包后启动两个独立的真实 CLI 进程，分别核对 plan、status 和文件副作用。
 
-M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。M4 仍在这些任务中执行依赖任务运行目录的 Go 互通测试。J30 的报告只要求 Failsafe。在 J09 或共享任务提供完整 UT，且三个 J30 profile 均通过等价检查时，J30 保留测试编译、完整 Failsafe 和原生对照，由完整提供者执行 UT。J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
+M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。J45 继续在自己的运行目录执行 Watch Go 互通并核对 trace。J40–J44 不额外重复执行该类，完整 UT 提供者仍运行常规测试。J30 的报告只要求 Failsafe。在 J09 或共享任务提供完整 UT，且三个 J30 profile 均通过等价检查时，J30 保留测试编译、完整 Failsafe 和原生对照，由完整提供者执行 UT。J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
 
 同一 CI 选中多个 M3 专项时，锁定 Go 执行的完整测试报告通过当前运行的制品共享。每个专项核对报告所属 checkout，并继续验证分别登记的 Go 用例和各自的 Java、原生 etcd 与故障恢复证据。单个专项和手动运行仍独立执行 Go 测试。
 

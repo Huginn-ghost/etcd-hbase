@@ -53,7 +53,7 @@ if [[ -n "$required" ]]; then
 fi
 "${maven[@]}"
 
-python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
+python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" "$required" <<'PY'
 import hashlib
 import json
 import os
@@ -107,7 +107,8 @@ def verify_salt_distribution(report):
             "scope": "disposable_multi_server_routing_only"}
 
 
-root, artifacts = map(Path, sys.argv[1:])
+root, artifacts = map(Path, sys.argv[1:3])
+focused_units = bool(sys.argv[3])
 totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
 suites = []
 server_logs = []
@@ -115,7 +116,7 @@ for module in ("spi", "core", "hbase", "admin"):
     reports = sorted((root / module / "target/surefire-reports").glob("TEST-*.xml"))
     if module in ("hbase", "admin"):
         reports += sorted((root / module / "target/failsafe-reports").glob("TEST-*.xml"))
-    if not reports:
+    if not reports and (module != "core" or not focused_units):
         raise SystemExit("missing J05 reactor reports for " + module)
     for report in reports:
         suite = ET.parse(report).getroot()
@@ -138,6 +139,9 @@ for module in ("spi", "core", "hbase", "admin"):
 
 sys.path.insert(0, str(root / "scripts/verify"))
 from ci_specialized_units import J05_REQUIRED_UNITS
+from evidence import java_reports
+
+java_reports(root, J05_REQUIRED_UNITS, ("spi", "admin"), report_kinds=("surefire-reports",))
 
 required_suites = {"InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
 required_suites.update(suite.rsplit(".", 1)[-1] for suite in J05_REQUIRED_UNITS)
