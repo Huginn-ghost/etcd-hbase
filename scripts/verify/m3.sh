@@ -97,7 +97,8 @@ if [[ "$j28_shard" != full ]]; then
     failover_path="${failover_suite//./\/}.java"
     maven+=("-Dfailsafe.excludes=**/*\$*,$failover_path")
   else
-    maven+=("-Dit.test=$failover_suite" -Dfailsafe.failIfNoSpecifiedTests=false)
+    maven+=("-Dit.test=$failover_suite" -Dfailsafe.failIfNoSpecifiedTests=false
+            -Dm3-j28-history.hbase.failIfNoTests=false)
   fi
 fi
 unit_selector="$(python3 scripts/verify/ci_specialized_units.py m3 "$M3_TASK" "$profiles" "${CI_FULL_UNIT_PROVIDER:-none}")"

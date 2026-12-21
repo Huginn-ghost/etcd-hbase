@@ -292,6 +292,7 @@ unit_selector="$(python3 scripts/verify/ci_specialized_units.py m4 "$task" "$mav
 if [[ "$j43_shard" == load ]]; then
   load_suites="$(python3 scripts/verify/m4-report.py --j43-load-suites)"
   maven_extra_args+=("-Dit.test=$load_suites" -Dfailsafe.failIfNoSpecifiedTests=false
+                     -Dm4-j43.hbase.failIfNoTests=false
                      '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false)
 else
   if [[ "$j43_shard" == revoke ]]; then

@@ -18,8 +18,10 @@ def profile_only_configures_failsafe(profile: ET.Element) -> bool:
     if {node.tag.removeprefix(namespace) for node in profile} - {"id", "properties", "build"}:
         return False
     properties = profile.find("m:properties", MAVEN_XML)
+    failsafe_properties = {"j03.skipWire", "m3-j28-history.hbase.failIfNoTests", "m4-j43.hbase.failIfNoTests"}
     if properties is not None and any(
-        node.tag != namespace + "j03.skipWire" or node.text not in {"true", "false"} or len(node)
+        node.tag.removeprefix(namespace) not in failsafe_properties
+        or node.text not in {"true", "false"} or len(node)
         for node in properties
     ):
         return False
