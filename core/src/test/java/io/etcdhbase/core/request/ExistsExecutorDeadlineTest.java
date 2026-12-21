@@ -23,23 +23,24 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class ExistsExecutorDeadlineTest {
   private static final ScanRequest REQUEST = new ScanRequest(0, KeyRange.all(), Optional.empty(),
       Long.MAX_VALUE, ReadProjection.METADATA, 1, 1024, 32);
 
-  @Test
-  void deadlineCrossingWhileClosingPositivePageCannotReturnOne() {
-    assertDeadlineDuringPageClose(List.of(live()));
+  static Stream<Arguments> closingPages() {
+    return Stream.of(Arguments.of("positive page cannot return one", List.of(live())),
+        Arguments.of("empty last page cannot return zero", List.of()));
   }
 
-  @Test
-  void deadlineCrossingWhileClosingLastEmptyPageCannotReturnZero() {
-    assertDeadlineDuringPageClose(List.of());
-  }
-
-  private static void assertDeadlineDuringPageClose(List<StoredRecord> records) {
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("closingPages")
+  void deadlineCrossingWhileClosingPage(String scenario, List<StoredRecord> records) {
     var clock = new ManualRequestClock();
     var scope = clock.scope(Duration.ofSeconds(10));
     var source = new ControlledSource(page(records, true),

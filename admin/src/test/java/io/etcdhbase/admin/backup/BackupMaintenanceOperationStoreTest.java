@@ -70,9 +70,9 @@ class BackupMaintenanceOperationStoreTest {
       assertThrows(IllegalStateException.class,
           () -> control.state.get().beginBackupClosure(operationId));
 
-      mutate(control, state -> state.finalizePublication(new io.etcdhbase.core.commit.TransactionId(
+      BackupCommitFixtures.mutate(control, state -> state.finalizePublication(new io.etcdhbase.core.commit.TransactionId(
           UUID.fromString("00000000-0000-0000-0000-000000000072"))));
-      mutate(control, state -> state.releaseBackupWriter(ticketId));
+      BackupCommitFixtures.mutate(control, state -> state.releaseBackupWriter(ticketId));
       var drained = operations.beginClosure(operationId, scope).join();
       assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE, drained.phase());
       assertEquals(drained.publishedSequence(), drained.finalizedSequence());
@@ -110,12 +110,12 @@ class BackupMaintenanceOperationStoreTest {
     UUID ticketId = UUID.fromString("00000000-0000-0000-0000-000000000078");
 
     try (var scope = RequestScope.withoutDeadline()) {
-      mutate(control, state -> state.admitBackupWriter(new BackupWriterTicket(ticketId, "table-group", PROFILE, 1,
+      BackupCommitFixtures.mutate(control, state -> state.admitBackupWriter(new BackupWriterTicket(ticketId, "table-group", PROFILE, 1,
           "owner", state.ownerEpoch(), BackupWriterTicket.Kind.PRODUCER)));
       operations.begin(operationId, scope).join();
       var failure = assertThrows(CompletionException.class, () -> operations.abort(operationId, scope).join());
       assertTrue(failure.getCause() instanceof IllegalStateException);
-      mutate(control, state -> state.releaseBackupWriter(ticketId));
+      BackupCommitFixtures.mutate(control, state -> state.releaseBackupWriter(ticketId));
       var aborted = operations.abort(operationId, scope).join();
       assertEquals(BackupMaintenanceFence.Phase.ABORTED, aborted.phase());
       var reopened = control.state.get().admitBackupWriter(new BackupWriterTicket(
@@ -142,16 +142,6 @@ class BackupMaintenanceOperationStoreTest {
       assertEquals(first.generation() + 1, next.generation());
       assertEquals(nextId, next.operationId());
       assertThrows(CompletionException.class, () -> operations.begin(firstId, scope).join());
-    }
-  }
-
-  private static void mutate(MemoryControl control,
-      java.util.function.UnaryOperator<CommitState> transition) {
-    CommitState observed = control.state.get();
-    CommitState replacement = transition.apply(observed);
-    try (var scope = RequestScope.withoutDeadline()) {
-      assertTrue(control.compareAndSet(new ControlSnapshot(observed, control.token(observed)),
-          replacement, scope).join());
     }
   }
 
