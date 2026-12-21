@@ -195,7 +195,7 @@ def j59_e2e_documents(candidate, tree, *, workflow_run_id=424242):
         **identity,
         "status": "passed",
         "client_version": "v3.5.23",
-        "image_digest": "sha256:" + "d" * 64,
+        "image_digest": "sha256:" + "e" * 64,
         "endpoints": list(m5.J59_E2E_ENDPOINTS),
         "runs": [
             {"target": target, "endpoint": endpoint, "phase": "initial",
@@ -291,11 +291,22 @@ class J59E2EReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not passing"):
             self.validate(report=failed)
 
-    def test_runtime_image_digest_must_match_pinned_j591_image_id(self):
-        mismatched = copy.deepcopy(self.report)
-        mismatched["image_digest"] = "sha256:" + "e" * 64
-        with self.assertRaisesRegex(ValueError, "package or image differs from verified provenance"):
-            self.validate(report=mismatched)
+    def test_runtime_package_must_match_verified_provenance(self):
+        report = copy.deepcopy(self.report)
+        report["runtime_package"]["jars"]["lib/server.jar"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "runtime package differs from verified provenance"):
+            self.validate(report=report)
+
+    def test_report_and_provenance_cannot_claim_a_different_tree(self):
+        report = {**self.report, "candidate_tree_sha": "f" * 40}
+        provenance = {**self.provenance, "candidate_tree_sha": "f" * 40}
+        with self.assertRaisesRegex(ValueError, "different candidate tree"):
+            self.validate(report=report, provenance=provenance)
+
+    def test_rebuilt_runtime_image_requires_an_immutable_image_id(self):
+        report = {**self.report, "image_digest": "etcd-hbase:latest"}
+        with self.assertRaisesRegex(ValueError, "not bound to the tested runtime image"):
+            self.validate(report=report)
 
     def test_missing_report_fields_and_invalid_provenance_are_rejected(self):
         missing = copy.deepcopy(self.report)
@@ -363,7 +374,8 @@ class J59E2EReceiptTest(unittest.TestCase):
                                side_effect=[self.tracked, self.selector_bytes]):
             self.assertEqual(summary, m5.validate_j59_e2e_bundle(
                 run_root, manifest, self.registry, self.commit, self.tree, self.run_id))
-        (evidence_root / "report.json").write_bytes(report_data + b"\n")
+        changed_report = {**self.report, "image_digest": "sha256:" + "f" * 64}
+        (evidence_root / "report.json").write_bytes(json.dumps(changed_report, sort_keys=True).encode())
         with self.assertRaisesRegex(ValueError, "differs from its evidence manifest"):
             m5.validate_j59_e2e_bundle(run_root, manifest, self.registry,
                                        self.commit, self.tree, self.run_id)

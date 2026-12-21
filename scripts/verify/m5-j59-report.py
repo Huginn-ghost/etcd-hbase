@@ -360,7 +360,7 @@ def validate_task_summary_document(summary, registry, commit, tree, task_id):
     return summary
 
 
-def validate_j59_3_identity_and_package(report, provenance, commit):
+def validate_j59_3_identity_and_package(report, provenance, commit, tree):
     """Bind a passing J59.3 report to producer-verified source and package identity."""
     if not COMMIT.fullmatch(commit):
         raise ValueError("invalid J59.3 candidate identity")
@@ -374,14 +374,17 @@ def validate_j59_3_identity_and_package(report, provenance, commit):
         j59_verifier.validate_report(report, commit, provenance)
     except j59_verifier.E2EError as failure:
         raise ValueError(str(failure)) from failure
+    if report["candidate_tree_sha"] != tree:
+        raise ValueError("J59.3 report is bound to a different candidate tree")
     if provenance.get("status") != "provenance-verified":
         raise ValueError("J59.1 provenance was not verified")
     package = provenance.get("runtime_package")
     if not isinstance(package, dict):
         raise ValueError("J59.1 package provenance is missing")
-    image_id = package.get("j591_image_id")
-    if report.get("runtime_package") != package or report.get("image_digest") != image_id:
-        raise ValueError("J59.3 runtime package or image differs from verified provenance")
+    # The producer image and the image rebuilt by J59.3 have separate build identities.
+    # validate_report checks the rebuilt image ID and execution evidence.
+    if report.get("runtime_package") != package:
+        raise ValueError("J59.3 runtime package differs from verified provenance")
     return package
 
 
@@ -492,7 +495,7 @@ def build_j59_task_summary(registry, commit, tree, run_id):
 
 def validate_j59_3_receipt(report, provenance, registry, commit, tree, run_id):
     """Map a passing J59.3 report and verified provenance to one J59 task summary."""
-    validate_j59_3_identity_and_package(report, provenance, commit)
+    validate_j59_3_identity_and_package(report, provenance, commit, tree)
     validate_j59_3_scenario_matrix(report)
     return build_j59_task_summary(registry, commit, tree, run_id)
 
