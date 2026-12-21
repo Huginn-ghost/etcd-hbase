@@ -381,11 +381,11 @@ class SecureHBaseAuthenticationIT {
   }
 
   private void verifyCustomPasswordDigestExtension(boolean discover) throws Exception {
+    HBaseCredentialAuthenticator backend =
+        HBaseAuthenticators.digestPassword(discover ? null : clusterId, configuration);
     HBaseCredentialAuthenticator authenticator =
         (credentials, scope) -> {
-          var context =
-              HBaseAuthenticators.digestPassword(discover ? null : clusterId, configuration)
-                  .authenticate(credentials, scope);
+          var context = backend.authenticate(credentials, scope);
           assertFalse(context.user().getUGI().hasKerberosCredentials());
           context
               .user()

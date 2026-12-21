@@ -1,6 +1,7 @@
 package io.etcdhbase.hbase.identity;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,6 +12,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
@@ -27,6 +29,26 @@ class ZookeeperClusterIdTest {
         "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
     configuration.setInt("zookeeper.registry.async.get.timeout", 0);
     assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration));
+  }
+
+  @Test
+  void retriesFailedDiscoveryAndKeepsTheIdForTheConfiguredAuthenticator() throws Exception {
+    var calls = new AtomicInteger();
+    HBaseAuthenticators.ClusterIdResolver discovery = () -> switch (calls.incrementAndGet()) {
+      case 1 -> throw new IOException("ZooKeeper unavailable");
+      case 2 -> "first-cluster";
+      default -> "replacement-cluster";
+    };
+    var clusterId = new HBaseAuthenticators.CachedClusterId(discovery);
+
+    assertThrows(IOException.class, clusterId::resolve);
+    assertEquals("first-cluster", clusterId.resolve());
+    assertEquals("first-cluster", clusterId.resolve());
+    assertEquals(2, calls.get());
+
+    var reconfigured = new HBaseAuthenticators.CachedClusterId(discovery);
+    assertEquals("replacement-cluster", reconfigured.resolve());
+    assertEquals(3, calls.get());
   }
 
   @Test
