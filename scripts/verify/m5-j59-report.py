@@ -152,14 +152,7 @@ def validate_registry_document(registry):
     return registry
 
 
-def validate_profile(profile):
-    profile_fields = {"id", "selector", "producer", "suites", "artifacts", "requirements", "image"}
-    allowed_fields = {frozenset(profile_fields), frozenset(profile_fields | {"runtime_image"})}
-    if (not isinstance(profile, dict) or frozenset(profile) not in allowed_fields
-            or not isinstance(profile["id"], str) or not NAME.fullmatch(profile["id"])
-            or not isinstance(profile["selector"], str) or not NAME.fullmatch(profile["selector"])):
-        raise ValueError("invalid profile or selector")
-    producer = profile["producer"]
+def _validate_profile_producer(producer):
     if (not isinstance(producer, dict) or set(producer) != {"path", "args", "timeout_seconds"}
             or not isinstance(producer["path"], str)
             or not producer["path"].startswith("scripts/verify/")
@@ -169,11 +162,9 @@ def validate_profile(profile):
             or not 1 <= producer["timeout_seconds"] <= 86400):
         raise ValueError("invalid profile producer")
     evidence_path(producer["path"])
-    requirements = unique_strings(profile["requirements"], "profile requirements", nonempty=False)
-    if not set(requirements).issubset(REQUIREMENTS):
-        raise ValueError("unknown profile requirement")
-    paths = set()
-    suites = profile["suites"]
+
+
+def _suite_evidence_paths(suites):
     if not isinstance(suites, list) or not suites:
         raise ValueError("profile suites are missing")
     names = set()
@@ -183,49 +174,69 @@ def validate_profile(profile):
                 or suite["name"] in names):
             raise ValueError("invalid or duplicate suite")
         names.add(suite["name"])
-        path = evidence_path(suite["path"])
-        if path in paths:
-            raise ValueError("duplicate evidence path")
-        paths.add(path)
+        yield evidence_path(suite["path"])
         unique_strings(suite["tests"], "suite tests")
-    artifacts = profile["artifacts"]
+
+
+def _artifact_evidence_paths(artifacts):
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("profile artifacts are missing")
     for artifact in artifacts:
         if (not isinstance(artifact, dict) or set(artifact) != {"path", "kind"}
                 or artifact["kind"] != "m5-result"):
             raise ValueError("unsupported artifact contract")
-        path = artifact["path"]
-        evidence_path(path)
-        if path in paths:
-            raise ValueError("duplicate evidence path")
-        paths.add(path)
-    image = profile["image"]
-    if image is not None:
-        if not isinstance(image, dict) or set(image) != {"manifest", "config", "layers"}:
-            raise ValueError("invalid image specification")
-        image_paths = [image["manifest"], image["config"], *unique_strings(image["layers"], "image layers")]
-        for path in image_paths:
-            evidence_path(path)
+        yield evidence_path(artifact["path"])
+
+
+def _image_evidence_paths(image):
+    if image is None:
+        return
+    if not isinstance(image, dict) or set(image) != {"manifest", "config", "layers"}:
+        raise ValueError("invalid image specification")
+    image_paths = [image["manifest"], image["config"], *unique_strings(image["layers"], "image layers")]
+    for path in image_paths:
+        yield evidence_path(path)
+
+
+def _runtime_image_paths(runtime_image):
+    if (not isinstance(runtime_image, dict)
+            or set(runtime_image) != {"runtime_root", "archive", "observation"}):
+        raise ValueError("runtime-image requirement needs runtime root, archive, and observation paths")
+    return (evidence_path(runtime_image["runtime_root"]), evidence_path(runtime_image["archive"]),
+            evidence_path(runtime_image["observation"]))
+
+
+def validate_profile(profile):
+    profile_fields = {"id", "selector", "producer", "suites", "artifacts", "requirements", "image"}
+    allowed_fields = {frozenset(profile_fields), frozenset(profile_fields | {"runtime_image"})}
+    if (not isinstance(profile, dict) or frozenset(profile) not in allowed_fields
+            or not isinstance(profile["id"], str) or not NAME.fullmatch(profile["id"])
+            or not isinstance(profile["selector"], str) or not NAME.fullmatch(profile["selector"])):
+        raise ValueError("invalid profile or selector")
+    _validate_profile_producer(profile["producer"])
+    requirements = unique_strings(profile["requirements"], "profile requirements", nonempty=False)
+    if not set(requirements).issubset(REQUIREMENTS):
+        raise ValueError("unknown profile requirement")
+
+    paths = set()
+    for evidence_paths in (_suite_evidence_paths(profile["suites"]),
+                           _artifact_evidence_paths(profile["artifacts"]),
+                           _image_evidence_paths(profile["image"])):
+        for path in evidence_paths:
             if path in paths:
                 raise ValueError("duplicate evidence path")
             paths.add(path)
-    runtime_image = profile.get("runtime_image")
-    if "runtime-image" in requirements:
-        if (not isinstance(runtime_image, dict)
-                or set(runtime_image) != {"runtime_root", "archive", "observation"}):
-            raise ValueError("runtime-image requirement needs runtime root, archive, and observation paths")
-        runtime_root = evidence_path(runtime_image["runtime_root"])
-        archive = evidence_path(runtime_image["archive"])
-        observation = evidence_path(runtime_image["observation"])
-        if (archive == observation or any(path in paths for path in (archive, observation))
-                or any(paths_overlap(runtime_root, path) for path in paths)
-                or paths_overlap(runtime_root, archive) or paths_overlap(runtime_root, observation)
-                or paths_overlap(archive, observation)):
-            raise ValueError("runtime-image paths overlap profile evidence")
-        paths.update((archive, observation))
-    elif "runtime_image" in profile:
-        raise ValueError("runtime-image paths require the runtime-image requirement")
+
+    if "runtime-image" not in requirements:
+        if "runtime_image" in profile:
+            raise ValueError("runtime-image paths require the runtime-image requirement")
+        return
+
+    runtime_root, archive, observation = _runtime_image_paths(profile.get("runtime_image"))
+    if (any(path in paths for path in (archive, observation))
+            or any(paths_overlap(runtime_root, path) for path in (*paths, archive, observation))
+            or paths_overlap(archive, observation)):
+        raise ValueError("runtime-image paths overlap profile evidence")
 
 
 def validate_task_selector(registry, task_id, selector_document):

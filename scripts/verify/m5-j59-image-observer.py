@@ -761,8 +761,7 @@ def validate_observation(value, binding, package, image, earliest, latest):
     return value
 
 
-def observe(engine, runtime, binding, *, archive_output=None):
-    """Build from the verified runtime, run the fixed Go probe, and confirm cleanup."""
+def _observation_candidate(binding):
     required = {"run_id", "task", "profile", "selector", "source_commit", "source_tree"}
     if (not isinstance(binding, dict) or set(binding) != required
             or any(not isinstance(binding[key], str) or not binding[key] for key in required)
@@ -772,13 +771,73 @@ def observe(engine, runtime, binding, *, archive_output=None):
     candidate = candidate_source_identity(ROOT)
     if candidate != (binding["source_commit"], binding["source_tree"]):
         raise ValueError("observation binding differs from the clean candidate checkout")
-    package = validate_runtime_package(runtime, *candidate)
-    lock, dockerfile = image_definition(ROOT)
-    token = uuid.uuid4().hex
-    tag = "etcd-hbase-m5-verify:" + token
-    started = time.time_ns()
-    cleanup_finished = None
+    return candidate
 
+
+def _inspect_built_image(engine, tag, package_binding, token):
+    image = engine.inspect_image(tag)
+    config = image.get("Config") if isinstance(image, dict) else None
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    image_id = image.get("Id") if isinstance(image, dict) else None
+    expected_labels = {
+        OWNER_LABEL: token,
+        REVISION_LABEL: package_binding["source_commit"],
+        TREE_LABEL: package_binding["source_tree"],
+        RUNTIME_LABEL: package_binding["runtime_sha256"],
+        PACKAGE_LABEL: package_binding["package_sha256"],
+    }
+    if (not isinstance(image_id, str) or not SHA256.fullmatch(image_id)
+            or not isinstance(labels, dict)
+            or any(labels.get(key) != value for key, value in expected_labels.items())):
+        raise ValueError("observed image ownership or source differs")
+    return image_id
+
+
+def _probe_owned_container(engine, image_id, package_binding, token, scratch, started):
+    container = engine.create(image_id, token, scratch / "probe", scratch / "probe.env")
+    if not re.fullmatch(r"[0-9a-f]{64}", container):
+        raise ValueError("Docker did not return an owned container ID")
+    engine.call(["start", container])
+    _container_identity(container, token, image_id, engine.inspect_container(container), running=True)
+    probe = run_client_probe(engine, container, image_id, package_binding)
+    _validate_probe(probe, package_binding, container, image_id, started, time.time_ns())
+    engine.call(["stop", "--time", "10", container], timeout=20)
+    _container_identity(container, token, image_id, engine.inspect_container(container), running=False)
+    return container, probe
+
+
+def _run_owned_image(engine, runtime_context, definition, package_binding, token, scratch, started):
+    """Own the image and container from build start through confirmed cleanup."""
+    lock, dockerfile = definition
+    tag = "etcd-hbase-m5-verify:" + token
+    try:
+        engine.build(runtime_context, dockerfile, lock["platform"], tag, package_binding, token)
+        image_id = _inspect_built_image(engine, tag, package_binding, token)
+        archive_path = scratch / "image.tar"
+        engine.save_image(image_id, archive_path)
+        image_evidence = validate_saved_image(archive_path, image_id, package_binding, token)
+        container, probe = _probe_owned_container(engine, image_id, package_binding, token, scratch, started)
+    finally:
+        with _defer_cleanup_signals():
+            engine.cleanup(token)
+        cleanup_finished = time.time_ns()
+    return {
+        "image": image_evidence,
+        "image_id": image_id,
+        "container_id": container,
+        "owner_token": token,
+        "probe": probe,
+        "cleanup": {"confirmed": True, "finished_ns": cleanup_finished},
+    }
+
+
+def observe(engine, runtime, binding, *, archive_output=None):
+    """Build from the verified runtime, run the fixed Go probe, and confirm cleanup."""
+    candidate = _observation_candidate(binding)
+    package = validate_runtime_package(runtime, *candidate)
+    definition = image_definition(ROOT)
+    token = uuid.uuid4().hex
+    started = time.time_ns()
     with termination_is_exception():
         engine.call(["info"], timeout=15)
         with tempfile.TemporaryDirectory(prefix="m5-j59-image-") as temporary:
@@ -786,61 +845,28 @@ def observe(engine, runtime, binding, *, archive_output=None):
             probe_directory = scratch / "probe"
             probe_directory.mkdir(mode=0o755)
             environment = _probe_environment(probe_directory)
-            environment_file = _write_environment_file(scratch / "probe.env", environment)
+            _write_environment_file(scratch / "probe.env", environment)
             runtime_context, package = snapshot_runtime_package(runtime, scratch, candidate, package)
             package_binding = {**binding, "runtime_sha256": package["runtime_sha256"],
                                "package_sha256": package["package_sha256"]}
-            binary = build_probe(probe_directory)
-            try:
-                engine.build(runtime_context, dockerfile, lock["platform"], tag, package_binding, token)
-                image = engine.inspect_image(tag)
-                image_id = image.get("Id") if isinstance(image, dict) else None
-                labels = image.get("Config", {}).get("Labels") if isinstance(image, dict) and isinstance(image.get("Config"), dict) else None
-                expected_labels = {OWNER_LABEL: token, REVISION_LABEL: candidate[0],
-                                   TREE_LABEL: candidate[1], RUNTIME_LABEL: package["runtime_sha256"],
-                                   PACKAGE_LABEL: package["package_sha256"]}
-                if (not isinstance(image_id, str) or not SHA256.fullmatch(image_id)
-                        or not isinstance(labels, dict)
-                        or any(labels.get(key) != value for key, value in expected_labels.items())):
-                    raise ValueError("observed image ownership or source differs")
-
-                archive_path = scratch / "image.tar"
-                engine.save_image(image_id, archive_path)
-                image_evidence = validate_saved_image(archive_path, image_id, package_binding, token)
-
-                container = engine.create(image_id, token, probe_directory, environment_file)
-                if not re.fullmatch(r"[0-9a-f]{64}", container):
-                    raise ValueError("Docker did not return an owned container ID")
-                engine.call(["start", container])
-                _container_identity(container, token, image_id, engine.inspect_container(container), running=True)
-                probe = run_client_probe(engine, container, image_id, package_binding)
-                _validate_probe(probe, package_binding, container, image_id, started, time.time_ns())
-                engine.call(["stop", "--time", "10", container], timeout=20)
-                stopped = engine.inspect_container(container)
-                _container_identity(container, token, image_id, stopped, running=False)
-            finally:
-                with _defer_cleanup_signals():
-                    engine.cleanup(token)
-                cleanup_finished = time.time_ns()
+            build_probe(probe_directory)
+            observed = _run_owned_image(engine, runtime_context, definition, package_binding, token, scratch, started)
             if archive_output is not None:
-                _persist_validated_archive(archive_path, archive_output, image_evidence["archive_sha256"])
+                _persist_validated_archive(
+                    scratch / "image.tar", archive_output, observed["image"]["archive_sha256"],
+                )
 
     finished = time.time_ns()
     result = {
         "schema": OBSERVATION_SCHEMA,
         "scope": OBSERVATION_SCOPE,
         **binding,
+        **observed,
         "package": package,
-        "image": image_evidence,
-        "image_id": image_id,
-        "container_id": container,
-        "owner_token": token,
-        "probe": probe,
         "started_ns": started,
         "finished_ns": finished,
-        "cleanup": {"confirmed": True, "finished_ns": cleanup_finished},
     }
-    validate_observation(result, binding, package, image_evidence, started, finished)
+    validate_observation(result, binding, package, observed["image"], started, finished)
     return result
 
 

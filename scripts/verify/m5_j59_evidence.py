@@ -186,15 +186,8 @@ def _validate_manifest_jars(manifest, evidence, runtime_entries, runtime_root):
     return jar_by_name
 
 
-def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, file_window=None):
-    """Verify a public-build output and return digests suitable for later evidence binding."""
-    runtime_root = Path(runtime_root)
+def _runtime_package_inventories(runtime_root, file_window):
     output_root = runtime_root.parent
-    if (file_window is not None
-            and (not isinstance(file_window, tuple) or len(file_window) != 2
-                 or any(type(value) is not int for value in file_window)
-                 or not 0 < file_window[0] <= file_window[1])):
-        raise EvidenceError("runtime package profile run window is invalid")
     if runtime_root.name != "runtime" or output_root.is_symlink() or not output_root.is_dir():
         raise EvidenceError("runtime package must be under a public-build output directory")
     if set(os.listdir(output_root)) != {"build-evidence.json", "runtime"}:
@@ -225,9 +218,10 @@ def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, fi
             raise EvidenceError(f"runtime file mode differs: {path}")
     if not any(path.startswith("lib/") for path in runtime_entries):
         raise EvidenceError("runtime package contains no JARs")
+    return package_entries, runtime_entries
 
-    evidence = _read_json(output_root / "build-evidence.json")
-    manifest = _read_json(runtime_root / "runtime-dependencies.json")
+
+def _validate_build_evidence(evidence, manifest, expected_commit, expected_tree):
     _validate_source_identity(evidence, expected_commit, expected_tree)
     if (evidence.get("identical_jars") is not True
             or not isinstance(evidence.get("builds"), list) or len(evidence["builds"]) != 2
@@ -239,7 +233,9 @@ def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, fi
     if (manifest.get("source_checkout") != expected_commit or manifest.get("source_tree") != expected_tree
             or manifest.get("project_modules") != sorted(PROJECT_MODULES)):
         raise EvidenceError("runtime manifest does not match the candidate source")
-    jars = _validate_manifest_jars(manifest, evidence, runtime_entries, runtime_root)
+
+
+def _validate_runtime_classpath(runtime_root, jars):
     expected_classpath = ":".join("lib/" + name for name in jars) + "\n"
     try:
         classpath = (runtime_root / "classpath.txt").read_text(encoding="utf-8")
@@ -248,10 +244,27 @@ def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, fi
     if classpath != expected_classpath:
         raise EvidenceError("runtime classpath differs from its ordered JAR manifest")
 
-    def digest_inventory(entries):
-        encoded = json.dumps([{"path": path, **entries[path]} for path in sorted(entries)],
-                             sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+
+def _digest_inventory(entries):
+    encoded = json.dumps([{"path": path, **entries[path]} for path in sorted(entries)],
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, file_window=None):
+    """Verify a public-build output and return digests suitable for later evidence binding."""
+    runtime_root = Path(runtime_root)
+    if (file_window is not None
+            and (not isinstance(file_window, tuple) or len(file_window) != 2
+                 or any(type(value) is not int for value in file_window)
+                 or not 0 < file_window[0] <= file_window[1])):
+        raise EvidenceError("runtime package profile run window is invalid")
+    package_entries, runtime_entries = _runtime_package_inventories(runtime_root, file_window)
+    evidence = _read_json(runtime_root.parent / "build-evidence.json")
+    manifest = _read_json(runtime_root / "runtime-dependencies.json")
+    _validate_build_evidence(evidence, manifest, expected_commit, expected_tree)
+    jars = _validate_manifest_jars(manifest, evidence, runtime_entries, runtime_root)
+    _validate_runtime_classpath(runtime_root, jars)
 
     file_digests = {path: entry["sha256"] for path, entry in sorted(package_entries.items())
                     if entry["kind"] == "file"}
@@ -259,9 +272,9 @@ def validate_runtime_package(runtime_root, expected_commit, expected_tree, *, fi
         "schema": "etcd-hbase-m5-j59-runtime-package/v1",
         "source_commit": expected_commit,
         "source_tree": expected_tree,
-        "package_sha256": digest_inventory(package_entries),
-        "runtime_sha256": digest_inventory(runtime_entries),
-        "build_evidence_sha256": marker["sha256"],
+        "package_sha256": _digest_inventory(package_entries),
+        "runtime_sha256": _digest_inventory(runtime_entries),
+        "build_evidence_sha256": package_entries["build-evidence.json"]["sha256"],
         "runtime_manifest_sha256": runtime_entries["runtime-dependencies.json"]["sha256"],
         "files": file_digests,
         "jars": [{"file": name, **jars[name]} for name in jars],

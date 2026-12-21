@@ -425,6 +425,32 @@ class RegistryTest(unittest.TestCase):
             m5.validate_profile(profile)
 
 
+    def test_profile_evidence_paths_share_one_namespace(self):
+        profile = task_profile("J59")
+        profile["image"] = {
+            "manifest": "image/manifest.json",
+            "config": "image/config.json",
+            "layers": ["image/layer.tar"],
+        }
+        profile["requirements"] = ["runtime-image"]
+        profile["runtime_image"] = {
+            "runtime_root": "package/runtime",
+            "archive": "runtime-image.tar",
+            "observation": "runtime-observation.json",
+        }
+        m5.validate_profile(profile)
+
+        duplicate = copy.deepcopy(profile)
+        duplicate["image"]["config"] = profile["suites"][0]["path"]
+        with self.assertRaisesRegex(ValueError, "duplicate evidence path"):
+            m5.validate_profile(duplicate)
+
+        overlap = copy.deepcopy(profile)
+        overlap["artifacts"][0]["path"] = "package/runtime/result.json"
+        with self.assertRaisesRegex(ValueError, "runtime-image paths overlap profile evidence"):
+            m5.validate_profile(overlap)
+
+
 class TaskSelectorTest(unittest.TestCase):
     def setUp(self):
         self.registry = pending_registry()
