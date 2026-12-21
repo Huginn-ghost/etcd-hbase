@@ -7,11 +7,13 @@ cd "$ROOT"
 
 scope=''
 artifact_root=''
+j28_shard=full
 tasks=()
 while (($#)); do
   case "$1" in
     --scope) (($# >= 2)) || { echo 'missing scope' >&2; exit 2; }; scope="$2"; shift 2 ;;
     --task) (($# >= 2)) || { echo 'missing task' >&2; exit 2; }; tasks+=("$2"); shift 2 ;;
+    --j28-shard) (($# >= 2)) || { echo 'missing J28.2 shard' >&2; exit 2; }; j28_shard="$2"; shift 2 ;;
     --artifact-root) (($# >= 2)) || { echo 'missing artifact root' >&2; exit 2; }; artifact_root="$2"; shift 2 ;;
     *) echo 'unknown M3 verification option' >&2; exit 2 ;;
   esac
@@ -19,6 +21,10 @@ done
 if [[ "$scope" != public || -z "$artifact_root" || ${#tasks[@]} != 1 ]] ||
    [[ "${tasks[0]}" != J30 && "${tasks[0]}" != J31 && "${tasks[0]}" != J32 && "${tasks[0]}" != J33 && "${tasks[0]}" != J34 && "${tasks[0]}" != J35 && "${tasks[0]}" != J28.2 ]]; then
   echo 'only public J28.2 and J30 through J35 verification are registered; other tasks are not yet delivered' >&2
+  exit 2
+fi
+if [[ "$j28_shard" != full && ( "${tasks[0]}" != J28.2 || "$j28_shard" != baseline && "$j28_shard" != failover ) ]]; then
+  echo 'invalid J28.2 shard' >&2
   exit 2
 fi
 : "${ETCD_HBASE_JDK21_HOME:?Set ETCD_HBASE_JDK21_HOME to the pinned Temurin JDK 21 home.}"
@@ -84,6 +90,16 @@ else
   profiles='m3-j35-public'
 fi
 maven=(scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -P"$profiles")
+if [[ "$j28_shard" != full ]]; then
+  failover_suite="$(python3 scripts/verify/m3-report.py --j28-failover-suite)"
+  if [[ "$j28_shard" == baseline ]]; then
+    # Preserve the profile and reactor, including their default integration suites.
+    failover_path="${failover_suite//./\/}.java"
+    maven+=("-Dfailsafe.excludes=**/*\$*,$failover_path")
+  else
+    maven+=("-Dit.test=$failover_suite" -Dfailsafe.failIfNoSpecifiedTests=false)
+  fi
+fi
 unit_selector="$(python3 scripts/verify/ci_specialized_units.py m3 "$M3_TASK" "$profiles" "${CI_FULL_UNIT_PROVIDER:-none}")"
 if [[ -n "$unit_selector" ]]; then
   maven+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
@@ -119,7 +135,7 @@ else
     done
   done
 fi
-python3 - "$artifact_root/run.json" <<'PY'
+python3 - "$artifact_root/run.json" "$j28_shard" <<'PY'
 import json
 import os
 import sys
@@ -127,9 +143,11 @@ import sys
 record = {'schema': 'etcd-hbase-m3-run/v1', 'scope': 'public-local-minicluster',
           'run_id': os.environ['M3_RUN_ID'], 'source_commit': os.environ['M3_SOURCE_COMMIT'],
           'tasks': [os.environ['M3_TASK']], 'commands_passed': True}
+if sys.argv[2] != 'full':
+    record['j28_shard'] = sys.argv[2]
 with open(sys.argv[1], 'x', encoding='utf-8') as stream:
     json.dump(record, stream)
     stream.write('\n')
 PY
-python3 scripts/verify/m3-report.py --artifact-root "$artifact_root"
+python3 scripts/verify/m3-report.py --artifact-root "$artifact_root" --j28-shard "$j28_shard"
 git diff --check HEAD

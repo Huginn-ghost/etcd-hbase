@@ -828,8 +828,9 @@ class MavenCachePolicyTest(unittest.TestCase):
         damages = (
             content.replace("          key: ${{ inputs.maven_cache_key }}\n", "", 1),
             content.replace(
-                " && contains(fromJSON(inputs.selected_tasks), 'J28.2')",
-                "",
+                "(needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') "
+                "&& contains(fromJSON(inputs.selected_tasks), 'J28.2')",
+                "(needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped')",
                 1,
             ),
             content.replace(
@@ -861,7 +862,7 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
-                " && needs.shared-go.result == (fromJSON(inputs.selected_tasks)[1] != null && 'success' || 'skipped')",
+                " && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped')",
                 "",
                 1,
             ),

@@ -493,7 +493,7 @@ def _maven_group_job_policy(group, job_id, block):
                              if dependency else ())
     if group == "m3":
         dependency_conditions = (
-            "needs.shared-go.result == (fromJSON(inputs.selected_tasks)[1] != null && 'success' || 'skipped')",
+            "(needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped')",
         )
         required += (
             "          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}\n",

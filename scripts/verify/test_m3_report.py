@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -104,6 +105,47 @@ class M3ReportTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     M3.validate_j28_histories(root, root, source)
                 recheck.assert_not_called()
+
+    def test_j28_shards_partition_full_reports_and_cannot_pass_as_full_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            full = parent / "full"
+            full.mkdir()
+            source = "a" * 40
+            histories = self.write_history_cases(full, source)
+            write_txn_go_report(full, "J28.2")
+            write_txn_java_reports(full, "J28.2")
+            full_suites = M3.validate_run_reports(full, "J28.2")
+            observed_histories = set()
+            observed_suites = set()
+            for shard in M3.J28_SHARDS:
+                root = parent / shard
+                shutil.copytree(full, root)
+                (root / "run.json").write_text(json.dumps({"j28_shard": shard}))
+                for history, metadata in histories:
+                    if history.name.startswith("failover-") != (shard == "failover"):
+                        (root / history.name).unlink()
+                        (root / metadata.name).unlink()
+                for xml in root.glob("*/target/failsafe-reports/TEST-*.xml"):
+                    if (xml.name == f"TEST-{M3.J28_FAILOVER_SUITE}.xml") != (shard == "failover"):
+                        xml.unlink()
+                with mock.patch.object(M3.subprocess, "run") as recheck:
+                    names = M3.validate_j28_histories(root, full, source, shard)
+                    self.assertEqual(len(names) + 1, recheck.call_count)
+                    self.assertTrue(observed_histories.isdisjoint(names))
+                    observed_histories.update(names)
+                    with self.assertRaises(ValueError):
+                        M3.validate_j28_histories(root, full, source)
+                suites = M3.validate_run_reports(root, "J28.2", shard)
+                observed_suites.update(suites)
+                with self.assertRaises(ValueError):
+                    M3.validate_run_reports(root, "J28.2")
+                with mock.patch.object(M3, "validate_run_identity",
+                                       return_value=({"j28_shard": shard}, source, "J28.2")):
+                    with self.assertRaisesRegex(ValueError, "another shard"):
+                        M3.validate_run(root, full)
+            self.assertEqual(20, len(observed_histories))
+            self.assertEqual(set(full_suites), observed_suites)
 
     def write_history_cases(self, root, source):
         paths = []

@@ -331,6 +331,7 @@ jobs:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m3_tasks }}
+      parallel_j28: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
       unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   m4:
