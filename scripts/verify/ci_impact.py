@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
+import html
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ import uuid
 from xml.etree.ElementTree import ParseError
 
 from ci_focused_tests import (
-    J57_EXPORT_TEST, MavenIncludes, discover_test, maven_command, plan_tests, require_reports, valid_plan,
+    J57_EXPORT_TEST, MavenIncludes, discover_test, maven_command, plan_tests, require_reports,
+    single_modified_path, valid_plan,
 )
 from ci_specialized_units import equivalent_unit_profiles
 from ci_test_index import maven_modules
@@ -76,7 +78,7 @@ ALL_MAVEN_MODULES = ["protocol", "spi", "core", "hbase", "grpc", "server", "admi
 GROUP_MODULES = {
     "j03": ("protocol", "grpc", "server", "testkit"),
     "j04": ("hbase", "server"),
-    "j05": ("hbase", "server"),
+    "j05": ("hbase", "server", "admin"),
     "j06": ("grpc", "hbase", "server"),
     "j07": ("protocol", "grpc", "server", "testkit"),
     "j08": ("spi", "core", "hbase", "testkit"),
@@ -176,6 +178,13 @@ J57_SHARED_MANIFEST_SOURCES = frozenset(
 )
 
 
+# The Java schema contract runs in server UT. J59.1 independently checks
+# the quickstart against the same schema on every PR.
+CONFIG_CONSUMER_GROUPS = {
+    "config/schema/server.schema.json": frozenset({"j06"}),
+}
+
+
 def all_checks(reason: str, include_docs: bool = False) -> dict[str, object]:
     return {
         "full": True,
@@ -223,6 +232,8 @@ def _groups_for_path(path: str) -> frozenset[str] | None:
         return TASK_SCRIPT_GROUPS[path]
     if path in M5_TEST_TASKS:
         return frozenset({"m5"})
+    if path in CONFIG_CONSUMER_GROUPS:
+        return CONFIG_CONSUMER_GROUPS[path]
     if path.startswith(("protocol/src/", "grpc/src/")):
         return PROTOCOL_DEPENDENT_GROUPS
     if path.startswith("testkit/src/"):
@@ -431,30 +442,26 @@ def git_changed_paths(base_sha: str, head_sha: str, root: Path = ROOT) -> list[s
     return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
-def j57_admin_units_only(root: Path, base: str, paths: list[str]) -> bool:
+def j57_status_units_only(root: Path, base: str, paths: list[str]) -> bool:
     # In J57.1's reactor, upstream dependencies cannot load Admin's classes.
     if paths != [J57_1_STANDALONE_COMMAND]:
         return False
     # Check the actual CI checkout as well as the PR diff. Keep the whole reactor
     # for changes introduced by a stale head, additions, deletions and type changes.
+    if not single_modified_path(root, base, J57_1_STANDALONE_COMMAND):
+        return False
+    direct_test = "admin/src/test/java/io/etcdhbase/admin/backup/BackupStatusCommandTest.java"
+    expected = {os.fsencode(f"HEAD:{source}") for source in (J57_1_STANDALONE_COMMAND, direct_test)}
     try:
-        diff = subprocess.run(
-            ["git", "diff", "--name-status", "--no-renames", "-z", f"{base}..HEAD", "--"],
+        consumers = subprocess.run(
+            ["git", "grep", "-l", "-z", "-F", "-w", "-e", "BackupStatusCommand",
+             "-e", "BackupStatusCommandTest", "HEAD", "--",
+             ":(glob)**/*.java", ":(glob)**/src/test/resources/**"],
             cwd=root, capture_output=True, check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return False
-    if diff.split(b"\0") != [b"M", os.fsencode(J57_1_STANDALONE_COMMAND), b""]:
-        return False
-    try:
-        status = subprocess.run(
-            ["git", "grep", "--quiet", "--word-regexp", "--fixed-strings", "BackupStatusCommand",
-             "HEAD", "--", ":(glob)**/*.java", ":(exclude)admin/**"],
-            cwd=root, capture_output=True, check=False,
-        ).returncode
-    except OSError:
-        return False
-    return status == 1  # git grep completed and found no Java consumer outside Admin.
+    return set(consumers.rstrip(b"\0").split(b"\0")) == expected
 
 
 def j57_units_already_covered(root: Path, selection: dict[str, object]) -> bool:
@@ -494,8 +501,8 @@ def classify_event(
         selection = classify_candidate(base_sha, head_sha, root)
         if event_name == "pull_request" and selection["groups"] == ["j57-backup"]:
             paths = git_changed_paths(base_sha, head_sha, root)
-            if paths and j57_admin_units_only(root, base_sha, paths):
-                selection["j57_admin_units_only"] = True
+            if paths and j57_status_units_only(root, base_sha, paths):
+                selection["j57_status_units_only"] = True
         if event_name == "pull_request" and j57_units_already_covered(root, selection):
             selection["j57_units_already_covered"] = True
     elif event_name == "merge_group":
@@ -513,6 +520,28 @@ def git_checkout(root: Path) -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
 
+def describe_changed_paths(root: Path, paths: list[str], covered: set[str]) -> list[dict[str, object]]:
+    includes = MavenIncludes(root) if covered else None
+    modules = maven_modules(root) if covered else set()
+    decisions = []
+    for path in paths:
+        if path in covered:
+            test = discover_test(root, path, modules)
+            routes = sorted(includes.routes(test)) if test and includes else []
+            reason = ("registered-integration-test" if routes else
+                      "focused-unit-test" if test else "focused-test-source")
+            decisions.append({"path": path, "reason": reason, "checks": ["/".join(route) for route in routes]})
+            continue
+        path_selection = classify_paths([path])
+        checks = [
+            check for group in path_selection["groups"]
+            for check in (f"{group}/{task}" for task in path_selection["tasks"].get(group, []))
+        ]
+        checks.extend(group for group in path_selection["groups"] if group not in STAGE_TASKS)
+        decisions.append({"path": path, "reason": path_selection["reason"], "checks": checks})
+    return decisions
+
+
 def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, object]:
     paths = git_changed_paths(base_sha, head_sha, root)
     if paths is None:
@@ -520,6 +549,10 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
     plan = plan_tests(root, paths, base_sha, head_sha)
     fallback_paths = (path for path in paths if path not in plan.covered)
     selection = classify_paths(fallback_paths, focused=bool(plan.tests), stage_checks=plan.stage_checks)
+    config_changes = CONFIG_CONSUMER_GROUPS.keys() & set(paths)
+    if config_changes and (len(paths) != 1 or not single_modified_path(root, base_sha, paths[0])):
+        selection = all_checks("unverified-config-change", include_docs=selection["docs"])
+    selection["changed_path_decisions"] = describe_changed_paths(root, paths, plan.covered)
     selection["packaged_tests"] = plan.packaged_tests
     selection["stage_tests"] = plan.stage_tests
     provider = unit_test_provider(selection["groups"])
@@ -974,7 +1007,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         "final_task": str(selection.get("final_task", "")),
         "candidate_sha": str(selection.get("candidate_sha", "")),
         "stage_valid": str(selection.get("stage_valid", True)).lower(),
-        "j57_admin_units_only": str(selection.get("j57_admin_units_only", False)).lower(),
+        "j57_status_units_only": str(selection.get("j57_status_units_only", False)).lower(),
         "j57_units_already_covered": str(selection.get("j57_units_already_covered", False)).lower(),
     }
     with output_path.open("a", encoding="utf-8") as output:
@@ -998,8 +1031,8 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:
             output.write(summary)
-            if selection.get("j57_admin_units_only"):
-                output.write("- J57.1 定向单测范围：`admin`\n")
+            if selection.get("j57_status_units_only"):
+                output.write("- J57.1 定向单测：`BackupStatusCommandTest`\n")
             if selection.get("j57_units_already_covered"):
                 output.write(f"- J57.1 单测由 `{provider}` 执行，J57.1 仍验证真实打包 CLI。\n")
             tests = selection.get("focused_tests", [])
@@ -1010,6 +1043,17 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
                         f"- `{test['module']}` · `{test['runner']}` · "
                         f"`{test['classname']}` · {test['reason']}\n"
                     )
+
+
+            decisions = selection.get("changed_path_decisions", [])
+            if decisions:
+                output.write("\n### 文件触发依据\n\n")
+                for decision in decisions[:200]:
+                    path = html.escape(json.dumps(decision["path"], ensure_ascii=True))
+                    checks = ", ".join(decision["checks"]) or "见本轮定向计划"
+                    output.write(f'- <code>{path}</code> · {decision["reason"]} · {checks}\n')
+                if len(decisions) > 200:
+                    output.write("\n完整文件清单可通过选择器的 `--print-selection` 查看。\n")
 
 
 def run_focused_tests(base: str, head: str, output_path: Path) -> int:

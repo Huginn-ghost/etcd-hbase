@@ -126,10 +126,11 @@ def build_dependencies(root: Path, output: Path) -> None:
     reverse = test_edges(production_outputs + outputs, set(test_sources) | set(production))
     service_loader_edges(root, modules, set(production), reverse)
     tests_by_source = {}
-    for name, paths in production.items():
-        tests = sorted(dependent_tests(name, reverse, suites))
-        for path in paths:
-            tests_by_source[path] = tests
+    for sources in (production, test_sources):
+        for name, paths in sources.items():
+            tests = sorted(dependent_tests(name, reverse, suites))
+            for path in paths:
+                tests_by_source[path] = tests
     write_index(root, output, "dependencies", tests_by_source)
 
 

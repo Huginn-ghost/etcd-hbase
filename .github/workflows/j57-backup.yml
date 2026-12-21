@@ -3,8 +3,8 @@ name: J57.1 backup manifest plan and status
 on:
   workflow_call:
     inputs:
-      admin_units_only:
-        description: Run only Admin unit tests for a verified Admin-only production diff.
+      status_units_only:
+        description: Run the audited BackupStatusCommandTest suite for a verified status-only production diff.
         type: boolean
         default: false
       units_already_covered:
@@ -64,6 +64,6 @@ jobs:
       - name: 验证真实打包 CLI 的 J57.1 plan/status 行为
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-          J57_ADMIN_UNITS_ONLY: ${{ inputs.admin_units_only }}
+          J57_STATUS_UNITS_ONLY: ${{ inputs.status_units_only }}
           J57_UNITS_ALREADY_COVERED: ${{ inputs.units_already_covered }}
         run: bash scripts/verify/j57-backup.sh

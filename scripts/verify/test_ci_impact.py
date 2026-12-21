@@ -292,7 +292,7 @@ class ImpactSelectionTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/j57-backup.yml").read_text(encoding="utf-8")
         script = (ROOT / "scripts/verify/j57-backup.sh").read_text(encoding="utf-8")
         self.assertIn("bash scripts/verify/j57-backup.sh", workflow)
-        self.assertIn("J57_ADMIN_UNITS_ONLY: ${{ inputs.admin_units_only }}", workflow)
+        self.assertIn("J57_STATUS_UNITS_ONLY: ${{ inputs.status_units_only }}", workflow)
         self.assertIn("set -- clean -Pj57-admin-units", script)
         self.assertEqual(1, script.count('build_admin_package "$ROOT"'))
         self.assertEqual(2, script.count('run_packaged_admin_command "$ROOT" false'))
@@ -548,6 +548,72 @@ class FocusedSelectionTest(unittest.TestCase):
         expected = CI_IMPACT.classify_paths((fixture,))
         self.assertEqual(["j10", "j11", "m1", "m3", "m4", "m5"], expected["groups"])
         self.assertEqual(expected["groups"], self.candidate([fixture])["groups"])
+
+    def test_fixture_changes_include_transitive_consumers_and_fall_back_for_it(self):
+        fixture = "core/src/test/java/io/etcdhbase/core/scan/ScanFixtures.java"
+        intermediary = "core/src/test/java/io/etcdhbase/core/scan/ScanRecordFixture.java"
+        test_path = "core/src/test/java/io/etcdhbase/core/scan/ScanConsumerTest.java"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "--quiet")
+            self.git(root, "config", "user.name", "CI fixture")
+            self.git(root, "config", "user.email", "fixture@example.invalid")
+            module_header = '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+            (root / "pom.xml").write_text(module_header + "<modules><module>core</module></modules></project>")
+            (root / fixture).parent.mkdir(parents=True)
+            (root / "core/pom.xml").write_text(module_header + "</project>")
+            (root / fixture).write_text("final class ScanFixtures {}\n")
+            (root / intermediary).write_text("final class ScanRecordFixture { ScanFixtures fixture; }\n")
+            (root / test_path).write_text(
+                "package io.etcdhbase.core.scan;\n"
+                "class ScanConsumerTest {\n  @Test void usesFixture() { new ScanRecordFixture(); }\n}\n"
+            )
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "fixture and test")
+            base = self.git(root, "rev-parse", "HEAD")
+            with patch("ci_focused_tests.SCOPABLE_TEST_FIXTURES", {fixture, intermediary}):
+                (root / fixture).write_text("final class ScanFixtures { int count; }\n")
+                self.git(root, "commit", "--quiet", "-am", "edit fixture")
+                head = self.git(root, "rev-parse", "HEAD")
+                selection = CI_IMPACT.classify_event("pull_request", base, head, root=root)
+                self.assertEqual([], selection["groups"])
+                self.assertEqual(["io.etcdhbase.core.scan.ScanConsumerTest"],
+                                 [test["classname"] for test in selection["focused_tests"]])
+                self.assertFalse(CI_IMPACT.classify_event("merge_group", base, head, root=root)
+                                 .get("focused_tests"))
+
+                self.git(root, "switch", "--detach", "--quiet", base)
+                integration = (root / test_path).with_name("ScanConsumerIT.java")
+                integration.write_text((root / test_path).read_text().replace("ScanConsumerTest", "ScanConsumerIT"))
+                self.git(root, "add", ".")
+                self.git(root, "commit", "--quiet", "-m", "record integration consumer")
+                base_with_it = self.git(root, "rev-parse", "HEAD")
+                (root / fixture).write_text("final class ScanFixtures { int count; }\n")
+                self.git(root, "commit", "--quiet", "-am", "edit fixture")
+                head = self.git(root, "rev-parse", "HEAD")
+                selection = CI_IMPACT.classify_event("pull_request", base_with_it, head, root=root)
+                self.assertIn("m3", selection["groups"])
+                self.assertNotIn("focused_tests", selection)
+
+    def test_server_schema_routes_to_reader_contract_and_retains_mixed_fallback(self):
+        schema_path = "config/schema/server.schema.json"
+        self.assertTrue(self.candidate([schema_path])["full"])
+        with patch.object(CI_IMPACT, "single_modified_path", return_value=True):
+            self.assertEqual(["j06"], self.candidate([schema_path])["groups"])
+            self.assertIn("server", self.candidate([schema_path])["modules"])
+        self.assertTrue(self.candidate([schema_path, "pom.xml"])["full"])
+        self.assertTrue(self.candidate(["config/schema/bootstrap-plan-input.schema.json"])["full"])
+
+    def test_path_explanation_keeps_all_independent_fallback_reasons(self):
+        test_path = f"{self.SERVER_TESTS}/M3SortComparisonIT.java"
+        paths = ["pom.xml", self.OWNER_IMPLEMENTATION, test_path, "README.md"]
+        plan = self.candidate(paths)
+        self.assertTrue(plan["full"])
+        decisions = {decision["path"]: decision for decision in plan["changed_path_decisions"]}
+        self.assertEqual("build-ci-or-high-risk-change", decisions["pom.xml"]["reason"])
+        self.assertEqual("unrecognized-path", decisions[self.OWNER_IMPLEMENTATION]["reason"])
+        self.assertEqual(["m3/J35"], decisions[test_path]["checks"])
+        self.assertEqual("documentation-only", decisions["README.md"]["reason"])
 
     def test_exact_stage_suites_keep_every_registered_runner(self):
         suites = {
@@ -840,45 +906,47 @@ class FocusedSelectionTest(unittest.TestCase):
             self.git(root, "config", "user.email", "ci@example.invalid")
             file = root / source
             file.parent.mkdir(parents=True)
-            file.write_text("baseline")
+            file.write_text("final class BackupStatusCommand {}\n")
+            direct_test = root / "admin/src/test/java/io/etcdhbase/admin/backup/BackupStatusCommandTest.java"
+            direct_test.parent.mkdir(parents=True)
+            direct_test.write_text("class BackupStatusCommandTest { BackupStatusCommand command; }\n")
             self.git(root, "add", ".")
             self.git(root, "commit", "--quiet", "-m", "baseline")
             base = self.git(root, "rev-parse", "HEAD")
-            file.write_text("modified")
+            file.write_text("final class BackupStatusCommand { int modified; }\n")
             self.git(root, "commit", "--quiet", "-am", "modify existing Admin Java source")
             head = self.git(root, "rev-parse", "HEAD")
-            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head, root)["j57_admin_units_only"])
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head, root)["j57_status_units_only"])
             for name in ("BackupManifest", "BackupPlanCommand"):
-                self.assertFalse(CI_IMPACT.j57_admin_units_only(root, base, [
+                self.assertFalse(CI_IMPACT.j57_status_units_only(root, base, [
                     f"admin/src/main/java/io/etcdhbase/admin/backup/{name}.java",
                 ]))
-            self.assertFalse(CI_IMPACT.classify_event("push", base, head, root).get("j57_admin_units_only"))
+            self.assertFalse(CI_IMPACT.classify_event("push", base, head, root).get("j57_status_units_only"))
             self.assertFalse(CI_IMPACT.classify_event("pull_request", base, head, root, stage="M5")
-                             .get("j57_admin_units_only"))
+                             .get("j57_status_units_only"))
 
             (root / "concurrent-change").write_text("different checkout")
             self.git(root, "add", ".")
             self.git(root, "commit", "--quiet", "-m", "concurrent change")
-            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, head, root).get("j57_admin_units_only"))
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, head, root).get("j57_status_units_only"))
 
             self.git(root, "switch", "--detach", "--quiet", head)
             file.unlink()
             self.git(root, "commit", "--quiet", "-am", "remove Admin source")
             deleted = self.git(root, "rev-parse", "HEAD")
-            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, deleted, root).get("j57_admin_units_only"))
+            self.assertFalse(CI_IMPACT.classify_event("pull_request", base, deleted, root).get("j57_status_units_only"))
 
             self.git(root, "switch", "--detach", "--quiet", base)
-            consumer = root / "server/src/test/java/Consumer.java"
-            consumer.parent.mkdir(parents=True)
+            consumer = direct_test.with_name("AnotherStatusTest.java")
             consumer.write_text("class Consumer { Class<?> command = BackupStatusCommand.class; }")
             self.git(root, "add", ".")
             self.git(root, "commit", "--quiet", "-m", "record external consumer")
             consumer_base = self.git(root, "rev-parse", "HEAD")
-            file.write_text("modified")
+            file.write_text("final class BackupStatusCommand { int modified; }\n")
             self.git(root, "commit", "--quiet", "-am", "modify Admin command")
             consumer_head = self.git(root, "rev-parse", "HEAD")
             self.assertFalse(CI_IMPACT.classify_event("pull_request", consumer_base, consumer_head, root)
-                             .get("j57_admin_units_only"))
+                             .get("j57_status_units_only"))
 
     def test_each_planned_report_must_have_executed_and_passed(self):
         selection = self.candidate([self.UNIT_TEST_PATH])
@@ -1770,6 +1838,16 @@ class UnitTestProviderTest(unittest.TestCase):
                     ROOT, stage, task, {profile, "other"}, "shared-unit-tests"))
                 if stage == "m4":
                     self.assertIn(specialized_units.WATCH_GO_INTEROP, selected)
+
+    def test_j05_preserves_the_report_units_only_with_complete_provider(self):
+        from ci_specialized_units import J05_REQUIRED_UNITS, select_units
+
+        profile = {"j05-hbase-local"}
+        for provider in ("j09", "shared-unit-tests"):
+            self.assertEqual(sorted(J05_REQUIRED_UNITS), select_units(ROOT, "j05", "J05", profile, provider))
+        self.assertEqual([], select_units(ROOT, "j05", "J05", profile, "none"))
+        self.assertEqual([], select_units(ROOT, "j05", "J05", {"m0-public"}, "j09"))
+        self.assertIn("admin", CI_IMPACT._maven_modules_for_groups(["j05"]))
 
     def test_j30_reuses_full_unit_provider_only_for_the_equivalent_profile_set(self):
         profiles = {"m3-public", "m3-hbase-local", "m3-init-local"}

@@ -12,6 +12,15 @@ from ci_test_index import MAVEN_XML, maven_modules
 ROOT = Path(__file__).resolve().parents[2]
 WATCH_GO_INTEROP = "io.etcdhbase.server.commit.WatchGoInteropTest"
 
+J05_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.spi.salt.HashSaltStrategyTest",
+    "io.etcdhbase.admin.config.InitializationConfigurationLoaderTest",
+    "io.etcdhbase.admin.TableGroupPlanFactoryTest",
+    "io.etcdhbase.admin.TableGroupInitializerTest",
+    "io.etcdhbase.admin.HBaseOperationAwaiterTest",
+    "io.etcdhbase.admin.InitializeTablesCommandTest",
+})
+
 
 def profile_only_configures_failsafe(profile: ET.Element) -> bool:
     namespace = "{" + MAVEN_XML["m"] + "}"
@@ -57,6 +66,8 @@ def equivalent_unit_profiles(root: Path, profiles: set[str]) -> bool:
 
 
 def required_units(root: Path, stage: str, task: str) -> set[str]:
+    if stage == "j05":
+        return set(J05_REQUIRED_UNITS)
     report = runpy.run_path(str(root / "scripts/verify" / f"{stage}-report.py"))
     if stage == "m3":
         return set(report["RUN_TASKS"][task]["units"] or ())
@@ -70,11 +81,16 @@ def required_units(root: Path, stage: str, task: str) -> set[str]:
 def select_units(root: Path, stage: str, task: str, profiles: set[str], provider: str) -> list[str]:
     if provider not in {"j09", "shared-unit-tests"}:
         return []
-    supported = ({"J28.2", "J30", "J31", "J32", "J33", "J34", "J35"} if stage == "m3"
-                 else {"J40", "J41", "J42", "J43", "J44", "J45"})
-    if task not in supported:
+    supported = {
+        "j05": {"J05"},
+        "m3": {"J28.2", "J30", "J31", "J32", "J33", "J34", "J35"},
+        "m4": {"J40", "J41", "J42", "J43", "J44", "J45"},
+    }
+    if task not in supported.get(stage, set()):
         return []
-    if task == "J28.2":
+    if task == "J05":
+        expected = {"j05-hbase-local"}
+    elif task == "J28.2":
         expected = {"m3-j28-history-public"}
     elif task == "J30":
         expected = {"m3-hbase-local", "m3-init-local", "m3-public"}
@@ -96,7 +112,7 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("m3", "m4"))
+    parser.add_argument("stage", choices=("j05", "m3", "m4"))
     parser.add_argument("task")
     parser.add_argument("profiles")
     parser.add_argument("provider")

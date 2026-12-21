@@ -34,7 +34,7 @@ def read_index(path: Path | None, expected_sha: str) -> tuple[dict[str, list[str
         return {}, "wrong-version-or-checkout"
     sources = index.get("sources")
     if not isinstance(sources, dict) or not all(
-        PRODUCTION_JAVA.fullmatch(source) and isinstance(tests, list)
+        (PRODUCTION_JAVA.fullmatch(source) or TEST_PATH.fullmatch(source)) and isinstance(tests, list)
         and all(isinstance(test, str) and TEST_PATH.fullmatch(test) for test in tests)
         for source, tests in sources.items()
     ):
@@ -55,7 +55,7 @@ def explain_paths(root: Path, paths: list[str], base_index: dict, checkout_index
             "path_rule": active["reason"],
             "path_rule_groups": active["groups"],
         })
-        if not PRODUCTION_JAVA.fullmatch(path):
+        if not (PRODUCTION_JAVA.fullmatch(path) or TEST_PATH.fullmatch(path)):
             continue
         if not base_index.get(path) or not checkout_index.get(path):
             unindexed_paths.append(path)

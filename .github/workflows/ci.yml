@@ -82,7 +82,7 @@ jobs:
       expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}
       docs: ${{ steps.selection.outputs.docs }}
       reason: ${{ steps.selection.outputs.reason }}
-      j57_admin_units_only: ${{ steps.selection.outputs.j57_admin_units_only }}
+      j57_status_units_only: ${{ steps.selection.outputs.j57_status_units_only }}
       j57_units_already_covered: ${{ steps.selection.outputs.j57_units_already_covered }}
       stage: ${{ steps.selection.outputs.stage }}
       final_task: ${{ steps.selection.outputs.final_task }}
@@ -229,6 +229,7 @@ jobs:
     uses: ./.github/workflows/j05.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j06:
@@ -384,7 +385,7 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
-      admin_units_only: ${{ needs.plan.outputs.j57_admin_units_only == 'true' }}
+      status_units_only: ${{ needs.plan.outputs.j57_status_units_only == 'true' }}
       units_already_covered: ${{ needs.plan.outputs.j57_units_already_covered == 'true' }}
 
   docs-validation:

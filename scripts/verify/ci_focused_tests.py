@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -44,6 +45,18 @@ EXACT_STAGE_TEST_TASKS = {
     "io.etcdhbase.server.M4LeaseKeepAliveRpcIT": ("m4", {"J42", "J43"}),
     "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),
 }
+
+
+# These package-private fixtures are constructed only by repository tests.
+# A new caller outside the supported Maven suites restores the original gate.
+SCOPABLE_TEST_FIXTURES = frozenset({
+    "admin/src/test/java/io/etcdhbase/admin/TableGroupPlanFixtures.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupCommitFixtures.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestFixtures.java",
+    "core/src/test/java/io/etcdhbase/core/scan/ScanFixtures.java",
+    "server/src/test/java/io/etcdhbase/server/commit/WatchTimerFixtures.java",
+    "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationFixtures.java",
+})
 
 
 class JavaTest(NamedTuple):
@@ -275,11 +288,66 @@ def plan_entries(tests: dict[JavaTest, set[str]]) -> list[dict[str, str]]:
             for test, reasons in sorted(tests.items())]
 
 
+def single_modified_path(root: Path, base: str, path: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+        return False
+    diff = subprocess.run(
+        ["git", "diff", "--name-status", "--no-renames", "-z", f"{base}..HEAD", "--"],
+        cwd=root, capture_output=True, check=False,
+    )
+    return diff.returncode == 0 and diff.stdout == b"M\0" + os.fsencode(path) + b"\0"
+
+
+def fixture_consumers(root: Path, path: str, base: str) -> set[JavaTest]:
+    """Find all test consumers of an audited fixture at both sides of a modification."""
+    if not single_modified_path(root, base, path):
+        return set()
+    modules = maven_modules(root)
+    includes = MavenIncludes(root)
+    pending = [path]
+    visited = {path}
+    suites = set()
+    while pending:
+        source = pending.pop()
+        matches = subprocess.run(
+            ["git", "grep", "-l", "-z", "-F", "-w", "-e", Path(source).stem, base, "HEAD", "--",
+             ":(glob)**/*.java", ":(glob)**/src/test/resources/**"],
+            cwd=root, capture_output=True, check=False,
+        )
+        if matches.returncode != 0:
+            return set()
+        for entry in matches.stdout.split(b"\0"):
+            if not entry:
+                continue
+            _, _, consumer = os.fsdecode(entry).partition(":")
+            if consumer in visited:
+                continue
+            visited.add(consumer)
+            if not TEST_PATH.fullmatch(consumer):
+                return set()
+            test = discover_test(root, consumer, modules)
+            if test:
+                if test.runner != "surefire" or includes.profiles(consumer, test.module, test.runner):
+                    return set()
+                suites.add(test)
+            elif consumer not in SCOPABLE_TEST_FIXTURES:
+                return set()
+            pending.append(consumer)
+    return suites
+
+
 def plan_tests(root: Path, paths: list[str], base: str, head: str) -> Plan:
     if not (root / "pom.xml").is_file():
         return Plan([], set(), set(), [], [])
     if not any(TEST_PATH.fullmatch(path) for path in paths):
         return Plan([], set(), set(), [], [])
+
+    if len(paths) == 1 and paths[0] in SCOPABLE_TEST_FIXTURES:
+        fixture = paths[0]
+        suites = fixture_consumers(root, fixture, base)
+        if suites:
+            tests = {suite: {f"shared-fixture:{fixture}"} for suite in suites}
+            return Plan(plan_entries(tests), {fixture}, set(), [], [])
 
     modules = maven_modules(root)
     includes = MavenIncludes(root)

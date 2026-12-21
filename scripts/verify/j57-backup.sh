@@ -53,13 +53,23 @@ cat > "$MANIFEST" <<'JSON'
 JSON
 
 source "$ROOT/scripts/dev/admin-package.sh"
+status_test=io.etcdhbase.admin.backup.BackupStatusCommandTest
 set --
 if [[ "${J57_UNITS_ALREADY_COVERED:-false}" == true ]]; then
   set -- clean -DskipTests
-elif [[ "${J57_ADMIN_UNITS_ONLY:-false}" == true ]]; then
-  set -- clean -Pj57-admin-units
+elif [[ "${J57_STATUS_UNITS_ONLY:-false}" == true ]]; then
+  set -- clean -Pj57-admin-units "-Dtest=$status_test"
 fi
 build_admin_package "$ROOT" "$@"
+if [[ "${J57_STATUS_UNITS_ONLY:-false}" == true && "${J57_UNITS_ALREADY_COVERED:-false}" != true ]]; then
+  PYTHONPATH="$ROOT/scripts/verify" python3 - "$ROOT" "$status_test" <<'PYTHON'
+from pathlib import Path
+import sys
+from evidence import java_reports
+
+java_reports(Path(sys.argv[1]), {sys.argv[2]}, ("admin",), report_kinds=("surefire-reports",))
+PYTHON
+fi
 
 PLAN_OUTPUT="$(run_packaged_admin_command "$ROOT" false \
   io.etcdhbase.admin.backup.BackupPlanCommand \

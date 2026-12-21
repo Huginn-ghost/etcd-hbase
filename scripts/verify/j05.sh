@@ -46,7 +46,12 @@ for module in ("spi", "core", "hbase", "admin"):
 print("J05 Java import checks passed")
 PY
 python3 "$REPO_ROOT/scripts/verify/salt-profile.py"
-"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl admin -am clean verify -Pj05-hbase-local
+maven=("$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl admin -am clean verify -Pj05-hbase-local)
+required="$(python3 "$REPO_ROOT/scripts/verify/ci_specialized_units.py" j05 J05 j05-hbase-local "${UNIT_TEST_PROVIDER:-none}")"
+if [[ -n "$required" ]]; then
+  maven+=("-Dtest=$required" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}"
 
 python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
 import hashlib
@@ -131,9 +136,11 @@ for module in ("spi", "core", "hbase", "admin"):
         server_logs.append({"file": str(log.relative_to(root)),
                             "sha256": hashlib.sha256(log.read_bytes()).hexdigest()})
 
-required_suites = {"HashSaltStrategyTest", "InitializationConfigurationLoaderTest", "TableGroupPlanFactoryTest",
-                   "TableGroupInitializerTest", "HBaseOperationAwaiterTest", "InitializeTablesCommandTest",
-                   "InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
+sys.path.insert(0, str(root / "scripts/verify"))
+from ci_specialized_units import J05_REQUIRED_UNITS
+
+required_suites = {"InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
+required_suites.update(suite.rsplit(".", 1)[-1] for suite in J05_REQUIRED_UNITS)
 observed_suites = {Path(suite["file"]).stem.rsplit(".", 1)[-1] for suite in suites}
 if not required_suites <= observed_suites:
     raise SystemExit("missing required salt, initialization or SIMPLE HBase probe suites")
