@@ -462,7 +462,7 @@ def classify_candidate(base_sha: str, head_sha: str, root: Path) -> dict[str, ob
     selection["stage_tests"] = plan.stage_tests
     provider = unit_test_provider(selection["groups"])
     covered_modules = (set(ALL_MAVEN_MODULES) if provider == "j09" else
-                       set(selection["modules"]) if provider == "shared-unit-tests" else set())
+                       set(selection["modules"]) if provider in {"shared-unit-tests", "j57-backup"} else set())
     tests = [test for test in plan.tests
              if test["runner"] != "surefire" or test["module"] not in covered_modules]
     if tests:
@@ -700,7 +700,10 @@ def unit_test_provider(groups: list[str]) -> str:
     """Identify which current-run check supplies complete Java unit-test coverage."""
     if "j09" in groups:
         return "j09"
-    if any(group in MAVEN_GROUPS for group in groups):
+    java_groups = MAVEN_GROUPS.intersection(groups)
+    if java_groups == {"j57-backup"}:
+        return "j57-backup"
+    if java_groups:
         return "shared-unit-tests"
     return "none"
 

@@ -1537,7 +1537,9 @@ class UnitTestProviderTest(unittest.TestCase):
             (["j09", "m4"], "j09"),
             (list(CI_IMPACT.WORKFLOW_GROUPS), "j09"),
             (["m5"], "shared-unit-tests"),
-            (["j57-backup"], "shared-unit-tests"),
+            (["j57-backup"], "j57-backup"),
+            (["j56-kubernetes", "j57-backup"], "j57-backup"),
+            (["m4", "j57-backup"], "shared-unit-tests"),
             (["j56-kubernetes"], "none"),
             ([], "none"),
         )
@@ -1560,6 +1562,28 @@ class UnitTestProviderTest(unittest.TestCase):
                 statuses["j09"] = result
                 issues = CI_IMPACT.validate_results("success", summary_selection(groups), statuses)
                 self.assertIn(f"j09: expected success, received {result or 'missing'}", issues)
+
+    def test_j57_package_owns_full_units_only_for_the_admin_scope(self):
+        paths = [
+            "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifestJsonReader.java",
+            "admin/src/test/java/io/etcdhbase/admin/backup/BackupStatusCommandTest.java",
+        ]
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=paths):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertEqual(["j57-backup"], selection["groups"])
+        self.assertNotIn("focused_tests", selection)
+        statuses = completed_group_statuses(selection["groups"], "skipped")
+        self.assertEqual([], CI_IMPACT.validate_results(
+            "success", summary_selection_for_paths(paths), statuses))
+        for failed_result in ("skipped", "failure", "cancelled"):
+            with self.subTest(failed_result=failed_result):
+                statuses["j57-backup"] = failed_result
+                self.assertIn(f"j57-backup: expected success, received {failed_result}",
+                              CI_IMPACT.validate_results("success", summary_selection_for_paths(paths), statuses))
+
+        launcher = (ROOT / "scripts/dev/admin-package.sh").read_text(encoding="utf-8")
+        self.assertIn('mvn21.sh" -B -ntp -pl admin -am package', launcher)
+        self.assertNotIn("-DskipTests", launcher)
 
     def test_without_j09_the_shared_job_must_actually_succeed(self):
         groups = ["m5"]

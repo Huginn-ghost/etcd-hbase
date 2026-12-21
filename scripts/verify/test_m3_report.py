@@ -63,7 +63,18 @@ class M3ReportTest(unittest.TestCase):
             paths = self.write_history_cases(root, source)
             with mock.patch.object(M3.subprocess, "run") as recheck:
                 self.assertEqual(20, len(M3.validate_j28_histories(root, root, source)))
-                self.assertEqual(20, recheck.call_count)
+                build, *checks = recheck.call_args_list
+                self.assertEqual(20, len(checks))
+                self.assertEqual([str(root / "scripts/dev/go-m0.sh"), "build", "-o"], build.args[0][:3])
+                self.assertEqual("./cmd/m3history", build.args[0][-1])
+                checker = build.args[0][3]
+                self.assertFalse(Path(checker).parent.exists(), "the checker must stay local to the run")
+                self.assertEqual({str(history) for history, _ in paths},
+                                 {check.args[0][2] for check in checks})
+                for check in checks:
+                    self.assertEqual([checker, "--check-evidence"], check.args[0][:2])
+                    self.assertTrue(check.kwargs["check"])
+                recheck.reset_mock()
                 metadata = paths[-1][1]
                 metadata.write_text(metadata.read_text().replace(source, "b" * 40))
                 with self.assertRaises(ValueError):
@@ -71,6 +82,7 @@ class M3ReportTest(unittest.TestCase):
                 paths[0][0].unlink()
                 with self.assertRaises(ValueError):
                     M3.validate_j28_histories(root, root, source)
+                recheck.assert_not_called()
 
     def write_history_cases(self, root, source):
         paths = []

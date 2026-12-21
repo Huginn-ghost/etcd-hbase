@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 from evidence import java_reports
@@ -637,6 +638,7 @@ def validate_j28_histories(root: Path, repository: Path, source: str) -> list[st
     found_files = {path.name for pattern in ("rpc-*-history.json", "failover-*-history.json") for path in root.glob(pattern)}
     if found_files != expected_files:
         raise ValueError("J28.2 history set is incomplete or contains an unexpected case")
+    histories = []
     for name, layout, fault in expected:
         history_path = root / f"{name}-history.json"
         history = read_json(history_path)
@@ -648,8 +650,16 @@ def validate_j28_histories(root: Path, repository: Path, source: str) -> list[st
             raise ValueError("J28.2 fixture provenance or fault mode is invalid")
         if fault != "none":
             validate_j28_failover_fixture(fixture, fault)
-        subprocess.run([str(repository / "scripts/dev/go-program.sh"), "m3history", "--check-evidence",
-                        str(history_path)], cwd=repository, check=True, stdout=subprocess.DEVNULL)
+        histories.append(history_path)
+    # All 20 checks use the same locked Go sources. Keep the binary local to
+    # this validation run so it cannot be reused after the checkout changes.
+    with tempfile.TemporaryDirectory(prefix="etcd-hbase-m3-history-") as directory:
+        checker = Path(directory) / "m3history"
+        subprocess.run([str(repository / "scripts/dev/go-m0.sh"), "build", "-o", str(checker),
+                        "./cmd/m3history"], cwd=repository, check=True)
+        for history_path in histories:
+            subprocess.run([str(checker), "--check-evidence", str(history_path)],
+                           cwd=repository, check=True, stdout=subprocess.DEVNULL)
     return [name for name, _, _ in expected]
 
 

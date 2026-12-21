@@ -95,7 +95,8 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 选择器输出 `unit_test_provider`，在执行摘要和阶段候选证据中记录当前运行由谁提供完整 Java 单测验证：
 
 - 选择了 `j09`：完整模块单测提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；额外的全模块 `shared-unit-tests` 步骤跳过。已由 J09 覆盖的单测不会再放入定向任务。需要额外定向执行的集成测试仍按原环境运行并核对报告。最终是否通过仍须等 J09 和所有已选任务成功。
-- 未选择 `j09`、但选择了需要 Maven 的验证组：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。没有 J09 时，跳过、失败或取消共享单测都不能通过汇总。
+- 未选择 `j09` 且需要 Maven 的任务超出 J57.1 时：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。如果共享单测是提供者，跳过、失败或取消该任务都不能通过汇总。
+- 仅 J57.1 需要 Maven 时，由 `j57-backup` 的完整 `admin -am package` 执行所需 UT，汇总要求实际打包及两次 CLI 校验成功。同时选中其他 Java 组时，按该组原有的完整单测提供者规则执行。
 - 没有 Java 验证组或定向 suite：提供者为 `none`，不启动 Java 单测。仅有定向 suite 时，Maven 依赖准备和共享 job 只运行这些 suite。
 
 完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。
@@ -103,6 +104,8 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。部分重复工作可以在保留完整门禁的前提下合并。J10 在汇总要求 J09 或共享任务提供完整 UT 时只执行四个必选 UT 类，仍运行并校验 HBase 探针。手动运行 J10 默认执行完整原命令。J11 和 M1 同时被选中时共用一次相同 profile 的干净 Maven 执行，各自校验其报告。M1 的独立门禁要求共用任务成功，并且报告对应当前 checkout。任一任务单独选中时仍可独立执行。J57.1 一次打包后启动两个独立的真实 CLI 进程，分别核对 plan、status 和文件副作用。
 
 M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。M4 仍在这些任务中执行依赖任务运行目录的 Go 互通测试。J30、J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
+
+J28.2 在核对全部 fixture 及来源后，只构建一次锁定版本的历史校验工具，仍逐份重查全部历史。校验工具只用于当前运行，失败会阻断任务。
 
 普通 PR 如果选中 J52，且没有额外整类测试计划，会将既有 J52 套件分别放在 storage、physical 和 recovery 三个 runner。三份报告各自校验实际运行的方法，任一分片失败、取消或缺失都阻止 J52 通过。阶段验收、合并队列和附带额外测试计划仍使用完整 J52 runner。
 
