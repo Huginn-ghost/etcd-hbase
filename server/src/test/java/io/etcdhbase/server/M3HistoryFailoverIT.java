@@ -178,10 +178,10 @@ class M3HistoryFailoverIT {
       output = run.resolve("history.json");
       Path root = WireProcesses.repositoryRoot();
       prefix = crossBucketPrefix(plan);
-      driver = new ProcessBuilder(root.resolve("scripts/dev/go-program.sh").toString(), "m3history",
+      driver = M3HistoryFixture.driver(root,
           "--endpoint", Files.readString(firstReady), "--prefix", prefix, "--output", output.toString(),
           "--restart-dir", run.toString(), "--restart-mode", mode.wire())
-          .directory(root.toFile()).redirectErrorStream(true).redirectOutput(run.resolve("driver.log").toFile()).start();
+          .redirectOutput(run.resolve("driver.log").toFile()).start();
 
 
       if (mode == M3HistoryFaultMode.CANCEL_AFTER_CAS) {
@@ -292,7 +292,7 @@ class M3HistoryFailoverIT {
         details.put("resources_drained", true);
       }
       if (mode == M3HistoryFaultMode.OLD_OWNER_RESUME) details.put("old_owner_resumed_and_drained", true);
-      M3HistoryEvidence.save(output, "failover-" + layout + "-" + mode, details);
+      M3HistoryFixture.save(output, "failover-" + layout + "-" + mode, details);
     }
   }
 

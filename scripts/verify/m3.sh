@@ -51,7 +51,14 @@ python3 scripts/verify/test_evidence.py
 scripts/verify/m3-go-tests.sh "$artifact_root" "${M3_SHARED_GO_REPORT_DIR:-}"
 
 export M3_ARTIFACT_ROOT="$artifact_root" M3_RUN_ID="$run_id" M3_SOURCE_COMMIT="$source_commit" M3_TASK="${tasks[0]}"
-if [[ "$M3_TASK" == J28.2 ]]; then export M3_HISTORY_ARTIFACT_ROOT="$artifact_root"; fi
+if [[ "$M3_TASK" == J28.2 ]]; then
+  export M3_HISTORY_ARTIFACT_ROOT="$artifact_root"
+  export M3_HISTORY_DRIVER="$artifact_root/m3history"
+  scripts/dev/go-m0.sh build -o "$M3_HISTORY_DRIVER" ./cmd/m3history > "$artifact_root/history-build.log" 2>&1 || {
+    tail -n 100 "$artifact_root/history-build.log" >&2
+    exit 1
+  }
+fi
 if [[ "$M3_TASK" == J30 ]]; then
   scripts/dev/go-program.sh m3driver --scenario testkit/scenarios/m3-put.yaml \
     --native-data-dir "$artifact_root/native-data" --scope native-etcd --prefix "$prefix" \
