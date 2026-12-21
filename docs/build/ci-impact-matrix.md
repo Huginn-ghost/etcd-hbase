@@ -21,6 +21,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `testkit/go/internal/scenario/m3_range.go` | M3 J34、J35；`m3Range` 由排序场景调用 |
 | `testkit/go/internal/scenario/m3_sort.go` | M3 J35 |
 | `testkit/cases/m5/Jxx.json` | 对应 M5 任务；J56.2/J56.3 自动带上 J56 包制品，J56.3 还带上 J56.2 |
+| `M3SortComparisonIT`、`M3RangeRpcIT` | 分别执行 J35、J34 与 J35。要求报告登记和 Maven profile 均与预期一致，且无其他 Java 测试引用该类。共享引用、配置变更与不完整差异继续使用原回退规则。 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 清单模型、plan/status 命令及对应测试 | 独立 `j57-backup` 任务组与 `admin` 共享单测；其它 backup 路径全量回退 |
@@ -79,7 +80,14 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 
 含单测的 Java 测试类如果被其他测试引用，仍按原路径保留回归范围，避免遗漏共享夹具消费方；检查依据源码类名，动态间接引用仍依赖测试约定覆盖。已由 J09 或共享单测模块覆盖的普通单测不会重复进入定向计划。
 
-两份索引按实际 Git 提交缓存，用于后续分析测试关联；当前 PR 计划不会读取它们，也不会据此加跑或跳过验证组。定向 Maven 清理旧结果后执行，当前 checkout 上的报告缺失、跳过或失败都会使门禁失败。
+两份索引按实际 Git 提交缓存，用于分析测试关联。当前 PR 计划不依据索引加跑或跳过验证组。定向 Maven 清理旧结果后执行，当前 checkout 上的报告缺失、跳过或失败都会使门禁失败。
+
+在实际测试 checkout 上可并列查看当前选择和静态依赖候选。两个索引参数可选，分别用 Git merge base 和实际 checkout 编译生成。输出会列出各文件的路径规则，以及缺失、为空或无法解析的依赖。动态加载、跨进程和配置消费者仍需独立核实。
+
+```sh
+python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD_SHA" \
+  --base-index "$BASE_INDEX" --checkout-index "$CHECKOUT_INDEX"
+```
 
 ## 2. 单测执行归属与汇总门禁
 
@@ -91,7 +99,9 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 
 完整单测提供者记录模块范围的全量单测由谁执行。定向 suite 不替代全量单测。它们在同一候选 checkout 中独立运行，报告缺失、跳过或失败都会阻止汇总。没有定向 suite 且完整单测由 J09 提供时，共享 job 的 `skipped` 只按 provider 记录，汇总仍要求 J09 成功。
 
-已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。此次只去掉与 J09 完整验证重复的一轮前置工作，不消除所有任务间的重复测试。集成任务可能更早启动，但整轮耗时仍取决于 J09、慢任务和 runner 排队，收益以 CI 实测为准。
+已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。部分重复工作可以在保留完整门禁的前提下合并。J10 在汇总要求 J09 或共享任务提供完整 UT 时只执行四个必选 UT 类，仍运行并校验 HBase 探针。手动运行 J10 默认执行完整原命令。J11 和 M1 同时被选中时共用一次相同 profile 的干净 Maven 执行，各自校验其报告。M1 的独立门禁要求共用任务成功，并且报告对应当前 checkout。任一任务单独选中时仍可独立执行。J57.1 一次打包后启动两个独立的真实 CLI 进程，分别核对 plan、status 和文件副作用。
+
+整轮耗时取决于 J09、慢任务和 runner 排队，收益以 CI 实测为准。
 
 相应代价是：选择 J09 的候选不再有独立共享单测提供的早期失败信号，单测失败的反馈时点取决于 J09 进入 Java 构建的时间；集成任务可能在该失败暴露前已经开始。未选择 J09 的局部验证仍保留共享单测的前置失败检查。
 

@@ -2,6 +2,18 @@ name: "M1 · 存储扫描与资源约束"
 on:
   workflow_call:
     inputs:
+      reuse_j11:
+        description: J11 is selected and runs both J11 and M1 report verification.
+        type: boolean
+        default: false
+      j11_result:
+        description: Result of the combined J11 and M1 verification.
+        type: string
+        default: skipped
+      m1_checkout:
+        description: Checkout verified by the combined M1 report checker.
+        type: string
+        default: ''
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -17,8 +29,18 @@ concurrency:
   group: m1-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  combined-result:
+    if: ${{ !cancelled() && inputs.reuse_j11 }}
+    name: M1 · 核对共用验证结果
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 确认共用执行及两套报告校验成功
+        env:
+          J11_RESULT: ${{ inputs.j11_result }}
+          M1_CHECKOUT: ${{ inputs.m1_checkout }}
+        run: test "$J11_RESULT" = success && test "$M1_CHECKOUT" = "$GITHUB_SHA"
   scan:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.reuse_j11 }}
     name: M1 · 真实存储扫描与资源契约验证
     runs-on: ubuntu-24.04
     timeout-minutes: 25

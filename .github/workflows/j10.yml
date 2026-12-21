@@ -2,6 +2,10 @@ name: "J10 · 字节编码、行键与存储协议"
 on:
   workflow_call:
     inputs:
+      unit_test_provider:
+        description: Complete Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -51,4 +55,11 @@ jobs:
         with:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J10 及相邻 HBase 契约
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" bash scripts/verify/j10.sh
+        env:
+          UNIT_TEST_PROVIDER: ${{ inputs.unit_test_provider }}
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          case "$UNIT_TEST_PROVIDER" in
+            j09|shared-unit-tests) bash scripts/verify/j10.sh --with-full-unit-provider ;;
+            *) bash scripts/verify/j10.sh ;;
+          esac

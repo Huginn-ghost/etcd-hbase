@@ -99,6 +99,7 @@ FULL_PATH_PREFIXES = (
 HIGH_RISK_CORE_PACKAGES = ("bytes", "commit", "kv", "storage")
 TASK_WORKFLOW_GROUPS = {".github/workflows/j56-kubernetes.yml": frozenset({"j56-kubernetes"})}
 TASK_SCRIPT_GROUPS = {
+    "scripts/dev/admin-package.sh": frozenset({"j09", "m3", "j57-backup"}),
     "scripts/dev/admin-command.sh": frozenset({"j09", "m3", "j57-backup"}),
     "scripts/dev/m0-admin.sh": frozenset({"j09"}),
     "scripts/dev/m3-admin.sh": frozenset({"m3"}),
@@ -121,6 +122,7 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/j24-report.py": frozenset({"j24"}),
     "scripts/verify/j24.sh": frozenset({"j24"}),
     "scripts/verify/m1-report.py": frozenset({"m1"}),
+    "scripts/verify/storage-validation.sh": frozenset({"j11", "m1"}),
     "scripts/verify/m1.sh": frozenset({"m1"}),
     "scripts/verify/test_m1_report.py": frozenset({"m1"}),
     "scripts/verify/m3-report.py": frozenset({"m3"}),

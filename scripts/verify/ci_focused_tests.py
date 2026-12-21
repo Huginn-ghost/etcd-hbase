@@ -27,6 +27,14 @@ RUNNER_PATTERNS = {
 }
 
 
+# These independent IT suites have reviewed consumers. The M3 profiles run
+# the complete classes and validate their evidence on the real backend.
+EXACT_M3_TEST_TASKS = {
+    "io.etcdhbase.server.M3RangeRpcIT": {"J34", "J35"},
+    "io.etcdhbase.server.M3SortComparisonIT": {"J35"},
+}
+
+
 class JavaTest(NamedTuple):
     module: str
     runner: str
@@ -128,12 +136,29 @@ def renamed_tests(root: Path, base: str, head: str) -> dict[str, str]:
 def referenced_by_other_test(root: Path, test: JavaTest, source_path: str) -> bool:
     class_name = test.classname.rsplit(".", 1)[-1]
     token = re.compile(rf"\b{re.escape(class_name)}\b")
-    for module in maven_modules(root):
+    modules = maven_modules(root)
+    for module in modules:
         for source in (root / module / "src/test").rglob("*.java"):
-            if source.relative_to(root).as_posix() == source_path:
+            relative = source.relative_to(root).as_posix()
+            if relative == source_path:
                 continue
-            if source.is_symlink() or token.search(source.read_text(encoding="utf-8")):
+            if source.is_symlink():
                 return True
+            content = source.read_text(encoding="utf-8")
+            if not token.search(content):
+                continue
+            if source.stem == class_name:
+                # A different package can declare the same simple test name.
+                # Keep imports, qualified references and any other mentions conservative.
+                other = discover_test(root, relative, modules)
+                declaration = re.search(
+                    rf"(?m)^\s*(?:public\s+)?(?:final\s+)?class\s+({re.escape(class_name)})\b",
+                    content,
+                )
+                if (other and other.classname != test.classname and declaration
+                        and len(list(token.finditer(content))) == 1):
+                    continue
+            return True
     return False
 
 
@@ -177,6 +202,16 @@ def existing_runner_covers_full_suite(path: str, test: JavaTest, includes: Maven
     return False
 
 
+def has_exact_m3_route(root: Path, path: str, test: JavaTest, includes: MavenIncludes,
+                       routes: set[tuple[str, str]]) -> bool:
+    tasks = EXACT_M3_TEST_TASKS.get(test.classname)
+    if test.module != "server" or not tasks or routes != {("m3", task) for task in tasks}:
+        return False
+    expected_profiles = {f"m3-{task.lower()}-public" for task in tasks}
+    return (includes.profiles(path, test.module, test.runner) == expected_profiles
+            and not referenced_by_other_test(root, test, path))
+
+
 def discover_direct_tests(
     root: Path, paths: list[str], modules: set[str], includes: MavenIncludes,
     renames: dict[str, str], focused: dict[JavaTest, set[str]],
@@ -197,7 +232,8 @@ def discover_direct_tests(
                 stage_checks.add(("m5", "J56.3"))
                 packaged.setdefault(test, set()).add("changed-packaged-integration-test")
             elif existing_runner_covers_full_suite(path, test, includes, routes):
-                pass
+                if has_exact_m3_route(root, path, test, includes, routes):
+                    covered.add(path)
             elif routes and all((group == "m5" and task in {"J50", "J52", "J53", "J54", "J55", "J57"})
                                 or group == "j36-proof" for group, task in routes):
                 stage_tests.setdefault(test, set()).add("changed-integration-test")

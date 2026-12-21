@@ -690,8 +690,10 @@ def ci_orchestration_policy(root, content=None):
         raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]
+        dependencies = "[plan, maven-dependencies, shared-unit-tests, j11]" if job_id == "m1" else (
+            "[plan, maven-dependencies, shared-unit-tests]")
         required = (
-            "    needs: [plan, maven-dependencies, shared-unit-tests]\n",
+            f"    needs: {dependencies}\n",
             "needs.plan.result == 'success'",
             "needs.maven-dependencies.result == 'success'",
             "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
@@ -710,6 +712,8 @@ def ci_orchestration_policy(root, content=None):
                 or f"    uses: ./{workflow}\n" not in independent
                 or "maven_preparation_result:" in independent):
             raise ValueError(f"{job_id} must run only when selected and independently of Maven preparation")
+
+    _shared_storage_validation_policy(root, jobs)
 
     m5 = jobs["m5"]
     if "      packaged_tests: " + dollar + "{{ needs.plan.outputs.packaged_tests }}\n" not in m5:
@@ -746,6 +750,24 @@ def ci_orchestration_policy(root, content=None):
         "stage_candidate_gate": True,
         "j09_independent": True,
     }
+
+
+def _shared_storage_validation_policy(root, jobs):
+    j11 = (root / CI_WORKFLOW_CALLS["j11"]).read_text()
+    m1 = (root / CI_WORKFLOW_CALLS["m1"]).read_text()
+    if ("verify_m1: ${{ contains(fromJSON(needs.plan.outputs.groups), 'm1') }}" not in jobs["j11"]
+            or "reuse_j11: ${{ contains(fromJSON(needs.plan.outputs.groups), 'j11') }}" not in jobs["m1"]
+            or "j11_result: ${{ needs.j11.result }}" not in jobs["m1"]
+            or "m1_checkout: ${{ needs.j11.outputs.m1_checkout }}" not in jobs["m1"]
+            or "value: ${{ jobs.storage.outputs.m1_checkout }}" not in j11
+            or "m1_checkout: ${{ steps.combined.outputs.m1_checkout }}" not in j11
+            or 'bash scripts/verify/j11.sh --with-m1' not in j11
+            or 'if: ${{ !cancelled() && !inputs.reuse_j11 }}' not in m1
+            or 'if: ${{ !cancelled() && inputs.reuse_j11 }}' not in m1
+            or 'J11_RESULT: ${{ inputs.j11_result }}' not in m1
+            or 'M1_CHECKOUT: ${{ inputs.m1_checkout }}' not in m1
+            or 'test "$J11_RESULT" = success && test "$M1_CHECKOUT" = "$GITHUB_SHA"' not in m1):
+        raise ValueError("M1 must run independently or require the combined report for this checkout")
 
 
 def maven_cache_warm_schedule_policy(root=ROOT, content=None):
