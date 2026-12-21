@@ -46,20 +46,9 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证基础访问、历史原型及清理
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" bash scripts/verify/j11.sh

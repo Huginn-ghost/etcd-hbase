@@ -59,21 +59,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J50
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -117,21 +106,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J51
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -175,21 +153,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J52
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -233,21 +200,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J53.2 Lease GC 与 J53.4 闭包导入
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -291,21 +247,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 准备主干子 JVM 覆盖工具
         id: child-coverage-tools
         if: github.ref == 'refs/heads/main'
@@ -371,21 +316,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J55
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -431,21 +365,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J56 Java 21 运行包与容器边界
         run: |
           : "${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}"
@@ -497,21 +420,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J56.2 实际运行包启动与恢复期准入
         run: |
           : "${JAVA_HOME:?actions/setup-java did not set JAVA_HOME}"
@@ -564,21 +476,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J56.3 排空与实际运行包 SIGTERM
         env:
           PACKAGED_TESTS: ${{ inputs.packaged_tests }}
@@ -625,21 +526,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证 J57 真实 snapshot、双布局恢复与 RPO/RTO
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
@@ -683,21 +573,10 @@ jobs:
           distribution: jdkfile
           java-version: '21'
           jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
-      - name: 恢复已验证的 Maven 依赖快照
-        id: maven-cache
+      - name: 恢复并验证 Maven 依赖快照
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
-      - name: 要求完整 Maven 快照命中
-        env:
-          CACHE_HIT: ${{ steps.maven-cache.outputs.cache-hit }}
-        run: |
-          if [[ "$CACHE_HIT" != true ]]; then
-            echo "The prepared Maven snapshot could not be restored by its exact key" >&2
-            exit 1
-          fi
-      - name: 只读验证 Maven 快照完整度
-        run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/dev/ensure-maven-dependencies.sh --check-only
       - name: 验证独立扩展 JAR 与真实安全 provider TCK
         run: |
           : "${JAVA_HOME:?locked Java 21 was not installed}"

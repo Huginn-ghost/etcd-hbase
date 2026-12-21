@@ -74,6 +74,8 @@ def maven_restore_action_policy(root=ROOT, content=None):
     path = root / ".github/actions/restore-maven-cache/action.yml"
     content = content if content is not None else path.read_text()
     required = (
+        "  mode:\n",
+        "    default: verified\n",
         "    required: true\n",
         "  restore-keys:\n",
         "value: ${{ steps.restore.outputs.cache-hit }}\n",
@@ -82,9 +84,18 @@ def maven_restore_action_policy(root=ROOT, content=None):
         "key: ${{ inputs.key }}\n",
         "path: ~/.m2/wrapper/dists\n",
         "hashFiles('.mvn/wrapper/maven-wrapper.properties')",
+        "Unsupported Maven cache restore mode",
+        "if: inputs.mode == 'verified'\n",
+        "EXPECTED_KEY: ${{ inputs.key }}\n",
+        "CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}\n",
+        "MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}\n",
+        'if [[ "$CACHE_HIT" != true || "$MATCHED_KEY" != "$EXPECTED_KEY" ]]; then\n',
+        "run: scripts/dev/ensure-maven-dependencies.sh --check-only\n",
     )
     if any(item not in content for item in required) or "actions/cache/save@" in content:
         raise ValueError("Maven restore action must restore the repository and Wrapper caches without saving")
+    if content.count("if: inputs.mode == 'verified'\n") != 2:
+        raise ValueError("Maven restore action must gate exact-hit and offline checks to verified mode")
     if content.count("uses: actions/cache/restore@") != 2:
         raise ValueError("Maven repository and Wrapper caches must be restored separately")
     return True
@@ -264,8 +275,9 @@ def _maven_preparation_policy(jobs, content):
         'if [[ "$MATCHED_KEY" == "$EXACT_KEY" && "$EXACT_CHECK" != success ]]; then\n',
         "if: steps.verified-snapshot.outputs.key != steps.maven-cache.outputs.cache-matched-key\n",
         "key: ${{ steps.verified-snapshot.outputs.key }}\n",
-        'printf \'fingerprint=%s\\n\' "$CACHE_FINGERPRINT" >> "$GITHUB_OUTPUT"\n',
-        'printf \'key=%s\\n\' "$prefix" >> "$GITHUB_OUTPUT"\n',
+        "  printf 'fingerprint=%s\\n' \"$CACHE_FINGERPRINT\"\n",
+        "  printf 'key=%s\\n' \"$prefix\"\n",
+        '} >> "$GITHUB_OUTPUT"\n',
         "steps.snapshot-key.outputs.fingerprint",
         "GITHUB_RUN_ID",
         "GITHUB_RUN_ATTEMPT",
@@ -273,7 +285,7 @@ def _maven_preparation_policy(jobs, content):
     )
     same_fingerprint_main = (
         "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-"
-        "${{ steps.snapshot-key.outputs.fingerprint }}-\n"
+        "${{ steps.snapshot-key.outputs.fingerprint }}\n"
     )
     compatibility_main = "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-\n"
     snapshot_save = block.partition("      - name: 保存已验证的 Maven 依赖快照\n")[2].partition(
@@ -302,9 +314,10 @@ def _main_seed_action(block):
         "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ "
         + MAVEN_FINGERPRINT_EXPRESSION + " }}"
     )
-    same_fingerprint_fallback = fingerprint_key + "-\n"
+    same_fingerprint_fallback = fingerprint_key + "\n"
     compatibility_fallback = "maven-v1-${{ runner.os }}-${{ runner.arch }}-main-\n"
-    if (action_position < 0 or f"key: {fingerprint_key}\n" not in block
+    if (action_position < 0 or "          mode: seed\n" not in block
+            or f"key: {fingerprint_key}\n" not in block
             or "restore-keys: |\n" not in block
             or same_fingerprint_fallback not in block
             or compatibility_fallback not in block
@@ -371,8 +384,8 @@ def _maven_orchestration_policy(jobs):
             or "needs.plan.outputs.unit_test_provider == 'shared-unit-tests'" not in block
             or "needs.maven-dependencies.result == 'success'" not in block
             or MAVEN_RESTORE_ACTION not in block
-            or MAVEN_EXACT_HIT_GATE not in block
-            or MAVEN_CHECK_COMMAND not in block
+            or MAVEN_EXACT_HIT_GATE in block
+            or MAVEN_CHECK_COMMAND in block
             or "--run-shared-unit-tests" not in block):
         raise ValueError("shared unit tests must restore and validate the exact prepared Maven snapshot")
     return 1
@@ -391,8 +404,6 @@ def _maven_group_job_policy(group, job_id, block):
         "          PREPARATION_RESULT: ${{ inputs.maven_preparation_result }}\n",
         MAVEN_PREPARATION_GATE,
         "          key: ${{ inputs.maven_cache_key }}\n",
-        "--check-only\n",
-        "exit 1\n",
     )
     selected_task = SELECTED_TASKS_BY_JOB.get(group, {}).get(job_id)
     selection_condition = f"contains(fromJSON(inputs.selected_tasks), '{selected_task}')" if selected_task else None
@@ -400,16 +411,17 @@ def _maven_group_job_policy(group, job_id, block):
                              if dependency else ())
     gate = block.find(MAVEN_PREPARATION_GATE)
     restore = block.find(MAVEN_RESTORE_ACTION)
-    exact_gate = block.find(MAVEN_EXACT_HIT_GATE)
-    check = block.find(MAVEN_CHECK_COMMAND)
     checkout = block.find("uses: actions/checkout@")
-    invalid_order = min(gate, restore, exact_gate, check) < 0 or not gate < checkout < restore < exact_gate < check
+    invalid_order = min(gate, restore) < 0 or not gate < checkout < restore
+    duplicated_gates = MAVEN_EXACT_HIT_GATE in block or MAVEN_CHECK_COMMAND in block
+    overridden_mode = "          mode:" in block
     invalid_dependencies = ((dependency is None and has_needs)
                             or (dependency is not None and actual_needs != dependency))
     if (any(item not in block for item in required)
             or (selection_condition and selection_condition not in condition)
             or any(item not in condition for item in dependency_conditions)
-            or invalid_dependencies or invalid_order or "cache: maven\n" in block):
+            or invalid_dependencies or invalid_order or duplicated_gates or overridden_mode
+            or "cache: maven\n" in block):
         raise ValueError("Maven test jobs must keep selection, preparation, exact-hit, and read-only completeness gates")
 
 
@@ -587,8 +599,9 @@ def ci_orchestration_policy(root, content=None):
             or job_condition not in shared_tests.partition("    steps:\n")[0]
             or "key: " + dollar + "{{ needs.maven-dependencies.outputs.maven_cache_key }}\n" not in shared_tests
             or MAVEN_RESTORE_ACTION not in shared_tests
-            or MAVEN_EXACT_HIT_GATE not in shared_tests
-            or MAVEN_CHECK_COMMAND not in shared_tests
+            or MAVEN_EXACT_HIT_GATE in shared_tests
+            or MAVEN_CHECK_COMMAND in shared_tests
+            or "          mode:" in shared_tests
             or "        if: needs.plan.outputs.focused_tests != '[]'\n" not in focused_step
             or "--run-focused-tests" not in focused_step
             or "        if: needs.plan.outputs.unit_test_provider == 'shared-unit-tests'\n" not in shared_step

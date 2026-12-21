@@ -44,9 +44,11 @@ jobs:
           CACHE_FINGERPRINT: ${{ hashFiles('**/pom.xml', '.mvn/maven.config', '.mvn/wrapper/maven-wrapper.properties', 'build/dependency-lock.json', 'build/maven-settings-public.xml', 'scripts/dev/mvn21.sh', 'scripts/dev/maven-repository.sh', 'scripts/dev/prepare-maven-dependencies.py', 'scripts/dev/ensure-maven-dependencies.sh', '.github/workflows/maven-dependencies.yml') }}
         run: |
           prefix="maven-v1-${RUNNER_OS}-${RUNNER_ARCH}-${CACHE_SCOPE}-${CACHE_FINGERPRINT}"
-          printf 'fingerprint=%s\n' "$CACHE_FINGERPRINT" >> "$GITHUB_OUTPUT"
-          printf 'key=%s\n' "$prefix" >> "$GITHUB_OUTPUT"
-          printf 'repair_key=%s-repair-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          {
+            printf 'fingerprint=%s\n' "$CACHE_FINGERPRINT"
+            printf 'key=%s\n' "$prefix"
+            printf 'repair_key=%s-repair-%s-%s\n' "$prefix" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
       - name: 恢复 Maven Wrapper 发行包缓存
         id: wrapper-cache
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
@@ -60,7 +62,7 @@ jobs:
           path: ~/.m2/repository
           key: ${{ steps.snapshot-key.outputs.key }}
           restore-keys: |
-            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ steps.snapshot-key.outputs.fingerprint }}-
+            maven-v1-${{ runner.os }}-${{ runner.arch }}-main-${{ steps.snapshot-key.outputs.fingerprint }}
             maven-v1-${{ runner.os }}-${{ runner.arch }}-main-
       - name: 验证缓存门禁与实际下载退避
         env:
