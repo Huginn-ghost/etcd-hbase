@@ -828,8 +828,8 @@ class MavenCachePolicyTest(unittest.TestCase):
         damages = (
             content.replace("          key: ${{ inputs.maven_cache_key }}\n", "", 1),
             content.replace(
-                "    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}\n",
-                "    if: ${{ always() }}\n",
+                " && contains(fromJSON(inputs.selected_tasks), 'J28.2')",
+                "",
                 1,
             ),
             content.replace(
@@ -856,8 +856,18 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
-                "  j28-history:\n",
-                "  j28-history:\n    needs: maven-dependencies\n",
+                "  j28-history:\n    needs:\n      - shared-go\n",
+                "  j28-history:\n    needs:\n      - maven-dependencies\n",
+                1,
+            ),
+            content.replace(
+                " && needs.shared-go.result == (fromJSON(inputs.selected_tasks)[1] != null && 'success' || 'skipped')",
+                "",
+                1,
+            ),
+            content.replace(
+                "          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}\n",
+                "",
                 1,
             ),
         )
