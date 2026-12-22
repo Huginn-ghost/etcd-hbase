@@ -127,7 +127,7 @@ if len(sys.argv) == 5 and sys.argv[1] == "--validate-j59-3-evidence-root":
         "tests": sum(len(suite["tests"]) for profile in task["profiles"]
                      for suite in profile["suites"]),
     }
-    selector = (root / "testkit/cases/m5/J59.json").read_bytes()
+    selector = (root / "testkit/cases/m5-stage-selectors/J59.json").read_bytes()
     print(json.dumps({
         "summary": summary,
         "report_sha256": hashlib.sha256(report_data).hexdigest(),

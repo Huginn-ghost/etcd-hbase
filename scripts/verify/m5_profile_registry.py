@@ -18,13 +18,13 @@ def maven_selector_path(task):
 def profile_selector_path(task_id, profile):
     if (profile["producer"] or {}).get("path") == MAVEN_PRODUCER:
         return maven_selector_path(task_id)
-    return f"testkit/cases/m5/{task_id}.json"
+    return f"testkit/cases/m5-stage-selectors/{task_id}.json"
 
 
 def task_selector_path(registry, task_id):
     task = next(item for item in registry["tasks"] if item["id"] == task_id)
     if not task["profiles"]:
-        return f"testkit/cases/m5/{task_id}.json"
+        return f"testkit/cases/m5-stage-selectors/{task_id}.json"
     paths = {profile_selector_path(task_id, profile) for profile in task["profiles"]}
     if len(paths) != 1:
         raise ValueError(f"{task_id} aggregate profiles must share one selector source")

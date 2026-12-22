@@ -234,7 +234,7 @@ def committed_selector(registry, root):
     data = json.dumps(document, sort_keys=True).encode("utf-8")
     (selector_root / "J59.json").write_bytes(data)
     blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-    return selector_root, f"100644 {blob} 0\ttestkit/cases/m5/J59.json\n", data
+    return selector_root, f"100644 {blob} 0\ttestkit/cases/m5-stage-selectors/J59.json\n", data
 
 
 class J59E2EReceiptTest(unittest.TestCase):
@@ -536,7 +536,7 @@ class TaskSelectorTest(unittest.TestCase):
             data = json.dumps(self.document, sort_keys=True).encode("utf-8")
             selector_path.write_bytes(data)
             git_blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-            tracked = f"100644 {git_blob} 0\ttestkit/cases/m5/J59.json\n"
+            tracked = f"100644 {git_blob} 0\ttestkit/cases/m5-stage-selectors/J59.json\n"
             with mock.patch.object(m5, "REPOSITORY", root), \
                  mock.patch.object(m5, "SELECTOR_ROOT", selector_root), \
                  mock.patch.object(m5.subprocess, "check_output", side_effect=[tracked, data]):
@@ -557,7 +557,7 @@ class TaskSelectorTest(unittest.TestCase):
             data = json.dumps(self.document, sort_keys=True).encode("utf-8")
             (selector_root / "J59.json").write_bytes(data)
             git_blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-            tracked = f"100644 {git_blob} 0\ttestkit/cases/m5/J59.json\n"
+            tracked = f"100644 {git_blob} 0\ttestkit/cases/m5-stage-selectors/J59.json\n"
             registry_path = root / "registry.json"
             registry_path.write_text(json.dumps(self.registry), encoding="utf-8")
             output = io.StringIO()

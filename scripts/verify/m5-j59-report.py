@@ -26,7 +26,7 @@ from m5_j59_evidence import validate_runtime_package, validate_runtime_package_s
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 REGISTRY = REPOSITORY / "testkit/cases/m5-cases.json"
-SELECTOR_ROOT = REPOSITORY / "testkit/cases/m5"
+SELECTOR_ROOT = REPOSITORY / "testkit/cases/m5-stage-selectors"
 IMAGE_OBSERVER = Path(__file__).with_name("m5-j59-image-observer.py")
 IMAGE_OBSERVER_MODULE = "m5_report_runtime_image_observer"
 TASKS = {f"J{number}" for number in range(50, 60)}
@@ -321,8 +321,9 @@ def load_task_selector(registry, task_id, *, require_committed=False):
     if not isinstance(task_id, str) or task_id not in TASKS:
         raise ValueError("selector task is not registered")
     relative = task_selector_path(registry, task_id)
-    selector_path = (REPOSITORY / relative if relative == "scripts/verify/j57-task.json"
-                     else SELECTOR_ROOT / Path(relative).name)
+    selector_path = (SELECTOR_ROOT / Path(relative).name
+                     if relative.startswith("testkit/cases/m5-stage-selectors/")
+                     else REPOSITORY / relative)
     current = REPOSITORY
     for component in PurePosixPath(relative).parts:
         current = current / component
