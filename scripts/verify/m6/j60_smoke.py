@@ -27,6 +27,7 @@ from scripts.verify.m6.common import (
     read_json_safely,
     require_non_sensitive,
     sha256_bytes,
+    sha256_file,
     write_json_atomic,
 )
 from scripts.verify.m6.orchestrator import CommandResult, CommandRunner, ClusterHandle, SubprocessCommandRunner
@@ -37,6 +38,7 @@ VALUES_SCHEMA = ROOT / "deploy/milvus/values-external-etcd-kafka.schema.json"
 DEFAULT_POLICY = ROOT / "deploy/milvus/k8s/networkpolicy-no-kafka-egress.yaml"
 DEFAULT_MANIFEST = ROOT / "config/examples/m6/smoke-manifest.example.json"
 DEFAULT_CASE = ROOT / "testkit/cases/m6/J60.1.json"
+SMOKE_CHART_SHA256 = "2e3be7a517d4d9d00be2851a22b7a4c86bdcbac496612cb069c2a31da2832d7f"
 REQUIRED_OPERATIONS = (
     "CreateCollection", "Insert", "Flush", "CreateIndex", "Load", "Search", "DropCollection"
 )
@@ -443,14 +445,13 @@ def _verify_etcd_auth_secret(
 
 
 def _verify_empty_table_group(
-    runner: CommandRunner, arguments: argparse.Namespace, values: dict[str, Any], deadline: float,
+    runner: CommandRunner, arguments: argparse.Namespace, values: dict[str, Any],
+    cluster_id: int, deadline: float,
 ) -> None:
     endpoint = values["etcd"]["endpoints"][0]
-    root_path = values["etcd"]["rootPath"].strip("/")
-    prefix = root_path
     command = [
         arguments.etcdctl_bin, "--endpoints", endpoint, "--dial-timeout=5s", "--command-timeout=10s",
-        "get", prefix, "--prefix", "--write-out=json",
+        "get", "", "--from-key", "--count-only", "--limit=1", "--write-out=json",
     ]
     for option, value in (("--cacert", arguments.etcdctl_ca), ("--cert", arguments.etcdctl_cert),
                           ("--key", arguments.etcdctl_key)):
@@ -472,10 +473,14 @@ def _verify_empty_table_group(
                 os.environ.pop("ETCDCTL_PASSWORD", None)
             else:
                 os.environ["ETCDCTL_PASSWORD"] = prior_password
-    if not isinstance(output, dict) or not isinstance(output.get("kvs"), list):
-        raise M6VerificationError("etcd root-prefix query returned an invalid response")
-    if output["kvs"]:
-        raise M6VerificationError("J55 table group contains existing business keys")
+    header = output.get("header") if isinstance(output, dict) else None
+    if not isinstance(header, dict) or header.get("cluster_id") != cluster_id:
+        raise M6VerificationError("table group probe returned an unexpected cluster ID")
+    count = output.get("count", 0)
+    if type(count) is not int or count < 0 or output.get("kvs") or output.get("more"):
+        raise M6VerificationError("table group probe returned an invalid count response")
+    if count:
+        raise M6VerificationError("etcd table group contains existing business keys")
 
 
 def _verify_runtime_has_no_queue_dependency(
@@ -735,7 +740,7 @@ def _apply_namespace_preflight(
     _verify_j55(runner, arguments, manifest, deadline)
     _verify_auth_registry(runner, arguments, manifest, deadline)
     _verify_etcd_auth_secret(runner, arguments, values, deadline)
-    _verify_empty_table_group(runner, arguments, values, deadline)
+    _verify_empty_table_group(runner, arguments, values, int(manifest["etcd_hbase"]["cluster_id"]), deadline)
     stages["table_group_isolated"] = True
     _verify_runtime_has_no_queue_dependency(runner, arguments, deadline)
     _apply_and_check_policy(runner, arguments, policy, pod_labels, deadline, stages)
@@ -949,6 +954,12 @@ def _evidence_notes(execution_mode: str, passed: bool) -> str:
     return ""
 
 
+def _verify_live_chart(path: str | Path) -> None:
+    chart = ClusterHandle._chart_path(path)
+    if not chart.is_file() or sha256_file(chart) != SMOKE_CHART_SHA256:
+        raise M6VerificationError("live smoke requires the locked Milvus 5.0.30 chart package")
+
+
 def run_apply(
     arguments: argparse.Namespace,
     values: dict[str, Any],
@@ -963,6 +974,8 @@ def run_apply(
         raise M6VerificationError("J60.1 evidence execution mode is invalid")
     started_at = time.monotonic()
     token_env = _validate_apply_configuration(arguments, values, manifest)
+    if execution_mode == "live-l3":
+        _verify_live_chart(arguments.chart)
     context = _prepare_apply_context(arguments, token_env, manifest, runner, started_at)
     failure, cleanup_errors, stages, duration_ms = _execute_apply(
         arguments, values, manifest, policy, runner, context,

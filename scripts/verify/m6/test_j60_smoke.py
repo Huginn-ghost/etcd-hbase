@@ -9,6 +9,7 @@ import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.verify.m6.common import M6VerificationError, read_json_safely, sha256_bytes
 from scripts.verify.m6.j60_smoke import (
@@ -24,6 +25,7 @@ from scripts.verify.m6.j60_smoke import (
     _render_chart_values,
     _verify_all_selected_egress_policies,
     _verify_empty_table_group,
+    _verify_live_chart,
     _command_output,
     _verify_owned_resources_absent,
     run_apply,
@@ -83,7 +85,9 @@ class FakeCommandRunner:
         if argv[0] == "scripts/dev/launch-server.sh":
             return self._result(b'{"initialized":true,"groups":[{"table_group_id":"j60-smoke-isolated-example","enabled":true}]}')
         if argv[0] == "etcdctl":
-            payload = {"kvs": [{"key": "hidden"}]} if self.populated else {"kvs": []}
+            payload = {"header": {"cluster_id": 42}}
+            if self.populated:
+                payload["count"] = 1
             return self._result(json.dumps(payload).encode())
         if "--output=json" in argv and "networkpolicy" in argv:
             return self._result(json.dumps(self.policy).encode())
@@ -291,7 +295,23 @@ class J60SmokeTests(unittest.TestCase):
         )
         runner = FakeCommandRunner(self.policy, populated=True)
         with self.assertRaisesRegex(M6VerificationError, "existing business keys"):
-            _verify_empty_table_group(runner, arguments, self.values, 10**12)
+            _verify_empty_table_group(runner, arguments, self.values, 42, 10**12)
+        self.assertIn("--from-key", runner.commands[0])
+        self.assertIn("--count-only", runner.commands[0])
+        self.assertIn("--limit=1", runner.commands[0])
+        with self.assertRaisesRegex(M6VerificationError, "unexpected cluster ID"):
+            _verify_empty_table_group(runner, arguments, self.values, 43, 10**12)
+
+    def test_live_chart_requires_the_locked_archive(self) -> None:
+        with RepositoryTemporaryDirectory() as directory:
+            archive = Path(directory) / "chart.tgz"
+            chart = b"pinned-test-chart"
+            archive.write_bytes(chart)
+            with patch("scripts.verify.m6.j60_smoke.SMOKE_CHART_SHA256", sha256_bytes(chart)):
+                _verify_live_chart(archive)
+                archive.write_bytes(b"wrong-chart")
+                with self.assertRaisesRegex(M6VerificationError, "locked Milvus"):
+                    _verify_live_chart(archive)
 
     def test_controlled_runner_completes_smoke_and_writes_valid_bound_evidence(self) -> None:
         self.manifest["source_commit"] = "a" * 40
@@ -333,7 +353,7 @@ class J60SmokeTests(unittest.TestCase):
         self.assertFalse(evidence["cleanup"]["table_group_isolated"])
         self.assertIn("not an L3 result", written["scenarios"][0]["notes"])
         commands = [" ".join(command) for command in runner.commands]
-        self.assertTrue(any("get by-dev --prefix" in command for command in commands))
+        self.assertTrue(any("--from-key --count-only --limit=1" in command for command in commands))
         self.assertFalse(any("auth-registry" in command for command in commands))
         self.assertTrue(any("--create --if-not-exists --topic" in command for command in commands))
         smoke_command = next(command for command in commands if "MilvusClient" in command)
