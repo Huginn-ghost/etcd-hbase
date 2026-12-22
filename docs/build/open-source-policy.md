@@ -9,7 +9,7 @@
 
 ## 2. 项目许可状态
 
-项目许可选择仍等待维护者输入 I07。本 PR 不推定项目许可，不新增根目录 `LICENSE` 或正式发行 `NOTICE`。维护者确认许可后，应同时审阅源码、生成代码、proto 来源、依赖及发行打包边界，再补齐许可证和发行材料。
+项目许可选择仍等待维护者输入 I07。当前 [机器可读发行决定](../../build/release-decisions.json) 中 `I07.state=waiting_input`、`license_spdx=null`、`third_party_notice_reviewed=false`、`approval_reference=null`。本 PR 不推定项目许可，不新增根目录 `LICENSE` 或正式发行 `NOTICE`。维护者确认许可后，应同时审阅源码、生成代码、proto 来源、依赖及发行打包边界，再补齐许可证和发行材料。
 
 ## 3. 依赖、生成物和制品
 
@@ -17,7 +17,7 @@
 - 新增或升级依赖时更新 `build/dependency-lock.json`，运行 Maven dependency convergence，并检查上游 license/notice 文件及传递依赖变化。
 - 固定上游 proto tag/commit、原始文件摘要和许可证；生成物保留来源注释，不手工编辑生成代码。具体协议输入由对应 J 任务维护。
 - `THIRD_PARTY_NOTICES.md` 当前是锁定工具和直接依赖的跟踪清单，不是完整传递依赖公告，也不构成项目许可声明。发布前须从最终发行依赖树生成并审查完整 SBOM 与 notices。
-- 公开 artifact 名称和发布目的地仍等待 I08；M0 不发布生产制品，也不写入私有仓库地址。
+- 当前机器决定中 `I08.state=waiting_input`，`coordinates`、`publication_destination`、`authorization_rules` 和 `approval_reference` 均为 `null`。公开 artifact 名称和发布目的地仍待决定；M0 不发布生产制品，也不写入私有仓库地址。源码编译或本地运行包验证不填补 I07/I08，也不授予发布授权。
 
 ## 4. 配置与日志
 
