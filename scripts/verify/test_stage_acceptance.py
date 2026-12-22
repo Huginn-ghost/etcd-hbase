@@ -110,7 +110,7 @@ class ManifestValidationTest(unittest.TestCase):
 
         _, m5_blockers = STAGE_ACCEPTANCE.validate_manifest(manifest, "M5")
         self.assertEqual(
-            ["J51.2: task/PR mapping not registered", "J51.3: task/PR mapping not registered"],
+            ["J51.3: task/PR mapping not registered"],
             [blocker for blocker in m5_blockers if not blocker.startswith("runner:")],
         )
         self.assertTrue(any(blocker.startswith("runner:") for blocker in m5_blockers))
@@ -233,6 +233,49 @@ class CandidateEvidenceTest(unittest.TestCase):
             lambda merge_sha, base_sha: merge_sha == "b" * 40 and base_sha == self.base_sha,
         )
         self.assertEqual([], errors)
+
+    def test_replayed_source_requires_both_registered_shas_and_main_ancestry(self):
+        original_sha, replay_sha = "b" * 40, "e" * 40
+        declaration = self.manifest["stages"]["M9"]
+        declaration["source_replays"] = [{
+            "number": 19, "merge_commit": original_sha, "main_commit": replay_sha,
+            "reason": "Reapplied after main was rebuilt",
+        }]
+        candidate, raw_manifest = candidate_for(self.manifest)
+        source = candidate["merged_pull_requests"][0]
+        merged = {
+            "number": 19, "state": "MERGED", "baseRefName": "main",
+            "mergedAt": "2026-12-21T00:00:00Z", "mergeCommit": {"oid": original_sha},
+            "headRefOid": source["head_sha"], "url": source["url"],
+        }
+
+        def is_ancestor(sha, base):
+            return (sha, base) == (replay_sha, self.base_sha)
+
+        replay = declaration["source_replays"][0]
+        with patch.object(STAGE_ACCEPTANCE, "_is_ancestor",
+                          side_effect=lambda sha, base, root: is_ancestor(sha, base)):
+            record, error = STAGE_ACCEPTANCE._check_pr(19, ["J99"], merged, self.base_sha, ROOT, replay)
+            self.assertIsNone(error)
+            self.assertEqual(original_sha, record["merge_commit"])
+            self.assertEqual(replay_sha, record["main_commit"])
+            merged["mergeCommit"]["oid"] = "f" * 40
+            _, error = STAGE_ACCEPTANCE._check_pr(19, ["J99"], merged, self.base_sha, ROOT, replay)
+            self.assertIn("original merge SHA does not match", error)
+
+        candidate["merged_pull_requests"] = [record]
+        self.assertEqual([], STAGE_ACCEPTANCE.validate_candidate(
+            self.manifest, candidate, raw_manifest, "M9", self.base_sha, is_ancestor,
+        ))
+        self.assertIn("candidate PR #19 is not merged into the current base",
+                      STAGE_ACCEPTANCE.validate_candidate(
+                          self.manifest, candidate, raw_manifest, "M9", self.base_sha, lambda *_: False,
+                      ))
+        record["main_commit"] = "f" * 40
+        self.assertIn("candidate PR #19 does not match its registered replay",
+                      STAGE_ACCEPTANCE.validate_candidate(
+                          self.manifest, candidate, raw_manifest, "M9", self.base_sha, lambda *_: True,
+                      ))
 
     def test_candidate_rejects_stale_base_mapping_or_non_ancestor_merge(self):
         self.candidate["task_registrations"][0]["pull_requests"] = [20]

@@ -425,6 +425,23 @@ class RegistryTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     m5.validate_registry_document(registry)
 
+    def test_repository_j59_selector_binds_only_the_real_receipt_matrix(self):
+        registry = m5.read_json(m5.REGISTRY)
+        selector = m5.read_json(m5.SELECTOR_ROOT / "J59.json")
+        profiles = m5.validate_task_selector(registry, "J59", selector)
+        profile = next(task for task in registry["tasks"] if task["id"] == "J59")["profiles"][0]
+        tests = {case["test"] for item in profiles.values() for case in item["cases"]}
+        self.assertEqual(set(m5.J59_E2E_SCENARIOS + m5.J59_E2E_LIFECYCLE), tests)
+        self.assertEqual(m5.J59_E2E_REQUIREMENTS, set(profile["requirements"]))
+        self.assertIsNone(profile["producer"])
+        with self.assertRaisesRegex(ValueError, "invalid profile producer"):
+            m5.validate_profile(profile)
+        with self.assertRaisesRegex(ValueError, "J59.3 evidence bundle"):
+            m5.validate_profile_result(
+                Path("."), profile, {"id": profile["id"], "status": "passed"},
+                "a" * 40, "b" * 40, "J59", "run", 0, 1,
+            )
+
     def test_profile_without_valid_producer_is_rejected(self):
         profile = {"id": "candidate", "selector": "case", "suites": [], "artifacts": [],
                    "requirements": [], "image": None}

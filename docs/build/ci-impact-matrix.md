@@ -146,13 +146,13 @@ python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --he
 
 ## 3. 阶段候选与当前限制
 
-`docs/testing/stage-candidates/manifest.json` 声明 M0–M8 的最终任务、必需任务、历史来源 PR、组合 runner 和目标生产环境专属例外。`stage_acceptance.py reconcile --stage all` 使用一次上游 `main` 与清单快照，独立处理每个阶段；`--stage Mx` 保留单阶段入口。任务来源 PR 必须已合并到该快照且 merge commit 是其祖先。候选分支与路径由阶段 ID 派生，每个 PR 只允许更新对应的生成 JSON。远端候选分支还须是单父提交、只包含该生成路径，并与父基线、提交摘要和生成记录匹配；完全相同的基线和内容复用原 SHA，不再提交或推送。基线或证据内容变化时使用当前完整远端 SHA 的 `--force-with-lease`；非生成分支改动会阻止该阶段覆盖。
+`docs/testing/stage-candidates/manifest.json` 声明 M0–M8 的最终任务、必需任务、历史来源 PR、组合 runner 和目标生产环境专属例外。`stage_acceptance.py reconcile --stage all` 使用一次上游 `main` 与清单快照，独立处理每个阶段；`--stage Mx` 保留单阶段入口。任务来源 PR 必须已合并到该快照且 merge commit 是其祖先。已核对的主干重放须在清单固定原 merge SHA 与实际进入主干的 SHA，候选同时记录两者。候选分支与路径由阶段 ID 派生，每个 PR 只允许更新对应的生成 JSON。远端候选分支还须是单父提交、只包含该生成路径，并与父基线、提交摘要和生成记录匹配；完全相同的基线和内容复用原 SHA，不再提交或推送。基线或证据内容变化时使用当前完整远端 SHA 的 `--force-with-lease`；非生成分支改动会阻止该阶段覆盖。
 
 阶段候选 PR 事件必须目标为上游 `main`、来自登记 fork 和派生分支，head SHA 必须与事件一致，base 必须仍是当前 main；除一个匹配阶段 ID 的生成记录外不得改动其他路径。事件门禁按 base manifest 校验生成文件、manifest 摘要、来源合并提交和阶段 runner。通过门禁的候选运行全部 19 个验证组，最终汇总同时要求阶段 runner 中每个任务对应的组通过，并保存候选 SHA、阶段任务、组状态、生产专属项和 run URL 的 JSON artifact。workflow_dispatch 的 stage/final_task 由同一清单校验，可输入任一已登记阶段。候选选择、共享单测和阶段证据都从同一 gate 输出读取 stage、final task 与 candidate SHA，避免 PR 事件漏掉候选身份。
 
 上游 `main` push 会启动独立的候选发布工作流。它使用 `--create-only`，已有候选在主干推进时保留原 head，需要更新时可手动调度 `refresh`。凭据配置与只读检查入口见[开发计划 §7.4](../../DEVELOPMENT_PLAN.md#74-独立阶段验收候选-pr)。
 
-M0 与 M4 已登记 runner 和来源映射，其他阶段的阻塞依据以主干清单为准。M5 已登记 #104、#112 和 #138 等合入来源，J51.2、J51.3 仍缺可确认的交付来源，#112 的原合并提交也因主干重放未通过祖先检查。#104 的组合 runner 框架保留同候选证据校验，正式 profile、selector 和组合报告门禁齐全后才登记为阶段 runner。M2 的 J28.2、J29.4 分别保留 M3、M4 归属。M7 的 J71.1 请求分布和 J75 生产指标仍要求目标生产证据，其余登记的可复现场景继续执行。
+M0 与 M4 已登记 runner 和来源映射，其他阶段的阻塞依据以主干清单为准。M5 已登记 #104、#112 和 #138 等合入来源，J51.2 已登记 #63 的管理 RPC 线协议覆盖，J51.3 缓存条件下的跨副本证据仍待交付。#112 的原合并 SHA 和重放 SHA 已固定。J59.3 已接入 J59 profile 的同候选收据校验，J50–J58 的组合 profile、selector 和完整报告门禁齐全后再登记 M5 runner。M2 的 J28.2、J29.4 分别保留 M3、M4 归属。M7 的 J71.1 请求分布和 J75 生产指标仍要求目标生产证据，其余登记的可复现场景继续执行。
 
 `CI · 所有验证组汇总` 可由仓库管理员设置为必需检查；workflow 代码不能替管理员修改分支保护/ruleset，也不能证明该设置已启用。特别是，当前仓库权限未提供可核实的分支保护配置，因此本变更不声称强制了阶段签收。阶段候选 artifact 只证明其 JSON 中列出的具体候选 SHA 和检查结果；它不代表维护者阶段评审、目标环境验收或发布授权。
 

@@ -144,7 +144,7 @@
         {"id": "J50.3", "status": "registered", "pull_requests": [59, 63]},
         {"id": "J51", "status": "aggregate", "pull_requests": [], "subtasks": ["J51.1", "J51.2", "J51.3"]},
         {"id": "J51.1", "status": "registered", "pull_requests": [63]},
-        {"id": "J51.2", "status": "unregistered", "pull_requests": []},
+        {"id": "J51.2", "status": "registered", "pull_requests": [63]},
         {"id": "J51.3", "status": "unregistered", "pull_requests": []},
         {"id": "J52", "status": "aggregate", "pull_requests": [64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76], "subtasks": ["J52.1", "J52.2"]},
         {"id": "J52.1", "status": "registered", "pull_requests": [75]},
@@ -181,12 +181,20 @@
         {"id": "J59.4", "status": "registered", "pull_requests": [104]},
         {"id": "J59.5", "status": "registered", "pull_requests": [138]}
       ],
+      "source_replays": [
+        {
+          "number": 112,
+          "merge_commit": "2a655495151daefce2298ec28947c95777c792e3",
+          "main_commit": "2b06d2c7fdfac030d0c673d4d9be0ea32eedfea1",
+          "reason": "主干重放保留 J59.3 发行工件验证与 CI。初始化记录类别、schema 和启动诊断按重放基线调整。"
+        }
+      ],
       "runner": {
         "status": "unregistered",
         "checks": [],
         "required_tasks": ["J57", "J59.4", "J59.5"],
         "entries": [".github/workflows/m5.yml", "scripts/verify/m5.sh"],
-        "reason": "PR #104 已交付 --all 框架。仍需正式的 M5 profile 与 selector 清单，以及在阶段候选 CI 中执行同候选组合验证并检查报告。"
+        "reason": "J59 的正式 profile 与 selector 已接入同候选收据校验；仍需 J50–J58 的组合 profile、selector 和 M5 完整报告门禁。"
       },
       "production_only": []
     },

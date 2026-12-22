@@ -189,7 +189,7 @@ def report_contract_ready(root):
             return False
         runtime_image_profiles = [
             (task["id"], profile) for task in registry["tasks"] for profile in task["profiles"]
-            if "runtime-image" in profile["requirements"]
+            if "runtime-image" in profile["requirements"] and profile["producer"] is not None
         ]
         if any(task_id != "J59" or not isinstance(profile.get("runtime_image"), dict)
                or set(profile["runtime_image"]) != {"runtime_root", "archive", "observation"}

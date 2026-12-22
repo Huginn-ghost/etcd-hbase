@@ -1,0 +1,105 @@
+{
+  "schema": "etcd-hbase-m5-case-registry/v1",
+  "tasks": [
+    {
+      "id": "J50",
+      "profiles": []
+    },
+    {
+      "id": "J51",
+      "profiles": []
+    },
+    {
+      "id": "J52",
+      "profiles": []
+    },
+    {
+      "id": "J53",
+      "profiles": []
+    },
+    {
+      "id": "J54",
+      "profiles": []
+    },
+    {
+      "id": "J55",
+      "profiles": []
+    },
+    {
+      "id": "J56",
+      "profiles": []
+    },
+    {
+      "id": "J57",
+      "profiles": []
+    },
+    {
+      "id": "J58",
+      "profiles": []
+    },
+    {
+      "id": "J59",
+      "profiles": [
+        {
+          "id": "j59-published-runtime-e2e",
+          "selector": "j59-published-runtime-e2e",
+          "producer": null,
+          "suites": [
+            {
+              "name": "published-runtime-end-to-end",
+              "path": "report.json",
+              "tests": [
+                "authenticate",
+                "authenticate-rejection",
+                "cancel-cleanup",
+                "compact",
+                "container-stop",
+                "credential-cleanup",
+                "dual-instance",
+                "graceful-close",
+                "graceful-shutdown",
+                "kv",
+                "lease-expiry",
+                "lease-grant-register",
+                "lease-keepalive",
+                "lease-revoke",
+                "request-cancellation",
+                "request-timeout",
+                "service-recreation",
+                "txn",
+                "watch"
+              ]
+            }
+          ],
+          "artifacts": [],
+          "requirements": [
+            "authenticated-identity",
+            "native-client-end-to-end",
+            "restart-and-shutdown",
+            "runtime-image",
+            "runtime-package",
+            "two-processes"
+          ],
+          "image": null
+        }
+      ]
+    }
+  ],
+  "stage_requirements": [
+    "authenticated-identity",
+    "backup",
+    "development-quickstart",
+    "garbage-collection",
+    "history-table-layout",
+    "independent-extension",
+    "native-cell-versions-layout",
+    "native-client-end-to-end",
+    "restart-and-shutdown",
+    "restore",
+    "runtime-image",
+    "runtime-package",
+    "secure-quickstart",
+    "temporary-kubernetes",
+    "two-processes"
+  ]
+}

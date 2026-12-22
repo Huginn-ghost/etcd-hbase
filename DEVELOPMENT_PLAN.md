@@ -491,7 +491,7 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
 
 ### 7.4 独立阶段验收候选 PR
 
-M0–M8 各自使用独立阶段验收候选 PR。候选清单 `docs/testing/stage-candidates/manifest.json` 登记阶段任务、最终任务、来源 PR、组合 runner 和目标线上专属例外。上游 `main` 每次收到 push 后，`stage-candidate-reconcile.yml` 检查一个最新主干快照。登记来源 PR 的 merge commit 必须已进入该快照，组合 runner 也须已登记。条件齐全后，工作流在登记 fork 上生成 `codex/stage-acceptance-mx` 分支和单一记录 `docs/testing/stage-candidates/Mx.json`，向上游创建同阶段唯一的 PR。自动运行使用 `--create-only`，避免后续主干提交打断已开放候选的验证。需要更新基线时，可从上游 `main` 手动调度对应阶段并打开 `refresh`。
+M0–M8 各自使用独立阶段验收候选 PR。候选清单 `docs/testing/stage-candidates/manifest.json` 登记阶段任务、最终任务、来源 PR、组合 runner 和目标线上专属例外。上游 `main` 每次收到 push 后，`stage-candidate-reconcile.yml` 检查一个最新主干快照。登记来源 PR 的 merge commit 必须已进入该快照，组合 runner 也须已登记。经核对的主干重放在清单中固定原 PR merge SHA 与重放 SHA，来源校验同时核对 GitHub 记录和重放提交的主干祖先关系。条件齐全后，工作流在登记 fork 上生成 `codex/stage-acceptance-mx` 分支和单一记录 `docs/testing/stage-candidates/Mx.json`，向上游创建同阶段唯一的 PR。自动运行使用 `--create-only`，避免后续主干提交打断已开放候选的验证。需要更新基线时，可从上游 `main` 手动调度对应阶段并打开 `refresh`。
 
 上游仓库管理员需为 `stage-acceptance-publisher` 环境配置只允许 `main` 分支的部署规则，并设置环境 secret `STAGE_ACCEPTANCE_PUBLISHER_TOKEN`。凭据身份须为登记发布者 `Huginn-ghost`，可推送候选分支到该 fork，并可在上游创建 PR。若候选推送引入 fork 尚无的 workflow 文件，GitHub 还要求该凭据允许更新 workflow。仅上游 `main` 的发布步骤读取此 secret。缺少 secret 时工作流发出警告并只读检查。也可从本地查看单阶段或全部阶段的状态：
 
@@ -505,7 +505,7 @@ python3 -B scripts/verify/stage_acceptance.py reconcile \
 
 显式传入 `--apply` 才发布。相同基线和内容复用原提交。更新已有候选时使用精确远端 SHA lease，拒绝覆盖无法识别的分支改动。候选 PR CI 校验上游基线、登记 fork、派生分支和生成记录，再运行全量验证与登记的组合门禁。候选发布与阶段签署分别记录，任务勾选、维护者评审和目标环境验收仍以相应证据为准。
 
-M0、M4 已登记组合 runner 和来源映射。M3 已登记 runner，仍缺来源映射。M1、M2、M6、M7、M8 仍有未登记任务或 runner。M5 已补登记可追溯的来源（含 J59.3 的 #112 和 J59.5 的 #138）。J51.2、J51.3 仍缺可确认的交付来源。#112 的 GitHub merge SHA 已离开主干历史，主干重放提交为 `2b06d2c7`，现有来源门禁仍要求正式确认重放来源。#104 已合入 J59.4 组合执行框架，M5 仍需正式 profile、selector 清单和同一候选的组合报告门禁，runner 保持待登记。M7 的 J71.1 请求分布和 J75 生产指标仍是目标环境专属证据，J71.2、J75.1、J75.2 等可复现任务仍须执行。
+M0、M4 已登记组合 runner 和来源映射。M3 已登记 runner，仍缺来源映射。M1、M2、M6、M7、M8 仍有未登记任务或 runner。M5 已补登记可追溯的来源（含 J59.3 的 #112 和 J59.5 的 #138）。J51.2 的管理 RPC 拒绝矩阵和 AuthStatus 由 #63 提供。J51.3 仍缺缓存启用后的跨副本隔离与轮换证据。#112 的原合并 SHA 和主干重放提交 `2b06d2c7` 已成对登记。J59 的 profile 和 selector 在 J59.3 工作流校验同一候选收据。M5 仍需 J50–J58 的组合 profile、selector 和完整报告门禁，runner 保持待登记。M7 的 J71.1 请求分布和 J75 生产指标仍是目标环境专属证据，J71.2、J75.1、J75.2 等可复现任务仍须执行。
 
 ## 8. 分阶段开发任务
 

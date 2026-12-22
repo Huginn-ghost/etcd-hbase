@@ -338,6 +338,27 @@ def _validate_runner_scope(
     return runner_blockers
 
 
+def _source_replays(declaration: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    replays = declaration.get("source_replays", [])
+    if not isinstance(replays, list):
+        raise StageAcceptanceError("stage source replays must be a list")
+    known_sources = _task_pull_requests(declaration)
+    by_number = {}
+    for replay in replays:
+        if not isinstance(replay, dict) or set(replay) != {"number", "merge_commit", "main_commit", "reason"}:
+            raise StageAcceptanceError("stage source replay fields are invalid")
+        number = replay["number"]
+        commits = (replay["merge_commit"], replay["main_commit"])
+        if (type(number) is not int or number not in known_sources or number in by_number
+                or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                       for sha in commits)
+                or commits[0] == commits[1]
+                or not isinstance(replay["reason"], str) or not replay["reason"].strip()):
+            raise StageAcceptanceError("stage source replay must pin one registered PR and two distinct SHAs")
+        by_number[number] = replay
+    return by_number
+
+
 def validate_manifest(
     manifest: dict[str, Any], stage: str
 ) -> tuple[dict[str, Any], list[str]]:
@@ -348,6 +369,7 @@ def validate_manifest(
     runner_blockers = _validate_runner_scope(
         declaration, final_task, reachable, task_ids
     )
+    _source_replays(declaration)
     blockers = _task_blockers(tasks_by_id, required_tasks) + runner_blockers
     return declaration, sorted(blockers)
 
@@ -418,6 +440,7 @@ def _check_pr(
     details: dict[str, Any],
     base_sha: str,
     git_directory: Path,
+    replay: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if details.get("number") != number:
         return None, f"PR #{number}: response identity mismatch"
@@ -429,21 +452,19 @@ def _check_pr(
     merge_sha = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
     if not isinstance(merge_sha, str) or not OBJECT_ID_PATTERN.fullmatch(merge_sha):
         return None, f"PR #{number}: merge commit is missing"
-    try:
-        result = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", merge_sha, base_sha],
-            cwd=git_directory, check=False, capture_output=True, text=True,
-        )
-    except OSError as error:
-        raise StageAcceptanceError("cannot verify source PR ancestry") from error
-    if result.returncode != 0:
-        return None, f"PR #{number}: merge commit is not an ancestor of the selected main"
+    if replay and replay["merge_commit"] != merge_sha:
+        return None, f"PR #{number}: original merge SHA does not match the registered replay"
+    main_sha = replay["main_commit"] if replay else merge_sha
+    if not _is_ancestor(main_sha, base_sha, git_directory):
+        kind = "replay" if replay else "merge"
+        return None, f"PR #{number}: {kind} commit is not an ancestor of the selected main"
     head_sha = details.get("headRefOid")
     if not isinstance(head_sha, str) or not OBJECT_ID_PATTERN.fullmatch(head_sha):
         return None, f"PR #{number}: head SHA is missing"
     return {
         "number": number,
         "merge_commit": merge_sha,
+        **({"main_commit": main_sha} if replay else {}),
         "head_sha": head_sha,
         "tasks": task_ids,
         "url": details.get("url", ""),
@@ -571,7 +592,8 @@ def _validate_candidate_pull_request_index(
         if not isinstance(item, dict) or type(item.get("number")) is not int:
             errors.append("candidate pull request data is malformed")
             continue
-        if set(item) != {"number", "merge_commit", "head_sha", "tasks", "url"}:
+        fields = {"number", "merge_commit", "head_sha", "tasks", "url"}
+        if set(item) not in (fields, fields | {"main_commit"}):
             errors.append("candidate pull request fields do not match the registered schema")
         if item["number"] in recorded_map:
             errors.append("candidate contains duplicate pull request records")
@@ -588,6 +610,7 @@ def _validate_candidate_sources(
 ) -> list[str]:
     errors: list[str] = []
     expected_pr_tasks = _task_pull_requests(declaration)
+    replays = _source_replays(declaration)
     if set(recorded_map) != set(expected_pr_tasks):
         errors.append("candidate pull request list does not match registered tasks")
     for number, task_ids in expected_pr_tasks.items():
@@ -599,8 +622,15 @@ def _validate_candidate_sources(
         head_sha = item.get("head_sha")
         if not isinstance(merge_sha, str) or not OBJECT_ID_PATTERN.fullmatch(merge_sha):
             errors.append(f"candidate PR #{number} has no full merge SHA")
-        elif not merged_ancestor(merge_sha, base_sha):
-            errors.append(f"candidate PR #{number} is not merged into the current base")
+        else:
+            replay = replays.get(number)
+            main_sha = item.get("main_commit", merge_sha)
+            if replay and (merge_sha != replay["merge_commit"] or main_sha != replay["main_commit"]):
+                errors.append(f"candidate PR #{number} does not match its registered replay")
+            elif not replay and "main_commit" in item:
+                errors.append(f"candidate PR #{number} declares an unregistered replay")
+            elif not merged_ancestor(main_sha, base_sha):
+                errors.append(f"candidate PR #{number} is not merged into the current base")
         if not isinstance(head_sha, str) or not OBJECT_ID_PATTERN.fullmatch(head_sha):
             errors.append(f"candidate PR #{number} has no full head SHA")
     return errors
@@ -1058,12 +1088,13 @@ def _reconcile_stage(
         result["reason"] = sorted(set(result["reason"] + runner_errors))
     pull_request_errors: list[str] = []
     merged: list[dict[str, Any]] = []
+    replays = _source_replays(declaration)
     for number, task_ids in _task_pull_requests(declaration).items():
         details = source_prs.get(number)
         if details is None:
             pull_request_errors.append(f"PR #{number}: source PR unavailable on upstream main")
             continue
-        record, error = _check_pr(number, task_ids, details, base_sha, main_root)
+        record, error = _check_pr(number, task_ids, details, base_sha, main_root, replays.get(number))
         if error:
             pull_request_errors.append(error)
         elif record:

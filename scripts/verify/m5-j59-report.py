@@ -140,7 +140,7 @@ def validate_registry_document(registry):
         names = set()
         selectors = set()
         for profile in task["profiles"]:
-            validate_profile(profile)
+            validate_profile(profile, receipt_only=task_id == "J59")
             if "runtime-image" in profile["requirements"] and task_id != "J59":
                 raise ValueError("runtime-image profile must belong to J59")
             if profile["id"] in names:
@@ -206,17 +206,23 @@ def _runtime_image_paths(runtime_image):
             evidence_path(runtime_image["observation"]))
 
 
-def validate_profile(profile):
+def validate_profile(profile, *, receipt_only=False):
     profile_fields = {"id", "selector", "producer", "suites", "artifacts", "requirements", "image"}
     allowed_fields = {frozenset(profile_fields), frozenset(profile_fields | {"runtime_image"})}
     if (not isinstance(profile, dict) or frozenset(profile) not in allowed_fields
             or not isinstance(profile["id"], str) or not NAME.fullmatch(profile["id"])
             or not isinstance(profile["selector"], str) or not NAME.fullmatch(profile["selector"])):
         raise ValueError("invalid profile or selector")
-    _validate_profile_producer(profile["producer"])
     requirements = unique_strings(profile["requirements"], "profile requirements", nonempty=False)
     if not set(requirements).issubset(REQUIREMENTS):
         raise ValueError("unknown profile requirement")
+    if receipt_only and profile["producer"] is None:
+        if (profile["artifacts"] != [] or profile["image"] is not None or "runtime_image" in profile
+                or set(_suite_evidence_paths(profile["suites"])) != {"report.json"}
+                or len(profile["suites"]) != 1):
+            raise ValueError("J59 receipt profile must use only J59.3 report evidence")
+        return
+    _validate_profile_producer(profile["producer"])
 
     paths = set()
     for evidence_paths in (_suite_evidence_paths(profile["suites"]),
@@ -834,6 +840,8 @@ def validate_profile_result(root, profile, result, commit, tree, task_id, run_id
         raise ValueError("profile identity differs")
     if result.get("status") == "pending" and set(result) == {"id", "status"}:
         return None
+    if profile["producer"] is None:
+        raise ValueError("J59 receipt must be verified through the J59.3 evidence bundle")
     fields = {"id", "task", "status", "selector", "source_commit", "run_id", "started_ns", "finished_ns",
               "exit_code", "evidence", "image_digest"}
     if (set(result) != fields or result.get("status") != "passed"

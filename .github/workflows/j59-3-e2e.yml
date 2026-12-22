@@ -136,6 +136,22 @@ jobs:
             cp "${RUNNER_TEMP}/j59-3/provenance.json" "${RUNNER_TEMP}/j59-3/evidence/provenance.json"
           fi
 
+      - name: 用正式 J59 selector 校验同一候选的收据
+        run: |
+          set -euo pipefail
+          python3 -B scripts/verify/m5-j59-report.py \
+            --validate-j59-3-evidence-root "${RUNNER_TEMP}/j59-3/evidence" \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            > "${RUNNER_TEMP}/j59-3/j59-profile-summary.json"
+
+      - name: 保存 J59 profile 收据
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: j59-profile-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/j59-3/j59-profile-summary.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: 保存脱敏 J59.3 验收证据
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
