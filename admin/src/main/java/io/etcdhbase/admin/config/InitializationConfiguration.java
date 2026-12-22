@@ -127,6 +127,9 @@ public record InitializationConfiguration(
     MANIFEST,
     SNAPSHOT_PIN,
     RESULT,
+    DEPLOYMENT_BINDING,
+    MEMBER_DIRECTORY_ROOT,
+    MEMBER_DIRECTORY_PAGE,
     COMPACTION
   }
 

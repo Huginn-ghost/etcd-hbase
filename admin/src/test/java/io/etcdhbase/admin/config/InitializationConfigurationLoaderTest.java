@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -155,6 +156,23 @@ class InitializationConfigurationLoaderTest {
     assertEquals(10, load(tree).tableGroups().getFirst().systemTable().recordCategories().size());
     categories.add("RESULT");
     assertThrows(IllegalArgumentException.class, () -> load(tree));
+  }
+
+  @Test
+  void systemTableAcceptsJ54MemberDirectoryCategories() throws Exception {
+    ObjectNode tree = exampleTree();
+    var categories = ((ObjectNode) tree.at("/table_groups/0/system_table"))
+        .withArray("record_categories");
+    categories.add("DEPLOYMENT_BINDING");
+    categories.add("MEMBER_DIRECTORY_ROOT");
+    categories.add("MEMBER_DIRECTORY_PAGE");
+    var system = load(tree).tableGroups().getFirst().systemTable();
+    assertTrue(system.recordCategories().contains(
+        InitializationConfiguration.RecordCategory.DEPLOYMENT_BINDING));
+    assertTrue(system.recordCategories().contains(
+        InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_ROOT));
+    assertTrue(system.recordCategories().contains(
+        InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_PAGE));
   }
 
   @Test
