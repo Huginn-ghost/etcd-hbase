@@ -152,7 +152,7 @@
         "test": "shutdownDeadlineStopsResolvedAndLateOwnerLeases"
       },
       {
-        "suite": "io.etcdhbase.server.M3RuntimeIT",
+        "suite": "io.etcdhbase.server.J59DevelopmentQuickstartEvidence",
         "test": "developmentQuickstartInitializesAndServesPinnedEtcdctlPutAndGet"
       }
     ]
