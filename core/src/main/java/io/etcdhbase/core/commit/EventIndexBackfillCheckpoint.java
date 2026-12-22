@@ -9,13 +9,27 @@ import java.util.Objects;
 /** Immutable progress for one captured, contiguous legacy-decision backfill window. */
 public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long firstSequence,
     long upperSequence, long nextSequence, long firstBaseRevision, long currentRevision,
-    long upperRevision, long compactRevision, ByteKey registryIdentity) {
+    long upperRevision, long compactRevision, ByteKey registryIdentity,
+    long retainedRevisionFloor, long retainedSequenceFloor) {
   private static final byte[] ROUTE = {'E', 'V', 'B', 'F', 1};
-  private static final byte[] MAGIC = {'E', 'V', 'B', 'C', 2};
+  private static final byte[] LEGACY_MAGIC = {'E', 'V', 'B', 'C', 2};
+  private static final byte[] MAGIC = {'E', 'V', 'B', 'C', 3};
   private static final int REGISTRY_ID_BYTES = 16;
   public static final int ROUTE_BYTES = ROUTE.length;
   public static final int IDENTITY_BYTES = ROUTE_BYTES + Long.BYTES;
-  public static final int ENCODED_BYTES = MAGIC.length + 9 * Long.BYTES + REGISTRY_ID_BYTES;
+  private static final int LEGACY_BYTES = LEGACY_MAGIC.length + 9 * Long.BYTES + REGISTRY_ID_BYTES;
+  private static final int ENCODED_BYTES = LEGACY_BYTES + 2 * Long.BYTES;
+
+  public EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long firstSequence,
+      long upperSequence, long nextSequence, long firstBaseRevision, long currentRevision,
+      long upperRevision, long compactRevision, ByteKey registryIdentity) {
+    this(ownerEpoch, sequence, firstSequence, upperSequence, nextSequence, firstBaseRevision,
+        currentRevision, upperRevision, compactRevision, registryIdentity, 0, 0);
+  }
+
+  public static boolean supportsEncodedLength(int length) {
+    return length == LEGACY_BYTES || length == ENCODED_BYTES;
+  }
 
   public EventIndexBackfillCheckpoint {
     Objects.requireNonNull(registryIdentity, "registryIdentity");
@@ -26,6 +40,8 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
         || upperRevision < currentRevision || compactRevision < 0 || compactRevision > upperRevision
         || nextSequence == firstSequence && currentRevision != firstBaseRevision
         || nextSequence == upperSequence + 1 && currentRevision != upperRevision
+        || retainedRevisionFloor < 0 || retainedRevisionFloor > upperRevision
+        || retainedSequenceFloor < 0 || retainedSequenceFloor > firstSequence
         || registryIdentity.length() != REGISTRY_ID_BYTES) {
       throw new IllegalArgumentException("invalid event index backfill checkpoint");
     }
@@ -52,20 +68,29 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
   }
 
   public ByteKey encode() {
-    return ByteKey.copyOf(ByteBuffer.allocate(ENCODED_BYTES).put(MAGIC)
+    boolean legacy = retainedRevisionFloor == 0 && retainedSequenceFloor == 0;
+    ByteBuffer output = ByteBuffer.allocate(legacy ? LEGACY_BYTES : ENCODED_BYTES)
+        .put(legacy ? LEGACY_MAGIC : MAGIC)
         .putLong(ownerEpoch).putLong(sequence).putLong(firstSequence).putLong(upperSequence)
         .putLong(nextSequence).putLong(firstBaseRevision).putLong(currentRevision)
-        .putLong(upperRevision).putLong(compactRevision).put(registryIdentity.bytes()).array());
+        .putLong(upperRevision).putLong(compactRevision).put(registryIdentity.bytes());
+    if (!legacy) output.putLong(retainedRevisionFloor).putLong(retainedSequenceFloor);
+    return ByteKey.copyOf(output.array());
   }
 
   public static EventIndexBackfillCheckpoint decode(ByteKey encoded) {
     Objects.requireNonNull(encoded, "encoded");
-    if (encoded.length() != ENCODED_BYTES) throw new IllegalArgumentException("invalid event backfill checkpoint");
+    if (!supportsEncodedLength(encoded.length())) {
+      throw new IllegalArgumentException("invalid event backfill checkpoint");
+    }
+    boolean legacy = encoded.length() == LEGACY_BYTES;
     try {
       ByteBuffer input = ByteBuffer.wrap(encoded.bytes());
       byte[] magic = new byte[MAGIC.length];
       input.get(magic);
-      if (!Arrays.equals(magic, MAGIC)) throw new IllegalArgumentException("invalid event backfill checkpoint");
+      if (!Arrays.equals(magic, legacy ? LEGACY_MAGIC : MAGIC)) {
+        throw new IllegalArgumentException("invalid event backfill checkpoint");
+      }
       long ownerEpoch = input.getLong();
       long sequence = input.getLong();
       long firstSequence = input.getLong();
@@ -77,9 +102,14 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
       long compactRevision = input.getLong();
       byte[] registryIdentity = new byte[REGISTRY_ID_BYTES];
       input.get(registryIdentity);
+      long revisionFloor = legacy ? 0 : input.getLong();
+      long sequenceFloor = legacy ? 0 : input.getLong();
+      if (!legacy && revisionFloor == 0 && sequenceFloor == 0) {
+        throw new IllegalArgumentException("invalid event backfill checkpoint");
+      }
       return new EventIndexBackfillCheckpoint(ownerEpoch, sequence, firstSequence, upperSequence,
           nextSequence, firstBaseRevision, currentRevision, upperRevision, compactRevision,
-          ByteKey.copyOf(registryIdentity));
+          ByteKey.copyOf(registryIdentity), revisionFloor, sequenceFloor);
     } catch (BufferUnderflowException failure) {
       throw new IllegalArgumentException("invalid event backfill checkpoint", failure);
     }
@@ -99,7 +129,8 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
     }
     return new EventIndexBackfillCheckpoint(nextOwnerEpoch, nextCommitSequence, firstSequence,
         upperSequence, Math.addExact(nextSequence, 1), firstBaseRevision,
-        verifiedDecision.revision(), upperRevision, compactRevision, registryIdentity);
+        verifiedDecision.revision(), upperRevision, compactRevision, registryIdentity,
+        retainedRevisionFloor, retainedSequenceFloor);
   }
 
   /**
@@ -112,7 +143,7 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
     }
     return new EventIndexBackfillCheckpoint(nextOwnerEpoch, nextCommitSequence, firstSequence,
         upperSequence, nextSequence, firstBaseRevision, currentRevision, upperRevision,
-        compactRevision, registryIdentity);
+        compactRevision, registryIdentity, retainedRevisionFloor, retainedSequenceFloor);
   }
 
   /** Rejects altered windows or cursor jumps when a newer checkpoint is prepared. */
@@ -124,6 +155,8 @@ public record EventIndexBackfillCheckpoint(long ownerEpoch, long sequence, long 
         || replacement.firstSequence != previous.firstSequence || replacement.upperSequence != previous.upperSequence
         || replacement.firstBaseRevision != previous.firstBaseRevision
         || replacement.upperRevision != previous.upperRevision || replacement.compactRevision != previous.compactRevision
+        || replacement.retainedRevisionFloor != previous.retainedRevisionFloor
+        || replacement.retainedSequenceFloor != previous.retainedSequenceFloor
         || !replacement.registryIdentity.equals(previous.registryIdentity)
         || replacement.nextSequence != previous.nextSequence + 1
         || replacement.currentRevision < previous.currentRevision

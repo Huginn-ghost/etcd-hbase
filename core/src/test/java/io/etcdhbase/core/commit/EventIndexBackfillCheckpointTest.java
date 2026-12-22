@@ -19,6 +19,11 @@ class EventIndexBackfillCheckpointTest {
     var advanced = initial.advance(1, 9, metadata);
     EventIndexBackfillCheckpoint.requireForwardProgress(initial, advanced);
     assertEquals(advanced, EventIndexBackfillCheckpoint.decode(advanced.encode()));
+    assertEquals(2, advanced.encode().bytes()[4]);
+    var changedFloors = new EventIndexBackfillCheckpoint(1, 9, 2, 7, 3, 10, 10, 11, 4,
+        initial.registryIdentity(), 10, 2);
+    assertThrows(IllegalArgumentException.class,
+        () -> EventIndexBackfillCheckpoint.requireForwardProgress(initial, changedFloors));
     var otherRegistry = new EventIndexBackfillCheckpoint(1, 9, 2, 7, 3, 10, 10, 11, 4,
         ByteKey.copyOf(new byte[] {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
     assertThrows(IllegalArgumentException.class,

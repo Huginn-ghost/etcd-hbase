@@ -74,10 +74,14 @@ public final class EventIndexBackfillCapture {
           || first.baseRevision() != checkpoint.firstBaseRevision()) {
         throw new IllegalStateException("first legacy decision differs from the captured revision");
       }
-      if (checkpoint.firstSequence() == 1) return CompletableFuture.completedFuture(null);
-      // The first retained decision crosses the compact boundary; an older decision is
-      // intentionally outside the captured interval and may already be physically unavailable.
-      if (first.baseRevision() >= checkpoint.compactRevision()) {
+      long minimumRevision = Math.max(checkpoint.compactRevision(), checkpoint.retainedRevisionFloor());
+      long minimumSequence = Math.max(1, checkpoint.retainedSequenceFloor());
+      if (first.revision() < checkpoint.retainedRevisionFloor()) {
+        throw new IllegalStateException("first legacy decision is below the retained boundary");
+      }
+      // A retained prefix can end at either its sequence floor or its revision floor.
+      // The predecessor may have been physically deleted, so check its adjacent base revision.
+      if (first.sequence() > minimumSequence && first.baseRevision() >= minimumRevision) {
         throw new IllegalStateException("captured interval skips retained legacy history");
       }
       return CompletableFuture.completedFuture(null);

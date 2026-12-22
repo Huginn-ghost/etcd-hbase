@@ -57,6 +57,18 @@ class EventIndexBackfillPlannerTest {
       assertEquals(4, result.firstSequence());
       assertEquals(3, result.firstBaseRevision());
       assertEquals(5, result.upperSequence());
+
+      var reopened = EventIndexBackfillCheckpoint.decode(result.encode()).rebindPublication(4, 7);
+      assertEquals(2, reopened.compactRevision());
+      assertEquals(3, reopened.retainedRevisionFloor());
+      assertEquals(4, reopened.retainedSequenceFloor());
+      var retained = Map.of(4L, entries.get(4L), 5L, entries.get(5L));
+      EventIndexBackfillCapture.verifyBoundaries(reopened,
+          sequence -> CompletableFuture.completedFuture(retained.get(sequence))).join();
+
+      var skipped = new EventIndexBackfillCheckpoint(4, 7, 5, 5, 5, 3, 3, 4, 2, REGISTRY, 3, 4);
+      assertThrows(CompletionException.class, () -> EventIndexBackfillCapture.verifyBoundaries(skipped,
+          sequence -> CompletableFuture.completedFuture(retained.get(sequence))).join());
     }
   }
 

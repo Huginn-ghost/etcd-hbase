@@ -69,7 +69,7 @@ public final class EventIndexBackfillPlanner {
                 }
                 return new EventIndexBackfillCheckpoint(owner.epoch(), commit, first, upper, first,
                     decision.baseRevision(), decision.baseRevision(), state.finalizedRevision(),
-                    state.compactRevision(), registry);
+                    state.compactRevision(), registry, floors.safeRevision(), floors.safeSequence());
               }));
         });
   }
