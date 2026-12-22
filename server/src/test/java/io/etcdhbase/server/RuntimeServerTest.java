@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
@@ -21,7 +22,6 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -40,9 +40,8 @@ class RuntimeServerTest {
     assertEquals("runtime server failed classes=[unknown] cause=unknown category=runtime",
         RuntimeServer.failureDiagnostic(new Throwable("private message")));
     root.initCause(new IOException("private cyclic message", root));
-    assertEquals("runtime server failed classes=["
-        + String.join(",", Collections.nCopies(8, "java.io.IOException"))
-        + "] cause=IOException category=io",
+    assertEquals("runtime server failed classes=[java.io.IOException,java.io.IOException]"
+        + " cause=IOException category=io",
         RuntimeServer.failureDiagnostic(root));
   }
 
@@ -264,6 +263,33 @@ class RuntimeServerTest {
       outsideBudget = new IOException("private wrapper", outsideBudget);
     }
     assertFalse(RuntimeServer.failureDiagnostic(outsideBudget).contains("identity_reason="));
+  }
+
+  @Test
+  void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException("private wrapper", new ExecutionException("private completion", startup)));
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "java.util.concurrent.ExecutionException,"
+        + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,"
+        + "io.etcdhbase.spi.identity.BackendIdentityException]"
+        + " cause=BackendIdentityException identity_reason=TIMEOUT"
+        + " startup_failure=ACTIVATION category=startup", diagnostic);
+  }
+
+  @Test
+  void reportsStageOnlyForStartupWrappersWithoutExposingMessages() {
+    var cause = new IllegalArgumentException("private backend address");
+    String ordinary = RuntimeServer.failureDiagnostic(new IOException("private wrapper", cause));
+    assertEquals("runtime server failed classes=[java.io.IOException,java.lang.IllegalArgumentException]"
+        + " cause=IllegalArgumentException category=io", ordinary);
+    String startup = RuntimeServer.failureDiagnostic(
+        new IOException("private wrapper", M3TableGroupRuntimeStartupFixture.startup(cause)));
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,java.lang.IllegalArgumentException]"
+        + " cause=IllegalArgumentException startup_failure=UNSPECIFIED category=startup", startup);
   }
 
   private ObjectNode example() throws Exception {

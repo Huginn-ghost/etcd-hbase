@@ -33,12 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
-import java.util.stream.Stream;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
   private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
-  private static final int MAX_FAILURE_CAUSE_DEPTH = 8;
   static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
   static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
 
@@ -503,8 +501,7 @@ public final class RuntimeServer implements AutoCloseable {
   }
 
   static String failureDiagnostic(Throwable failure) {
-    var causes = Stream.iterate(failure, Objects::nonNull, Throwable::getCause)
-        .limit(MAX_FAILURE_CAUSE_DEPTH).toList();
+    var causes = FailureCauseChain.from(failure);
     var classes = new ArrayList<String>();
     for (Throwable cause : causes) {
       String name = cause.getClass().getName();
@@ -514,8 +511,8 @@ public final class RuntimeServer implements AutoCloseable {
       }
     }
     String classNames = classes.isEmpty() ? "unknown" : String.join(",", classes);
-    Class<?> deepestClass = causes.isEmpty() ? null : causes.getLast().getClass();
-    String causeName = deepestClass != null && classes.contains(deepestClass.getName())
+    Class<?> deepestClass = causes.getLast().getClass();
+    String causeName = classes.contains(deepestClass.getName())
         ? deepestClass.getSimpleName() : "unknown";
     String identityReason = causes.stream()
         .filter(BackendIdentityException.class::isInstance)
@@ -524,14 +521,18 @@ public final class RuntimeServer implements AutoCloseable {
         .findFirst()
         .map(reason -> " identity_reason=" + reason.name())
         .orElse("");
+    var startup = causes.stream()
+        .filter(M3TableGroupRuntime.StartupException.class::isInstance)
+        .map(M3TableGroupRuntime.StartupException.class::cast)
+        .findFirst();
+    String startupFailure = startup.map(cause -> " startup_failure=" + cause.reason().name())
+        .orElse("");
+    String category = startup.isPresent() ? "startup" : failureCategory(failure, causes);
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + identityReason + " category=" + failureCategory(failure, causes);
+        + identityReason + startupFailure + " category=" + category;
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {
-    if (causes.stream().anyMatch(M3TableGroupRuntime.StartupException.class::isInstance)) {
-      return "startup";
-    }
     if (causes.stream().anyMatch(
         cause -> cause instanceof CompletionException || cause instanceof ExecutionException)) {
       return "completion";
