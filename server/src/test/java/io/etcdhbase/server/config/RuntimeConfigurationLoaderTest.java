@@ -108,6 +108,7 @@ class RuntimeConfigurationLoaderTest {
     categories.add("DEPLOYMENT_BINDING");
     categories.add("MEMBER_DIRECTORY_ROOT");
     categories.add("MEMBER_DIRECTORY_PAGE");
+    categories.add("COMPACTION");
     var loaded = load(mapper.writeValueAsBytes(tree));
     var system = loaded.initialization().tableGroups().getFirst().systemTable();
     assertTrue(system.recordCategories().contains(
@@ -116,6 +117,8 @@ class RuntimeConfigurationLoaderTest {
         io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_ROOT));
     assertTrue(system.recordCategories().contains(
         io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.MEMBER_DIRECTORY_PAGE));
+    assertTrue(system.recordCategories().contains(
+        io.etcdhbase.admin.config.InitializationConfiguration.RecordCategory.COMPACTION));
   }
 
   @Test
