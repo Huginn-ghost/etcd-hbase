@@ -34,7 +34,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void bindsHealthOverridesThroughTheRuntimeLoader() throws Exception {
-    byte[] input = example();
+    byte[] input = RuntimeConfigurationFixtures.example();
     assertNull(loader.load(new ByteArrayInputStream(input), Map.of()).health());
 
     var health = loader.load(new ByteArrayInputStream(input), Map.of(
