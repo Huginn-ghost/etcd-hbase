@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import subprocess
 import sys
 import unittest
 from argparse import Namespace
@@ -231,7 +232,7 @@ class MilvusHealthCheckContractTest(unittest.TestCase):
         with self.assertRaises(j67_ops.J67Error):
             j67_ops.validate_healthcheck_trace(events)
 
-    def test_healthcheck_checks_each_member_in_member_list_order(self) -> None:
+    def test_healthcheck_accepts_interleaved_member_calls(self) -> None:
         events = healthcheck_events()
         events[0]["members"].append({"id": 23, "client_urls": ["https://second:2379"]})
         events.extend(
@@ -253,10 +254,31 @@ class MilvusHealthCheckContractTest(unittest.TestCase):
                 },
             ]
         )
-        j67_ops.validate_healthcheck_trace(events)
+        j67_ops.validate_healthcheck_trace([events[index] for index in (0, 4, 1, 2, 5, 6, 3)])
+        for invalid_indices in ((0, 4, 1, 2, 6, 5, 3), (0, 4, 1, 2, 5, 6), (0, 4, 1, 2, 5, 6, 3, 3)):
+            with self.assertRaises(j67_ops.J67Error):
+                j67_ops.validate_healthcheck_trace([events[index] for index in invalid_indices])
+
+    def test_empty_and_unavailable_member_directories_fail(self) -> None:
+        unavailable = healthcheck_events()[0]
+        unavailable["status"] = "UNAVAILABLE"
+        empty = healthcheck_events()[0]
+        empty["members"] = []
+        duplicate = healthcheck_events()[0]
+        duplicate["members"] += duplicate["members"]
+        for response in (unavailable, empty, duplicate):
+            with self.subTest(response=response), self.assertRaises(j67_ops.J67Error):
+                j67_ops.validate_healthcheck_trace([response])
+
+    def test_auth_disabled_is_an_explicit_profile(self) -> None:
+        j67_ops.validate_healthcheck_trace(healthcheck_events(tls=False, authenticated=False), auth=False)
 
 
 class EtcdctlMatrixTest(unittest.TestCase):
+    def test_healthcheck_script_syntax(self) -> None:
+        subprocess.run(["bash", "-n", str(ROOT / "scripts/ops/etcd-hbase-healthcheck.sh")],
+                       check=True, timeout=5)
+
     def test_case_file_matches_the_locked_v3523_matrix(self) -> None:
         case = json.loads(CASE_FILE.read_text(encoding="utf-8"))
         self.assertEqual(case["etcdctl_version"], "v3.5.23")

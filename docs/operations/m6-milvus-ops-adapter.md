@@ -2,7 +2,7 @@
 
 本页说明 etcd-hbase 的探测方式、Milvus HealthCheck 行为和 `etcdctl v3.5.23` 运维边界。它只描述当前接口能力；真实集群状态仍以目标环境探测为准。
 
-## 部署探测
+## 1. 部署探测
 
 Milvus 启动探针必须直接使用客户端 Service 的 endpoints。禁止把 `auth-bootstrap` Service 用作 Milvus 探针：bootstrap 入口用于初始化，不代表业务服务已就绪，也不能验证 MemberList 返回的真实成员地址。
 
@@ -25,18 +25,20 @@ scripts/ops/etcd-hbase-healthcheck.sh \
 
 状态允许且仅允许以下能力提示：`Raft metrics unavailable: this service does not use Raft`。以下真实错误和任何未识别的新文案都会失败关闭：`NOSPACE alarm active`、`CORRUPT alarm active`、`current commit owner unavailable`、`current commit owner member mapping unavailable`、`table-group size metrics unavailable`、`maintenance alarm catalog unavailable`、`application build version unavailable`。
 
-## Milvus HealthCheck
+## 2. Milvus HealthCheck
 
-固定 Milvus v3.0.1 的调用顺序如下；MemberList 列表调用和每成员探测各有 3 秒超时：
+固定 Milvus v3.0.1 先读取成员列表，再并行探测各成员。列表调用和每成员探测各有 3 秒超时。
 
-1. `MemberList`，要求成员列表非空。
+1. `MemberList`。J54 成功结果要求成员非空，目录缺失或失效时返回错误，Milvus 据此判为不健康。v3.0.1 收到成功的空列表时会返回健康，验收需验证 J54 的真实错误路径。
 2. 逐成员用其 `ClientURLs` 创建客户端；使用配置的 TLS 和认证凭据。
 3. `Get("health")`：key 不存在或存在都可通过；`PermissionDenied` 也视为通过，因为该检查只需确认服务能处理请求。`Unauthenticated` 和其他错误失败。
-4. `AlarmList`：只有成功返回空告警列表才通过。NOSPACE、CORRUPT、空告警目录或读取失败均失败。
+4. `AlarmList`。成功返回空告警列表时通过。存在 NOSPACE、CORRUPT 或读告警目录失败时判为不健康。
 
 客户端地址以 `MemberList` 返回值为准，必须可达且 scheme 与 TLS 设置一致。不能用固定 bootstrap 地址代替成员发现。
 
-## `etcdctl v3.5.23` 命令矩阵
+## 3. `etcdctl v3.5.23` 命令矩阵
+
+**表 1 etcdctl 运维命令与结果**
 
 | 能力 | 命令 | 说明 |
 | --- | --- | --- |
@@ -44,13 +46,13 @@ scripts/ops/etcd-hbase-healthcheck.sh \
 | 支持 | `put`、`get`、`del`、`watch` | 常用 KV 与监听入口；写操作遵循当前认证和权限 |
 | 支持 | `lease grant`、`lease list`、`lease timetolive`、`lease revoke` | Lease 常用生命周期操作 |
 | 支持 | `compact` | etcdctl 的 compact 命令执行 revision 压缩 |
-| 必须拒绝并返回 `UNIMPLEMENTED` | `member add/remove/update/promote`、`alarm disarm`、`snapshot save`、`defrag`、`check hash`、`move-leader` | 不支持的集群变更或原生 etcd 专属维护能力不得伪装成功 |
+| 必须拒绝并返回 `UNIMPLEMENTED` | `member add/remove/update/promote`、`alarm disarm`、`snapshot save`、`defrag`、`endpoint hashkv`、`move-leader` | 不支持的集群变更或原生 etcd 专属维护能力不得伪装成功 |
 
 `endpoint status` 中的 Raft 数值为零是服务不使用 Raft 的投影；零值不表示 Raft 故障。`dbSize` 和 `dbSizeInUse` 是当前表组大小指标的近似投影，无法读取时由 Status 错误披露，不能将零解释为准确空库。
 
-## 备份、恢复与告警
+## 4. 备份、恢复与告警
 
-etcd 原生 `snapshot save`、`defrag` 和 `check hash` 不适用于该服务。备份与恢复应走 J57 管理命令：
+etcd 原生 `snapshot save`、`defrag` 和 `endpoint hashkv` 不适用于该服务。备份与恢复应走 J57 管理命令：
 
 ```sh
 scripts/dev/admin-command.sh io.etcdhbase.admin.backup.BackupPlanCommand \

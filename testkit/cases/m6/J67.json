@@ -55,7 +55,7 @@
       "alarm disarm",
       "snapshot save",
       "defrag",
-      "check hash",
+      "endpoint hashkv",
       "move-leader"
     ]
   },

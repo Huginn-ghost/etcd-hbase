@@ -62,7 +62,7 @@ UNIMPLEMENTED_ETCDCTL_COMMANDS = frozenset(
         "alarm disarm",
         "snapshot save",
         "defrag",
-        "check hash",
+        "endpoint hashkv",
         "move-leader",
     }
 )
@@ -146,30 +146,36 @@ def _status_entries(document: Any) -> list[Mapping[str, Any]]:
     return entries
 
 
-def _validate_status_payload(status: Mapping[str, Any], *, require_leader: bool) -> dict[str, Any]:
+def _status_identity(status: Mapping[str, Any], *, require_leader: bool) -> dict[str, int]:
     header = _required_mapping(_read_field(status, "header", "Header"), "status header")
-    cluster_id = _positive_integer(
-        _read_field(header, "cluster_id", "ClusterId"), "cluster_id"
-    )
-    member_id = _positive_integer(_read_field(header, "member_id", "MemberId"), "member_id")
     leader = _optional_field(status, "leader", "Leader")
     if require_leader:
         leader = _positive_integer(leader, "leader")
     else:
         leader = 0 if leader is _MISSING else _nonnegative_integer(leader, "leader")
+    return {
+        "cluster_id": _positive_integer(_read_field(header, "cluster_id", "ClusterId"), "cluster_id"),
+        "member_id": _positive_integer(_read_field(header, "member_id", "MemberId"), "member_id"),
+        "leader": leader,
+    }
 
-    raft_term = _optional_field(status, "raftTerm", "RaftTerm")
-    raft_index = _optional_field(status, "raftIndex", "RaftIndex")
-    _zero_integer(raft_term, "raftTerm")
-    _zero_integer(raft_index, "raftIndex")
+
+def _non_raft_projection(status: Mapping[str, Any]) -> dict[str, int | bool]:
+    projection = {}
+    for field in ("raftTerm", "raftIndex", "raftAppliedIndex"):
+        value = _optional_field(status, field, field[0].upper() + field[1:])
+        _zero_integer(value, field)
+        if value is not _MISSING:
+            projection[field] = 0
     is_learner = _optional_field(status, "isLearner", "IsLearner")
-    is_learner_present = is_learner is not _MISSING
-    # `omitempty` suppresses false; the protobuf default is false.
-    if is_learner is _MISSING:
-        is_learner = False
-    if is_learner is not False:
-        raise J67Error("isLearner must be false")
+    if is_learner is not _MISSING:
+        if is_learner is not False:
+            raise J67Error("isLearner must be false")
+        projection["isLearner"] = False
+    return projection
 
+
+def _status_errors(status: Mapping[str, Any]) -> list[str]:
     errors = _read_field(status, "errors", "Errors")
     if not isinstance(errors, list) or any(not isinstance(error, str) for error in errors):
         raise J67Error("Status.errors must be a string array")
@@ -177,27 +183,18 @@ def _validate_status_payload(status: Mapping[str, Any], *, require_leader: bool)
         raise J67Error("Status.errors must not contain duplicate text")
     if ALLOWED_STATUS_ERROR not in errors:
         raise J67Error("Status.errors is missing the non-Raft capability disclosure")
-    unknown = set(errors) - KNOWN_STATUS_ERRORS
-    real_failures = set(errors) & REAL_STATUS_ERRORS
-    if unknown or real_failures:
+    if set(errors) - {ALLOWED_STATUS_ERROR}:
         raise J67Error("Status.errors contains an operational failure or unknown text")
+    return list(errors)
 
-    summary: dict[str, Any] = {
-        "cluster_id": cluster_id,
-        "member_id": member_id,
-        "leader": int(leader or 0),
-        "errors": list(errors),
+
+def _validate_status_payload(status: Mapping[str, Any], *, require_leader: bool) -> dict[str, Any]:
+    return {
+        **_status_identity(status, require_leader=require_leader),
+        **_non_raft_projection(status),
+        "errors": _status_errors(status),
+        **{field: status[field] for field in ("version", "dbSize", "dbSizeInUse") if field in status},
     }
-    for field in ("version", "dbSize", "dbSizeInUse"):
-        if field in status:
-            summary[field] = status[field]
-    if raft_term is not _MISSING:
-        summary["raftTerm"] = 0
-    if raft_index is not _MISSING:
-        summary["raftIndex"] = 0
-    if is_learner_present:
-        summary["isLearner"] = False
-    return summary
 
 
 def validate_endpoint_status(document: Any, *, mode: str) -> list[dict[str, Any]]:
@@ -219,6 +216,21 @@ def _member_client_urls(member: Mapping[str, Any]) -> list[str]:
     return urls
 
 
+def _client_url_scheme(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as error:
+        raise J67Error("member ClientURL is invalid") from error
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise J67Error("member ClientURL is invalid")
+    if port is not None and not 1 <= port <= 65535:
+        raise J67Error("member ClientURL port is invalid")
+    if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+        raise J67Error("member ClientURL contains unsupported components")
+    return parsed.scheme
+
+
 def validate_member_list(document: Any, *, tls_enabled: bool) -> list[dict[str, Any]]:
     """Require a nonempty member directory whose URLs match the transport."""
     root = _required_mapping(document, "member list")
@@ -236,17 +248,8 @@ def validate_member_list(document: Any, *, tls_enabled: bool) -> list[dict[str, 
             raise J67Error("member list contains a duplicate member ID")
         member_ids.add(member_id)
         client_urls = _member_client_urls(member_object)
-        for client_url in client_urls:
-            parsed = urlsplit(client_url)
-            if parsed.scheme != expected_scheme or not parsed.hostname:
-                raise J67Error("member ClientURL scheme does not match the configured TLS mode")
-            try:
-                if parsed.port is not None and not 1 <= parsed.port <= 65535:
-                    raise J67Error("member ClientURL port is invalid")
-            except ValueError as error:
-                raise J67Error("member ClientURL port is invalid") from error
-            if parsed.username or parsed.password or parsed.query or parsed.fragment:
-                raise J67Error("member ClientURL contains unsupported components")
+        if any(_client_url_scheme(url) != expected_scheme for url in client_urls):
+            raise J67Error("member ClientURL scheme does not match the configured TLS mode")
         checked_members.append(
             {"id": member_id, "client_url_count": len(client_urls), "scheme": expected_scheme}
         )
@@ -260,83 +263,77 @@ def _healthcheck_status(value: Any, name: str) -> str:
     return status.upper()
 
 
-def validate_healthcheck_trace(events: Sequence[Mapping[str, Any]]) -> None:
-    """Check the Milvus U16 call order and accepted/rejected per-member outcomes."""
-    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)) or not events:
-        raise J67Error("HealthCheck trace must be a nonempty event list")
-    first = _required_mapping(events[0], "MemberList event")
-    if first.get("operation") != "MemberList":
+def _healthcheck_members(event: Mapping[str, Any]) -> dict[int, bool]:
+    if event.get("operation") != "MemberList":
         raise J67Error("HealthCheck must call MemberList first")
-    if first.get("timeout_seconds") != HEALTHCHECK_TIMEOUT_SECONDS:
+    if event.get("timeout_seconds") != HEALTHCHECK_TIMEOUT_SECONDS:
         raise J67Error("MemberList timeout must be 3 seconds")
-    if _healthcheck_status(first, "MemberList") != "OK":
+    if _healthcheck_status(event, "MemberList") != "OK":
         raise J67Error("MemberList failure must fail HealthCheck")
-    members = first.get("members")
+    members = event.get("members")
     if not isinstance(members, list) or not members:
         raise J67Error("HealthCheck requires a nonempty member list")
 
-    position = 1
-    seen_member_ids: set[int] = set()
+    member_tls = {}
     for member in members:
-        member_object = _required_mapping(member, "HealthCheck member")
-        member_id = _positive_integer(member_object.get("id"), "member ID")
-        if member_id in seen_member_ids:
+        entry = _required_mapping(member, "HealthCheck member")
+        member_id = _positive_integer(entry.get("id"), "member ID")
+        if member_id in member_tls:
             raise J67Error("HealthCheck MemberList contains a duplicate member ID")
-        seen_member_ids.add(member_id)
-        urls = member_object.get("client_urls")
-        if not isinstance(urls, list) or not urls or not all(
-            isinstance(url, str) and url.strip() for url in urls
-        ):
-            raise J67Error("HealthCheck member has no usable ClientURL")
-        parsed_urls = [urlsplit(url) for url in urls]
-        if any(
-            parsed.scheme not in {"http", "https"} or not parsed.hostname
-            for parsed in parsed_urls
-        ):
-            raise J67Error("HealthCheck member ClientURL is invalid")
-        if len({parsed.scheme for parsed in parsed_urls}) != 1:
+        urls = _member_client_urls({"clientURLs": entry.get("client_urls")})
+        schemes = {_client_url_scheme(url) for url in urls}
+        if len(schemes) != 1:
             raise J67Error("HealthCheck member ClientURLs use mixed transport schemes")
-
-        client = _take_event(events, position, "NewClient", member_id)
-        if client.get("probe_timeout_seconds") != HEALTHCHECK_TIMEOUT_SECONDS:
-            raise J67Error("each member probe deadline must be 3 seconds")
-        expected_tls = parsed_urls[0].scheme == "https"
-        if client.get("tls") is not expected_tls or client.get("auth") is not True:
-            raise J67Error("member client must use matching TLS and configured authentication")
-        position += 1
-
-        health_get = _take_event(events, position, "Get", member_id)
-        if health_get.get("key") != "health":
-            raise J67Error('HealthCheck must Get("health")')
-        health_status = _healthcheck_status(health_get, "health Get")
-        if health_status not in {"OK", "PERMISSION_DENIED"}:
-            raise J67Error("health Get failure must fail HealthCheck")
-        if health_status == "OK" and type(health_get.get("key_exists")) is not bool:
-            raise J67Error("successful health Get must declare key presence")
-        position += 1
-
-        alarm_list = _take_event(events, position, "AlarmList", member_id)
-        if _healthcheck_status(alarm_list, "AlarmList") != "OK":
-            raise J67Error("AlarmList failure must fail HealthCheck")
-        if alarm_list.get("catalog_available") is not True:
-            raise J67Error("AlarmList requires an available maintenance alarm catalog")
-        alarms = alarm_list.get("alarms")
-        if not isinstance(alarms, list) or alarms:
-            raise J67Error("HealthCheck requires an empty alarm list")
-        position += 1
-    if position != len(events):
-        raise J67Error("HealthCheck trace contains unexpected calls")
+        member_tls[member_id] = "https" in schemes
+    return member_tls
 
 
-def _take_event(
-    events: Sequence[Mapping[str, Any]], position: int, operation: str, member_id: int
-) -> Mapping[str, Any]:
-    if position >= len(events):
-        raise J67Error("HealthCheck trace ended before the member probe completed")
-    event = _required_mapping(events[position], f"{operation} event")
-    if event.get("operation") != operation or event.get("member_id") != member_id:
-        raise J67Error("HealthCheck member call order is invalid")
-    return event
+def _validate_health_get(event: Mapping[str, Any]) -> None:
+    if event.get("key") != "health":
+        raise J67Error('HealthCheck must Get("health")')
+    status = _healthcheck_status(event, "health Get")
+    if status not in {"OK", "PERMISSION_DENIED"}:
+        raise J67Error("health Get failure must fail HealthCheck")
+    if status == "OK" and type(event.get("key_exists")) is not bool:
+        raise J67Error("successful health Get must declare key presence")
+
+
+def _validate_alarm_list(event: Mapping[str, Any]) -> None:
+    if _healthcheck_status(event, "AlarmList") != "OK":
+        raise J67Error("AlarmList failure must fail HealthCheck")
+    if event.get("catalog_available") is not True:
+        raise J67Error("AlarmList requires an available maintenance alarm catalog")
+    alarms = event.get("alarms")
+    if not isinstance(alarms, list) or alarms:
+        raise J67Error("HealthCheck requires an empty alarm list")
+
+
+def _validate_member_probe(events: list[Mapping[str, Any]], *, tls: bool, auth: bool) -> None:
+    if tuple(event.get("operation") for event in events) != ("NewClient", "Get", "AlarmList"):
+        raise J67Error("HealthCheck member calls are missing, unexpected, or out of order")
+    client, health_get, alarm_list = events
+    if client.get("probe_timeout_seconds") != HEALTHCHECK_TIMEOUT_SECONDS:
+        raise J67Error("each member probe deadline must be 3 seconds")
+    if client.get("tls") is not tls or client.get("auth") is not auth:
+        raise J67Error("member client must use matching TLS and configured authentication")
+    _validate_health_get(health_get)
+    _validate_alarm_list(alarm_list)
+
+
+def validate_healthcheck_trace(events: Sequence[Mapping[str, Any]], *, auth: bool = True) -> None:
+    """Check U16 call order within each concurrently probed member."""
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)) or not events:
+        raise J67Error("HealthCheck trace must be a nonempty event list")
+    member_tls = _healthcheck_members(_required_mapping(events[0], "MemberList event"))
+    calls: dict[int, list[Mapping[str, Any]]] = {member_id: [] for member_id in member_tls}
+    for value in events[1:]:
+        event = _required_mapping(value, "HealthCheck member call")
+        member_id = _positive_integer(event.get("member_id"), "member ID")
+        if member_id not in calls:
+            raise J67Error("HealthCheck probed a member missing from MemberList")
+        calls[member_id].append(event)
+    for member_id, member_calls in calls.items():
+        _validate_member_probe(member_calls, tls=member_tls[member_id], auth=auth)
 
 
 def _normalize_command(command: str | Sequence[str]) -> str:
