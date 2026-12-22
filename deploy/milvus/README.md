@@ -1,14 +1,14 @@
-# Milvus v3.0.1 Kafka / external etcd smoke
+# Milvus v3.0.1 Kafka and External etcd Smoke
 
 This directory defines a minimal, isolated Milvus smoke setup. Milvus uses Kafka and an external `etcd-hbase` endpoint. The service has no Kafka client role; its egress is limited by [networkpolicy-no-kafka-egress.yaml](k8s/networkpolicy-no-kafka-egress.yaml).
 
-## Prepare values and manifest
+## Prepare Values and Manifest
 
 Copy `values-smoke-template.yaml` and replace the example endpoints and all-zero image digest placeholder with values from the isolated environment. Offline validation checks the placeholder's format; `--apply` rejects it. The files are JSON-formatted YAML so the offline verifier can parse them with the Python standard library and reject ambiguous YAML features. The schema in `values-external-etcd-kafka.schema.json` rejects unknown fields, embedded etcd, non-Kafka message queues, unpinned Milvus images, inline credentials, and component counts above one. `etcd.auth.secretName` names a Kubernetes Secret; it never contains credential material.
 
 Copy `config/examples/m6/smoke-manifest.example.json` and bind it to the exact source commit and environment image digests. Use a new, empty J55 table group, an active `etcd-hbase` deployment in a temporary service namespace, and a separate empty temporary Milvus namespace. Label both namespaces `etcd-hbase.dev/m6-temporary=true`. The Milvus namespace must have no existing workloads, Services, NetworkPolicies or persistent volume claims; pre-provisioned Secret and ConfigMap references are allowed. A smoke run reads the table group's configured etcd root prefix and stops if any key exists.
 
-## Offline validation
+## Offline Validation
 
 From the repository root, run:
 
@@ -20,9 +20,9 @@ python3 -B scripts/verify/m6/j60_smoke.py \
 
 Offline success means only that the values, manifest, policy and case declaration passed static checks. It is not an L3 result.
 
-## Isolated smoke run
+## Isolated Smoke Run
 
-Only run against disposable namespaces and an independently provisioned empty table group. The required local inputs include the pinned Helm chart directory, J55 bootstrap status files, and (for secure auth) J51 registry status files. The smoke runner's Python environment needs `pymilvus` for the fixed Milvus version, and the supplied Milvus URI must be reachable from that environment. Credentials remain in the referenced Secret or named environment variables; the tool has no literal password option.
+Only run against disposable namespaces and an independently provisioned empty table group. The required local inputs include a pinned Milvus Helm chart supporting MixCoord, StreamingNode and external etcd/Kafka, J55 bootstrap status files, and (for secure auth) J51 registry status files. The smoke runner's Python environment needs `pymilvus` for the fixed Milvus version, and the supplied Milvus URI must be reachable from that environment. The runner maps the validated smoke profile to Helm values. Each Milvus role uses the pinned image digest. Etcd TLS uses a Secret with `tls.crt`, `tls.key` and `ca.crt`. Etcd authentication uses Secret references for `username` and `password`. Secure preflight requires `ETCDCTL_USER`, a password environment variable selected by `--password-env` and the etcdctl TLS paths. The manifest and the smoke profile must agree on TLS and authentication. Milvus reads configuration under `rootPath/config`.
 
 ```sh
 python3 -B scripts/verify/m6/j60_smoke.py --apply \
@@ -34,12 +34,13 @@ python3 -B scripts/verify/m6/j60_smoke.py --apply \
   --j55-config /path/to/initialization.json \
   --bootstrap-input /path/to/bootstrap-input.json \
   --bootstrap-operator-config /path/to/bootstrap-operator.json \
+  --milvus-uri http://milvus-proxy.example.invalid:19530 \
   --pin-registry 2:16:60000 \
   --auth-registry-config /path/to/auth-operator.json \
   --m3-config /path/to/activation.json \
   --timeout-seconds 900
 ```
 
-The runner requires J55 status `ACTIVE`, no in-flight J51 `configuration_update` when auth is enabled, an empty etcd root prefix, a reachable Kafka broker and labeled temporary namespaces. It applies the egress policy beside etcd-hbase, checks all egress policies selecting the runtime Pods, installs the chart in the Milvus namespace, waits for RootCoord and Proxy, and runs `CreateCollection → Insert(100 rows) → Flush → CreateIndex → Load → Search → DropCollection`. It retries collection cleanup after an interrupted operation and removes the Helm release, temporary topic and policy on exit. Evidence is written mode `0600` to `evidence-J60.1.json`; cleanup failures fail the run.
+The runner requires J55 status `ACTIVE`, no in-flight J51 `configuration_update` when auth is enabled, an empty etcd root prefix, a reachable Kafka broker and labeled temporary namespaces. It applies the egress policy beside etcd-hbase, checks all egress policies selecting the runtime Pods, installs the chart in the Milvus namespace, waits for MixCoord and Proxy, and runs `CreateCollection → Insert(100 rows) → Flush → CreateIndex → Load → Search → DropCollection`. It retries collection cleanup after an interrupted operation and removes the Helm release, temporary topic and policy on exit. Evidence is written mode `0600` to `evidence-J60.1.json`; cleanup failures fail the run.
 
 The report binds the manifest digest and source commit. `not_covered` always lists multi-replica failover, HA leadership, CDC, TSO fault recovery, cache behavior and complete consumer coverage. A successful offline run or this early smoke does not establish full L3 compatibility, J60.2 acceptance, production readiness, or M6 completion.

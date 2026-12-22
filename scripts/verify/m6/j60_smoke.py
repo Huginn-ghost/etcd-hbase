@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -29,7 +30,7 @@ from scripts.verify.m6.common import (
     write_json_atomic,
 )
 from scripts.verify.m6.orchestrator import CommandResult, CommandRunner, ClusterHandle, SubprocessCommandRunner
-from scripts.verify.m6.schema import validate_environment_manifest, validate_evidence
+from scripts.verify.m6.schema import validate_environment_manifest, validate_evidence, validate_schema_document
 
 DEFAULT_VALUES = ROOT / "deploy/milvus/values-smoke-template.yaml"
 VALUES_SCHEMA = ROOT / "deploy/milvus/values-external-etcd-kafka.schema.json"
@@ -47,7 +48,6 @@ EXPECTED_NOT_COVERED = (
     "read cache enablement and invalidation",
     "full Milvus catalog and metadata consumer coverage",
 )
-_SCHEMA_METADATA = {"$schema", "$id", "$defs", "title"}
 _KAFKA_PORTS = {9092, 9093, 9094, 29092, 9096}
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _QUEUE_DEPENDENCIES = re.compile(
@@ -79,77 +79,6 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _resolve_schema(root: dict[str, Any], reference: str) -> dict[str, Any]:
-    if not reference.startswith("#/"):
-        raise M6VerificationError("values schema contains an external reference")
-    current: Any = root
-    for part in reference[2:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(current, dict) or key not in current:
-            raise M6VerificationError("values schema reference is invalid")
-        current = current[key]
-    if not isinstance(current, dict):
-        raise M6VerificationError("values schema reference is invalid")
-    return current
-
-
-def _validate_schema(value: Any, rule: dict[str, Any], root: dict[str, Any], location: str) -> None:
-    reference = rule.get("$ref")
-    if reference is not None:
-        _validate_schema(value, _resolve_schema(root, reference), root, location)
-    expected = rule.get("type")
-    if expected == "object" and not isinstance(value, dict):
-        raise M6VerificationError(f"{location} must be an object")
-    if expected == "array" and not isinstance(value, list):
-        raise M6VerificationError(f"{location} must be an array")
-    if expected == "string" and not isinstance(value, str):
-        raise M6VerificationError(f"{location} must be a string")
-    if expected == "integer" and type(value) is not int:
-        raise M6VerificationError(f"{location} must be an integer")
-    if expected == "boolean" and type(value) is not bool:
-        raise M6VerificationError(f"{location} must be a boolean")
-    if "const" in rule and type(value) is not type(rule["const"]):
-        raise M6VerificationError(f"{location} has an invalid value")
-    if "const" in rule and value != rule["const"]:
-        raise M6VerificationError(f"{location} has an invalid value")
-    if "enum" in rule and value not in rule["enum"]:
-        raise M6VerificationError(f"{location} has an invalid value")
-    if isinstance(value, str):
-        if len(value) < rule.get("minLength", 0) or len(value) > rule.get("maxLength", float("inf")):
-            raise M6VerificationError(f"{location} has an invalid length")
-        if "pattern" in rule and re.fullmatch(rule["pattern"], value) is None:
-            raise M6VerificationError(f"{location} has an invalid format")
-        if value.lower().endswith(":latest") or value.lower().endswith("@latest"):
-            raise M6VerificationError(f"{location} may not use a latest tag")
-    if type(value) is int:
-        if value < rule.get("minimum", value) or value > rule.get("maximum", value):
-            raise M6VerificationError(f"{location} is outside its allowed range")
-    if isinstance(value, dict):
-        unknown = set(value) - set(rule.get("properties", {}))
-        missing = set(rule.get("required", [])) - set(value)
-        if rule.get("additionalProperties") is False and unknown:
-            raise M6VerificationError(f"{location} contains unknown fields")
-        if missing:
-            raise M6VerificationError(f"{location} is missing required fields")
-        for key, child in value.items():
-            child_rule = rule.get("properties", {}).get(key)
-            if child_rule is not None:
-                _validate_schema(child, child_rule, root, f"{location}.{key}")
-    if isinstance(value, list):
-        if len(value) < rule.get("minItems", 0):
-            raise M6VerificationError(f"{location} must not be empty")
-        item_rule = rule.get("items")
-        if isinstance(item_rule, dict):
-            for index, item in enumerate(value):
-                _validate_schema(item, item_rule, root, f"{location}[{index}]")
-    unsupported = set(rule) - _SCHEMA_METADATA - {
-        "$ref", "type", "const", "enum", "minLength", "maxLength", "pattern", "minimum",
-        "maximum", "additionalProperties", "required", "properties", "minItems", "items",
-    }
-    if unsupported:
-        raise M6VerificationError("values schema contains unsupported keywords")
-
-
 def _valid_endpoint(value: str) -> None:
     endpoint = value.removeprefix("https://")
     host, separator, port_text = endpoint.rpartition(":")
@@ -163,13 +92,15 @@ def _valid_etcd_root(values: dict[str, Any]) -> None:
 
 
 def _valid_values(values: Any, schema: Any) -> dict[str, Any]:
-    if not isinstance(schema, dict) or not isinstance(values, dict):
-        raise M6VerificationError("values schema or values document is invalid")
-    _validate_schema(values, schema, schema, "values")
+    values = validate_schema_document(values, schema, label="values")
     for endpoint in values["etcd"]["endpoints"]:
         _valid_endpoint(endpoint)
+        if endpoint.startswith("https://") != values["etcd"]["ssl"]["enabled"]:
+            raise M6VerificationError("etcd endpoint scheme and TLS setting do not match")
     for broker in values["kafka"]["address"].split(","):
         _valid_endpoint(broker)
+    if values["etcd"]["auth"]["enabled"] and not values["etcd"]["ssl"]["enabled"]:
+        raise M6VerificationError("authenticated smoke requires etcd TLS")
     _valid_etcd_root(values)
     return values
 
@@ -225,75 +156,74 @@ def _validate_policy(policy: Any) -> dict[str, Any]:
     return policy
 
 
+_NAMESPACE_LABEL = "kubernetes.io/metadata.name"
+_RUNTIME_POD_LABELS = {"app.kubernetes.io/name": "etcd-hbase-runtime"}
+_EGRESS_PORTS = {
+    "hbase": {("TCP", 16000), ("TCP", 16020), ("TCP", 2181)},
+    "security": {("TCP", 88), ("UDP", 88)},
+    "kube-system": {("TCP", 53), ("UDP", 53)},
+    "internal": {("TCP", 2379), ("TCP", 2380)},
+}
+_EGRESS_POD_LABELS = {
+    "security": {"app.kubernetes.io/name": "kerberos-kdc"},
+    "kube-system": {"k8s-app": "kube-dns"},
+}
+
+
+def _selector_labels(selector: Any) -> dict[str, str]:
+    if not isinstance(selector, dict) or set(selector) != {"matchLabels"}:
+        raise M6VerificationError("network policy egress selector is invalid")
+    labels = selector["matchLabels"]
+    if not isinstance(labels, dict) or not labels or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in labels.items()
+    ):
+        raise M6VerificationError("network policy selector labels are invalid")
+    return labels
+
+
+def _egress_peer_category(peer: Any) -> str:
+    if not isinstance(peer, dict) or not peer or set(peer) - {"namespaceSelector", "podSelector"}:
+        raise M6VerificationError("network policy egress peer selector is invalid")
+    if "namespaceSelector" not in peer:
+        pods = _selector_labels(peer["podSelector"])
+        if all(pods.get(key) == value for key, value in _RUNTIME_POD_LABELS.items()):
+            return "internal"
+        raise M6VerificationError("internal mTLS egress must be limited to local runtime Pods")
+
+    namespaces = _selector_labels(peer["namespaceSelector"])
+    namespace = namespaces.get(_NAMESPACE_LABEL)
+    if set(namespaces) != {_NAMESPACE_LABEL} or namespace not in _EGRESS_PORTS or namespace == "internal":
+        raise M6VerificationError("network policy contains an unapproved egress namespace")
+    if namespace == "hbase" and "podSelector" not in peer:
+        return namespace
+    if "podSelector" in peer and _selector_labels(peer["podSelector"]) == _EGRESS_POD_LABELS.get(namespace):
+        return namespace
+    raise M6VerificationError("network policy peer selector is invalid")
+
+
+def _egress_port(port: Any) -> tuple[str, int]:
+    if not isinstance(port, dict) or set(port) != {"protocol", "port"}:
+        raise M6VerificationError("network policy egress port is invalid")
+    protocol, number = port["protocol"], port["port"]
+    if protocol not in ("TCP", "UDP") or type(number) is not int:
+        raise M6VerificationError("network policy egress port is invalid")
+    if number in _KAFKA_PORTS:
+        raise M6VerificationError("network policy allows Kafka broker egress")
+    return protocol, number
+
+
 def _validate_egress_rules(egress: Any) -> None:
     if not isinstance(egress, list) or not egress:
         raise M6VerificationError("network policy egress rules are missing")
     for rule in egress:
-        if not isinstance(rule, dict) or not rule.get("to") or not rule.get("ports"):
-            raise M6VerificationError("network policy egress rules must have bounded peers and ports")
-        if set(rule) != {"to", "ports"} or not isinstance(rule["to"], list) or not isinstance(rule["ports"], list):
+        if not isinstance(rule, dict) or set(rule) != {"to", "ports"}:
             raise M6VerificationError("network policy egress rule has an invalid shape")
-        for peer in rule["to"]:
-            if not isinstance(peer, dict) or "ipBlock" in peer:
-                raise M6VerificationError("network policy may not allow CIDR-wide egress")
-            namespace_selector = peer.get("namespaceSelector")
-            pod_selector = peer.get("podSelector")
-            selectors = namespace_selector.get("matchLabels", {}) if isinstance(namespace_selector, dict) else {}
-            pods = pod_selector.get("matchLabels", {}) if isinstance(pod_selector, dict) else {}
-            if not isinstance(selectors, dict) or not isinstance(pods, dict):
-                raise M6VerificationError("network policy selector labels are invalid")
-            namespace = selectors.get("kubernetes.io/metadata.name")
-            if namespace_selector is not None and (
-                not isinstance(namespace_selector, dict) or set(namespace_selector) != {"matchLabels"}
-            ):
-                raise M6VerificationError("network policy namespace selector is invalid")
-            if pod_selector is not None and (
-                not isinstance(pod_selector, dict) or set(pod_selector) != {"matchLabels"}
-            ):
-                raise M6VerificationError("network policy Pod selector is invalid")
-            if len(peer) != int(namespace_selector is not None) + int(pod_selector is not None):
-                raise M6VerificationError("network policy peer contains an unknown selector")
-            if namespace not in {"hbase", "security", "kube-system", None}:
-                raise M6VerificationError("network policy contains an unapproved egress namespace")
-            expected_pods = {
-                "security": {"app.kubernetes.io/name": "kerberos-kdc"},
-                "kube-system": {"k8s-app": "kube-dns"},
-            }
-            if namespace in expected_pods and pods != expected_pods[namespace]:
-                raise M6VerificationError("network policy peer selector is invalid")
-            if namespace == "hbase" and ("podSelector" in peer or set(selectors) != {"kubernetes.io/metadata.name"}):
-                raise M6VerificationError("network policy HBase selector is invalid")
-            if namespace is None and set(peer) != {"podSelector"}:
-                raise M6VerificationError("internal mTLS egress must be limited to local Pods")
-            if namespace is None and pods.get("app.kubernetes.io/name") != "etcd-hbase-runtime":
-                raise M6VerificationError("network policy contains an unapproved same-namespace peer")
-        for port in rule["ports"]:
-            if not isinstance(port, dict) or type(port.get("port")) is not int:
-                raise M6VerificationError("network policy egress port is invalid")
-            if set(port) != {"protocol", "port"}:
-                raise M6VerificationError("network policy egress port contains an unsupported field")
-            if port["port"] in _KAFKA_PORTS:
-                raise M6VerificationError("network policy allows Kafka broker egress")
-            if port.get("protocol") not in {"TCP", "UDP"}:
-                raise M6VerificationError("network policy egress protocol is invalid")
-            if not _permitted_egress_port(rule, port):
-                raise M6VerificationError("network policy egress is outside HBase, KDC, DNS and mTLS")
-
-
-def _permitted_egress_port(rule: dict[str, Any], port: dict[str, Any]) -> bool:
-    expected = {
-        "hbase": {("TCP", 16000), ("TCP", 16020), ("TCP", 2181)},
-        "security": {("TCP", 88), ("UDP", 88)},
-        "kube-system": {("TCP", 53), ("UDP", 53)},
-        "internal": {("TCP", 2379), ("TCP", 2380)},
-    }
-    for peer in rule["to"]:
-        labels = peer.get("namespaceSelector", {}).get("matchLabels", {})
-        namespace = labels.get("kubernetes.io/metadata.name")
-        category = namespace or "internal"
-        if (port["protocol"], port["port"]) not in expected[category]:
-            return False
-    return True
+        peers, ports = rule["to"], rule["ports"]
+        if not isinstance(peers, list) or not peers or not isinstance(ports, list) or not ports:
+            raise M6VerificationError("network policy egress rules must have bounded peers and ports")
+        permitted = set.intersection(*(_EGRESS_PORTS[_egress_peer_category(peer)] for peer in peers))
+        if any(_egress_port(port) not in permitted for port in ports):
+            raise M6VerificationError("network policy egress is outside HBase, KDC, DNS and mTLS")
 
 
 def validate_offline_inputs(
@@ -527,6 +457,10 @@ def _verify_empty_table_group(
         if value:
             command.extend([option, value])
     secret_name = arguments.password_env
+    if values["etcd"]["auth"]["enabled"] and (
+        not os.environ.get("ETCDCTL_USER") or not secret_name or not os.environ.get(secret_name)
+    ):
+        raise ExternalBlockerError("secure etcd preflight requires ETCDCTL_USER and --password-env")
     prior_password = os.environ.get("ETCDCTL_PASSWORD")
     if secret_name:
         os.environ["ETCDCTL_PASSWORD"] = os.environ[secret_name]
@@ -705,6 +639,8 @@ def _validate_apply_configuration(
     if manifest["milvus"]["version"] != "v3.0.1":
         raise M6VerificationError("J60.1 is pinned to Milvus v3.0.1")
     secure_etcd_auth = manifest["etcd_hbase"]["auth_mode"] != "DEV_NO_AUTH_SMOKE_ONLY"
+    if values["etcd"]["ssl"]["enabled"] != manifest["etcd_hbase"]["tls_enabled"]:
+        raise M6VerificationError("manifest TLS mode and Milvus etcd TLS setting do not match")
     if values["etcd"]["auth"]["enabled"] != secure_etcd_auth:
         raise M6VerificationError("manifest auth mode and Milvus etcd auth setting do not match")
     if manifest["etcd_hbase"]["auth_mode"] != "DEV_NO_AUTH_SMOKE_ONLY" and (
@@ -874,21 +810,70 @@ def _create_temporary_topic(
     _command_output(runner, command, context.operation_deadline)
 
 
+def _render_chart_values(values: dict[str, Any], release: str) -> dict[str, Any]:
+    etcd = values["etcd"]
+    milvus = values["milvus"]
+    tls = {"enabled": etcd["ssl"]["enabled"]}
+    runtime_etcd = {key: etcd[key] for key in ("use", "rootPath", "metaSubPath", "kvSubPath", "requestTimeout")}
+    runtime_etcd["ssl"] = tls
+    runtime_etcd["auth"] = {"enabled": etcd["auth"]["enabled"]}
+    chart_values: dict[str, Any] = {
+        "fullnameOverride": release,
+        "cluster": {"enabled": True},
+        "image": {"all": {"repository": "milvusdb/milvus",
+                          "tag": f'{milvus["image"]["tag"]}@{milvus["image"]["digest"]}'}},
+        "etcd": {"enabled": False},
+        "externalEtcd": {"enabled": True, "endpoints": etcd["endpoints"]},
+        "kafka": {"enabled": False},
+        "externalKafka": {"enabled": True, "brokerList": values["kafka"]["address"],
+                          "securityProtocol": "PLAINTEXT"},
+        "pulsar": {"enabled": False},
+        "pulsarv3": {"enabled": False},
+        "streaming": {"enabled": True, "woodpecker": {"embedded": False}},
+        "woodpecker": {"enabled": False},
+    }
+    if tls["enabled"]:
+        mount = "/etc/milvus-etcd-tls"
+        tls.update({"tlsCert": f"{mount}/tls.crt", "tlsKey": f"{mount}/tls.key",
+                    "tlsCACert": f"{mount}/ca.crt", "tlsMinVersion": "1.2"})
+        chart_values["volumes"] = [{"name": "etcd-tls", "secret": {"secretName": etcd["ssl"]["secretName"]}}]
+        chart_values["volumeMounts"] = [{"name": "etcd-tls", "mountPath": mount, "readOnly": True}]
+    for role, replicas in milvus["components"].items():
+        component = {"enabled": True, "replicas": replicas}
+        if etcd["auth"]["enabled"]:
+            component["extraEnv"] = [
+                {"name": variable, "valueFrom": {"secretKeyRef": {"name": etcd["auth"]["secretName"], "key": key}}}
+                for variable, key in (("etcd_auth_userName", "username"), ("etcd_auth_password", "password"))
+            ]
+        chart_values[role] = component
+    chart_values["extraConfigFiles"] = {"user.yaml": json.dumps({
+        "etcd": runtime_etcd,
+        "metastore": values["metastore"],
+        "mq": values["mq"],
+        "common": {"security": {"authorizationEnabled": milvus["auth"]["enabled"]}},
+    })}
+    return chart_values
+
+
 def _deploy_smoke_milvus(
-    arguments: argparse.Namespace, runner: CommandRunner, context: ApplyContext,
-    stages: dict[str, bool],
+    arguments: argparse.Namespace, values: dict[str, Any], runner: CommandRunner,
+    context: ApplyContext, stages: dict[str, bool],
 ) -> None:
     chart = str(ClusterHandle._chart_path(arguments.chart))
-    stages["release"] = True
-    _command_output(runner, [
-        arguments.helm_bin, "upgrade", "--install", context.release, chart,
-        "--kube-context", arguments.context, "--namespace", arguments.namespace,
-        "--values", str(Path(arguments.values).resolve()), "--wait",
-        "--timeout", f"{max(1, int(context.operation_deadline - time.monotonic()))}s",
-    ], context.operation_deadline)
+    with tempfile.TemporaryDirectory(prefix="m6-milvus-values-") as directory:
+        rendered_values = Path(directory) / "values.json"
+        write_json_atomic(rendered_values, _render_chart_values(values, context.release))
+        stages["release"] = True
+        _command_output(runner, [
+            arguments.helm_bin, "upgrade", "--install", context.release, chart,
+            "--kube-context", arguments.context, "--namespace", arguments.namespace,
+            "--values", str(rendered_values), "--wait",
+            "--timeout", f"{max(1, int(context.operation_deadline - time.monotonic()))}s",
+        ], context.operation_deadline)
     with ClusterHandle(arguments.namespace, arguments.context, runner, command_timeout=60.0,
                        kubectl=arguments.kubectl_bin, helm=arguments.helm_bin) as cluster:
-        for service in (arguments.rootcoord_service, arguments.proxy_service):
+        for service in (arguments.rootcoord_service or f"{context.release}-mixcoord",
+                        arguments.proxy_service or context.release):
             cluster.wait_for_service_ready(service, deadline=context.operation_deadline)
         stages["collection"] = True
         _run_milvus_operations(
@@ -912,7 +897,7 @@ def _execute_apply(
     failure: M6VerificationError | None = None
     try:
         _apply_namespace_preflight(arguments, values, manifest, policy, runner, context, stage_state)
-        _deploy_smoke_milvus(arguments, runner, context, stage_state)
+        _deploy_smoke_milvus(arguments, values, runner, context, stage_state)
     except M6VerificationError as error:
         failure = error
     finally:
@@ -1053,8 +1038,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--milvus-token-env")
     parser.add_argument("--etcd-hbase-namespace")
     parser.add_argument("--etcd-hbase-deployment")
-    parser.add_argument("--rootcoord-service", default="milvus-rootcoord")
-    parser.add_argument("--proxy-service", default="milvus-proxy")
+    parser.add_argument("--rootcoord-service", help="override the release MixCoord service")
+    parser.add_argument("--proxy-service", help="override the release Proxy service")
     parser.add_argument("--kubectl-bin", default="kubectl")
     parser.add_argument("--helm-bin", default="helm")
     return parser

@@ -21,6 +21,7 @@ from scripts.verify.m6.j60_smoke import (
     _offline_evidence,
     _parse_json_yaml,
     _prepare_apply_context,
+    _render_chart_values,
     _verify_all_selected_egress_policies,
     _verify_empty_table_group,
     _command_output,
@@ -182,6 +183,38 @@ class J60SmokeTests(unittest.TestCase):
         policy = copy.deepcopy(self.policy)
         policy["spec"]["egress"][0]["ports"].append({"protocol": "TCP", "port": 9092})
         self.assert_invalid_inputs(policy=policy)
+
+    def test_network_policy_checks_every_peer_port_pair(self) -> None:
+        policy = copy.deepcopy(self.policy)
+        first_rule, second_rule, *_ = policy["spec"]["egress"]
+        first_rule["to"].extend(second_rule["to"])
+        first_rule["ports"].extend(second_rule["ports"])
+        self.assert_invalid_inputs(policy=policy)
+
+    def test_chart_values_use_pinned_milvus_kafka_and_tls(self) -> None:
+        values = copy.deepcopy(self.values)
+        values["etcd"]["endpoints"] = ["https://etcd-hbase.example.invalid:2379"]
+        values["etcd"]["auth"]["enabled"] = True
+        values["etcd"]["ssl"]["enabled"] = True
+        checked, *_ = validate_offline_inputs(values, self.manifest, self.policy, self.case, self.schema)
+        chart = _render_chart_values(checked, "smoke")
+        config = json.loads(chart["extraConfigFiles"]["user.yaml"])
+
+        self.assertFalse(chart["etcd"]["enabled"])
+        self.assertEqual(values["etcd"]["endpoints"], chart["externalEtcd"]["endpoints"])
+        self.assertEqual(values["kafka"]["address"], chart["externalKafka"]["brokerList"])
+        self.assertEqual("kafka", config["mq"]["type"])
+        self.assertEqual(values["metastore"], config["metastore"])
+        self.assertEqual(values["etcd"]["requestTimeout"], config["etcd"]["requestTimeout"])
+        self.assertTrue(config["etcd"]["ssl"]["enabled"])
+        self.assertTrue(config["etcd"]["auth"]["enabled"])
+        self.assertIn(values["milvus"]["image"]["digest"], chart["image"]["all"]["tag"])
+        for role in values["milvus"]["components"]:
+            self.assertEqual(["username", "password"],
+                             [entry["valueFrom"]["secretKeyRef"]["key"] for entry in chart[role]["extraEnv"]])
+        self.assertNotIn("configSubPath", config["etcd"])
+        values["etcd"]["ssl"]["enabled"] = False
+        self.assert_invalid_inputs(values=values)
 
     def test_other_selected_egress_policies_cannot_reopen_kafka(self) -> None:
         runner = FakeCommandRunner(self.policy)
