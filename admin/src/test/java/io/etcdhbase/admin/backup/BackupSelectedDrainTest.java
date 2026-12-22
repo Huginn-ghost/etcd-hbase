@@ -33,7 +33,7 @@ class BackupSelectedDrainTest {
 
   @Test
   void closureVerifierWaitsForSelectedPublicationAndAsyncWriterDrain() throws Exception {
-    var ready = readyState();
+    var ready = BackupCommitFixtures.readyState(PROFILE);
     UUID ticketId = UUID.fromString("00000000-0000-0000-0000-000000000122");
     long ticketGeneration = ready.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
         ? 1 : ready.backupFenceGeneration();
@@ -60,8 +60,8 @@ class BackupSelectedDrainTest {
           "selected publication and durable writer ticket must hold the verifier behind drain");
       assertFalse(operation.isDone());
 
-      mutate(control, state -> state.finalizePublication(new TransactionId(TRANSACTION)));
-      mutate(control, state -> state.releaseBackupWriter(ticketId));
+      BackupCommitFixtures.mutate(control, state -> state.finalizePublication(new TransactionId(TRANSACTION)));
+      BackupCommitFixtures.mutate(control, state -> state.releaseBackupWriter(ticketId));
 
       assertTrue(verifierCalled.await(2, TimeUnit.SECONDS));
       Throwable failure = assertThrows(CompletionException.class, operation::join).getCause();
@@ -79,28 +79,6 @@ class BackupSelectedDrainTest {
       assertFalse(blocked.publicationPending());
       assertEquals(0, blocked.outstandingWriters());
       assertTrue(blocked.cut().isEmpty(), "a failed verifier must never publish a cut");
-    }
-  }
-
-  private static CommitState readyState() {
-    var namespace = ByteKey.copyOf(new byte[16]);
-    return CommitState.initial(PROFILE, 7).claimOwner("owner", 10, 100)
-        .upgradeAuxiliaryFormat("owner", 1, 11)
-        .upgradeLeaseBindingFormat("owner", 2, 12)
-        .upgradeLeaseExpiryFormat("owner", 3, 13)
-        .upgradeEventIndexFormat("owner", 4, 14)
-        .reserveEventRegistry("owner", 5, 15, namespace)
-        .upgradeEventRegistryFormat("owner", 6, 16, namespace)
-        .enableAuthorizationBarrier("owner", 7, 17);
-  }
-
-  private static void mutate(MemoryControl control,
-      java.util.function.UnaryOperator<CommitState> transition) {
-    CommitState observed = control.state.get();
-    CommitState replacement = transition.apply(observed);
-    try (var scope = RequestScope.withoutDeadline()) {
-      assertTrue(control.compareAndSet(new ControlSnapshot(observed, control.token(observed)),
-          replacement, scope).join());
     }
   }
 

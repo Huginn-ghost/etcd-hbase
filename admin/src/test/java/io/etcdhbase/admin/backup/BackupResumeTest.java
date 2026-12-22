@@ -33,7 +33,7 @@ final class BackupResumeTest {
   @Test
   void restartReadsProgressAndRejectsAChangedCutOrExportProof(@TempDir Path directory)
       throws Exception {
-    BackupManifest plan = BackupSnapshotExportTest.versionTwoManifest();
+    BackupManifest plan = BackupManifestFixtures.versionTwoManifest();
     HBaseBackupCutReader.PersistedCut cut = cut(plan, 4, DIGEST_A, DIGEST_B);
     Path journalPath = directory.resolve("operation.json");
 

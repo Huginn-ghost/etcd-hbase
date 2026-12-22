@@ -4,12 +4,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
-/** Persists explicitly requested local fixture evidence; it is not a target acceptance report. */
-final class M3HistoryEvidence {
-  private M3HistoryEvidence() {}
+/** Starts the locked history client and stores local fixture evidence. */
+final class M3HistoryFixture {
+  private M3HistoryFixture() {}
+
+  static ProcessBuilder driver(Path root, String... arguments) {
+    String binary = System.getenv("M3_HISTORY_DRIVER");
+    var command = new ArrayList<String>();
+    if (binary == null || binary.isBlank()) {
+      command.add(root.resolve("scripts/dev/go-program.sh").toString());
+      command.add("m3history");
+    } else {
+      command.add(binary);
+    }
+    command.addAll(List.of(arguments));
+    return new ProcessBuilder(command).directory(root.toFile()).redirectErrorStream(true);
+  }
 
   static void save(Path history, String name, Map<String, ?> details) throws Exception {
     String configured = System.getenv("M3_HISTORY_ARTIFACT_ROOT");

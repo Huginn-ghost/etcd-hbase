@@ -48,10 +48,10 @@ class DirectRecordReaderTest {
 
   @Test
   void repeatedReadsUseTheBackendAndRetainedResultsOwnTheirOutputBytes() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
-    var budget = SortedMergeCursorTest.budget();
-    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+    var budget = ScanFixtures.budget();
+    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       RecordReader reader = new DirectRecordReader(store, account, 1024);
       for (int attempt = 0; attempt < 2; attempt++) {
         try (var result = reader.read(record.key(), 7, ReadProjection.FULL).join()) {
@@ -67,11 +67,11 @@ class DirectRecordReaderTest {
 
   @Test
   void preparationKeepsTheReadOpenUntilItsExplicitFinalValidation() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var reader = new DirectRecordReader(store, account, 1024);
       try (var result = reader.readForPreparation(record.key(), 7, ReadProjection.FULL).join()) {
         assertTrue(result.record().orElseThrow().hasValue());
@@ -85,7 +85,7 @@ class DirectRecordReaderTest {
 
   @Test
   void scannerBackedPointReadKeepsItsScannerBudgetUntilTheProducerStops() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
     store.pointUsesScanner = true;
     store.pending = new CompletableFuture<>();
@@ -156,9 +156,9 @@ class DirectRecordReaderTest {
   void cancellationCannotReleaseIoBeforeTheBackendCompletesAndAbandonedResultsAreClosed() throws Exception {
     var store = new FrozenRecordStore(List.of(List.of()));
     store.pending = new CompletableFuture<>();
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     try (var scope = RequestScope.withoutDeadline()) {
-      var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024));
+      var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024));
       var reader = new DirectRecordReader(store, account, 1024);
       var result = reader.read(ByteKey.empty(), 1, ReadProjection.METADATA);
       result.cancel(false);
@@ -175,10 +175,10 @@ class DirectRecordReaderTest {
 
   @Test
   void missingRecordsAreRealAbsenceWhileMissingValuesAndBackendErrorsRemainErrors() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
-    var budget = SortedMergeCursorTest.budget();
-    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+    var budget = ScanFixtures.budget();
+    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var reader = new DirectRecordReader(store, account, 1024);
       try (var absent = reader.read(ByteKey.empty(), 7, ReadProjection.METADATA).join()) {
         assertTrue(absent.record().isEmpty());
@@ -196,10 +196,10 @@ class DirectRecordReaderTest {
 
   @Test
   void fatalStartupReleasesReservedOutputAndScopeCloseInvalidatesDeliveredResults() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
-    var budget = SortedMergeCursorTest.budget();
-    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+    var budget = ScanFixtures.budget();
+    try (var scope = RequestScope.withoutDeadline(); var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var reader = new DirectRecordReader(store, account, 1024);
       store.fatal = true;
       assertThrows(AssertionError.class, () -> reader.read(record.key(), 7, ReadProjection.FULL));
@@ -215,14 +215,14 @@ class DirectRecordReaderTest {
 
   @Test
   void outputCleanupFailureDoesNotLeaveInvalidResultPending() throws Exception {
-    var requested = ExistsExecutorTest.live(1, 16).key();
-    var mismatched = ExistsExecutorTest.live(2, 16);
+    var requested = ScanFixtures.live(1, 16).key();
+    var mismatched = ScanFixtures.live(2, 16);
     var store = new FrozenRecordStore(List.of(List.of(mismatched)));
     store.pending = CompletableFuture.completedFuture(Optional.of(mismatched));
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     var cleanupFailure = failOnOutputRelease(budget);
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var response = new DirectRecordReader(store, account, 1024).read(requested, 7, ReadProjection.FULL);
 
       assertTrue(response.isDone(), "cleanup failure must not strand the public response");
@@ -239,10 +239,10 @@ class DirectRecordReaderTest {
   void outputCleanupFailureDoesNotReplaceBackendFailure() throws Exception {
     var store = new FrozenRecordStore(List.of(List.of()));
     store.pending = new CompletableFuture<>();
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     var cleanupFailure = failOnOutputRelease(budget);
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var response = new DirectRecordReader(store, account, 1024).read(ByteKey.empty(), 7, ReadProjection.METADATA);
       var backendFailure = new IllegalStateException("synthetic backend failure");
       store.pending.completeExceptionally(backendFailure);
@@ -261,10 +261,10 @@ class DirectRecordReaderTest {
   void completionWrapperSuppressedFailureSurvivesUnwrap() throws Exception {
     var store = new FrozenRecordStore(List.of(List.of()));
     store.pending = new CompletableFuture<>();
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     var outputCleanupFailure = failOnOutputRelease(budget);
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var response = new DirectRecordReader(store, account, 1024).read(ByteKey.empty(), 7, ReadProjection.METADATA);
       var backendFailure = new BackendFailure(BackendFailure.Category.UNAVAILABLE);
       var producerFailure = new CompletionException(backendFailure);
@@ -323,12 +323,12 @@ class DirectRecordReaderTest {
 
   @Test
   void outputCleanupFailureDoesNotMaskFatalStartupError() throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     var cleanupFailure = failOnOutputRelease(budget);
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var reader = new DirectRecordReader(store, account, 1024);
       store.fatal = true;
 
@@ -342,12 +342,12 @@ class DirectRecordReaderTest {
   }
 
   private static void assertAbandonedLateResultClosed(EarlyCompletion completion) throws Exception {
-    var record = ExistsExecutorTest.live(1, 16);
+    var record = ScanFixtures.live(1, 16);
     var store = new FrozenRecordStore(List.of(List.of(record)));
     store.pending = new CompletableFuture<>();
-    var budget = SortedMergeCursorTest.budget();
+    var budget = ScanFixtures.budget();
     try (var scope = RequestScope.withoutDeadline();
-        var account = budget.admit("public", scope, SortedMergeCursorTest.memory(1, 1024))) {
+        var account = budget.admit("public", scope, ScanFixtures.memory(1, 1024))) {
       var reader = new DirectRecordReader(store, account, 1024);
       var response = reader.read(record.key(), 7, ReadProjection.FULL);
       completeEarly(response, completion);

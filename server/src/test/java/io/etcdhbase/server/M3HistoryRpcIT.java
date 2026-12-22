@@ -92,9 +92,9 @@ class M3HistoryRpcIT {
     Path output = artifacts.resolve(layout + ".json");
     Path log = artifacts.resolve(layout + ".log");
     String prefix = "etcd-hbase-m3-test/history-" + UUID.randomUUID() + "/";
-    Process process = new ProcessBuilder(root.resolve("scripts/dev/go-program.sh").toString(), "m3history",
+    Process process = M3HistoryFixture.driver(root,
         "--endpoint", "127.0.0.1:" + port, "--prefix", prefix, "--output", output.toString())
-        .directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        .redirectOutput(log.toFile()).start();
     try {
       if (!process.waitFor(180, TimeUnit.SECONDS)) throw new IllegalStateException("history driver timed out");
       assertEquals(0, process.exitValue(), "history driver failed; inspect the local test log");
@@ -102,7 +102,7 @@ class M3HistoryRpcIT {
       assertTrue(evidence.contains("\"schema\":\"etcd-hbase-j28-point-txn-history/v1\""));
       assertTrue(evidence.contains("\"Method\":\"Txn\""));
       assertTrue(evidence.contains("\"Verdict\":\"linearizable\""));
-      M3HistoryEvidence.save(output, "rpc-" + layout, Map.of("layout", layout, "fault", "none"));
+      M3HistoryFixture.save(output, "rpc-" + layout, Map.of("layout", layout, "fault", "none"));
     } finally {
       if (process.isAlive()) {
         process.destroyForcibly();

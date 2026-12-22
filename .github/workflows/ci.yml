@@ -82,6 +82,8 @@ jobs:
       expected_shared_unit_result: ${{ steps.selection.outputs.expected_shared_unit_result }}
       docs: ${{ steps.selection.outputs.docs }}
       reason: ${{ steps.selection.outputs.reason }}
+      j57_status_units_only: ${{ steps.selection.outputs.j57_status_units_only }}
+      j57_units_already_covered: ${{ steps.selection.outputs.j57_units_already_covered }}
       stage: ${{ steps.selection.outputs.stage }}
       final_task: ${{ steps.selection.outputs.final_task }}
       candidate_sha: ${{ steps.selection.outputs.candidate_sha }}
@@ -227,6 +229,7 @@ jobs:
     uses: ./.github/workflows/j05.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j06:
@@ -270,6 +273,7 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   j11:
     name: J11 · HBase 访问与历史原型契约
@@ -279,6 +283,7 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+      verify_m1: ${{ contains(fromJSON(needs.plan.outputs.groups), 'm1') }}
 
   j23:
     name: J23 · 提交发布、未知结果与服务交接
@@ -310,12 +315,15 @@ jobs:
 
   m1:
     name: M1 · 存储扫描与资源约束
-    needs: [plan, maven-dependencies, shared-unit-tests]
+    needs: [plan, maven-dependencies, shared-unit-tests, j11]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'm1') }}
     uses: ./.github/workflows/m1.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+      reuse_j11: ${{ contains(fromJSON(needs.plan.outputs.groups), 'j11') }}
+      j11_result: ${{ needs.j11.result }}
+      m1_checkout: ${{ needs.j11.outputs.m1_checkout }}
 
   m3:
     name: M3 · KV/Range/Txn 与恢复集成
@@ -326,6 +334,8 @@ jobs:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m3_tasks }}
+      parallel_j28: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   m4:
     name: M4 · Lease 生命周期与 Watch 流
@@ -336,6 +346,8 @@ jobs:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
       selected_tasks: ${{ needs.plan.outputs.m4_tasks }}
+      parallel_j43: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
+      unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}
 
   m5:
     name: M5 · 认证、回收与生命周期
@@ -348,6 +360,7 @@ jobs:
       selected_tasks: ${{ needs.plan.outputs.m5_tasks }}
       packaged_tests: ${{ needs.plan.outputs.packaged_tests }}
       stage_tests: ${{ needs.plan.outputs.stage_tests }}
+      parallel_j52: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
 
   j53-1:
     name: J53.1 · 后台 GC 调度与准备闭包回收
@@ -372,6 +385,8 @@ jobs:
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+      status_units_only: ${{ needs.plan.outputs.j57_status_units_only == 'true' }}
+      units_already_covered: ${{ needs.plan.outputs.j57_units_already_covered == 'true' }}
 
   docs-validation:
     name: CI · 文档差异校验

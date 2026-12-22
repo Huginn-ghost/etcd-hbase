@@ -52,7 +52,26 @@ cat > "$MANIFEST" <<'JSON'
 }
 JSON
 
-PLAN_OUTPUT="$("$ROOT/scripts/dev/admin-command.sh" \
+source "$ROOT/scripts/dev/admin-package.sh"
+status_test=io.etcdhbase.admin.backup.BackupStatusCommandTest
+set --
+if [[ "${J57_UNITS_ALREADY_COVERED:-false}" == true ]]; then
+  set -- clean -DskipTests
+elif [[ "${J57_STATUS_UNITS_ONLY:-false}" == true ]]; then
+  set -- clean -Pj57-admin-units "-Dtest=$status_test"
+fi
+build_admin_package "$ROOT" "$@"
+if [[ "${J57_STATUS_UNITS_ONLY:-false}" == true && "${J57_UNITS_ALREADY_COVERED:-false}" != true ]]; then
+  PYTHONPATH="$ROOT/scripts/verify" python3 - "$ROOT" "$status_test" <<'PYTHON'
+from pathlib import Path
+import sys
+from evidence import java_reports
+
+java_reports(Path(sys.argv[1]), {sys.argv[2]}, ("admin",), report_kinds=("surefire-reports",))
+PYTHON
+fi
+
+PLAN_OUTPUT="$(run_packaged_admin_command "$ROOT" false \
   io.etcdhbase.admin.backup.BackupPlanCommand \
   plan --manifest "$MANIFEST")"
 for expected in \
@@ -68,7 +87,7 @@ for expected in \
   fi
 done
 
-STATUS_OUTPUT="$("$ROOT/scripts/dev/admin-command.sh" \
+STATUS_OUTPUT="$(run_packaged_admin_command "$ROOT" false \
   io.etcdhbase.admin.backup.BackupStatusCommand \
   status --manifest "$MANIFEST" --operation-id "$OPERATION_ID")"
 for expected in \
@@ -86,7 +105,8 @@ for expected in \
   fi
 done
 
-mapfile -t CREATED_FILES < <(find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type f -print)
+shopt -s nullglob dotglob
+CREATED_FILES=("$WORK_DIR"/*)
 if [[ "${#CREATED_FILES[@]}" -ne 1 || "${CREATED_FILES[0]}" != "$MANIFEST" ]]; then
   printf '%s\n' 'J57.1 plan/status must not create checkpoint or artifact files.' >&2
   exit 1

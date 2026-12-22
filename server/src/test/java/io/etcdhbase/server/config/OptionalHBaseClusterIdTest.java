@@ -14,7 +14,7 @@ class OptionalHBaseClusterIdTest {
   @Test
   void runtimeAcceptsOmittedClusterIdForBothTokenAdaptersAndRejectsBlank() throws Exception {
     var mapper = new ObjectMapper();
-    var root = (ObjectNode) mapper.readTree(RuntimeConfigurationLoaderTest.example());
+    var root = (ObjectNode) mapper.readTree(RuntimeConfigurationFixtures.example());
     ((ObjectNode) root.path("hbase_profiles").get(0))
         .put("authentication_mode", "CREDENTIAL_REFERENCE")
         .put("credential_reference", "secret://background");

@@ -2,6 +2,10 @@ name: M5 authentication, GC and lifecycle
 on:
   workflow_call:
     inputs:
+      parallel_j52:
+        description: Allow separate J52 runners on ordinary pull requests.
+        type: boolean
+        default: false
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -125,7 +129,11 @@ jobs:
           retention-days: 14
   j52:
     if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J52') }}
-    name: J52 逻辑压缩与历史回收存储验证
+    name: J52 逻辑压缩与历史回收存储验证 (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.parallel_j52 && inputs.stage_tests == '[]' && '["storage","physical","recovery"]' || '["full"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -161,13 +169,14 @@ jobs:
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
           STAGE_TESTS: ${{ inputs.stage_tests }}
-        run: scripts/verify/m5.sh --scope public --task J52 --artifact-root ".artifacts/m5/j52-${{ github.run_id }}-${{ github.run_attempt }}"
+          J52_SHARD: ${{ matrix.shard }}
+        run: scripts/verify/m5.sh --scope public --task J52 --j52-shard "$J52_SHARD" --artifact-root ".artifacts/m5/j52${{ matrix.shard != 'full' && format('-{0}', matrix.shard) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: 保存当前运行报告
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: m5-j52-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/m5/j52-${{ github.run_id }}-${{ github.run_attempt }}/
+          name: m5-j52${{ matrix.shard != 'full' && format('-{0}', matrix.shard) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/m5/j52${{ matrix.shard != 'full' && format('-{0}', matrix.shard) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           retention-days: 14
   j53:

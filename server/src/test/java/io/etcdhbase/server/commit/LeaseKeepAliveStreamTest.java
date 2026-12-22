@@ -2,12 +2,14 @@ package io.etcdhbase.server.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import etcdserverpb.Rpc;
@@ -171,12 +173,7 @@ class LeaseKeepAliveStreamTest {
     var validation = new CompletableFuture<Void>();
     var timeout = new AtomicReference<Runnable>();
     var releases = new AtomicInteger();
-    var timers = mock(ScheduledThreadPoolExecutor.class);
-    when(timers.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS)))
-        .thenAnswer(invocation -> {
-          timeout.set(invocation.getArgument(0));
-          return mock(ScheduledFuture.class);
-        });
+    var timers = captureTimeout(timeout);
     try (var scope = RequestScope.withoutDeadline()) {
       assertTrue(scope.startIfOpen(() -> scope.trackPhysicalProducer(validation)));
       var stream = new LeaseKeepAliveStream(observer, scope, Runnable::run, timers,
@@ -537,19 +534,25 @@ class LeaseKeepAliveStreamTest {
   }
 
   @Test
-  void timesOutAStalledOutboundResponseAndReleasesItsDelivery() throws Exception {
+  void timesOutAStalledOutboundResponseAndReleasesItsDelivery() {
     var observer = new RecordingObserver();
     observer.ready = false;
     var releases = new AtomicInteger();
     var metrics = new RequestMetrics();
-    try (var scope = RequestScope.withoutDeadline(); var timers = timers()) {
+    var timeout = new AtomicReference<Runnable>();
+    var timers = captureTimeout(timeout);
+    try (var scope = RequestScope.withoutDeadline()) {
       var stream = new LeaseKeepAliveStream(observer, scope, Runnable::run, timers,
           request -> CompletableFuture.completedFuture(new LeaseKeepAliveStream.Delivery(
               Rpc.LeaseKeepAliveResponse.newBuilder().setID(request.getID()).setTTL(1).build(),
               releases::incrementAndGet)), metrics);
       stream.onNext(Rpc.LeaseKeepAliveRequest.newBuilder().setID(51).build());
 
-      assertTrue(observer.failed.await(2, TimeUnit.SECONDS), "stalled response was not terminated");
+      verify(timers).schedule(any(Runnable.class), eq(TimeUnit.SECONDS.toNanos(1) / 3), eq(TimeUnit.NANOSECONDS));
+      assertNotNull(timeout.get(), "stalled response must arm an outbound timeout");
+      timeout.get().run();
+
+      assertEquals(0, observer.failed.getCount(), "stalled response was not terminated");
       assertTrue(observer.failure instanceof io.grpc.StatusRuntimeException);
       assertEquals(io.grpc.Status.Code.RESOURCE_EXHAUSTED,
           ((io.grpc.StatusRuntimeException) observer.failure).getStatus().getCode());
@@ -559,6 +562,16 @@ class LeaseKeepAliveStreamTest {
       assertEquals(1, metrics.leaseRenewals().stages()
           .get(RequestMetrics.LeaseRenewalStage.OUTBOUND_READY_WAIT).count());
     }
+  }
+
+  private static ScheduledThreadPoolExecutor captureTimeout(AtomicReference<Runnable> timeout) {
+    var timers = mock(ScheduledThreadPoolExecutor.class);
+    when(timers.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS)))
+        .thenAnswer(invocation -> {
+          timeout.set(invocation.getArgument(0));
+          return mock(ScheduledFuture.class);
+        });
+    return timers;
   }
 
   private static ScheduledThreadPoolExecutor timers() {

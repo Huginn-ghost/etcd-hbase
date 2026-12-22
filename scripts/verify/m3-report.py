@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 from evidence import java_reports
@@ -400,10 +401,12 @@ J28_GO_REQUIRED_CASES = {
     "internal/scenario": GO_REQUIRED_CASES["internal/scenario"] | {
         "TestM3HistoryChecksRealNativeConcurrentPointOperations", "TestM3HistoryChecksNativeNestedTransactions"},
 }
+J28_FAILOVER_SUITE = "io.etcdhbase.server.M3HistoryFailoverIT"
+J28_SHARDS = ("baseline", "failover")
 J28_INTEGRATION_CASES = {
     "io.etcdhbase.hbase.storage.M2ReadViewIT": {"readsSelectedPendingVersionsAndHistoricalRowsInBothLayouts"},
     "io.etcdhbase.server.M3HistoryRpcIT": {"pointAndNestedTxnHistoryUsesRealHBaseOnBothLayouts"},
-    "io.etcdhbase.server.M3HistoryFailoverIT": {
+    J28_FAILOVER_SUITE: {
         "goHistorySurvivesOwnerProcessDeathOnBothLayouts", "goHistoryRecoversAfterSelectedControlCasAckIsLost",
         "goHistoryRecoversAfterOneOfTwoRowsIsMaterialized", "resumedOldOwnerCannotOverwriteNewOwnerOnBothLayouts",
         "unpublishedPreparationNeverBecomesVisibleAfterOwnerDeath", "canceledClientKeepsResourcesUntilTheSelectedWriteDrains"},
@@ -592,14 +595,18 @@ def validate_go_report(path: Path, required_cases: dict = GO_REQUIRED_CASES) -> 
         raise ValueError("required M3 Go test cases are missing")
 
 
-def validate_run(root: Path, repository: Path = REPO) -> dict:
+def validate_run(root: Path, repository: Path = REPO, j28_shard: str = "full") -> dict:
     run, source, task = validate_run_identity(root, repository)
+    if j28_shard not in ("full", *J28_SHARDS) or j28_shard != "full" and task != "J28.2":
+        raise ValueError("invalid J28.2 report shard")
+    if run.get("j28_shard", "full") != j28_shard:
+        raise ValueError("M3 report belongs to another shard")
     if task == "J28.2":
         validate_case_registry(read_json(repository / "testkit/cases/m3-cases.json"))
-        histories = validate_j28_histories(root, repository, source)
-        suites = validate_run_reports(root, task)
+        histories = validate_j28_histories(root, repository, source, j28_shard)
+        suites = validate_run_reports(root, task, j28_shard)
         return {"phase": "M3", "tasks": [task], "scope": run["scope"], "run_id": run["run_id"],
-                "source_commit": source, "suites": suites, "history_cases": histories,
+                "source_commit": source, "suites": suites, "history_cases": histories, "j28_shard": j28_shard,
                 "limitations": ["history model covers the recorded no-Lease KV subset and revision, not member or raft headers",
                                 "internal replay uses the documented in-process loopback rather than target peer authentication",
                                 "public MiniCluster does not prove target authentication, network, HDFS or WAL failure behavior"]}
@@ -627,16 +634,19 @@ def validate_run(root: Path, repository: Path = REPO) -> dict:
             "limitations": limitations}
 
 
-def validate_j28_histories(root: Path, repository: Path, source: str) -> list[str]:
+def validate_j28_histories(root: Path, repository: Path, source: str, shard: str = "full") -> list[str]:
     """Require source-bound real fixtures and independently recheck every saved history."""
     expected = [(f"rpc-{layout}", layout, "none") for layout in
                 ("history-table.json", "native-cell-versions.json")]
     expected += [(f"failover-{layout}-{fault}", layout, fault)
                  for layout in ("history-table.json", "native-cell-versions.json") for fault in J28_FAULTS]
+    if shard != "full":
+        expected = [entry for entry in expected if (entry[2] == "none") == (shard == "baseline")]
     expected_files = {f"{name}-history.json" for name, _, _ in expected}
     found_files = {path.name for pattern in ("rpc-*-history.json", "failover-*-history.json") for path in root.glob(pattern)}
     if found_files != expected_files:
         raise ValueError("J28.2 history set is incomplete or contains an unexpected case")
+    histories = []
     for name, layout, fault in expected:
         history_path = root / f"{name}-history.json"
         history = read_json(history_path)
@@ -648,8 +658,16 @@ def validate_j28_histories(root: Path, repository: Path, source: str) -> list[st
             raise ValueError("J28.2 fixture provenance or fault mode is invalid")
         if fault != "none":
             validate_j28_failover_fixture(fixture, fault)
-        subprocess.run([str(repository / "scripts/dev/go-program.sh"), "m3history", "--check-evidence",
-                        str(history_path)], cwd=repository, check=True, stdout=subprocess.DEVNULL)
+        histories.append(history_path)
+    # The checks use the same locked Go sources. Keep the binary local to
+    # this validation run so it cannot be reused after the checkout changes.
+    with tempfile.TemporaryDirectory(prefix="etcd-hbase-m3-history-") as directory:
+        checker = Path(directory) / "m3history"
+        subprocess.run([str(repository / "scripts/dev/go-m0.sh"), "build", "-o", str(checker),
+                        "./cmd/m3history"], cwd=repository, check=True)
+        for history_path in histories:
+            subprocess.run([str(checker), "--check-evidence", str(history_path)],
+                           cwd=repository, check=True, stdout=subprocess.DEVNULL)
     return [name for name, _, _ in expected]
 
 
@@ -723,12 +741,19 @@ def validate_run_traces(root: Path, repository: Path, run: dict, source: str, ta
     return prefix
 
 
-def validate_run_reports(root: Path, task: str) -> dict:
+def validate_run_reports(root: Path, task: str, j28_shard: str = "full") -> dict:
     spec = RUN_TASKS[task]
     validate_go_report(root / "go-test.jsonl", spec["go"])
     integration = spec["integration"]
+    if j28_shard != "full":
+        integration = {suite: methods for suite, methods in integration.items()
+                       if (suite == J28_FAILOVER_SUITE) == (j28_shard == "failover")}
     _, suites = java_reports(root, set(integration), modules=("hbase", "admin", "server"),
                              required_cases=integration, report_kinds=("failsafe-reports",))
+    if j28_shard == "baseline" and J28_FAILOVER_SUITE in suites:
+        raise ValueError("J28.2 failover suite executed in the baseline shard")
+    if j28_shard == "failover" and set(suites) != {J28_FAILOVER_SUITE}:
+        raise ValueError("unexpected J28.2 failover suite reports")
     required_units = spec["units"]
     if required_units is not None:
         _, units = java_reports(root, set(required_units), modules=spec["unit_modules"],
@@ -751,14 +776,19 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--artifact-root", type=Path)
     mode.add_argument("--validate-registry", action="store_true")
+    mode.add_argument("--j28-failover-suite", action="store_true")
+    parser.add_argument("--j28-shard", choices=("full", *J28_SHARDS), default="full")
     arguments = parser.parse_args()
     try:
+        if arguments.j28_failover_suite:
+            print(J28_FAILOVER_SUITE)
+            return 0
         if arguments.validate_registry:
             validate_case_registry(read_json(REPO / "testkit/cases/m3-cases.json"))
             print("M3 planned case registry validated; no business test result is implied")
             return 0
         root = arguments.artifact_root.resolve()
-        summary = validate_run(root)
+        summary = validate_run(root, j28_shard=arguments.j28_shard)
         output = root / "summary.json"
         with output.open("x", encoding="utf-8") as stream:
             json.dump(summary, stream, ensure_ascii=False, indent=2)

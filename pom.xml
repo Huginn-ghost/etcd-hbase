@@ -401,4 +401,27 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>j57-admin-units</id>
+      <properties>
+        <j57.skipDependencyUnitTests>true</j57.skipDependencyUnitTests>
+      </properties>
+      <build>
+        <pluginManagement>
+          <plugins>
+            <plugin>
+              <groupId>org.apache.maven.plugins</groupId>
+              <artifactId>maven-surefire-plugin</artifactId>
+              <configuration>
+                <skipTests>${j57.skipDependencyUnitTests}</skipTests>
+                <failIfNoTests>true</failIfNoTests>
+              </configuration>
+            </plugin>
+          </plugins>
+        </pluginManagement>
+      </build>
+    </profile>
+  </profiles>
 </project>

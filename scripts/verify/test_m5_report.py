@@ -1210,6 +1210,63 @@ class M5J56PackageReportTest(unittest.TestCase):
 
 
 class M5J52ReportTest(unittest.TestCase):
+    def test_j52_shards_partition_the_complete_registered_method_set(self) -> None:
+        task = json.loads((m5_report.REGISTRY / "J52.json").read_text())
+        original = {
+            (entry["module"], entry["kind"], entry["class"], method)
+            for entry in task["tests"] for method in entry["methods"]
+        }
+        seen = set()
+        for shard in ("storage", "physical", "recovery"):
+            with self.subTest(shard=shard):
+                selected = m5_report.j52_shard_task(task, shard)
+                methods = {
+                    (entry["module"], entry["kind"], entry["class"], method)
+                    for entry in selected["tests"] for method in entry["methods"]
+                }
+                self.assertTrue(methods)
+                self.assertFalse(seen & methods)
+                if shard != "storage":
+                    self.assertEqual({"server"}, {entry["module"] for entry in selected["tests"]})
+                    self.assertEqual({"failsafe"}, {entry["kind"] for entry in selected["tests"]})
+                seen.update(methods)
+        self.assertEqual(original, seen)
+        self.assertIs(task, m5_report.j52_shard_task(task, "full"))
+
+    def test_j52_shard_report_cannot_pass_without_every_assigned_method(self) -> None:
+        task = json.loads((m5_report.REGISTRY / "J52.json").read_text())
+        selected = m5_report.j52_shard_task(task, "recovery")
+        entry, = selected["tests"]
+        classname = entry["class"]
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            artifact = repo / "artifact"
+            artifact.mkdir()
+            ledger = artifact / "run.json"
+            ledger.write_text(json.dumps({
+                "schema": m5_report.RUN_SCHEMA, "task": "J52", "scope": "public",
+                "status": "running", "j52_shard": "recovery",
+                "commands": [{"name": name, "exit_code": 0} for name in m5_report.COMMANDS],
+            }))
+            report = repo / "server/target/failsafe-reports" / f"TEST-{classname}.xml"
+            report.parent.mkdir(parents=True)
+            suite = ET.Element("testsuite", tests="1", failures="0", errors="0", skipped="0")
+            ET.SubElement(suite, "testcase", classname=classname, name=entry["methods"][0])
+            ET.ElementTree(suite).write(report)
+            with mock.patch.object(m5_report, "_load_task", return_value=task):
+                with self.assertRaisesRegex(m5_report.ReportError, "test methods did not run"):
+                    m5_report.verify_reports(repo, "J52", artifact)
+                for method in entry["methods"][1:]:
+                    ET.SubElement(suite, "testcase", classname=classname, name=method)
+                suite.set("tests", str(len(entry["methods"])))
+                ET.ElementTree(suite).write(report)
+                m5_report.verify_reports(repo, "J52", artifact)
+            m5_report.finalize_run(ledger, 0)
+            result = json.loads(ledger.read_text())
+            self.assertEqual("shard-passed", result["status"])
+            self.assertEqual(len(entry["methods"]), result["test_counts"]["tests"])
+
+
     def test_large_candidate_retirement_is_registered_and_selected(self) -> None:
         repo = Path(__file__).parents[2]
         path = repo / "testkit/cases/m5/J52.json"

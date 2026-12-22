@@ -165,13 +165,16 @@
     </profile>
     <profile>
       <id>m3-j28-history-public</id>
+      <properties>
+        <m3-j28-history.hbase.failIfNoTests>true</m3-j28-history.hbase.failIfNoTests>
+      </properties>
       <build>
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-failsafe-plugin</artifactId>
             <configuration>
-              <failIfNoTests>true</failIfNoTests>
+              <failIfNoTests>${m3-j28-history.hbase.failIfNoTests}</failIfNoTests>
               <includes combine.self="override">
                 <include>**/M2ReadViewIT.java</include>
               </includes>
@@ -317,13 +320,16 @@
     </profile>
     <profile>
       <id>m4-j43-public</id>
+      <properties>
+        <m4-j43.hbase.failIfNoTests>true</m4-j43.hbase.failIfNoTests>
+      </properties>
       <build>
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-failsafe-plugin</artifactId>
             <configuration>
-              <failIfNoTests>true</failIfNoTests>
+              <failIfNoTests>${m4-j43.hbase.failIfNoTests}</failIfNoTests>
               <includes combine.self="override">
                 <include>**/HBaseSystemRecordStoreScanIT.java</include>
               </includes>
@@ -529,6 +535,9 @@
     </profile>
     <profile>
       <id>m5-j52-public</id>
+      <properties>
+        <j52.hbase.requireTests>true</j52.hbase.requireTests>
+      </properties>
       <build>
         <plugins>
           <plugin>
@@ -536,7 +545,7 @@
             <artifactId>maven-failsafe-plugin</artifactId>
             <configuration>
               <skipITs>false</skipITs>
-              <failIfNoTests>true</failIfNoTests>
+              <failIfNoTests>${j52.hbase.requireTests}</failIfNoTests>
               <includes combine.self="override">
                 <include>**/J52HistoryCollectionIT.java</include>
                 <include>**/HBaseSystemRecordRetirementIT.java</include>

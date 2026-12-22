@@ -266,6 +266,11 @@ class InvocationResultResolverTest {
           if (revoke) fixture.pins.revokeExpiredPins(fixture.scope).join();
         };
         assertThrows(CompletionException.class, fixture::resolveNoChanges);
+        assertEquals(62_000, fixture.now.get(), "the result must be read before invalidating its pin");
+        if (fixture.scope.isClosed()) {
+          // The renewal worker can cancel the request before asynchronous resource cleanup finishes.
+          fixture.scope.cleanupCompletion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
         assertEquals(0, fixture.budgets.snapshot().allocatedBytes());
       }
     }

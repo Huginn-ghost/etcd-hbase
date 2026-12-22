@@ -2,6 +2,14 @@ name: "M4 · Lease 生命周期与 Watch 流"
 on:
   workflow_call:
     inputs:
+      parallel_j43:
+        description: Enable the J43 shards for ordinary pull requests.
+        type: boolean
+        default: false
+      unit_test_provider:
+        description: Full Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -57,6 +65,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J40
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J40 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j41:
@@ -95,6 +104,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J41
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J41 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j42:
@@ -133,11 +143,16 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J42
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J42 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j43:
     if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J43') }}
-    name: J43 · Lease 撤销与到期接管验证
+    name: J43 · Lease 撤销与到期接管验证 (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.parallel_j43 && '["revoke","load"]' || '["full"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -171,8 +186,20 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J43
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-        run: scripts/verify/m4.sh --scope public --task J43 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
+          J43_SHARD: ${{ matrix.shard }}
+        run: scripts/verify/m4.sh --scope public --task J43 --j43-shard "$J43_SHARD" --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: 保存 J43 测试报告
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m4-j43-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}/run.json
+            .artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}/report-validation.log
+            .artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}/**/target/*-reports/TEST-*.xml
+          if-no-files-found: error
+          retention-days: 14
   j44:
     if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J44') }}
     name: J44 · 已提交事件与共享 tailer 验证
@@ -209,6 +236,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J44
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J44 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j45:
@@ -247,6 +275,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J45
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J45 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j46:
@@ -285,6 +314,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J46
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J46 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
   j47:
@@ -323,6 +353,7 @@ jobs:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J47
         env:
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m4.sh --scope public --task J47 --artifact-root ".artifacts/m4/ci-${{ github.run_id }}-${{ github.run_attempt }}"
 

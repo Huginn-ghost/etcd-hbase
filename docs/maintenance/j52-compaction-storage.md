@@ -121,13 +121,13 @@ J52.2d 复用既有 mTLS owner 通道，将 Compact 的有界 revision/physical 
 
 system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compaction-format=1`。没有该能力的 store 拒绝读写 Compact 记录或安装控制身份。系统记录 GC 还要求第 4 节的独立维护 family 和持久 fence 能力；不将原 Compact 标记解释为可直接写入新的维护布局。已有控制格式增加 optional `compact_operation_id` 和 `physical_compaction_summary`。后者为格式 1、固定 204 字节的有界二进制汇总；缺失表示尚无汇总，错误长度、版本或不完整域集合会被拒绝。旧版严格解码器会拒绝未知字段，不能混启旧控制 writer，也不能把启用后的 writer 回退称为兼容。J55 仍需接入受控升级与启动能力校验。
 
-公开存储门禁：
+完整公开存储门禁可通过以下命令运行。
 
 ```sh
 scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52-storage-run
 ```
 
-该入口运行确定性逻辑、pin、许可、扫描和完成汇总单测，HISTORY/NATIVE MiniCluster，系统记录及结果窗口 MiniCluster，以及固定 v3.5.23 原生 oracle。报告要求所登记的方法实际执行，且没有失败、错误或跳过；selector、required-method 集合和防遗漏检查同步维护。门禁构建至 `server`，保留原 HBase 集成套件；Kerberos 测试按 JVM 隔离。
+该入口运行确定性逻辑、pin、许可、扫描和完成汇总单测，HISTORY/NATIVE MiniCluster，系统记录及结果窗口 MiniCluster，以及固定 v3.5.23 原生 oracle。报告要求所登记的方法实际执行，且没有失败、错误或跳过。门禁构建至 `server`，保留原 HBase 集成套件。Kerberos 测试按 JVM 隔离。
 
 `J52PhysicalCompactIT` 与 `J52PhysicalCompactRecoveryIT` 使用实际管理身份、生产 runtime、gRPC、两桶配置和真实 Lease 时钟，共同覆盖以下路径：
 
@@ -141,7 +141,9 @@ scripts/verify/m5.sh --scope public --task J52 --artifact-root .artifacts/m5/j52
 
 J52 server 的 Failsafe profile 固定一个 worker JVM，且 `reuseForks=false`；测试类依次执行，每类使用独立 JVM，避免多个临时 HBase 和运行时子进程同时竞争同一 runner，并隔离 Kerberos/Hadoop 全局状态。HBase 模块也使用一个 fork。串行后的实际耗时和检查结果以当前候选 CI 为准。
 
-任务登记表、精确 Maven selector、profile include 及必选报告集合同时登记两组。任一恢复场景或入口被遗漏、profile 丢失入口、fork 数偏离上述约定或 JVM 被复用，门禁均拒绝通过；最终报告必须包含全部原有 8 个方法，不能以只运行较快分片代替完整 J52 验证。运行命令和原生 oracle 不变。
+任务登记表、精确 Maven selector、profile include 及必选报告集合同时登记两组。任一恢复场景或入口被遗漏、profile 丢失入口、fork 数偏离上述约定或 JVM 被复用，门禁均拒绝通过。
+
+普通 PR 可把 J52 按测试类分为三个 runner。storage 执行注册的 UT、其余 IT 和原生 oracle，physical 和 recovery 分别执行 6 个物理压缩场景和 2 个接管恢复场景。每个分片保留原 profile 的 JVM 隔离，并保存独立报告。报告中的 `shard-passed` 仅表示单个分片通过，CI 要求三个分片全部成功。直接运行脚本、阶段验收和含额外测试计划的运行保持完整入口。
 
 确定性回归还覆盖冻结任务目标与当前授权双界的区别、后续发布不扩大任务、pin 释放后的继续、已完成分片不被重开、既有较宽 sweep 的授权约束，以及旧 owner 完成事实与当前 owner 汇总发布的分工。producer 或清理失败、取消、未知 CAS、混合 operation/generation、缺失域或 bucket、两种独立桶拓扑均有反例；门禁要求这些方法不能被遗漏。
 

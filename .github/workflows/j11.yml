@@ -1,7 +1,15 @@
 name: "J11 · HBase 访问与历史原型契约"
 on:
   workflow_call:
+    outputs:
+      m1_checkout:
+        description: Checkout validated by the M1 report checker in the shared run.
+        value: ${{ jobs.storage.outputs.m1_checkout }}
     inputs:
+      verify_m1:
+        description: Verify M1 with the same fresh Maven run and its own report checker.
+        type: boolean
+        default: false
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -22,6 +30,8 @@ jobs:
     name: J11 · 真实 HBase 访问与历史原型契约验证
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      m1_checkout: ${{ steps.combined.outputs.m1_checkout }}
     steps:
       - name: 确认依赖准备成功
         env:
@@ -51,4 +61,13 @@ jobs:
         with:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证基础访问、历史原型及清理
+        if: ${{ !inputs.verify_m1 }}
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" bash scripts/verify/j11.sh
+      - name: 共用一次 Maven 执行并分别校验 J11 和 M1 报告
+        if: ${{ inputs.verify_m1 }}
+        id: combined
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          bash scripts/verify/j11.sh --with-m1
+          echo "m1_checkout=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

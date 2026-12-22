@@ -722,6 +722,43 @@ class M4ReportTest(unittest.TestCase):
             with self.assertRaisesRegex(m4_report.ReportError, "owner incarnation"):
                 m4_report.validate_artifact(m4_report.REPO, artifact, self.registry)
 
+    def test_j43_shards_partition_the_original_evidence_and_fail_closed(self) -> None:
+        counts = {}
+        for shard in ("full", *m4_report.J43_SHARDS):
+            with self.subTest(shard=shard), tempfile.TemporaryDirectory() as temporary:
+                artifact = Path(temporary)
+                self._write_valid_artifact(artifact, "J43")
+                run_path = artifact / "run.json"
+                run = json.loads(run_path.read_text(encoding="utf-8"))
+                if shard != "full":
+                    run["j43_shard"] = shard
+                    for xml in artifact.glob("*/target/*-reports/TEST-*.xml"):
+                        load_suite = xml.name.removeprefix("TEST-").removesuffix(".xml") in m4_report.J43_LOAD_SUITES
+                        if load_suite != (shard == "load"):
+                            xml.unlink()
+                    if shard == "load":
+                        run["commands"] = [command for command in run["commands"] if command["name"] != "go-tests"]
+                        (artifact / "go-test.jsonl").unlink()
+                        (artifact / "j43/native-trace.jsonl").unlink()
+                    else:
+                        (artifact / "j43/mixed-lease-load.json").unlink()
+                    run_path.write_text(json.dumps(run) + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(m4_report.ReportError, "another shard"):
+                        m4_report.validate_artifact(m4_report.REPO, artifact, self.registry)
+                result = m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, shard)
+                counts[shard] = result["java_test_count"]
+                if shard != "full":
+                    self.assertEqual(shard, result["j43_shard"])
+                if shard == "load":
+                    (artifact / "j43/mixed-lease-load.json").unlink()
+                    with self.assertRaisesRegex(m4_report.ReportError, "mixed-lease-load.json"):
+                        m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, shard)
+                elif shard == "revoke":
+                    (artifact / "j43/native-trace.jsonl").unlink()
+                    with self.assertRaises(m4_report.ReportError):
+                        m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, shard)
+        self.assertEqual(counts["full"], counts["revoke"] + counts["load"])
+
     def test_j43_mixed_load_reports_resource_rejection_without_counting_it_as_success(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             artifact = Path(temporary)

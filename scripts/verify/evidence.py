@@ -126,6 +126,8 @@ M0_REQUIRED_CASES = {
     },
     "io.etcdhbase.server.identity.BackendIdentityProviderTckTest": {
         "defaultProviderPassesTheSharedTckAndRuntimeIdentityLifecycle",
+    },
+    "io.etcdhbase.server.identity.IdentityFixtureCleanupTest": {
         "fixtureCleanupPreservesBodyAndAllCleanupFailures",
     },
     "io.etcdhbase.server.BackupRestoreLeaseIT": {

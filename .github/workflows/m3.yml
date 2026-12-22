@@ -2,6 +2,14 @@ name: "M3 · KV/Range/Txn 与恢复集成"
 on:
   workflow_call:
     inputs:
+      parallel_j28:
+        description: Enable the J28.2 shards for ordinary pull requests.
+        type: boolean
+        default: false
+      unit_test_provider:
+        description: Full Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -21,9 +29,38 @@ concurrency:
   group: m3-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  shared-go:
+    if: ${{ !cancelled() && (fromJSON(inputs.selected_tasks)[1] != null || inputs.parallel_j28 && contains(fromJSON(inputs.selected_tasks), 'J28.2')) }}
+    name: M3 · 共享 Go 测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact_id: ${{ steps.report.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 执行锁定 Go 验证
+        run: scripts/verify/m3-go-tests.sh "$RUNNER_TEMP/m3-shared-go"
+      - name: 保存本次 checkout 的 Go 报告
+        id: report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m3-go-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/m3-shared-go/checkout
+            ${{ runner.temp }}/m3-shared-go/go-test.jsonl
+          if-no-files-found: error
+          retention-days: 14
   j28-history:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}
-    name: J28.2 · Go 客户端并发历史与进程故障恢复验证
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J28.2') }}
+    name: J28.2 · Go 客户端并发历史与进程故障恢复验证 (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.parallel_j28 && '["baseline","failover"]' || '["full"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -54,12 +91,34 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J28.2
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
-        run: scripts/verify/m3.sh --scope public --task J28.2 --artifact-root .artifacts/m3/ci
+          J28_SHARD: ${{ matrix.shard }}
+        run: scripts/verify/m3.sh --scope public --task J28.2 --j28-shard "$J28_SHARD" --artifact-root .artifacts/m3/ci
+      - name: 保存 J28.2 测试报告
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m3-j28-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/m3/ci/run.json
+            .artifacts/m3/ci/summary.json
+            .artifacts/m3/ci/**/target/*-reports/TEST-*.xml
+          if-no-files-found: error
+          retention-days: 14
   j30:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J30') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J30') }}
     name: J30 · 原生 etcd 对照、真实 HBase 与恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -91,12 +150,23 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J30
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J30 --artifact-root .artifacts/m3/ci
   j31:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J31') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J31') }}
     name: J31 · 事务对照、真实 HBase 与恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -128,12 +198,23 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J31
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J31 --artifact-root .artifacts/m3/ci
   j32:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J32') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J32') }}
     name: J32 · 嵌套事务、分页工作集与真实 HBase 验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -165,12 +246,23 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J32
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J32 --artifact-root .artifacts/m3/ci
   j33:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J33') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J33') }}
     name: J33 · 删除对照、有界准备与故障恢复验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -202,12 +294,23 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J33
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J33 --artifact-root .artifacts/m3/ci
   j34:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J34') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J34') }}
     name: J34 · Range 选项与原生协议对照验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -239,12 +342,23 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J34
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J34 --artifact-root .artifacts/m3/ci
   j35:
-    if: ${{ !cancelled() && contains(fromJSON(inputs.selected_tasks), 'J35') }}
+    needs:
+      - shared-go
+    if: ${{ !cancelled() && (needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped') && contains(fromJSON(inputs.selected_tasks), 'J35') }}
     name: J35 · 全局升降序与反向存储扫描验证
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -276,8 +390,17 @@ jobs:
         uses: ./.github/actions/restore-maven-cache
         with:
           key: ${{ inputs.maven_cache_key }}
+      - name: 下载同一 CI 运行的 Go 报告
+        if: needs.shared-go.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}
+          path: ${{ runner.temp }}/m3-shared-go
+          merge-multiple: true
       - name: 验证 J35
         env:
+          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success' && format('{0}/m3-shared-go', runner.temp) || '' }}
+          CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: scripts/verify/m3.sh --scope public --task J35 --artifact-root .artifacts/m3/ci
 
@@ -291,6 +414,7 @@ jobs:
       - j33
       - j34
       - j35
+      - shared-go
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
@@ -304,10 +428,16 @@ jobs:
           J33_RESULT: ${{ needs.j33.result }}
           J34_RESULT: ${{ needs.j34.result }}
           J35_RESULT: ${{ needs.j35.result }}
+          SHARED_GO_RESULT: ${{ needs.shared-go.result }}
+          SHARED_GO_EXPECTED: ${{ (fromJSON(inputs.selected_tasks)[1] != null || inputs.parallel_j28 && contains(fromJSON(inputs.selected_tasks), 'J28.2')) && 'success' || 'skipped' }}
         run: |
           set -u
           selected_tasks="$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ["SELECTED_TASKS"])))')"
           failed=0
+          if [[ "$SHARED_GO_RESULT" != "$SHARED_GO_EXPECTED" ]]; then
+            printf 'shared-go: expected %s, received %s\n' "$SHARED_GO_EXPECTED" "$SHARED_GO_RESULT"
+            failed=1
+          fi
           for check in \
             "J28.2=j28-history=$J28_HISTORY_RESULT" \
             "J30=j30=$J30_RESULT" \

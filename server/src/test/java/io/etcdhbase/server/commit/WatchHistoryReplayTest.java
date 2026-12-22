@@ -416,19 +416,8 @@ class WatchHistoryReplayTest {
         any(RequestScope.class), any(ManifestCatalog.ProofReadBudget.class)))
         .thenReturn(CompletableFuture.failedFuture(resourceLimit));
 
-    try (var scope = RequestScope.withoutDeadline()) {
-      BudgetManager.Account watchAccount = fixture.admitWatchAccount(scope);
-      CompletableFuture<WatchHistoryReplay.OpenResult> opening = WatchHistoryReplay.open(
-          TABLE_GROUP, KeyRange.all(), 3, fixture.snapshot, 6, AUTHORIZATION, fixture.pins,
-          fixture.selected, fixture.budgets, watchAccount, null, stages::add);
-      CompletionException failure = assertThrows(CompletionException.class, opening::join);
-
-      assertSame(resourceLimit, failure.getCause());
-      assertEquals(List.of(RequestMetrics.WatchReplayOpenResourceFailureStage.SEQUENCE_LOOKUP),
-          stages);
-      watchAccount.close();
-      assertNoBudgetLeaks(fixture.budgets);
-    }
+    assertOpenResourceFailure(fixture, resourceLimit,
+        RequestMetrics.WatchReplayOpenResourceFailureStage.SEQUENCE_LOOKUP, stages);
   }
 
   @Test
@@ -440,19 +429,8 @@ class WatchHistoryReplayTest {
         any(CommitState.class), any(RequestScope.class),
         any(ManifestCatalog.ProofReadBudget.class));
 
-    try (var scope = RequestScope.withoutDeadline()) {
-      BudgetManager.Account watchAccount = fixture.admitWatchAccount(scope);
-      CompletableFuture<WatchHistoryReplay.OpenResult> opening = WatchHistoryReplay.open(
-          TABLE_GROUP, KeyRange.all(), 3, fixture.snapshot, 6, AUTHORIZATION, fixture.pins,
-          fixture.selected, fixture.budgets, watchAccount, null, stages::add);
-      CompletionException failure = assertThrows(CompletionException.class, opening::join);
-
-      assertSame(resourceLimit, failure.getCause());
-      assertEquals(List.of(RequestMetrics.WatchReplayOpenResourceFailureStage.SEQUENCE_LOOKUP),
-          stages);
-      watchAccount.close();
-      assertNoBudgetLeaks(fixture.budgets);
-    }
+    assertOpenResourceFailure(fixture, resourceLimit,
+        RequestMetrics.WatchReplayOpenResourceFailureStage.SEQUENCE_LOOKUP, stages);
   }
 
   @Test

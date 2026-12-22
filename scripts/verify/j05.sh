@@ -46,9 +46,14 @@ for module in ("spi", "core", "hbase", "admin"):
 print("J05 Java import checks passed")
 PY
 python3 "$REPO_ROOT/scripts/verify/salt-profile.py"
-"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl admin -am clean verify -Pj05-hbase-local
+maven=("$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl admin -am clean verify -Pj05-hbase-local)
+required="$(python3 "$REPO_ROOT/scripts/verify/ci_specialized_units.py" j05 J05 j05-hbase-local "${UNIT_TEST_PROVIDER:-none}")"
+if [[ -n "$required" ]]; then
+  maven+=("-Dtest=$required" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}"
 
-python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
+python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" "$required" <<'PY'
 import hashlib
 import json
 import os
@@ -102,7 +107,8 @@ def verify_salt_distribution(report):
             "scope": "disposable_multi_server_routing_only"}
 
 
-root, artifacts = map(Path, sys.argv[1:])
+root, artifacts = map(Path, sys.argv[1:3])
+focused_units = bool(sys.argv[3])
 totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
 suites = []
 server_logs = []
@@ -110,7 +116,7 @@ for module in ("spi", "core", "hbase", "admin"):
     reports = sorted((root / module / "target/surefire-reports").glob("TEST-*.xml"))
     if module in ("hbase", "admin"):
         reports += sorted((root / module / "target/failsafe-reports").glob("TEST-*.xml"))
-    if not reports:
+    if not reports and (module != "core" or not focused_units):
         raise SystemExit("missing J05 reactor reports for " + module)
     for report in reports:
         suite = ET.parse(report).getroot()
@@ -131,9 +137,14 @@ for module in ("spi", "core", "hbase", "admin"):
         server_logs.append({"file": str(log.relative_to(root)),
                             "sha256": hashlib.sha256(log.read_bytes()).hexdigest()})
 
-required_suites = {"HashSaltStrategyTest", "InitializationConfigurationLoaderTest", "TableGroupPlanFactoryTest",
-                   "TableGroupInitializerTest", "HBaseOperationAwaiterTest", "InitializeTablesCommandTest",
-                   "InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
+sys.path.insert(0, str(root / "scripts/verify"))
+from ci_specialized_units import J05_REQUIRED_UNITS
+from evidence import java_reports
+
+java_reports(root, J05_REQUIRED_UNITS, ("spi", "admin"), report_kinds=("surefire-reports",))
+
+required_suites = {"InitializeTablesIT", "SaltDistributionIT", "LocalHBaseProbeIT"}
+required_suites.update(suite.rsplit(".", 1)[-1] for suite in J05_REQUIRED_UNITS)
 observed_suites = {Path(suite["file"]).stem.rsplit(".", 1)[-1] for suite in suites}
 if not required_suites <= observed_suites:
     raise SystemExit("missing required salt, initialization or SIMPLE HBase probe suites")

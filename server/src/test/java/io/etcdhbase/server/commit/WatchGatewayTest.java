@@ -67,7 +67,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -209,7 +208,7 @@ class WatchGatewayTest {
       pending.installEventTailer(tailer);
       var periodicTick = new AtomicReference<Runnable>();
       var worker = new QueuedExecutor();
-      ScheduledExecutorService timers = timers(periodicTick, 13);
+      ScheduledExecutorService timers = WatchTimerFixtures.captureScheduledTick(periodicTick, 13);
       ByteKey serviceAuthorization = ByteKey.copyOf(new byte[32]);
       var invalidatedAuthorization = new AtomicReference<ByteKey>();
       var gateway = new WatchGateway(TABLE_GROUP, pending, control, gatewayBudgets,
@@ -1178,19 +1177,6 @@ class WatchGatewayTest {
     var reserved = new BudgetManager.ReservedCapacity(4, 4, 4, 4, 4, 1L << 20, 80L << 20);
     return new BudgetManager(limits, Map.of(TABLE_GROUP, limits), limits,
         reserved, Map.of(TABLE_GROUP, reserved));
-  }
-
-  private static ScheduledExecutorService timers(AtomicReference<Runnable> periodicTick,
-      long periodicDelayMillis) {
-    ScheduledExecutorService timers = mock(ScheduledExecutorService.class);
-    ScheduledFuture<?> future = mock(ScheduledFuture.class);
-    doAnswer(invocation -> {
-      Runnable task = invocation.getArgument(0);
-      long delay = invocation.getArgument(1);
-      if (delay == periodicDelayMillis) periodicTick.set(task);
-      return future;
-    }).when(timers).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
-    return timers;
   }
 
   private static AuthSession authSession() {

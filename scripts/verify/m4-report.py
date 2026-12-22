@@ -581,6 +581,11 @@ J43_JAVA_CLASS_MODULES = {
     "io.etcdhbase.server.M4MixedLeaseBenchmarkIT": "server",
 }
 J43_JAVA_CLASSES = set(J43_JAVA_CLASS_MODULES)
+J43_SHARDS = ("revoke", "load")
+J43_LOAD_SUITES = {
+    "io.etcdhbase.server.M4LeaseKeepAliveRpcIT",
+    "io.etcdhbase.server.M4MixedLeaseBenchmarkIT",
+}
 J43_CRITICAL_JAVA_TESTS = {
     "io.etcdhbase.hbase.storage.HBaseSystemRecordStoreScanIT": {
         "seeksLatestExpiryCheckpointAtTheReadBarrier",
@@ -1587,6 +1592,8 @@ def _validate_commands(artifact: Path, run: dict[str, object], task: dict[str, o
         "J47": J47_REQUIRED_COMMANDS,
     }.get(task.get("id"), REQUIRED_COMMANDS)
     task_command_names = names - {"validate-artifact"}
+    if run.get("j43_shard") == "load":
+        required = REQUIRED_COMMANDS - {"go-tests"}
     if not required.issubset(names):
         raise ReportError("M4 run is missing a required task verification command")
     if task.get("id") == "J45":
@@ -1833,7 +1840,7 @@ def _validate_required_java_suites(
             raise ReportError(f"required Maven test cases are missing in {class_name}")
 
 
-def _validate_java_tests(artifact: Path, task: dict[str, object]) -> int:
+def _validate_java_tests(artifact: Path, task: dict[str, object], j43_shard: str = "full") -> int:
     reports = _java_test_report_paths(artifact)
     if not reports:
         raise ReportError("Maven XML evidence is missing")
@@ -1843,6 +1850,10 @@ def _validate_java_tests(artifact: Path, task: dict[str, object]) -> int:
         if suites.keys() & observed.keys():
             raise ReportError("Maven report has an empty or duplicate suite name")
         suites.update(observed)
+    if j43_shard == "revoke" and suites.keys() & J43_LOAD_SUITES:
+        raise ReportError("J43 load suites executed in the revoke shard")
+    if j43_shard == "load" and set(suites) != J43_LOAD_SUITES:
+        raise ReportError("J43 load shard has missing or unexpected Maven suites")
     _validate_required_java_suites(task, suites)
     return sum(len(item[2]) for item in suites.values())
 
@@ -2952,10 +2963,28 @@ def _validate_j45_artifact(
     }
 
 
-def validate_artifact(repository: Path, artifact: Path, registry: dict[str, object]) -> dict[str, object]:
+def validate_artifact(
+    repository: Path, artifact: Path, registry: dict[str, object], j43_shard: str = "full",
+) -> dict[str, object]:
     run, task = _load_run_and_task(artifact, registry)
+    if j43_shard not in ("full", *J43_SHARDS) or (j43_shard != "full" and task["id"] != "J43"):
+        raise ReportError("invalid J43 shard")
+    if run.get("j43_shard", "full") != j43_shard:
+        raise ReportError("M4 report belongs to another shard")
+    if j43_shard != "full":
+        task = {**task, "maven_tests": [
+            suite for suite in task["maven_tests"] if (suite["class"] in J43_LOAD_SUITES) == (j43_shard == "load")
+        ]}
     _validate_commands(artifact, run, task)
-    java_test_count = _validate_java_tests(artifact, task)
+    java_test_count = _validate_java_tests(artifact, task, j43_shard)
+    if j43_shard == "load":
+        j29_4 = _validate_j29_4_evidence(repository, _task_artifact_root(artifact, task), run)
+        return {
+            "task": "J43", "j43_shard": j43_shard, "run_id": run["run_id"],
+            "source_commit": run["source_commit"], "java_test_count": java_test_count,
+            "j29_4_layouts": j29_4["layouts"], "j29_4_concurrency": j29_4["concurrency"],
+            "owner_takeover_millis": j29_4["owner_takeover_millis"],
+        }
     if task.get("id") == "J44":
         return {
             "task": run["tasks"][0],
@@ -3029,7 +3058,8 @@ def validate_artifact(repository: Path, artifact: Path, registry: dict[str, obje
     _validate_native_evidence(evidence_root, run, task, suite_hash, prefix_hash)
     layouts = _validate_target_evidence(evidence_root, run, task, suite_hash, prefix_hash)
     _validate_comparison_evidence(evidence_root, task)
-    j29_4 = _validate_j29_4_evidence(repository, evidence_root, run) if task["id"] == "J43" else None
+    j29_4 = (_validate_j29_4_evidence(repository, evidence_root, run)
+             if task["id"] == "J43" and j43_shard == "full" else None)
     summary = {
         "task": run["tasks"][0],
         "run_id": run_id,
@@ -3041,6 +3071,8 @@ def validate_artifact(repository: Path, artifact: Path, registry: dict[str, obje
         "native_trace_cases": len(task["trace_cases"]),
         "target_layouts": sorted(layouts),
     }
+    if j43_shard != "full":
+        summary["j43_shard"] = j43_shard
     if task["id"] == "J42":
         summary.update(_validate_j42_runtime_metrics(artifact))
     if j29_4 is not None:
@@ -3056,8 +3088,13 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--validate-registry", action="store_true")
     group.add_argument("--validate-all", action="store_true")
     group.add_argument("--artifact-root")
+    group.add_argument("--j43-load-suites", action="store_true")
+    parser.add_argument("--j43-shard", choices=("full", *J43_SHARDS), default="full")
     arguments = parser.parse_args(argv)
     try:
+        if arguments.j43_load_suites:
+            print(",".join(sorted(J43_LOAD_SUITES)))
+            return 0
         registry = load_registry()
         if arguments.validate_registry:
             print("M4 evidence registry is valid")
@@ -3067,7 +3104,7 @@ def main(argv: list[str] | None = None) -> int:
             print("All M4 task registrations are available")
             return 0
         artifact = artifact_location(REPO, arguments.artifact_root)
-        summary = validate_artifact(REPO, artifact, registry)
+        summary = validate_artifact(REPO, artifact, registry, arguments.j43_shard)
         run = read_json(artifact / "run.json")
         if not isinstance(run, dict):
             raise ReportError("M4 run manifest is malformed")

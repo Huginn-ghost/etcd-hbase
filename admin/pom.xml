@@ -8,6 +8,9 @@
     <relativePath>../pom.xml</relativePath>
   </parent>
   <artifactId>admin</artifactId>
+  <properties>
+    <j57.skipDependencyUnitTests>false</j57.skipDependencyUnitTests>
+  </properties>
   <dependencies>
     <dependency>
       <groupId>io.etcdhbase</groupId>

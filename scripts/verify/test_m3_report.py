@@ -5,6 +5,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -33,6 +35,26 @@ def metadata(scope, layout=""):
 
 
 class M3ReportTest(unittest.TestCase):
+    def test_shared_go_report_requires_the_current_checkout_and_report_file(self):
+        repository = SCRIPT.resolve().parents[2]
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository)
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Path(directory) / "shared"
+            shared.mkdir()
+            output = Path(directory) / "task"
+            command = [str(SCRIPT.with_name("m3-go-tests.sh").resolve()), str(output), str(shared)]
+            checkout = shared / "checkout"
+            report = shared / "go-test.jsonl"
+            checkout.write_bytes(source)
+            self.assertNotEqual(0, subprocess.run(command, capture_output=True).returncode)
+            report.write_text('{"Action":"pass"}\n', encoding="utf-8")
+            checkout.write_bytes(b"0" * 40 + b"\n")
+            self.assertNotEqual(0, subprocess.run(command, capture_output=True).returncode)
+            self.assertFalse((output / report.name).exists())
+            checkout.write_bytes(source)
+            subprocess.run(command, check=True)
+            self.assertEqual(report.read_bytes(), (output / report.name).read_bytes())
+
     def test_history_gate_rejects_missing_cases_and_invalid_failover_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
@@ -63,7 +85,18 @@ class M3ReportTest(unittest.TestCase):
             paths = self.write_history_cases(root, source)
             with mock.patch.object(M3.subprocess, "run") as recheck:
                 self.assertEqual(20, len(M3.validate_j28_histories(root, root, source)))
-                self.assertEqual(20, recheck.call_count)
+                build, *checks = recheck.call_args_list
+                self.assertEqual(20, len(checks))
+                self.assertEqual([str(root / "scripts/dev/go-m0.sh"), "build", "-o"], build.args[0][:3])
+                self.assertEqual("./cmd/m3history", build.args[0][-1])
+                checker = build.args[0][3]
+                self.assertFalse(Path(checker).parent.exists(), "the checker must stay local to the run")
+                self.assertEqual({str(history) for history, _ in paths},
+                                 {check.args[0][2] for check in checks})
+                for check in checks:
+                    self.assertEqual([checker, "--check-evidence"], check.args[0][:2])
+                    self.assertTrue(check.kwargs["check"])
+                recheck.reset_mock()
                 metadata = paths[-1][1]
                 metadata.write_text(metadata.read_text().replace(source, "b" * 40))
                 with self.assertRaises(ValueError):
@@ -71,6 +104,48 @@ class M3ReportTest(unittest.TestCase):
                 paths[0][0].unlink()
                 with self.assertRaises(ValueError):
                     M3.validate_j28_histories(root, root, source)
+                recheck.assert_not_called()
+
+    def test_j28_shards_partition_full_reports_and_cannot_pass_as_full_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            full = parent / "full"
+            full.mkdir()
+            source = "a" * 40
+            histories = self.write_history_cases(full, source)
+            write_txn_go_report(full, "J28.2")
+            write_txn_java_reports(full, "J28.2")
+            full_suites = M3.validate_run_reports(full, "J28.2")
+            observed_histories = set()
+            observed_suites = set()
+            for shard in M3.J28_SHARDS:
+                root = parent / shard
+                shutil.copytree(full, root)
+                (root / "run.json").write_text(json.dumps({"j28_shard": shard}))
+                for history, metadata in histories:
+                    if history.name.startswith("failover-") != (shard == "failover"):
+                        (root / history.name).unlink()
+                        (root / metadata.name).unlink()
+                for xml in root.glob("*/target/failsafe-reports/TEST-*.xml"):
+                    if (xml.name == f"TEST-{M3.J28_FAILOVER_SUITE}.xml") != (shard == "failover"):
+                        xml.unlink()
+                with mock.patch.object(M3.subprocess, "run") as recheck:
+                    names = M3.validate_j28_histories(root, full, source, shard)
+                    self.assertEqual(len(names) + 1, recheck.call_count)
+                    self.assertTrue(observed_histories.isdisjoint(names))
+                    observed_histories.update(names)
+                    with self.assertRaises(ValueError):
+                        M3.validate_j28_histories(root, full, source)
+                suites = M3.validate_run_reports(root, "J28.2", shard)
+                observed_suites.update(suites)
+                with self.assertRaises(ValueError):
+                    M3.validate_run_reports(root, "J28.2")
+                with mock.patch.object(M3, "validate_run_identity",
+                                       return_value=({"j28_shard": shard}, source, "J28.2")):
+                    with self.assertRaisesRegex(ValueError, "another shard"):
+                        M3.validate_run(root, full)
+            self.assertEqual(20, len(observed_histories))
+            self.assertEqual(set(full_suites), observed_suites)
 
     def write_history_cases(self, root, source):
         paths = []

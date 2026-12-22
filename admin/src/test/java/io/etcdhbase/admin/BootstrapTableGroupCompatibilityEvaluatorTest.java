@@ -783,7 +783,7 @@ class BootstrapTableGroupCompatibilityEvaluatorTest {
 
   private static Fixture fixture(String file, long generation, boolean bootstrapFormat)
       throws Exception {
-    M3TableGroupPlan tableGroupPlan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(file, true));
+    M3TableGroupPlan tableGroupPlan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan(file, true));
     BootstrapPlan bootstrapPlan = bootstrapPlan(tableGroupPlan, generation, 2);
     BootstrapTargetBinding target = target(tableGroupPlan, generation);
     BootstrapRegistryRecord operation = BootstrapRegistryRecord

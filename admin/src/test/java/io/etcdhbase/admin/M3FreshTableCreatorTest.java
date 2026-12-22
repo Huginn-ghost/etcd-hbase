@@ -33,7 +33,7 @@ class M3FreshTableCreatorTest {
   @Test
   void freshTablesContainTheSelectedStorageFormatForBothLayouts() throws Exception {
     for (String file : List.of("history-table.json", "native-cell-versions.json")) {
-      var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(file, true));
+      var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan(file, true));
       var admin = new MemoryAdmin();
       var created = M3FreshTableCreator.create(plan, admin);
       assertEquals(plan.source().tables().size(), created.tables().size());
@@ -70,7 +70,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void rejectsAnyPreexistingTargetTableWithoutWritingOrAdoptingIt() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var admin = new MemoryAdmin();
     M3FreshTableCreator.create(plan, admin);
     int creates = admin.creates;
@@ -80,7 +80,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void lostCreateAcknowledgementStopsBeforeAnyFurtherTableIsCreated() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var admin = new MemoryAdmin();
     admin.failAfterFirstCreate = true;
     var failure = assertThrows(M3FreshTableCreator.PartialCreationException.class,
@@ -94,7 +94,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void bootstrapReadsBackAnUnknownCreateAndContinuesOnlyForTheSameOperation() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var operation = registration(plan, 2);
     var admin = new MemoryAdmin();
     admin.failAfterFirstBootstrapCreate = true;
@@ -120,7 +120,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void bootstrapResumesAnExactPartialGroupAfterDescriptorReadbackWasUnavailable() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var operation = registration(plan, 2);
     var admin = new MemoryAdmin();
     admin.failAfterFirstBootstrapCreate = true;
@@ -142,7 +142,7 @@ class M3FreshTableCreatorTest {
   @Test
   void bootstrapRejectsGcFenceExtensionDuringExistingTableRecovery() throws Exception {
     for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
-      var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(fixture, true));
+      var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan(fixture, true));
       var operation = registration(plan, 2);
       var admin = new MemoryAdmin();
       M3FreshTableCreator.createBootstrap(plan, operation, admin);
@@ -162,7 +162,7 @@ class M3FreshTableCreatorTest {
   @Test
   void bootstrapRejectsGcFenceExtensionOnUnknownCreateReadback() throws Exception {
     for (String fixture : List.of("history-table.json", "native-cell-versions.json")) {
-      var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan(fixture, true));
+      var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan(fixture, true));
       var operation = registration(plan, 2);
       var admin = new MemoryAdmin();
       admin.extendSystemOnUnknownCreate = plan.system();
@@ -177,7 +177,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void bootstrapDoesNotContinueAfterInterruptedNamespaceCreationEvenIfItExists() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var operation = registration(plan, 2);
     var admin = new MemoryAdmin();
     admin.interruptAfterCreatingNamespace = true;
@@ -199,7 +199,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void bootstrapRejectsAConflictingPlanWithoutChangingExistingDescriptors() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("native-cell-versions.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("native-cell-versions.json", true));
     var original = registration(plan, 2);
     var changed = registration(plan, 3);
     var admin = new MemoryAdmin();
@@ -244,7 +244,7 @@ class M3FreshTableCreatorTest {
 
   @Test
   void metadataReadyBootstrapNeverRecreatesAMissingTable() throws Exception {
-    var plan = M3TableGroupPlan.from(M3TableGroupPlanTest.plan("history-table.json", true));
+    var plan = M3TableGroupPlan.from(TableGroupPlanFixtures.plan("history-table.json", true));
     var operation = registration(plan, 2);
     var admin = new MemoryAdmin();
     List<TableName> created = M3FreshTableCreator.createBootstrap(plan, operation, admin);

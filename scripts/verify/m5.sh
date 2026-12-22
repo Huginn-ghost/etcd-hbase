@@ -24,6 +24,8 @@ scope=''
 task=''
 artifact_request=''
 package_request=''
+j52_shard=full
+seen_shard=false
 seen_scope=false
 seen_task=false
 seen_artifact=false
@@ -42,10 +44,13 @@ while (($#)); do
     --j56-package-root)
       [[ "$seen_package" == false && $# -ge 2 ]] || { echo 'J56 package root must be provided once' >&2; exit 2; }
       package_request="$2"; seen_package=true; shift 2 ;;
+    --j52-shard)
+      [[ "$seen_shard" == false && $# -ge 2 ]] || { echo 'J52 shard must be provided once' >&2; exit 2; }
+      j52_shard="$2"; seen_shard=true; shift 2 ;;
     --help)
       cat <<'USAGE'
 用法：
-  scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3|J57 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
+  scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3|J57 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>] [--j52-shard full|storage|physical|recovery]
   scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root .artifacts/m5/<J50-J58-summaries> --j59-evidence-root .artifacts/m5/<J59.3-evidence> --artifact-root .artifacts/m5/<fresh-run-id>
   scripts/verify/m5.sh --scope public --all --j59-evidence-root .artifacts/m5/<J59.3-evidence> --artifact-root .artifacts/m5/<fresh-run-id>
 
@@ -67,6 +72,14 @@ if [[ ( ( "$task" == J56.2 || "$task" == J56.3 ) && "$seen_package" != true ) ||
   exit 2
 fi
 
+if [[ "$seen_shard" == true && "$task" != J52 ]]; then
+  echo '--j52-shard is only available for J52' >&2
+  exit 2
+fi
+if [[ "$j52_shard" != full && "${STAGE_TESTS:-[]}" != '[]' ]]; then
+  echo 'J52 must use the full runner when extra suites are requested' >&2
+  exit 2
+fi
 python3 scripts/verify/m5-report.py --validate-task "$task"
 : "${ETCD_HBASE_JDK21_HOME:?Set ETCD_HBASE_JDK21_HOME to the pinned Temurin JDK 21 home.}"
 "$ETCD_HBASE_JDK21_HOME/bin/java" -version
@@ -128,7 +141,7 @@ PY
 )"
 
 run_file="$artifact_root/run.json"
-python3 scripts/verify/m5-report.py --init-run --task "$task" --scope public --artifact-root "$artifact_root"
+python3 scripts/verify/m5-report.py --init-run --task "$task" --scope public --artifact-root "$artifact_root" --j52-shard "$j52_shard"
 
 finalize_run() {
   local final_exit="$?"
@@ -207,8 +220,15 @@ if [[ "$task" == J56 ]]; then
   echo "M5 $task package-only verification passed: $artifact_root"
   exit 0
 fi
-selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task")"
-IFS=$'\t' read -r surefire_selector failsafe_selector <<< "$selectors"
+selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task" --j52-shard "$j52_shard")"
+surefire_selector="${selectors%%$'\t'*}"
+failsafe_selector="${selectors#*$'\t'}"
+j52_hbase_requires_tests=true
+if [[ "$j52_shard" == physical || "$j52_shard" == recovery ]]; then
+  [[ -z "$surefire_selector" ]] || { echo 'J52 standalone IT shard unexpectedly has unit tests' >&2; exit 2; }
+  surefire_selector=NoUnitTestsInJ52IntegrationShard
+  j52_hbase_requires_tests=false
+fi
 if [[ "$task" != J56.2 && "$task" != J56.3 ]]; then
   full_stage_selector="$(python3 scripts/verify/ci_stage_tests.py selectors m5 "$task")"
   if [[ -n "$full_stage_selector" ]]; then
@@ -241,10 +261,13 @@ elif [[ "$task" == J52 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo 'J52 integration selector is missing' >&2; exit 2; }
   run_logged maven-verify maven.log maven.stderr \
     scripts/dev/mvn21.sh -B -ntp -pl server -am verify -Pm5-j52-public \
+      "-Dj52.hbase.requireTests=$j52_hbase_requires_tests" \
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
-  run_logged native-oracle native-oracle.jsonl native-oracle.stderr \
-    scripts/dev/go-m0.sh test -json -count=1 -run '^TestM5CompactPinnedNativeBoundaries$' ./internal/scenario
+  if [[ "$j52_shard" == full || "$j52_shard" == storage ]]; then
+    run_logged native-oracle native-oracle.jsonl native-oracle.stderr \
+      scripts/dev/go-m0.sh test -json -count=1 -run '^TestM5CompactPinnedNativeBoundaries$' ./internal/scenario
+  fi
 elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
   [[ -n "$failsafe_selector" ]] || { echo "$task packaged runtime selector is missing" >&2; exit 2; }
   if [[ "$task" == J56.3 ]]; then
@@ -295,4 +318,8 @@ else
 fi
 
 git diff --check HEAD
-echo "M5 $task public verification passed: $artifact_root"
+if [[ "$j52_shard" == full ]]; then
+  echo "M5 $task public verification passed: $artifact_root"
+else
+  echo "M5 $task public shard $j52_shard passed: $artifact_root"
+fi

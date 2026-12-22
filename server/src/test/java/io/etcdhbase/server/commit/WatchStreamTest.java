@@ -243,7 +243,7 @@ class WatchStreamTest {
 
     try (var scope = RequestScope.withoutDeadline()) {
       var stream = new WatchStream(observer, scope, Runnable::run,
-          timers(authorizationTick, 13), () -> CompletableFuture.completedFuture(session),
+          WatchTimerFixtures.captureScheduledTick(authorizationTick, 13), () -> CompletableFuture.completedFuture(session),
           CLUSTER_ID, MEMBER_ID, 1 << 20, new CompactedWatchIdBudget(8),
           TimeUnit.MINUTES.toMillis(10), 13);
       stream.onNext(createRequest(73, new byte[] {1}, new byte[0], 0, false));
@@ -889,7 +889,7 @@ class WatchStreamTest {
 
     try (var scope = RequestScope.withoutDeadline()) {
       var stream = new WatchStream(observer, scope, Runnable::run,
-          timers(periodicTick, 1_000), () -> CompletableFuture.completedFuture(session),
+          WatchTimerFixtures.captureScheduledTick(periodicTick, 1_000), () -> CompletableFuture.completedFuture(session),
           CLUSTER_ID, MEMBER_ID, 1 << 20, 1_000);
       stream.onNext(createRequest(-1, key, new byte[0], 0, false, true, false));
       session.revision = 5;
@@ -925,7 +925,7 @@ class WatchStreamTest {
 
     try (var scope = RequestScope.withoutDeadline()) {
       var stream = new WatchStream(observer, scope, Runnable::run,
-          timers(periodicTick, 1_000), () -> CompletableFuture.completedFuture(session),
+          WatchTimerFixtures.captureScheduledTick(periodicTick, 1_000), () -> CompletableFuture.completedFuture(session),
           CLUSTER_ID, MEMBER_ID, 1 << 20, 1_000);
       stream.onNext(createRequest(40, new byte[] {1}, new byte[0], 0, false, true, false));
       stream.onNext(createRequest(41, new byte[] {2}, new byte[0], 9, false, true, false));
@@ -2208,19 +2208,6 @@ class WatchStreamTest {
     ScheduledFuture<?> future = mock(ScheduledFuture.class);
     doAnswer(invocation -> future).when(timers)
         .schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
-    return timers;
-  }
-
-  private static ScheduledExecutorService timers(
-      AtomicReference<Runnable> periodicTick, long periodicDelayMillis) {
-    ScheduledExecutorService timers = mock(ScheduledExecutorService.class);
-    ScheduledFuture<?> future = mock(ScheduledFuture.class);
-    doAnswer(invocation -> {
-      Runnable task = invocation.getArgument(0);
-      long delay = invocation.getArgument(1);
-      if (delay == periodicDelayMillis) periodicTick.set(task);
-      return future;
-    }).when(timers).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
     return timers;
   }
 

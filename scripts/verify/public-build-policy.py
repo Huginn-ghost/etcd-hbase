@@ -474,6 +474,8 @@ def _maven_orchestration_policy(jobs):
 def _maven_group_job_policy(group, job_id, block):
     m5_dependencies = {"j56_2": ("j56",), "j56_3": ("j56", "j56_2")}
     dependency = m5_dependencies.get(job_id) if group == "m5" else None
+    if group == "m3":
+        dependency = ("shared-go",)
     condition_match = re.search(r"^    if: (.+)$", block, re.MULTILINE)
     condition = condition_match.group(1) if condition_match else ""
     needs_match = re.search(r"^    needs:\n((?:      - [^\n]+\n)+)", block, re.MULTILINE)
@@ -489,6 +491,25 @@ def _maven_group_job_policy(group, job_id, block):
     selection_condition = f"contains(fromJSON(inputs.selected_tasks), '{selected_task}')" if selected_task else None
     dependency_conditions = (("success()", *(f"needs.{name}.result == 'success'" for name in dependency))
                              if dependency else ())
+    if group == "m3":
+        dependency_conditions = (
+            "(needs.shared-go.result == 'success' || needs.shared-go.result == 'skipped')",
+        )
+        required += (
+            "          artifact-ids: ${{ needs.shared-go.outputs.artifact_id }}\n",
+            "          M3_SHARED_GO_REPORT_DIR: ${{ needs.shared-go.result == 'success'",
+        )
+    shard_job = {
+        ("m3", "j28-history"): ("parallel_j28", '["baseline","failover"]', "J28_SHARD", "j28"),
+        ("m4", "j43"): ("parallel_j43", '["revoke","load"]', "J43_SHARD", "j43"),
+    }.get((group, job_id))
+    if shard_job:
+        parallel_input, shards, shard_env, shard_option = shard_job
+        required += (
+            "      fail-fast: false\n",
+            f"        shard: ${{{{ fromJSON(inputs.{parallel_input} && '{shards}' || '[\"full\"]') }}}}\n",
+            f'--{shard_option}-shard "${shard_env}"',
+        )
     gate = block.find(MAVEN_PREPARATION_GATE)
     restore = block.find(MAVEN_RESTORE_ACTION)
     checkout = block.find("uses: actions/checkout@")
@@ -690,8 +711,10 @@ def ci_orchestration_policy(root, content=None):
         raise ValueError("shared test job must run focused suites and its selected provider checks")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]
+        dependencies = "[plan, maven-dependencies, shared-unit-tests, j11]" if job_id == "m1" else (
+            "[plan, maven-dependencies, shared-unit-tests]")
         required = (
-            "    needs: [plan, maven-dependencies, shared-unit-tests]\n",
+            f"    needs: {dependencies}\n",
             "needs.plan.result == 'success'",
             "needs.maven-dependencies.result == 'success'",
             "needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result",
@@ -711,10 +734,26 @@ def ci_orchestration_policy(root, content=None):
                 or "maven_preparation_result:" in independent):
             raise ValueError(f"{job_id} must run only when selected and independently of Maven preparation")
 
+    _shared_storage_validation_policy(root, jobs)
+
+    for group in ("m3", "m4"):
+        workflow = (root / CI_WORKFLOW_CALLS[group]).read_text()
+        consumers = workflow_job_blocks(workflow)
+        if ("unit_test_provider: ${{ needs.plan.outputs.unit_test_provider }}" not in jobs[group]
+                or any("CI_FULL_UNIT_PROVIDER: ${{ inputs.unit_test_provider }}" not in block
+                       for block in consumers.values() if f"scripts/verify/{group}.sh" in block)):
+            raise ValueError(f"{group} must derive its complete UT provider from the CI plan")
+
     m5 = jobs["m5"]
     if "      packaged_tests: " + dollar + "{{ needs.plan.outputs.packaged_tests }}\n" not in m5:
         raise ValueError("M5 must receive the planned packaged test list")
     m5_workflow = workflow_job_blocks((root / CI_WORKFLOW_CALLS["m5"]).read_text())
+    j52 = m5_workflow["j52"]
+    if ("""shard: ${{ fromJSON(inputs.parallel_j52 && inputs.stage_tests == '[]' && '["storage","physical","recovery"]' || '["full"]') }}"""
+            not in j52 or "fail-fast: false" not in j52 or 'J52_SHARD: ${{ matrix.shard }}' not in j52
+            or "parallel_j52: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}" not in m5
+            or '--j52-shard "$J52_SHARD"' not in j52):
+        raise ValueError("J52 must execute all registered shards or use the full runner for additional suites")
     packaged_job = m5_workflow["j56_3"]
     if ("PACKAGED_TESTS: " + dollar + "{{ inputs.packaged_tests }}" not in packaged_job
             or "--j56-package-root" not in packaged_job
@@ -746,6 +785,24 @@ def ci_orchestration_policy(root, content=None):
         "stage_candidate_gate": True,
         "j09_independent": True,
     }
+
+
+def _shared_storage_validation_policy(root, jobs):
+    j11 = (root / CI_WORKFLOW_CALLS["j11"]).read_text()
+    m1 = (root / CI_WORKFLOW_CALLS["m1"]).read_text()
+    if ("verify_m1: ${{ contains(fromJSON(needs.plan.outputs.groups), 'm1') }}" not in jobs["j11"]
+            or "reuse_j11: ${{ contains(fromJSON(needs.plan.outputs.groups), 'j11') }}" not in jobs["m1"]
+            or "j11_result: ${{ needs.j11.result }}" not in jobs["m1"]
+            or "m1_checkout: ${{ needs.j11.outputs.m1_checkout }}" not in jobs["m1"]
+            or "value: ${{ jobs.storage.outputs.m1_checkout }}" not in j11
+            or "m1_checkout: ${{ steps.combined.outputs.m1_checkout }}" not in j11
+            or 'bash scripts/verify/j11.sh --with-m1' not in j11
+            or 'if: ${{ !cancelled() && !inputs.reuse_j11 }}' not in m1
+            or 'if: ${{ !cancelled() && inputs.reuse_j11 }}' not in m1
+            or 'J11_RESULT: ${{ inputs.j11_result }}' not in m1
+            or 'M1_CHECKOUT: ${{ inputs.m1_checkout }}' not in m1
+            or 'test "$J11_RESULT" = success && test "$M1_CHECKOUT" = "$GITHUB_SHA"' not in m1):
+        raise ValueError("M1 must run independently or require the combined report for this checkout")
 
 
 def maven_cache_warm_schedule_policy(root=ROOT, content=None):

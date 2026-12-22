@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -27,10 +28,45 @@ RUNNER_PATTERNS = {
 }
 
 
+# These independent IT suites have reviewed consumers. Their profiles run
+# the complete classes and validate their evidence on the real backend.
+EXACT_STAGE_TEST_TASKS = {
+    "io.etcdhbase.server.M3DeleteRpcIT": ("m3", {"J33", "J34", "J35"}),
+    "io.etcdhbase.server.M3HistoryFailoverIT": ("m3", {"J28.2"}),
+    "io.etcdhbase.server.M3NestedRpcIT": ("m3", {"J32"}),
+    "io.etcdhbase.server.M3PutRpcIT": ("m3", {"J30"}),
+    "io.etcdhbase.server.M3RangeComparisonIT": ("m3", {"J34", "J35"}),
+    "io.etcdhbase.server.M3HistoryRpcIT": ("m3", {"J28.2"}),
+    "io.etcdhbase.server.M3RangeRpcIT": ("m3", {"J34", "J35"}),
+    "io.etcdhbase.server.M3SortComparisonIT": ("m3", {"J35"}),
+    "io.etcdhbase.server.M3TxnCommitIT": ("m3", {"J28.2", "J31", "J32", "J33", "J34", "J35"}),
+    "io.etcdhbase.server.M3WorksetIT": ("m3", {"J32", "J33", "J34", "J35"}),
+    "io.etcdhbase.server.M4LeaseBindingRpcIT": ("m4", {"J41"}),
+    "io.etcdhbase.server.M4LeaseKeepAliveRpcIT": ("m4", {"J42", "J43"}),
+    "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),
+    "io.etcdhbase.server.M4WatchRpcIT": ("m4", {"J46", "J47"}),
+}
+
+
+# These package-private fixtures are constructed only by repository tests.
+# A new caller outside the supported Maven suites restores the original gate.
+SCOPABLE_TEST_FIXTURES = frozenset({
+    "admin/src/test/java/io/etcdhbase/admin/TableGroupPlanFixtures.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupCommitFixtures.java",
+    "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestFixtures.java",
+    "core/src/test/java/io/etcdhbase/core/scan/ScanFixtures.java",
+    "server/src/test/java/io/etcdhbase/server/commit/WatchTimerFixtures.java",
+    "server/src/test/java/io/etcdhbase/server/config/RuntimeConfigurationFixtures.java",
+})
+
+
 class JavaTest(NamedTuple):
     module: str
     runner: str
     classname: str
+
+
+J57_EXPORT_TEST = JavaTest("server", "failsafe", "io.etcdhbase.admin.backup.BackupSnapshotExportRunIT")
 
 
 class MavenIncludes:
@@ -128,12 +164,29 @@ def renamed_tests(root: Path, base: str, head: str) -> dict[str, str]:
 def referenced_by_other_test(root: Path, test: JavaTest, source_path: str) -> bool:
     class_name = test.classname.rsplit(".", 1)[-1]
     token = re.compile(rf"\b{re.escape(class_name)}\b")
-    for module in maven_modules(root):
+    modules = maven_modules(root)
+    for module in modules:
         for source in (root / module / "src/test").rglob("*.java"):
-            if source.relative_to(root).as_posix() == source_path:
+            relative = source.relative_to(root).as_posix()
+            if relative == source_path:
                 continue
-            if source.is_symlink() or token.search(source.read_text(encoding="utf-8")):
+            if source.is_symlink():
                 return True
+            content = source.read_text(encoding="utf-8")
+            if not token.search(content):
+                continue
+            if source.stem == class_name:
+                # A different package can declare the same simple test name.
+                # Keep imports, qualified references and any other mentions conservative.
+                other = discover_test(root, relative, modules)
+                declaration = re.search(
+                    rf"(?m)^\s*(?:public\s+)?(?:final\s+)?class\s+({re.escape(class_name)})\b",
+                    content,
+                )
+                if (other and other.classname != test.classname and declaration
+                        and len(list(token.finditer(content))) == 1):
+                    continue
+            return True
     return False
 
 
@@ -177,6 +230,20 @@ def existing_runner_covers_full_suite(path: str, test: JavaTest, includes: Maven
     return False
 
 
+def has_exact_stage_route(root: Path, path: str, test: JavaTest, includes: MavenIncludes,
+                          routes: set[tuple[str, str]]) -> bool:
+    registration = EXACT_STAGE_TEST_TASKS.get(test.classname)
+    if test.module != "server" or registration is None:
+        return False
+    group, tasks = registration
+    if routes != {(group, task) for task in tasks}:
+        return False
+    profile_overrides = {"J28.2": "m3-j28-history-public", "J30": "m3-public"}
+    expected_profiles = {profile_overrides.get(task, f"{group}-{task.lower()}-public") for task in tasks}
+    return (includes.profiles(path, test.module, test.runner) == expected_profiles
+            and not referenced_by_other_test(root, test, path))
+
+
 def discover_direct_tests(
     root: Path, paths: list[str], modules: set[str], includes: MavenIncludes,
     renames: dict[str, str], focused: dict[JavaTest, set[str]],
@@ -197,7 +264,8 @@ def discover_direct_tests(
                 stage_checks.add(("m5", "J56.3"))
                 packaged.setdefault(test, set()).add("changed-packaged-integration-test")
             elif existing_runner_covers_full_suite(path, test, includes, routes):
-                pass
+                if has_exact_stage_route(root, path, test, includes, routes):
+                    covered.add(path)
             elif routes and all((group == "m5" and task in {"J50", "J52", "J53", "J54", "J55", "J57"})
                                 or group == "j36-proof" for group, task in routes):
                 stage_tests.setdefault(test, set()).add("changed-integration-test")
@@ -221,11 +289,66 @@ def plan_entries(tests: dict[JavaTest, set[str]]) -> list[dict[str, str]]:
             for test, reasons in sorted(tests.items())]
 
 
+def single_modified_path(root: Path, base: str, path: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+        return False
+    diff = subprocess.run(
+        ["git", "diff", "--name-status", "--no-renames", "-z", f"{base}..HEAD", "--"],
+        cwd=root, capture_output=True, check=False,
+    )
+    return diff.returncode == 0 and diff.stdout == b"M\0" + os.fsencode(path) + b"\0"
+
+
+def fixture_consumers(root: Path, path: str, base: str) -> set[JavaTest]:
+    """Find all test consumers of an audited fixture at both sides of a modification."""
+    if not single_modified_path(root, base, path):
+        return set()
+    modules = maven_modules(root)
+    includes = MavenIncludes(root)
+    pending = [path]
+    visited = {path}
+    suites = set()
+    while pending:
+        source = pending.pop()
+        matches = subprocess.run(
+            ["git", "grep", "-l", "-z", "-F", "-w", "-e", Path(source).stem, base, "HEAD", "--",
+             ":(glob)**/*.java", ":(glob)**/src/test/resources/**"],
+            cwd=root, capture_output=True, check=False,
+        )
+        if matches.returncode != 0:
+            return set()
+        for entry in matches.stdout.split(b"\0"):
+            if not entry:
+                continue
+            _, _, consumer = os.fsdecode(entry).partition(":")
+            if consumer in visited:
+                continue
+            visited.add(consumer)
+            if not TEST_PATH.fullmatch(consumer):
+                return set()
+            test = discover_test(root, consumer, modules)
+            if test:
+                if test.runner != "surefire" or includes.profiles(consumer, test.module, test.runner):
+                    return set()
+                suites.add(test)
+            elif consumer not in SCOPABLE_TEST_FIXTURES:
+                return set()
+            pending.append(consumer)
+    return suites
+
+
 def plan_tests(root: Path, paths: list[str], base: str, head: str) -> Plan:
     if not (root / "pom.xml").is_file():
         return Plan([], set(), set(), [], [])
     if not any(TEST_PATH.fullmatch(path) for path in paths):
         return Plan([], set(), set(), [], [])
+
+    if len(paths) == 1 and paths[0] in SCOPABLE_TEST_FIXTURES:
+        fixture = paths[0]
+        suites = fixture_consumers(root, fixture, base)
+        if suites:
+            tests = {suite: {f"shared-fixture:{fixture}"} for suite in suites}
+            return Plan(plan_entries(tests), {fixture}, set(), [], [])
 
     modules = maven_modules(root)
     includes = MavenIncludes(root)
@@ -262,6 +385,8 @@ def required_runtime_profiles(root: Path, plan: list[dict[str, str]]) -> set[str
         path = f'{entry["module"]}/src/test/java/{entry["classname"].replace(".", "/")}.java'
         suite = JavaTest(entry["module"], entry["runner"], entry["classname"])
         routes = includes.routes(suite)
+        if suite == J57_EXPORT_TEST:
+            profiles.add("j57.3-backup-export-it")
         if ("m5", "J56.2") in routes or ("m5", "J56.3") in routes:
             profiles.add("m5-j56.2-public")
     return profiles
