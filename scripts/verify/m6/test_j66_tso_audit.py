@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -27,8 +27,10 @@ var ErrPermissionDenied = errors.New("PERMISSION_DENIED")
 var ErrCanceled = errors.New("CANCELED")
 
 func TestOnlyMissingKeyCanInitialize(t *testing.T) {
-    if err := InitTimestamp(ErrIoKeyNotFound); err != nil {
-        t.Fatalf("missing key should initialize as empty: %v", err)
+    writes := 0
+    save := func() { writes++ }
+    if err := InitTimestamp(ErrIoKeyNotFound, save); err != nil || writes != 1 {
+        t.Fatalf("missing key should initialize once: writes=%d err=%v", writes, err)
     }
     backendErrors := []error{
         ErrUnavailable,
@@ -38,8 +40,12 @@ func TestOnlyMissingKeyCanInitialize(t *testing.T) {
         ErrCanceled,
     }
     for _, backendErr := range backendErrors {
-        if err := InitTimestamp(backendErr); !errors.Is(err, backendErr) {
+        writes = 0
+        if err := InitTimestamp(backendErr, save); !errors.Is(err, backendErr) {
             t.Errorf("backend error %v must propagate, got %v", backendErr, err)
+        }
+        if writes != 0 {
+            t.Errorf("failed load must not write a new window: writes=%d", writes)
         }
     }
 }
@@ -54,9 +60,13 @@ func loadTimestamp(err error) (int, error) {
     return 1, nil
 }
 
-func InitTimestamp(loadErr error) error {
+func InitTimestamp(loadErr error, save func()) error {
     _, err := loadTimestamp(loadErr)
-    return err
+    if err != nil {
+        return err
+    }
+    save()
+    return nil
 }
 """
 
@@ -77,9 +87,13 @@ func loadTimestamp(err error) (int, error) {
     return 1, nil
 }
 
-func InitTimestamp(loadErr error) error {
+func InitTimestamp(loadErr error, save func()) error {
     _, err := loadTimestamp(loadErr)
-    return err
+    if err != nil {
+        return err
+    }
+    save()
+    return nil
 }
 """
 
@@ -141,14 +155,25 @@ func loadTimestamp(err error) (int, error) {
 
         self.assertFalse(result["swallows_backend_error"])
 
+    def test_unverified_files_are_not_classified(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sample.go").write_text(BEFORE_PATCH, encoding="utf-8")
+            target = audit.AuditTarget("sample", "sample", ("sample.go",), "loadTimestamp", "review")
+            unverified = audit._audit_target(root, target, {})
+            self.assertEqual("partial_unbaselined_sources", unverified["assessment"])
+            self.assertEqual([], unverified["code_points_found"])
+            digest = hashlib.sha256(BEFORE_PATCH.encode()).hexdigest()
+            verified = audit._audit_target(root, target, {"sample.go": digest})
+            self.assertEqual(["loadTimestamp"], verified["code_points_found"])
+            with self.assertRaisesRegex(audit.AuditError, "digest mismatch"):
+                audit._audit_target(root, target, {"sample.go": "0" * 64})
+
     def test_go_fixture_fails_before_and_passes_after_minimal_fix(self) -> None:
         with tempfile.TemporaryDirectory(prefix="j66-tso-fixture-") as temporary_directory:
             fixture = Path(temporary_directory)
-            temporary_build = fixture / "go-tmp"
-            go_cache = fixture / "go-cache"
-            temporary_build.mkdir()
-            go_cache.mkdir()
-            environment = os.environ | {"GOTMPDIR": str(temporary_build), "GOCACHE": str(go_cache)}
+            go = REPOSITORY_ROOT / "scripts/dev/go-j03.sh"
+            command = [str(go), "-C", str(fixture), "test", "-count=1", "./..."]
             (fixture / "go.mod").write_text("module example.test/tsofixture\n\ngo 1.21\n", encoding="utf-8")
             (fixture / "tso.go").write_text(
                 BEFORE_PATCH.replace("package tsofixture", "package tsofixture\n\nimport \"errors\"\n\nvar ErrIoKeyNotFound = errors.New(\"key not found\")"),
@@ -157,9 +182,8 @@ func loadTimestamp(err error) (int, error) {
             (fixture / "tso_test.go").write_text(GO_TEST, encoding="utf-8")
 
             before = subprocess.run(
-                ["go", "test", "-count=1", "./..."],
-                cwd=fixture,
-                env=environment,
+                command,
+                timeout=100,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -176,9 +200,8 @@ func loadTimestamp(err error) (int, error) {
                 encoding="utf-8",
             )
             after = subprocess.run(
-                ["go", "test", "-count=1", "./..."],
-                cwd=fixture,
-                env=environment,
+                command,
+                timeout=100,
                 check=False,
                 capture_output=True,
                 text=True,

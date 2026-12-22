@@ -269,55 +269,78 @@ def _unassessed_findings() -> list[dict[str, Any]]:
     ]
 
 
-def _audit_target(source: Path, target: AuditTarget, file_digests: dict[str, str]) -> dict[str, Any]:
-    paths = _source_paths(source, target)
-    snippets: list[tuple[str, str, str]] = []
-    digest_gaps: list[str] = []
+def _verified_sources(
+    source: Path, paths: list[str], file_digests: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    verified = {}
+    digest_gaps = []
     for relative_path in paths:
-        source_file = source / relative_path
-        if not source_file.is_file():
-            if relative_path in BASELINE_TARGETS:
-                raise AuditError(f"required audit source is missing: {relative_path}")
-            continue
         expected_digest = file_digests.get(relative_path)
         if expected_digest is None:
             digest_gaps.append(relative_path)
-        elif sha256_file(source_file) != expected_digest:
-            raise AuditError(f"source digest mismatch: {relative_path}")
+            continue
+        source_file = source / relative_path
+        if source_file.is_symlink() or not source_file.is_file():
+            raise AuditError(f"required audit source is missing or invalid: {relative_path}")
         try:
-            source_text = source_file.read_text(encoding="utf-8")
+            contents = source_file.read_bytes()
+            if hashlib.sha256(contents).hexdigest() != expected_digest:
+                raise AuditError(f"source digest mismatch: {relative_path}")
+            verified[relative_path] = contents.decode("utf-8")
         except (OSError, UnicodeError) as error:
-            raise AuditError(f"unable to read audit source {relative_path}: {error}") from error
-        for function_name, function_text in _function_blocks(source_text):
-            if re.search(target.function_pattern, function_name, re.IGNORECASE):
-                snippets.append((relative_path, function_name, function_text))
+            raise AuditError(f"unable to read audit source: {relative_path}") from error
+    return verified, digest_gaps
 
-    classifications = [analyze_error_handling(text) for _, _, text in snippets]
-    distinguishes = any(item["distinguishes_key_not_found_from_io_error"] for item in classifications)
-    swallows = any(item["swallows_backend_error"] for item in classifications)
+
+def _classify_functions(
+    sources: dict[str, str], pattern: str,
+) -> list[tuple[str, dict[str, bool]]]:
+    selector = re.compile(pattern, re.IGNORECASE)
+    return [
+        (function_name, analyze_error_handling(function_text))
+        for source_text in sources.values()
+        for function_name, function_text in _function_blocks(source_text)
+        if selector.search(function_name)
+    ]
+
+
+def _summarize_classification(
+    target: AuditTarget, classifications: list[tuple[str, dict[str, bool]]], digest_gaps: list[str],
+) -> dict[str, Any]:
+    distinguishes = any(item["distinguishes_key_not_found_from_io_error"] for _, item in classifications)
+    swallows = any(item["swallows_backend_error"] for _, item in classifications)
     if digest_gaps:
         assessment = "partial_unbaselined_sources"
         risk_level = "unassessed"
-        disposition = f"Add approved J00 digests before attesting this scan; paths without digests: {', '.join(digest_gaps)}."
-    elif not snippets:
+        disposition = "Add approved J00 digests to assess the remaining source files."
+    elif not classifications:
         assessment = "no_matching_code_point"
-        risk_level = "medium"
+        risk_level = "unassessed"
         disposition = "Review the source selectors against this fixed checkout; no requested function matched."
     else:
         assessment = "audited"
         risk_level = "high" if swallows else "low" if distinguishes else "medium"
-        disposition = target.disposition if swallows or not distinguishes else "Keep the explicit missing-key exception and propagate other errors."
+        disposition = target.disposition
     return {
-        "target_id": target.target_id,
-        "source_point": target.label,
-        "source_files": paths,
-        "digest_unavailable_for": digest_gaps,
-        "code_points_found": [function_name for _, function_name, _ in snippets],
+        "code_points_found": [name for name, _ in classifications],
         "assessment": assessment,
         "distinguishes_key_not_found_from_io_error": distinguishes,
         "swallows_backend_error": swallows,
         "risk_level": risk_level,
         "proposed_disposition": disposition,
+    }
+
+
+def _audit_target(source: Path, target: AuditTarget, file_digests: dict[str, str]) -> dict[str, Any]:
+    paths = _source_paths(source, target)
+    verified, digest_gaps = _verified_sources(source, paths, file_digests)
+    classifications = _classify_functions(verified, target.function_pattern)
+    return {
+        "target_id": target.target_id,
+        "source_point": target.label,
+        "source_files": paths,
+        "digest_unavailable_for": digest_gaps,
+        **_summarize_classification(target, classifications, digest_gaps),
     }
 
 
@@ -433,13 +456,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             "- `internal/allocator/` 在 J00 文件摘要表中没有条目；审计器会显示摘要覆盖缺口，不将该扫描当作已认证结果。",
             "- DEC-M6-1 尚未批准；本报告不宣称 R08 已关闭。",
             "",
+            "**表 1 固定源码的审计结果**",
+            "",
             *rows,
-            "",
-            "## 结构化结果",
-            "",
-            "```json",
-            json.dumps(report, ensure_ascii=False, indent=2),
-            "```",
             "",
             "源码 checkout 不存在或无法通过固定版本与摘要校验时，结果必须保持 `not_run` / `partial`，不得推断源码结论。",
             "",
