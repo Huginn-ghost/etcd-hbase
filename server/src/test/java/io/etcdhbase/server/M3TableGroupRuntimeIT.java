@@ -678,6 +678,14 @@ class M3TableGroupRuntimeIT {
       var failure = assertThrows(M3TableGroupRuntime.StartupException.class, () ->
           M3TableGroupRuntime.open(plan, activation("1"), RESOURCES, provider, identity, budgets, scans, startup));
       failure.cleanup().toCompletableFuture().get(30, TimeUnit.SECONDS);
+      var diagnostic = RuntimeServer.failureDiagnostic(
+          new IOException("M3 table-group activation failed: private path, address and credential", failure));
+      assertTrue(diagnostic.startsWith("runtime server failed classes=[java.io.IOException,"
+          + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException"), diagnostic);
+      assertTrue(diagnostic.endsWith("category=startup"), diagnostic);
+      assertFalse(diagnostic.contains("private path"), diagnostic);
+      assertTrue(RuntimeServer.failureDiagnostic(new CompletionException(failure))
+          .endsWith("category=startup"));
       assertEquals(0, budgets.snapshot().reservedBytes());
       assertEquals(0, budgets.snapshot().allocatedBytes());
       try (var check = RequestScope.withTimeout(Duration.ofSeconds(10))) {

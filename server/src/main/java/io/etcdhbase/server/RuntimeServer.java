@@ -25,15 +25,19 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.stream.Stream;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
   private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
+  private static final int MAX_FAILURE_CAUSE_DEPTH = 8;
   static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
   static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
 
@@ -492,30 +496,33 @@ public final class RuntimeServer implements AutoCloseable {
       return 2;
     } catch (IOException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-      System.err.println("runtime server failed classes=[" + safeFailureClasses(failure)
-          + "] category=" + failureCategory(failure));
+      System.err.println(failureDiagnostic(failure));
       return 1;
     }
   }
 
-  static String safeFailureClasses(Throwable failure) {
-    java.util.List<String> classes = new java.util.ArrayList<>();
-    for (int depth = 0; failure != null && depth < 8; depth++, failure = failure.getCause()) {
-      String name = failure.getClass().getName();
+  static String failureDiagnostic(Throwable failure) {
+    var causes = Stream.iterate(failure, Objects::nonNull, Throwable::getCause)
+        .limit(MAX_FAILURE_CAUSE_DEPTH).toList();
+    var classes = new ArrayList<String>();
+    for (Throwable cause : causes) {
+      String name = cause.getClass().getName();
       if (name.matches("(?:java|javax|jdk|sun|com|org|io)\\.[A-Za-z0-9_$.]+")
           && (name.endsWith("Exception") || name.endsWith("Error"))) {
         classes.add(name);
       }
     }
-    return classes.isEmpty() ? "unknown" : String.join(",", classes);
+    String classNames = classes.isEmpty() ? "unknown" : String.join(",", classes);
+    return "runtime server failed classes=[" + classNames + "] category="
+        + failureCategory(failure, causes);
   }
 
-  private static String failureCategory(Throwable failure) {
-    if (failure instanceof M3TableGroupRuntime.StartupException) {
+  private static String failureCategory(Throwable failure, List<Throwable> causes) {
+    if (causes.stream().anyMatch(M3TableGroupRuntime.StartupException.class::isInstance)) {
       return "startup";
     }
-    if (failure instanceof java.util.concurrent.CompletionException
-        || failure instanceof java.util.concurrent.ExecutionException) {
+    if (causes.stream().anyMatch(
+        cause -> cause instanceof CompletionException || cause instanceof ExecutionException)) {
       return "completion";
     }
     if (failure instanceof IOException) return "io";
