@@ -72,6 +72,7 @@ import io.etcdhbase.server.auth.AuthenticateRpcHandler;
 import io.etcdhbase.server.auth.AuthStatusRpcHandler;
 import io.etcdhbase.server.auth.J50DeploymentBindingAuthorizer;
 import io.etcdhbase.server.membership.DeploymentBindingLifecycle;
+import io.etcdhbase.server.FailureCauseChain;
 import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
 import io.etcdhbase.spi.identity.BackendIdentityProvider;
@@ -1535,7 +1536,18 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   /** Bounded startup stage for safe operator diagnostics. */
   public enum StartupFailure {
     UNSPECIFIED,
-    ACTIVATION
+    ACTIVATION,
+    ACTIVATION_TIMEOUT;
+
+    static StartupFailure forCause(Throwable failure) {
+      for (Throwable cause : FailureCauseChain.from(failure)) {
+        if (cause instanceof BackendIdentityException identity) {
+          return identity.reason() == BackendIdentityException.Reason.TIMEOUT
+              ? ACTIVATION_TIMEOUT : ACTIVATION;
+        }
+      }
+      return UNSPECIFIED;
+    }
   }
 
   /** Startup failed; callers retain the factory until this completion has settled successfully. */
@@ -1549,8 +1561,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
       this.pending = pending;
-      this.reason = cause instanceof BackendIdentityException
-          ? StartupFailure.ACTIVATION : StartupFailure.UNSPECIFIED;
+      this.reason = StartupFailure.forCause(cause);
     }
 
     public StartupFailure reason() { return reason; }

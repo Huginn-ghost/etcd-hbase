@@ -22,6 +22,7 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -268,15 +269,42 @@ class RuntimeServerTest {
   @Test
   void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
     var startup = M3TableGroupRuntimeStartupFixture.startup(
-        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+        new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
     String diagnostic = RuntimeServer.failureDiagnostic(
         new IOException("private wrapper", new ExecutionException("private completion", startup)));
+    List<String> tokens = List.of(diagnostic.split(" "));
+
     assertEquals("runtime server failed classes=[java.io.IOException,"
         + "java.util.concurrent.ExecutionException,"
         + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,"
         + "io.etcdhbase.spi.identity.BackendIdentityException]"
-        + " cause=BackendIdentityException identity_reason=TIMEOUT"
+        + " cause=BackendIdentityException identity_reason=INSUFFICIENT_PERMISSION"
         + " startup_failure=ACTIVATION category=startup", diagnostic);
+    assertTrue(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
+    assertFalse(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
+  @Test
+  void reportsNestedIdentityTimeoutAsTheActivationTimeoutStage() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new IOException(
+            "inner-sensitive",
+            new ExecutionException(
+                "middle-sensitive",
+                new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
+    List<String> tokens = List.of(diagnostic.split(" "));
+
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,"
+        + "java.io.IOException,java.util.concurrent.ExecutionException,"
+        + "io.etcdhbase.spi.identity.BackendIdentityException]"
+        + " cause=BackendIdentityException identity_reason=TIMEOUT"
+        + " startup_failure=ACTIVATION_TIMEOUT category=startup", diagnostic);
+    assertTrue(tokens.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
+    assertFalse(tokens.contains("startup_failure=ACTIVATION"), diagnostic);
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
   @Test
