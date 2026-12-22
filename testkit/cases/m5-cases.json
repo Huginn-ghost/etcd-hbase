@@ -3,27 +3,79 @@
   "tasks": [
     {
       "id": "J50",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j50",
+          "selector": "public-j50",
+          "requirements": [
+            "authenticated-identity",
+            "two-processes",
+            "restart-and-shutdown"
+          ]
+        }
+      ]
     },
     {
       "id": "J51",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j51",
+          "selector": "public-j51",
+          "requirements": []
+        }
+      ]
     },
     {
       "id": "J52",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j52",
+          "selector": "public-j52",
+          "requirements": [
+            "history-table-layout",
+            "native-cell-versions-layout",
+            "garbage-collection"
+          ]
+        }
+      ]
     },
     {
       "id": "J53",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j53",
+          "selector": "public-j53",
+          "requirements": [
+            "garbage-collection"
+          ]
+        }
+      ]
     },
     {
       "id": "J54",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j54",
+          "selector": "public-j54",
+          "requirements": []
+        }
+      ]
     },
     {
       "id": "J55",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j55",
+          "selector": "public-j55",
+          "requirements": []
+        }
+      ]
     },
     {
       "id": "J56",
@@ -31,7 +83,19 @@
     },
     {
       "id": "J57",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j57",
+          "selector": "public-j57",
+          "requirements": [
+            "backup",
+            "restore",
+            "history-table-layout",
+            "native-cell-versions-layout"
+          ]
+        }
+      ]
     },
     {
       "id": "J58",

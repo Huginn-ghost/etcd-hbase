@@ -426,7 +426,7 @@ class RegistryTest(unittest.TestCase):
                     m5.validate_registry_document(registry)
 
     def test_repository_j59_selector_binds_only_the_real_receipt_matrix(self):
-        registry = m5.read_json(m5.REGISTRY)
+        registry = m5.expand_maven_profiles(m5.REPOSITORY, m5.read_json(m5.REGISTRY))
         selector = m5.read_json(m5.SELECTOR_ROOT / "J59.json")
         profiles = m5.validate_task_selector(registry, "J59", selector)
         profile = next(task for task in registry["tasks"] if task["id"] == "J59")["profiles"][0]

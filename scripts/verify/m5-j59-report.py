@@ -21,6 +21,7 @@ import time
 import xml.etree.ElementTree as ET
 
 import j59_3_e2e as j59_verifier
+from m5_profile_registry import MAVEN_PRODUCER, expand_maven_profiles, task_selector_path
 from m5_j59_evidence import validate_runtime_package, validate_runtime_package_summary
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -301,17 +302,37 @@ def validate_task_selector(registry, task_id, selector_document):
     return profile_selectors
 
 
+def generated_maven_selector(registry, task_id):
+    task = next(item for item in registry["tasks"] if item["id"] == task_id)
+    return {
+        "schema": TASK_SELECTOR_SCHEMA, "task": task_id,
+        "selectors": {
+            profile["selector"]: [
+                {"suite": suite["name"], "test": test}
+                for suite in sorted(profile["suites"], key=lambda item: item["name"])
+                for test in sorted(suite["tests"])
+            ]
+            for profile in task["profiles"]
+        },
+    }
+
+
 def load_task_selector(registry, task_id, *, require_committed=False):
     if not isinstance(task_id, str) or task_id not in TASKS:
         raise ValueError("selector task is not registered")
-    relative = f"testkit/cases/m5/{task_id}.json"
-    selector_path = SELECTOR_ROOT / f"{task_id}.json"
+    relative = task_selector_path(registry, task_id)
+    selector_path = (REPOSITORY / relative if relative == "scripts/verify/j57-task.json"
+                     else SELECTOR_ROOT / Path(relative).name)
     current = REPOSITORY
     for component in PurePosixPath(relative).parts:
         current = current / component
         if current.is_symlink():
             raise ValueError("task selector path is linked")
-    selector_document = read_json(selector_path)
+    task = next(item for item in registry["tasks"] if item["id"] == task_id)
+    maven_profile = any((profile["producer"] or {}).get("path") == MAVEN_PRODUCER
+                        for profile in task["profiles"])
+    selector_document = (generated_maven_selector(registry, task_id) if maven_profile
+                         else read_json(selector_path))
     data = selector_path.read_bytes()
     profiles = validate_task_selector(registry, task_id, selector_document)
     if require_committed:
@@ -737,7 +758,7 @@ def validate_suite(data, suite, run_id, commit, task_id, profile_id, selector):
             or len(names) != len(set(names))
             or not set(suite["tests"]).issubset(names)):
         raise ValueError("suite has missing, empty, failed or skipped tests")
-    return counts["tests"]
+    return len(suite["tests"])
 
 
 def validate_image(data, layers, spec, image_digest, commit):
@@ -1109,7 +1130,7 @@ def main():
             raise ValueError("--task cannot be combined with task-input validation")
         if args.run_id is not None and args.validate_j59_3_evidence_root is None:
             raise ValueError("--run-id only applies to J59.3 evidence validation")
-        registry = read_json(REGISTRY)
+        registry = expand_maven_profiles(REPOSITORY, read_json(REGISTRY))
         if args.validate_registry:
             summary = pending_summary(registry)
         elif args.validate_task_contract is not None:
