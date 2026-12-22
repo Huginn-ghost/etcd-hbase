@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import re
 import math
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,15 @@ _SUPPORTED_KEYWORDS = {
     "minimum", "maximum", "items", "minItems", "maxItems", "allOf", "if", "then",
     "not", "anyOf",
 }
+_TYPE_CHECKS = {
+    "object": lambda item: isinstance(item, dict),
+    "array": lambda item: isinstance(item, list),
+    "string": lambda item: isinstance(item, str),
+    "boolean": lambda item: type(item) is bool,
+    "integer": lambda item: type(item) is int,
+    "number": lambda item: type(item) in (int, float),
+    "null": lambda item: item is None,
+}
 
 
 def _schema(kind: str) -> Mapping[str, Any]:
@@ -36,24 +45,8 @@ def _schema(kind: str) -> Mapping[str, Any]:
     return value
 
 
-def _matches_type(value: Any, expected: str) -> bool:
-    type_checks = {
-        "object": lambda item: isinstance(item, dict),
-        "array": lambda item: isinstance(item, list),
-        "string": lambda item: isinstance(item, str),
-        "boolean": lambda item: type(item) is bool,
-        "integer": lambda item: type(item) is int,
-        "number": lambda item: type(item) in (int, float),
-        "null": lambda item: item is None,
-    }
-    check = type_checks.get(expected)
-    if check is None:
-        raise M6VerificationError("M6 schema contains an unsupported type")
-    return check(value)
-
-
 def _resolve_reference(schema: Mapping[str, Any], reference: str) -> Mapping[str, Any]:
-    if not reference.startswith("#/"):
+    if not isinstance(reference, str) or not reference.startswith("#/"):
         raise M6VerificationError("external schema references are not allowed")
     current: Any = schema
     for part in reference[2:].split("/"):
@@ -66,9 +59,37 @@ def _resolve_reference(schema: Mapping[str, Any], reference: str) -> Mapping[str
     return current
 
 
-def _require_supported_rule(rule: Mapping[str, Any]) -> None:
-    if set(rule) - _SUPPORTED_KEYWORDS:
-        raise M6VerificationError("M6 schema contains an unsupported validation keyword")
+def _require_supported_rules(schema: Mapping[str, Any]) -> None:
+    # Check every branch before treating a validation error as a non-match.
+    pending: list[Any] = [schema]
+    checked: set[int] = set()
+    while pending:
+        rule = pending.pop()
+        if not isinstance(rule, dict):
+            raise M6VerificationError("M6 schema rule must be an object")
+        if id(rule) in checked:
+            continue
+        checked.add(id(rule))
+        if set(rule) - _SUPPORTED_KEYWORDS:
+            raise M6VerificationError("M6 schema contains an unsupported validation keyword")
+        if "type" in rule:
+            expected = rule["type"]
+            types = expected if isinstance(expected, list) else [expected]
+            if not types or any(not isinstance(name, str) or name not in _TYPE_CHECKS for name in types):
+                raise M6VerificationError("M6 schema contains an unsupported type")
+        for keyword in ("$defs", "properties"):
+            rules = rule.get(keyword, {})
+            if not isinstance(rules, dict):
+                raise M6VerificationError(f"M6 schema {keyword} must be an object")
+            pending.extend(rules.values())
+        for keyword in ("allOf", "anyOf"):
+            rules = rule.get(keyword, [])
+            if not isinstance(rules, list):
+                raise M6VerificationError(f"M6 schema {keyword} must be an array")
+            pending.extend(rules)
+        pending.extend(rule[keyword] for keyword in ("items", "not", "if", "then") if keyword in rule)
+        if "$ref" in rule:
+            pending.append(_resolve_reference(schema, rule["$ref"]))
 
 
 def _validate_scalar(value: Any, rule: Mapping[str, Any], location: str) -> None:
@@ -77,7 +98,7 @@ def _validate_scalar(value: Any, rule: Mapping[str, Any], location: str) -> None
     expected = rule.get("type")
     if expected is not None:
         types = expected if isinstance(expected, list) else [expected]
-        if not any(_matches_type(value, type_name) for type_name in types):
+        if not any(_TYPE_CHECKS[type_name](value) for type_name in types):
             raise M6VerificationError(f"{location} has an invalid type")
 
     if "const" in rule and value != rule["const"]:
@@ -144,25 +165,22 @@ def _validate_composition(
         if rule.get("anyOf"):
             raise M6VerificationError(f"{location} does not match any allowed shape")
 
-    for condition in rule.get("allOf", []):
-        branch = condition.get("if")
-        if branch is None:
-            _validate_value(value, condition, root, location)
-            continue
+    for nested_rule in rule.get("allOf", []):
+        _validate_value(value, nested_rule, root, location)
+
+    if "if" in rule and "then" in rule:
         try:
-            _validate_value(value, branch, root, location)
+            _validate_value(value, rule["if"], root, location)
         except M6VerificationError:
-            continue
-        then_rule = condition.get("then")
-        if then_rule is not None:
-            _validate_value(value, then_rule, root, location)
+            pass
+        else:
+            _validate_value(value, rule["then"], root, location)
 
 
 def _validate_value(
     value: Any, rule: Mapping[str, Any], root: Mapping[str, Any], location: str
 ) -> None:
     """Validate one value while dispatching scalar, collection and composition rules."""
-    _require_supported_rule(rule)
     reference = rule.get("$ref")
     if reference is not None:
         _validate_value(value, _resolve_reference(root, reference), root, location)
@@ -180,6 +198,7 @@ def validate_schema_document(document: Any, schema: Any, *, label: str) -> dict[
     if not isinstance(document, dict) or not isinstance(schema, dict):
         raise M6VerificationError(f"{label} document and schema must be JSON objects")
     require_non_sensitive(document)
+    _require_supported_rules(schema)
     _validate_value(document, schema, schema, label)
     return document
 

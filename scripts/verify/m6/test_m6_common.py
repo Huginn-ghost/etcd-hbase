@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -119,9 +122,11 @@ class FakeCommandRunner:
         self.namespace_labels = namespace_labels or {}
         self.pod_component = pod_component
         self.commands: list[list[str]] = []
+        self.timeouts: list[float] = []
 
     def run(self, command, *, timeout: float) -> CommandResult:
         self.commands.append(list(command))
+        self.timeouts.append(timeout)
         if "get" in command and "namespace" in command:
             response = {"metadata": {"name": "temporary", "labels": self.namespace_labels},
                         "status": {"phase": "Active"}}
@@ -146,6 +151,44 @@ class M6CommonTest(unittest.TestCase):
         with self.assertRaisesRegex(M6VerificationError, "invalid type"):
             validate_schema_document({"items": [1]}, schema, label="values")
 
+    def test_schema_conditions_use_the_same_rule_at_root_reference_and_all_of(self) -> None:
+        condition = {
+            "if": {"properties": {"flag": {"const": True}}, "required": ["flag"]},
+            "then": {"properties": {"value": {"minimum": 1}}, "required": ["value"]},
+        }
+        schemas = (
+            condition,
+            {"$defs": {"conditional": condition}, "$ref": "#/$defs/conditional"},
+            {"allOf": [condition]},
+        )
+        for schema in schemas:
+            with self.subTest(schema=schema):
+                for valid in ({"flag": True, "value": 1}, {"flag": False, "value": 0}):
+                    self.assertEqual(valid, validate_schema_document(valid, schema, label="values"))
+                with self.assertRaisesRegex(M6VerificationError, "outside its allowed range"):
+                    validate_schema_document({"flag": True, "value": 0}, schema, label="values")
+
+    def test_schema_rejects_unsupported_rules_even_when_a_branch_is_not_used(self) -> None:
+        unknown = {"else": {}}
+        for schema in (
+            {"allOf": [{"if": {"properties": {"flag": unknown}}, "then": {}}]},
+            {"if": {"required": ["missing"]}, "then": unknown},
+            {"anyOf": [{}, unknown]},
+            {"not": unknown},
+        ):
+            with self.subTest(schema=schema):
+                with self.assertRaisesRegex(M6VerificationError, "unsupported validation keyword"):
+                    validate_schema_document({"flag": True}, schema, label="values")
+
+    def test_schema_types_distinguish_booleans_from_numbers_and_reject_unknown_types(self) -> None:
+        for kind in ("integer", "number"):
+            schema = {"properties": {"value": {"type": kind}}}
+            self.assertEqual({"value": 1}, validate_schema_document({"value": 1}, schema, label="values"))
+            with self.assertRaisesRegex(M6VerificationError, "invalid type"):
+                validate_schema_document({"value": True}, schema, label="values")
+        schema = {"properties": {"value": {"type": ["integer", "unknown"]}}}
+        with self.assertRaisesRegex(M6VerificationError, "unsupported type"):
+            validate_schema_document({"value": 1}, schema, label="values")
 
     def test_safe_read_hash_and_atomic_json_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -385,15 +428,46 @@ class M6CommonTest(unittest.TestCase):
             wrong_component_cluster.milvus.kill_component_pod("proxy", "pod-1")
         self.assertFalse(any("delete" in command for command in wrong_component_runner.commands))
 
+    def test_all_log_controls_delegate_and_reject_calls_after_close(self) -> None:
+        runner = FakeCommandRunner()
+        cluster = ClusterHandle("temporary", "local-test-context", runner)
+        controls = (cluster.etcd_hbase, cluster.milvus, cluster.kafka)
+        log = CommandResult(0, b"ready password=secret-log-marker", b"")
+        with patch.object(runner, "run", return_value=log) as command:
+            for control in controls:
+                excerpt = control.collect_logs("pod-1", container="backend")
+                self.assertIn("ready", excerpt)
+                self.assertNotIn("secret-log-marker", excerpt)
+                command.assert_called_with(
+                    ["kubectl", "--context", "local-test-context", "--namespace", "temporary",
+                     "logs", "pod-1", "--container", "backend", "--limit-bytes=131072"],
+                    timeout=60.0,
+                )
+            self.assertEqual(3, command.call_count)
+            cluster.close()
+            for control in controls:
+                with self.assertRaisesRegex(M6VerificationError, "closed"):
+                    control.collect_logs("pod-1")
+            self.assertEqual(3, command.call_count)
+
     def test_subprocess_runner_keeps_bounded_head_and_tail(self) -> None:
         runner = SubprocessCommandRunner(max_output_bytes=1024)
         small = runner.run([sys.executable, "-c", "print('ready')"], timeout=2)
         self.assertEqual(b"ready\n", small.stdout)
         self.assertFalse(small.truncated)
-        large = runner.run([sys.executable, "-c", "print('x' * 2048, end='')"], timeout=2)
+        large = runner.run(
+            [sys.executable, "-c",
+             "import sys; sys.stdout.write('x' * 131072 + 'out-end'); "
+             "sys.stderr.write('y' * 131072 + 'err-end')"],
+            timeout=2,
+        )
         self.assertTrue(large.truncated)
         self.assertLessEqual(len(large.stdout), 1024)
+        self.assertLessEqual(len(large.stderr), 1024)
         self.assertIn(b"output truncated", large.stdout)
+        self.assertIn(b"output truncated", large.stderr)
+        self.assertTrue(large.stdout.endswith(b"out-end"))
+        self.assertTrue(large.stderr.endswith(b"err-end"))
 
     def test_subprocess_timeout_terminates_descendants_holding_the_pipe(self) -> None:
         runner = SubprocessCommandRunner(max_output_bytes=1024)
@@ -431,9 +505,68 @@ class M6CommonTest(unittest.TestCase):
         with patch("scripts.verify.m6.orchestrator.subprocess.Popen",
                    side_effect=start_then_interrupt):
             with self.assertRaises(KeyboardInterrupt) as interrupted:
-                runner.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=10)
+                runner.run(
+                    [sys.executable, "-c", "import os, time; os.close(1); os.close(2); time.sleep(30)"],
+                    timeout=10,
+                )
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertTrue(any("terminated" in note for note in interrupted.exception.__notes__))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process sessions")
+    def test_subprocess_settlement_is_bounded_with_detached_pipe_holder(self) -> None:
+        driver = textwrap.dedent("""
+            import signal
+            import sys
+            from pathlib import Path
+
+            from scripts.verify.m6.common import M6VerificationError
+            from scripts.verify.m6.orchestrator import SubprocessCommandRunner
+
+            marker = Path(sys.argv[1])
+            command = (
+                "import subprocess, sys, time; from pathlib import Path; "
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], "
+                "start_new_session=True); "
+                "marker = Path(sys.argv[1]); temporary = marker.with_suffix('.new'); "
+                "temporary.write_text(str(child.pid)); temporary.replace(marker); time.sleep(40)"
+            )
+            interrupt = sys.argv[2] == "interrupt"
+
+            def interrupt_after_spawn(signum, frame):
+                if marker.exists():
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    raise KeyboardInterrupt()
+
+            if interrupt:
+                signal.signal(signal.SIGALRM, interrupt_after_spawn)
+                signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+            try:
+                SubprocessCommandRunner().run([sys.executable, "-c", command, str(marker)], timeout=2)
+            except KeyboardInterrupt:
+                assert interrupt
+            except M6VerificationError as error:
+                assert not interrupt and "deadline" in str(error)
+            else:
+                raise AssertionError("command unexpectedly completed")
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            assert marker.exists()
+        """)
+        for mode in ("timeout", "interrupt"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory) / "detached.pid"
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", driver, str(marker), mode],
+                        cwd=ROOT, capture_output=True, timeout=8, check=False,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr.decode(errors="replace"))
+                finally:
+                    if marker.exists():
+                        try:
+                            os.kill(int(marker.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_helm_deployment_is_removed_from_finally_cleanup(self) -> None:
         runner = FakeCommandRunner({NAMESPACE_LABEL: "true"})
@@ -455,6 +588,65 @@ class M6CommonTest(unittest.TestCase):
         self.assertEqual([], cluster.cleanup_record["errors"])
         self.assertTrue(cluster.cleanup_record["completed"])
         self.assertTrue(any("uninstall" in command for command in runner.commands))
+
+    def test_helm_preflight_and_uninstall_share_the_cleanup_deadline(self) -> None:
+        for preflight_seconds in (0.75, 1.25):
+            with self.subTest(preflight_seconds=preflight_seconds), tempfile.TemporaryDirectory() as directory:
+                chart = Path(directory) / "chart.tgz"
+                values = Path(directory) / "values.yaml"
+                chart.write_bytes(b"chart")
+                values.write_text("replicaCount: 1\n", encoding="utf-8")
+                runner = FakeCommandRunner({NAMESPACE_LABEL: "true"})
+                cluster = ClusterHandle("temporary", "local-test-context", runner)
+                cluster.install_helm_release("m6-run", chart, values)
+
+                now = 10.0
+                run = runner.run
+
+                def consume_preflight_time(command, *, timeout):
+                    nonlocal now
+                    if "get" in command and "namespace" in command:
+                        now += preflight_seconds
+                    return run(command, timeout=timeout)
+
+                with patch.object(runner, "run", side_effect=consume_preflight_time), \
+                     patch("scripts.verify.m6.orchestrator.time.monotonic", side_effect=lambda: now):
+                    cleanup = cluster.close(cleanup_timeout=1.0)
+                if preflight_seconds < 1.0:
+                    self.assertEqual([1.0, 0.25], runner.timeouts[-2:])
+                    self.assertIn("uninstall", runner.commands[-1])
+                    self.assertTrue(cleanup["completed"])
+                else:
+                    self.assertEqual(1.0, runner.timeouts[-1])
+                    self.assertFalse(any("uninstall" in command for command in runner.commands))
+                    self.assertEqual(["helm-release"], cleanup["errors"])
+
+    def test_helm_rejects_symlink_inputs_before_running_any_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chart = root / "chart.tgz"
+            values = root / "values.yaml"
+            chart.write_bytes(b"chart")
+            values.write_text("replicaCount: 1\n", encoding="utf-8")
+            chart_directory = root / "chart"
+            chart_directory.mkdir()
+            (chart_directory / "Chart.yaml").write_text("name: test\n", encoding="utf-8")
+            chart_link = root / "chart-link.tgz"
+            chart_link.symlink_to(chart)
+            directory_link = root / "chart-link"
+            directory_link.symlink_to(chart_directory, target_is_directory=True)
+            values_link = root / "values-link.yaml"
+            values_link.symlink_to(values)
+            runner = FakeCommandRunner({NAMESPACE_LABEL: "true"})
+            cluster = ClusterHandle("temporary", "local-test-context", runner)
+            for chart_path, values_path in (
+                (chart_link, values), (directory_link, values), (chart, values_link),
+                (directory_link / "Chart.yaml", values), (chart, directory_link / ".." / values.name),
+            ):
+                with self.subTest(chart=chart_path.name, values=values_path.name):
+                    with self.assertRaisesRegex(M6VerificationError, "symbolic link"):
+                        cluster.install_helm_release("m6-run", chart_path, values_path)
+            self.assertEqual([], runner.commands)
 
     def test_cleanup_failure_fails_a_successful_context(self) -> None:
         runner = FakeCommandRunner({NAMESPACE_LABEL: "true"})

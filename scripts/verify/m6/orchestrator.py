@@ -6,10 +6,9 @@ import json
 import math
 import os
 import re
+import selectors
 import signal
-import stat
 import subprocess
-import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -18,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from .common import M6VerificationError, read_bytes_safely, sensitive_findings
+from .common import M6VerificationError, path_without_symlinks, read_bytes_safely, sensitive_findings
 
 NAMESPACE_LABEL = "etcd-hbase.dev/m6-temporary"
 NAMESPACE_LABEL_VALUE = "true"
@@ -59,21 +58,13 @@ class _StreamCapture:
         self._tail_size = 0
         self.truncated = False
 
-    def drain(self, stream) -> None:
-        while True:
-            try:
-                chunk = stream.read(65536)
-            except (OSError, ValueError):
-                return
-            if not chunk:
-                return
-            self._total_bytes += len(chunk)
-            if len(self._head) < self._head_limit:
-                head_count = min(self._head_limit - len(self._head), len(chunk))
-                self._head.extend(chunk[:head_count])
-                chunk = chunk[head_count:]
-            if not chunk:
-                continue
+    def append(self, chunk: bytes) -> None:
+        self._total_bytes += len(chunk)
+        if len(self._head) < self._head_limit:
+            head_count = min(self._head_limit - len(self._head), len(chunk))
+            self._head.extend(chunk[:head_count])
+            chunk = chunk[head_count:]
+        if chunk:
             self._tail.append(chunk)
             self._tail_size += len(chunk)
             while self._tail_size > self._tail_limit and self._tail:
@@ -85,8 +76,7 @@ class _StreamCapture:
                 else:
                     self._tail[0] = first[excess:]
                     self._tail_size -= excess
-            if self._total_bytes > self._head_limit + self._tail_limit:
-                self.truncated = True
+        self.truncated = self._total_bytes > self._head_limit + self._tail_limit
 
     def bytes(self) -> bytes:
         if not self.truncated:
@@ -95,7 +85,7 @@ class _StreamCapture:
 
 
 class SubprocessCommandRunner:
-    """Default runner with shell-free execution and bounded head/tail output."""
+    """Run POSIX commands without a shell and capture bounded head/tail output."""
 
     def __init__(self, *, max_output_bytes: int = MAX_COMMAND_OUTPUT_BYTES) -> None:
         if type(max_output_bytes) is not int or max_output_bytes < 1024:
@@ -107,103 +97,65 @@ class SubprocessCommandRunner:
             raise M6VerificationError("command arguments are invalid")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise M6VerificationError("command timeout is invalid")
+        if os.name != "posix":
+            raise M6VerificationError("the default M6 command runner requires POSIX pipes")
+        stdout_capture = _StreamCapture(self._max_output_bytes)
+        stderr_capture = _StreamCapture(self._max_output_bytes)
+        deadline = time.monotonic() + timeout
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       close_fds=True, start_new_session=os.name == "posix")
+                                       close_fds=True, bufsize=0, start_new_session=True)
         except OSError as error:
             raise M6VerificationError("external command could not be started") from error
 
-        deadline = time.monotonic() + timeout
-        stdout_capture = _StreamCapture(self._max_output_bytes)
-        stderr_capture = _StreamCapture(self._max_output_bytes)
-        stdout_thread = threading.Thread(target=stdout_capture.drain, args=(process.stdout,), daemon=True)
-        stderr_thread = threading.Thread(target=stderr_capture.drain, args=(process.stderr,), daemon=True)
-        stdout_thread.start()
-        stderr_thread.start()
-        timed_out: subprocess.TimeoutExpired | None = None
         try:
-            returncode = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired as error:
-            timed_out = error
-            self._terminate_process_group(process)
-            self._wait_after_termination(process)
+            with process.stdout, process.stderr, selectors.DefaultSelector() as output:
+                for stream, capture in ((process.stdout, stdout_capture), (process.stderr, stderr_capture)):
+                    os.set_blocking(stream.fileno(), False)
+                    output.register(stream, selectors.EVENT_READ, capture)
+                while output.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, _ in output.select(remaining):
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if chunk:
+                            key.data.append(chunk)
+                        else:
+                            output.unregister(key.fileobj)
+                returncode = process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except BaseException as error:
-            self._terminate_process_group(process)
-            self._wait_after_termination(process)
-            self._settle_capture(process, (stdout_thread, stderr_thread), deadline)
-            error.add_note("Subprocess command was interrupted and its process group was terminated.")
-            raise
-        finally:
-            if process.poll() is None or stdout_thread.is_alive() or stderr_thread.is_alive():
+            try:
                 self._terminate_process_group(process)
-            self._settle_capture(process, (stdout_thread, stderr_thread), deadline)
-        if timed_out is not None:
-            raise M6VerificationError("external command exceeded its deadline") from timed_out
+                process.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                error.add_note(f"Subprocess cleanup was not confirmed ({type(cleanup_error).__name__}).")
+            else:
+                error.add_note("The subprocess process group was terminated and the command reaped.")
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise M6VerificationError("external command exceeded its deadline") from error
+            if isinstance(error, OSError):
+                raise M6VerificationError("external command output could not be collected") from error
+            raise
         return CommandResult(returncode, stdout_capture.bytes(), stderr_capture.bytes(),
                              stdout_capture.truncated or stderr_capture.truncated)
 
     @staticmethod
     def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
-        if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                process.kill()
             except ProcessLookupError:
                 pass
-            except OSError:
-                # Fall back to the direct process when the group has already been detached.
-                try:
-                    process.kill()
-                except (OSError, ProcessLookupError):
-                    pass
-        else:
-            try:
-                process.kill()
-            except (OSError, ProcessLookupError):
-                pass
-
-    @staticmethod
-    def _wait_after_termination(process: subprocess.Popen[bytes]) -> None:
-        try:
-            process.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-            except (OSError, ProcessLookupError):
-                pass
-            try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-
-    @classmethod
-    def _settle_capture(
-        cls,
-        process: subprocess.Popen[bytes],
-        threads: Sequence[threading.Thread],
-        deadline: float,
-    ) -> None:
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in threads):
-            if process.poll() is None:
-                cls._terminate_process_group(process)
-                cls._wait_after_termination(process)
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            cleanup_deadline = time.monotonic() + 0.25
-            for thread in threads:
-                thread.join(max(0.0, cleanup_deadline - time.monotonic()))
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+            raise
 
 
 def _validate_resource_name(value: str, label: str) -> str:
@@ -331,10 +283,12 @@ class ClusterHandle:
     def verify_temporary_namespace(self) -> dict[str, object]:
         return self._verify_temporary_namespace(self._namespace, self._context)
 
-    def _verify_temporary_namespace(self, namespace: str, context: str) -> dict[str, object]:
+    def _verify_temporary_namespace(
+        self, namespace: str, context: str, *, timeout: float | None = None
+    ) -> dict[str, object]:
         command = [self._kubectl, "--context", context, "get", "namespace", namespace, "--output=json"]
         try:
-            data = json.loads(self._run(command))
+            data = json.loads(self._run(command, timeout=timeout))
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise M6VerificationError("namespace preflight returned invalid JSON") from error
         if not isinstance(data, dict):
@@ -362,13 +316,13 @@ class ClusterHandle:
             raise M6VerificationError("Helm release name is invalid")
         chart_path = self._chart_path(chart)
         values_path = self._regular_file_path(values_file, "values file")
-        if sensitive_findings(read_bytes_safely(values_path)):
+        if sensitive_findings(read_bytes_safely(values_file)):
             raise M6VerificationError("values file contains sensitive content")
         timeout_text = f"{_timeout_seconds(timeout, 'deployment timeout')}s"
         self.verify_temporary_namespace()
         namespace = self._namespace
         context = self._context
-        self.register_cleanup(
+        self._register_cleanup(
             "helm-release",
             partial(self._uninstall_helm_release, release, namespace=namespace, context=context),
         )
@@ -378,27 +332,8 @@ class ClusterHandle:
         self._run(command, timeout=timeout)
 
     @staticmethod
-    def _path_without_symlinks(path: str | os.PathLike[str], label: str) -> Path:
-        candidate = Path(path)
-        absolute = candidate if candidate.is_absolute() else Path.cwd() / candidate
-        try:
-            absolute = Path(os.path.realpath(absolute, strict=False))
-        except (OSError, ValueError) as error:
-            raise M6VerificationError(f"{label} could not be resolved safely") from error
-        current = Path(absolute.anchor)
-        for component in absolute.parts[1:]:
-            current /= component
-            try:
-                metadata = current.lstat()
-            except OSError as error:
-                raise M6VerificationError(f"{label} could not be checked safely") from error
-            if stat.S_ISLNK(metadata.st_mode):
-                raise M6VerificationError(f"{label} must not contain symbolic links")
-        return absolute
-
-    @classmethod
-    def _chart_path(cls, path: str | os.PathLike[str]) -> Path:
-        candidate = cls._path_without_symlinks(path, "chart path")
+    def _chart_path(path: str | os.PathLike[str]) -> Path:
+        candidate = path_without_symlinks(path)
         if not candidate.exists() or not (candidate.is_dir() or candidate.is_file()):
             raise M6VerificationError("chart path must be a regular file or directory")
         if candidate.is_dir():
@@ -411,21 +346,27 @@ class ClusterHandle:
 
     @staticmethod
     def _regular_file_path(path: str | os.PathLike[str], label: str) -> Path:
-        candidate = ClusterHandle._path_without_symlinks(path, label)
+        candidate = path_without_symlinks(path)
         if not candidate.is_file():
             raise M6VerificationError(f"{label} must be a regular file")
         return candidate
 
     def _uninstall_helm_release(
-        self, release: str, timeout: float, *, namespace: str, context: str
+        self, release: str, deadline: float, *, namespace: str, context: str
     ) -> None:
-        self._verify_temporary_namespace(namespace, context)
+        self._verify_temporary_namespace(
+            namespace,
+            context,
+            timeout=min(self._command_timeout, self._remaining(deadline, label="cleanup")),
+        )
+        timeout = self._remaining(deadline, label="cleanup")
         command = [self._helm, "uninstall", release, "--kube-context", context,
                    "--namespace", namespace, "--wait", "--timeout",
                    f"{_timeout_seconds(timeout, 'cleanup timeout')}s"]
         self._run(command, timeout=timeout)
 
     def collect_logs(self, pod_name: str, *, container: str | None = None) -> str:
+        self._ensure_open()
         pod_name = _validate_resource_name(pod_name, "Pod name")
         arguments = ["logs", pod_name, "--all-containers=true", "--limit-bytes=131072"]
         if container is not None:
@@ -468,19 +409,23 @@ class ClusterHandle:
                    and bool(subset["addresses"]) for subset in subsets)
 
     @staticmethod
-    def _remaining(deadline: float) -> float:
+    def _remaining(deadline: float, *, label: str = "readiness") -> float:
         if not isinstance(deadline, (int, float)) or isinstance(deadline, bool) or not math.isfinite(deadline):
             raise M6VerificationError("an absolute monotonic deadline is required")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise M6VerificationError("readiness deadline expired")
+            raise M6VerificationError(f"{label} deadline expired")
         return remaining
 
     def register_cleanup(self, name: str, action: Callable[[float], None]) -> None:
         """Register an action that must honor the remaining cleanup deadline in seconds."""
-        if self._closed:
-            raise M6VerificationError("cluster handle is already closed")
-        if not isinstance(name, str) or _CLEANUP_ACTION.fullmatch(name) is None or not callable(action):
+        if not callable(action):
+            raise M6VerificationError("cleanup registration is invalid")
+        self._register_cleanup(name, lambda deadline: action(self._remaining(deadline, label="cleanup")))
+
+    def _register_cleanup(self, name: str, action: Callable[[float], None]) -> None:
+        self._ensure_open()
+        if not isinstance(name, str) or _CLEANUP_ACTION.fullmatch(name) is None:
             raise M6VerificationError("cleanup registration is invalid")
         if len(self._cleanups) >= MAX_CLEANUP_ACTIONS:
             raise M6VerificationError("cleanup action limit was reached")
@@ -489,18 +434,17 @@ class ClusterHandle:
     def close(self, *, cleanup_timeout: float = 120.0) -> dict[str, object]:
         if self._closed:
             return self.cleanup_record
-        total_seconds = _timeout_seconds(cleanup_timeout, "cleanup timeout")
+        _timeout_seconds(cleanup_timeout, "cleanup timeout")
         self._closed = True
-        deadline = time.monotonic() + total_seconds
+        deadline = time.monotonic() + cleanup_timeout
         actions: list[str] = self._cleanup_record["actions"]
         errors: list[str] = self._cleanup_record["errors"]
         for name, action in reversed(self._cleanups):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if time.monotonic() >= deadline:
                 errors.append(name)
                 continue
             try:
-                action(remaining)
+                action(deadline)
             except Exception:
                 errors.append(name)
             else:
@@ -532,7 +476,6 @@ class EtcdHBaseControl:
         self._cluster.wait_for_service_ready(service_name, deadline=deadline)
 
     def collect_logs(self, pod_name: str, *, container: str | None = None) -> str:
-        self._ensure_open()
         return self._cluster.collect_logs(pod_name, container=container)
 
 

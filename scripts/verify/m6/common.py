@@ -49,24 +49,30 @@ def require_non_sensitive(value: Any) -> None:
         raise M6VerificationError("sensitive content is not allowed")
 
 
-def _absolute_path(path: str | os.PathLike[str]) -> Path:
+def path_without_symlinks(path: str | os.PathLike[str]) -> Path:
+    """Check the caller's path components before resolving platform aliases."""
     try:
         candidate = Path(path)
     except (TypeError, ValueError, OSError) as error:
         raise M6VerificationError("file path is invalid") from error
     absolute = candidate if candidate.is_absolute() else Path.cwd() / candidate
-    caller_path = Path(os.path.abspath(absolute))
-    if caller_path.is_symlink():
-        raise M6VerificationError("file target must not be a symbolic link")
-    root = Path(caller_path.anchor)
-    for component in caller_path.parents:
-        if component == root:
-            break
-        platform_root_alias = component == Path("/var") and component.resolve() == Path("/private/var")
-        if component.is_symlink() and not platform_root_alias:
-            raise M6VerificationError("file path must not contain symbolic links")
+    current = Path(absolute.anchor)
+    components = absolute.parts[1:]
     try:
+        for index, component in enumerate(components):
+            current /= component
+            if not current.is_symlink():
+                continue
+            platform_root_alias = (
+                index < len(components) - 1
+                and current == Path("/var")
+                and current.resolve() == Path("/private/var")
+            )
+            if not platform_root_alias:
+                raise M6VerificationError("file path must not contain symbolic links")
         return Path(os.path.realpath(absolute, strict=False))
+    except M6VerificationError:
+        raise
     except (OSError, ValueError) as error:
         raise M6VerificationError("file path could not be resolved safely") from error
 
@@ -109,7 +115,7 @@ def read_bytes_safely(path: str | os.PathLike[str], *, max_bytes: int = MAX_INPU
     """Read a regular file without following symlinks or exceeding the byte limit."""
     if type(max_bytes) is not int or max_bytes < 0:
         raise M6VerificationError("invalid file size limit")
-    candidate = _absolute_path(path)
+    candidate = path_without_symlinks(path)
     parent_descriptor = _open_parent_directory(candidate)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -201,7 +207,7 @@ def write_json_atomic(path: str | os.PathLike[str], value: Any) -> None:
         raise M6VerificationError("JSON value cannot be serialized safely") from error
     if len(encoded) > MAX_OUTPUT_BYTES:
         raise M6VerificationError("JSON output exceeds the size limit")
-    destination = _absolute_path(path)
+    destination = path_without_symlinks(path)
     parent_descriptor = _open_parent_directory(destination, reject_symlinks=False)
     temporary_name = f".{destination.name}.{secrets.token_hex(8)}.tmp"
     descriptor: int | None = None
