@@ -715,16 +715,6 @@ def _json_command(command: list[str], label: str) -> dict[str, Any]:
     return result
 
 
-def _json_list_command(command: list[str], label: str) -> list[dict[str, Any]]:
-    try:
-        result = json.loads(_run(command))
-    except json.JSONDecodeError as error:
-        raise StageAcceptanceError(f"invalid JSON returned by {label}") from error
-    if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
-        raise StageAcceptanceError(f"invalid list returned by {label}")
-    return result
-
-
 def _load_main_manifest(upstream: str) -> tuple[Path, str, bytes, dict[str, Any]]:
     temporary = Path(tempfile.mkdtemp(prefix="stage-acceptance-main-"))
     try:
@@ -742,38 +732,63 @@ def _load_main_manifest(upstream: str) -> tuple[Path, str, bytes, dict[str, Any]
         raise
 
 
-def _preflight_identity(gh: str, repo: str, fork: str) -> None:
-    login = _run([gh, "api", "user", "--jq", ".login"])
-    upstream_name = _json_command(
-        [gh, "repo", "view", repo, "--json", "nameWithOwner"], "gh"
-    ).get("nameWithOwner")
-    fork_name = _json_command(
-        [gh, "repo", "view", fork, "--json", "nameWithOwner"], "gh"
-    ).get("nameWithOwner")
-    if login != PUBLISHER:
+def _preflight_identity(gh: str, repo: str, fork: str, apply: bool) -> None:
+    if apply and _run([gh, "api", "user", "--jq", ".login"]) != PUBLISHER:
         raise StageAcceptanceError("gh login does not match the registered publisher")
+    upstream_name = _run([gh, "api", f"repos/{repo}", "--jq", ".full_name"])
+    fork_name = _run([gh, "api", f"repos/{fork}", "--jq", ".full_name"])
     if upstream_name != UPSTREAM_REPOSITORY or fork_name != FORK_REPOSITORY:
         raise StageAcceptanceError("repository identity does not match the registered upstream and fork")
+
+
+def _pull_pages(gh: str, repo: str, *filters: str) -> list[dict[str, Any]]:
+    command = [
+        gh, "api", "--method", "GET", "--paginate", "--slurp", f"repos/{repo}/pulls",
+        "-f", "state=all", "-f", "base=main", "-f", "per_page=100",
+    ]
+    for field in filters:
+        command.extend(["-f", field])
+    try:
+        pages = json.loads(_run(command))
+    except json.JSONDecodeError as error:
+        raise StageAcceptanceError("invalid GitHub pull request list") from error
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise StageAcceptanceError("invalid GitHub pull request list")
+    return [pr for page in pages for pr in page]
 
 
 def _find_stage_pull_request(
     gh: str, repo: str, fork: str, stage: str
 ) -> dict[str, Any] | None:
-    found = _json_list_command([
-        gh, "pr", "list", "--repo", repo, "--base", "main", "--head",
-        f"{fork.split('/')[0]}:{candidate_branch(stage)}", "--state", "all",
-        "--json", "number,state,url,headRefOid",
-    ], "gh")
+    owner = fork.split("/")[0]
+    branch = candidate_branch(stage)
+    found = _pull_pages(gh, repo, f"head={owner}:{branch}")
     if len(found) > 1:
         raise StageAcceptanceError(f"multiple {stage} stage acceptance pull requests exist")
-    return found[0] if found else None
+    if not found:
+        return None
+    pr = found[0]
+    return {
+        "number": pr["number"],
+        "state": "MERGED" if pr["merged_at"] else pr["state"].upper(),
+        "url": pr["html_url"],
+        "headRefOid": pr["head"]["sha"],
+    }
 
 
-def _read_source_pr(gh: str, repo: str, number: int) -> dict[str, Any]:
-    fields = "number,state,baseRefName,mergedAt,mergeCommit,headRefOid,url"
-    return _json_command(
-        [gh, "pr", "view", str(number), "--repo", repo, "--json", fields], "gh"
-    )
+def _source_pr_index(gh: str, repo: str) -> dict[int, dict[str, Any]]:
+    return {
+        pr["number"]: {
+            "number": pr["number"],
+            "state": "MERGED" if pr["merged_at"] else pr["state"].upper(),
+            "baseRefName": pr["base"]["ref"],
+            "mergedAt": pr["merged_at"],
+            "mergeCommit": {"oid": pr["merge_commit_sha"]},
+            "headRefOid": pr["head"]["sha"],
+            "url": pr["html_url"],
+        }
+        for pr in _pull_pages(gh, repo, "sort=created", "direction=asc")
+    }
 
 
 def _pull_request_action(
@@ -987,12 +1002,16 @@ def _publish_candidate(
     if appeared:
         return {"status": "open", "pull_request": appeared.get("number"), "head": desired_sha}
     try:
-        url = _run([
-            gh, "pr", "create", "--repo", repo, "--base", "main", "--head",
-            f"{fork.split('/')[0]}:{candidate_branch(stage)}", "--title",
-            f"{stage} 阶段验收候选", "--body", _pr_body(stage, base_sha, declaration),
-        ])
-        return {"status": "created", "url": url, "head": desired_sha}
+        created = _json_command([
+            gh, "api", "--method", "POST", f"repos/{repo}/pulls",
+            "-f", "base=main", "-f", f"head={fork.split('/')[0]}:{candidate_branch(stage)}",
+            "-f", f"title={stage} 阶段验收候选", "-f", f"body={_pr_body(stage, base_sha, declaration)}",
+            "--jq", "{number, url: .html_url}",
+        ], "GitHub")
+        return {
+            "status": "created", "pull_request": created["number"],
+            "url": created["url"], "head": desired_sha,
+        }
     except StageAcceptanceError:
         recovered = _find_stage_pull_request(gh, repo, fork, stage)
         if recovered:
@@ -1013,6 +1032,8 @@ def _reconcile_stage(
     manifest: dict[str, Any],
     main_root: Path,
     apply: bool,
+    create_only: bool,
+    source_prs: dict[int, dict[str, Any]],
 ) -> dict[str, Any]:
     declaration, blockers = validate_manifest(manifest, stage)
     pull_request = _find_stage_pull_request(gh, repo, fork, stage)
@@ -1028,6 +1049,9 @@ def _reconcile_stage(
     if pull_request and pull_request.get("state") in {"MERGED", "CLOSED"}:
         result["status"] = _pull_request_action(pull_request.get("state"))
         return result
+    if pull_request and create_only:
+        result["status"] = "open"
+        return result
 
     runner_errors = _runner_tree_blockers(declaration, base_sha, main_root)
     if runner_errors:
@@ -1035,7 +1059,10 @@ def _reconcile_stage(
     pull_request_errors: list[str] = []
     merged: list[dict[str, Any]] = []
     for number, task_ids in _task_pull_requests(declaration).items():
-        details = _read_source_pr(gh, repo, number)
+        details = source_prs.get(number)
+        if details is None:
+            pull_request_errors.append(f"PR #{number}: source PR unavailable on upstream main")
+            continue
         record, error = _check_pr(number, task_ids, details, base_sha, main_root)
         if error:
             pull_request_errors.append(error)
@@ -1094,7 +1121,7 @@ def reconcile(arguments: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     gh = str(arguments.gh)
     if not arguments.gh.is_absolute() or not arguments.gh.is_file() or not os.access(gh, os.X_OK):
         raise StageAcceptanceError("--gh must name an executable absolute path")
-    _preflight_identity(gh, arguments.repo, arguments.fork)
+    _preflight_identity(gh, arguments.repo, arguments.fork, arguments.apply)
     temporary, base_sha, manifest_bytes, manifest = _load_main_manifest(arguments.repo)
     try:
         registered = registered_stages(manifest)
@@ -1111,6 +1138,8 @@ def reconcile(arguments: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             manifest=manifest,
             main_root=temporary,
             apply=arguments.apply,
+            create_only=arguments.create_only,
+            source_prs=_source_pr_index(gh, arguments.repo),
         )
         results, operational_errors = reconcile_stages(selected, reconcile_one)
         waiting = any(result["status"].startswith("waiting_") for result in results)
@@ -1135,6 +1164,9 @@ def main() -> int:
     reconcile_parser.add_argument("--stage", required=True)
     reconcile_parser.add_argument("--gh", required=True, type=Path)
     reconcile_parser.add_argument("--apply", action="store_true")
+    reconcile_parser.add_argument(
+        "--create-only", action="store_true", help="leave existing candidate PRs untouched"
+    )
     validate_parser = commands.add_parser("validate-pr", help="validate a stage candidate PR event")
     validate_parser.add_argument("--event", required=True, type=Path)
     validate_parser.add_argument("--repository", required=True)

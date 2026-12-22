@@ -109,7 +109,11 @@ class ManifestValidationTest(unittest.TestCase):
                 self.assertEqual([], blockers)
 
         _, m5_blockers = STAGE_ACCEPTANCE.validate_manifest(manifest, "M5")
-        self.assertTrue(any("J59.5" in blocker for blocker in m5_blockers))
+        self.assertEqual(
+            ["J51.2: task/PR mapping not registered", "J51.3: task/PR mapping not registered"],
+            [blocker for blocker in m5_blockers if not blocker.startswith("runner:")],
+        )
+        self.assertTrue(any(blocker.startswith("runner:") for blocker in m5_blockers))
         _, m6_blockers = STAGE_ACCEPTANCE.validate_manifest(manifest, "M6")
         self.assertTrue(any("runner:" in blocker for blocker in m6_blockers))
 
@@ -373,7 +377,7 @@ class ReconcileTest(unittest.TestCase):
             arguments = SimpleNamespace(
                 repo=STAGE_ACCEPTANCE.UPSTREAM_REPOSITORY,
                 fork=STAGE_ACCEPTANCE.FORK_REPOSITORY,
-                gh=root / "gh", stage="all", apply=False,
+                gh=root / "gh", stage="all", apply=False, create_only=False,
             )
             arguments.gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             arguments.gh.chmod(0o755)
@@ -384,6 +388,7 @@ class ReconcileTest(unittest.TestCase):
                 return {"stage": stage, "status": "ready", "reason": []}
 
             with (patch.object(STAGE_ACCEPTANCE, "_preflight_identity") as identity,
+                  patch.object(STAGE_ACCEPTANCE, "_source_pr_index", return_value={}) as sources,
                   patch.object(STAGE_ACCEPTANCE, "_load_main_manifest", return_value=(
                       root, "a" * 40, b"manifest", manifest,
                   )) as load_manifest,
@@ -391,12 +396,65 @@ class ReconcileTest(unittest.TestCase):
                 exit_code, result = STAGE_ACCEPTANCE.reconcile(arguments)
 
         identity.assert_called_once()
+        sources.assert_called_once()
         load_manifest.assert_called_once_with(STAGE_ACCEPTANCE.UPSTREAM_REPOSITORY)
         self.assertEqual(1, exit_code)
         self.assertEqual("partial", result["status"])
         self.assertEqual(["M9", "M10"], [item["stage"] for item in result["stages"]])
         self.assertEqual("error", result["stages"][0]["status"])
         self.assertEqual("ready", result["stages"][1]["status"])
+
+    def test_candidate_lookup_is_scoped_to_the_publisher_fork_and_includes_closed_prs(self):
+        upstream = STAGE_ACCEPTANCE.UPSTREAM_REPOSITORY
+        fork = STAGE_ACCEPTANCE.FORK_REPOSITORY
+        closed = {
+            "number": 19, "state": "closed", "merged_at": "2026-12-21T00:00:00Z",
+            "html_url": f"https://github.com/{upstream}/pull/19", "head": {"sha": "a" * 40},
+        }
+        with patch.object(STAGE_ACCEPTANCE, "_run", return_value=json.dumps([[], [closed]])) as run:
+            actual = STAGE_ACCEPTANCE._find_stage_pull_request("/usr/bin/gh", upstream, fork, "M9")
+        self.assertEqual({"number": 19, "state": "MERGED", "url": closed["html_url"],
+                          "headRefOid": "a" * 40}, actual)
+        run.assert_called_once_with([
+            "/usr/bin/gh", "api", "--method", "GET", "--paginate", "--slurp",
+            f"repos/{upstream}/pulls", "-f", "state=all", "-f", "base=main",
+            "-f", "per_page=100", "-f", "head=Huginn-ghost:codex/stage-acceptance-m9",
+        ])
+
+    def test_create_only_publishes_ready_stage_once_and_leaves_open_candidate_untouched(self):
+        manifest = complete_manifest()
+        existing = {"number": 20, "state": "OPEN", "headRefOid": "b" * 40}
+        new_pr = {"status": "created", "pull_request": 20, "head": "b" * 40}
+        arguments = (
+            "/usr/bin/gh", STAGE_ACCEPTANCE.UPSTREAM_REPOSITORY, STAGE_ACCEPTANCE.FORK_REPOSITORY,
+            "M9", "a" * 40, json.dumps(manifest).encode(), manifest, ROOT,
+        )
+        with (patch.object(STAGE_ACCEPTANCE, "_find_stage_pull_request", side_effect=[None, existing]),
+              patch.object(STAGE_ACCEPTANCE, "_runner_tree_blockers", return_value=[]),
+              patch.object(STAGE_ACCEPTANCE, "_check_pr", return_value=({"number": 19}, None)) as check_pr,
+              patch.object(STAGE_ACCEPTANCE, "_publish_candidate", return_value=new_pr) as publish):
+            created = STAGE_ACCEPTANCE._reconcile_stage(*arguments, apply=True, create_only=True, source_prs={19: {}})
+            opened = STAGE_ACCEPTANCE._reconcile_stage(*arguments, apply=True, create_only=True, source_prs={19: {}})
+        self.assertEqual("created", created["status"])
+        self.assertEqual("open", opened["status"])
+        self.assertEqual(existing, opened["known_pr"])
+        publish.assert_called_once()
+        check_pr.assert_called_once()
+
+    def test_missing_source_pr_leaves_stage_waiting_without_publishing(self):
+        manifest = complete_manifest()
+        with (patch.object(STAGE_ACCEPTANCE, "_find_stage_pull_request", return_value=None),
+              patch.object(STAGE_ACCEPTANCE, "_runner_tree_blockers", return_value=[]),
+              patch.object(STAGE_ACCEPTANCE, "_publish_candidate") as publish):
+            result = STAGE_ACCEPTANCE._reconcile_stage(
+                "/usr/bin/gh", STAGE_ACCEPTANCE.UPSTREAM_REPOSITORY,
+                STAGE_ACCEPTANCE.FORK_REPOSITORY, "M9", "a" * 40,
+                json.dumps(manifest).encode(), manifest, ROOT,
+                apply=True, create_only=True, source_prs={},
+            )
+        self.assertEqual("waiting_prerequisites", result["status"])
+        self.assertEqual(["PR #19: source PR unavailable on upstream main"], result["reason"])
+        publish.assert_not_called()
 
     def test_commit_candidate_reuses_exact_remote_record_and_protects_branch_lease(self):
         with tempfile.TemporaryDirectory(prefix="stage-candidate-idempotency-") as temporary:

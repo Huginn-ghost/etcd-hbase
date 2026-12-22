@@ -150,7 +150,9 @@ python3 scripts/verify/ci_impact.py --event pull_request --base "$BASE_SHA" --he
 
 阶段候选 PR 事件必须目标为上游 `main`、来自登记 fork 和派生分支，head SHA 必须与事件一致，base 必须仍是当前 main；除一个匹配阶段 ID 的生成记录外不得改动其他路径。事件门禁按 base manifest 校验生成文件、manifest 摘要、来源合并提交和阶段 runner。通过门禁的候选运行全部 19 个验证组，最终汇总同时要求阶段 runner 中每个任务对应的组通过，并保存候选 SHA、阶段任务、组状态、生产专属项和 run URL 的 JSON artifact。workflow_dispatch 的 stage/final_task 由同一清单校验，可输入任一已登记阶段。候选选择、共享单测和阶段证据都从同一 gate 输出读取 stage、final task 与 candidate SHA，避免 PR 事件漏掉候选身份。
 
-当前 M0 与 M4 的 runner 和任务映射已登记；M3 有组合 runner，但必需任务 PR 映射仍未登记。M1、M2、M5、M6、M7、M8 的阶段任务或组合 runner 未登记，reconcile 明确保留阻塞且不生成通过 PR。M5 J59.2 的来源 PR #107 已登记；M5 缺少 J57/J59.4/J59.5 的共同 runner。M2 的 J28.2、J29.4 分别保留 M3、M4 归属标注，不被算作 M2 已登记证据。只有 M7 J71.1 请求分布与 J75 生产指标可以标记为目标生产环境专属；该两项仍未验收，CI、MiniCluster 与隔离环境可复现场景必须执行。普通 J35/J47 代码变更仍只选择受影响任务，不等同阶段签收。
+上游 `main` push 会启动独立的候选发布工作流。它使用 `--create-only`，已有候选在主干推进时保留原 head，需要更新时可手动调度 `refresh`。凭据配置与只读检查入口见[开发计划 §7.4](../../DEVELOPMENT_PLAN.md#74-独立阶段验收候选-pr)。
+
+M0 与 M4 已登记 runner 和来源映射，其他阶段的阻塞依据以主干清单为准。M5 已登记 #104、#112 和 #138 等合入来源，J51.2、J51.3 仍缺可确认的交付来源，#112 的原合并提交也因主干重放未通过祖先检查。#104 的组合 runner 框架保留同候选证据校验，正式 profile、selector 和组合报告门禁齐全后才登记为阶段 runner。M2 的 J28.2、J29.4 分别保留 M3、M4 归属。M7 的 J71.1 请求分布和 J75 生产指标仍要求目标生产证据，其余登记的可复现场景继续执行。
 
 `CI · 所有验证组汇总` 可由仓库管理员设置为必需检查；workflow 代码不能替管理员修改分支保护/ruleset，也不能证明该设置已启用。特别是，当前仓库权限未提供可核实的分支保护配置，因此本变更不声称强制了阶段签收。阶段候选 artifact 只证明其 JSON 中列出的具体候选 SHA 和检查结果；它不代表维护者阶段评审、目标环境验收或发布授权。
 

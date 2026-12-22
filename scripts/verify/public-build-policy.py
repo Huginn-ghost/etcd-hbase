@@ -825,6 +825,28 @@ def maven_cache_warm_schedule_policy(root=ROOT, content=None):
     return True
 
 
+def stage_publisher_policy(content):
+    events = content.partition("on:\n")[2].partition("\n\npermissions:\n")[0]
+    triggers = re.findall(r"(?m)^  ([A-Za-z_][\w-]*):[ \t]*$", events)
+    jobs = workflow_job_blocks(content)
+    expected_guard = (
+        "    if: github.repository == 'Reidddddd/etcd-hbase' "
+        "&& github.ref == 'refs/heads/main'\n"
+    )
+    credential = "          STAGE_PUBLISHER_TOKEN: ${{ secrets.STAGE_ACCEPTANCE_PUBLISHER_TOKEN }}\n"
+    if (triggers != ["push", "workflow_dispatch"]
+            or not events.startswith("  push:\n    branches:\n      - main\n  workflow_dispatch:\n")
+            or "pull_request" in events
+            or set(jobs) != {"reconcile"}
+            or not jobs["reconcile"].startswith(
+                "  reconcile:\n" + expected_guard + "    environment: stage-acceptance-publisher\n"
+            )
+            or content.count(credential) != 1
+            or credential not in jobs["reconcile"].partition("      - name: 检查阶段前置并创建候选\n")[2]):
+        raise ValueError("stage publication credential must be limited to the upstream main job")
+    return content.replace(credential, "")
+
+
 def static_policy(root=ROOT):
     lock = json.loads((root / "build/dependency-lock.json").read_text())
     action_pins = approved_action_pins(root, lock)
@@ -850,7 +872,12 @@ def static_policy(root=ROOT):
     locked_jdk_jobs = 0
     for workflow in workflows:
         content = workflow.read_text()
-        if ("pull_request_target" in content or re.search(r"secrets\s*[.\[]", content)
+        permissions_content = (
+            stage_publisher_policy(content)
+            if workflow.name == "stage-candidate-reconcile.yml" else content
+        )
+        if ("pull_request_target" in permissions_content
+                or re.search(r"secrets\s*[.\[]", permissions_content)
                 or re.search(r"permissions\s*:\s*(?:write-all|[\s\S]*?\b[A-Za-z-]+\s*:\s*write\b)", content)):
             raise ValueError("M0 public CI must not request target secrets or write access")
         workflow_actions(content, root, action_pins)
