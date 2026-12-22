@@ -12,24 +12,47 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class RuntimeServerTest {
   @Test
-  void safeFailureClassesRetainsOnlyBoundedThrowableClassNames() {
+  void failureDiagnosticRetainsOnlyBoundedThrowableClassNames() {
     IOException root = new IOException("private host and path");
     IllegalStateException failure = new IllegalStateException("private message", root);
     assertEquals(
-        "java.lang.IllegalStateException,java.io.IOException",
-        RuntimeServer.safeFailureClasses(failure));
-    assertEquals("unknown", RuntimeServer.safeFailureClasses(new Throwable("private message")));
+        "runtime server failed classes=[java.lang.IllegalStateException,java.io.IOException]"
+            + " category=runtime",
+        RuntimeServer.failureDiagnostic(failure));
+    assertEquals("runtime server failed classes=[unknown] category=runtime",
+        RuntimeServer.failureDiagnostic(new Throwable("private message")));
+    root.initCause(new IOException("private cyclic message", root));
+    assertEquals("runtime server failed classes=["
+        + String.join(",", Collections.nCopies(8, "java.io.IOException")) + "] category=io",
+        RuntimeServer.failureDiagnostic(root));
+  }
+
+  @Test
+  void classifiesWrappedCompletionFailures() {
+    IOException inner = new IOException("private host and path");
+    assertEquals("runtime server failed classes=[java.util.concurrent.CompletionException,"
+        + "java.io.IOException] category=completion",
+        RuntimeServer.failureDiagnostic(new CompletionException(inner)));
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "java.util.concurrent.ExecutionException,java.io.IOException] category=completion",
+        RuntimeServer.failureDiagnostic(
+            new IOException("private wrapper", new ExecutionException(inner))));
   }
 
   private final ObjectMapper mapper = new ObjectMapper();
@@ -171,6 +194,25 @@ class RuntimeServerTest {
         .putArray("keys").addObject().put("key_id", "key")
         .put("secret_reference", "secret://credential-key");
     return tree;
+  }
+
+  @Test
+  void reportsBoundedRuntimeFailureDiagnosticsWithoutMessages(@TempDir Path directory) throws Exception {
+    Path missing = directory.resolve("missing.json");
+    var errors = new ByteArrayOutputStream();
+    var previous = System.err;
+    int result;
+    try {
+      System.setErr(new PrintStream(errors, true, java.nio.charset.StandardCharsets.UTF_8));
+      result = RuntimeServer.run(new String[] {"--config", missing.toString()});
+    } finally {
+      System.setErr(previous);
+    }
+    assertEquals(1, result);
+    String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
+    assertTrue(diagnostic.contains(
+        "runtime server failed classes=[java.nio.file.NoSuchFileException] category=io"), diagnostic);
+    assertFalse(diagnostic.contains(missing.toString()), diagnostic);
   }
 
   private ObjectNode example() throws Exception {
