@@ -33,6 +33,29 @@ class RuntimeConfigurationLoaderTest {
   }
 
   @Test
+  void bindsHealthOverridesThroughTheRuntimeLoader() throws Exception {
+    byte[] input = example();
+    assertNull(loader.load(new ByteArrayInputStream(input), Map.of()).health());
+
+    var health = loader.load(new ByteArrayInputStream(input), Map.of(
+        "ETCD_HBASE_HEALTH_BIND_HOST", "[::1]", "ETCD_HBASE_HEALTH_PORT", "8081")).health();
+    assertEquals("::1", health.bindHost());
+    assertEquals(8081, health.port());
+    assertEquals("0.0.0.0", loader.load(new ByteArrayInputStream(input),
+        Map.of("ETCD_HBASE_HEALTH_PORT", "8081")).health().bindHost());
+
+    for (var invalid : java.util.List.of(
+        Map.of("ETCD_HBASE_HEALTH_PORT", "0"),
+        Map.of("ETCD_HBASE_HEALTH_PORT", "65536"),
+        Map.of("ETCD_HBASE_HEALTH_PORT", "80", "ETCD_HBASE_HEALTH_BIND_HOST", "*"),
+        Map.of("ETCD_HBASE_HEALTH_BIND_HOST", "127.0.0.1"),
+        Map.of("ETCD_HBASE_HEALTH_UNKNOWN", "1"))) {
+      assertThrows(IllegalArgumentException.class,
+          () -> loader.load(new ByteArrayInputStream(input), invalid));
+    }
+  }
+
+  @Test
   void ownerMutationQueueCapacityDefaultsAndAcceptsConfiguredBounds() throws Exception {
     var zero = mapper.readTree(RuntimeConfigurationFixtures.example());
     ((ObjectNode) zero.path("resources")).put("max_queued_owner_mutations", 0);

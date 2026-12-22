@@ -25,6 +25,9 @@ final class ConfigurationOverrides {
           "ETCD_HBASE_MAX_SCANNERS_PER_TABLE", "max_scanners_per_table",
           "ETCD_HBASE_MAX_QUEUED_REQUESTS", "max_queued_requests");
 
+  private static final Map<String, String> HEALTH_FIELDS = Map.of(
+      "ETCD_HBASE_HEALTH_BIND_HOST", "bind_host", "ETCD_HBASE_HEALTH_PORT", "port");
+
   private ConfigurationOverrides() {}
 
   static long apply(JsonNode root, Map<String, String> environment) {
@@ -35,6 +38,13 @@ final class ConfigurationOverrides {
       String field = LISTENER_FIELDS.get(name);
       JsonNode target = field == null ? root.path("resources") : root.path("listeners").path(0);
       if (field == null) field = RESOURCE_FIELDS.get(name);
+      if (HEALTH_FIELDS.containsKey(name)) {
+        field = HEALTH_FIELDS.get(name);
+        target = root.path("health");
+        if (target.isMissingNode() && root instanceof ObjectNode object) {
+          target = object.putObject("health");
+        }
+      }
       if (field == null || !(target instanceof ObjectNode object)) {
         throw new IllegalArgumentException("unknown runtime override or missing target object");
       }

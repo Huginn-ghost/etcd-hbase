@@ -40,9 +40,6 @@ public final class RuntimeServer implements AutoCloseable {
   private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
   static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
   static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
-  private static final String HEALTH_PORT_ENV = "ETCD_HBASE_HEALTH_PORT";
-  private static final String HEALTH_BIND_HOST_ENV = "ETCD_HBASE_HEALTH_BIND_HOST";
-  private static final String DEFAULT_HEALTH_BIND_HOST = "0.0.0.0";
 
   @FunctionalInterface
   interface StartupObserver {
@@ -119,13 +116,12 @@ public final class RuntimeServer implements AutoCloseable {
         throw new IllegalStateException("M3 table group lost readiness during startup");
       }
       var runtime = new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
-      try {
-        runtime.startHealthServer();
-        return runtime;
-      } catch (IOException | RuntimeException | Error failure) {
-        runtime.close();
-        throw failure;
+      var health = configuration.health();
+      if (health != null) {
+        runtime.healthServer = RuntimeHealthServer.start(
+            health.bindHost(), health.port(), runtime::live, runtime::dataReady);
       }
+      return runtime;
     } catch (IOException | RuntimeException | Error failure) {
       RuntimeShutdownDeadline deadline = startupRollbackDeadline.get();
       if (deadline == null) deadline = RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
@@ -306,23 +302,6 @@ public final class RuntimeServer implements AutoCloseable {
   public boolean dataReady() {
     return lifecycle != null && lifecycle.snapshot().allDataReady()
         && groups != null && groups.isReady();
-  }
-
-  private void startHealthServer() throws IOException {
-    String configuredPort = System.getenv(HEALTH_PORT_ENV);
-    if (configuredPort == null || configuredPort.isBlank()) return;
-    int port;
-    try {
-      port = Integer.parseInt(configuredPort);
-    } catch (NumberFormatException invalidPort) {
-      throw new IllegalArgumentException("health listener port is invalid", invalidPort);
-    }
-    if (port < 1 || port > 65_535) {
-      throw new IllegalArgumentException("health listener port is invalid");
-    }
-    String bindHost = System.getenv(HEALTH_BIND_HOST_ENV);
-    if (bindHost == null || bindHost.isBlank()) bindHost = DEFAULT_HEALTH_BIND_HOST;
-    healthServer = RuntimeHealthServer.start(bindHost, port, this::live, this::dataReady);
   }
 
   M3TableGroupRuntime tableGroupRuntime(String tableGroupId) {
