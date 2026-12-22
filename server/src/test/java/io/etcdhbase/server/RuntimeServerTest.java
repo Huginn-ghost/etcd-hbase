@@ -18,6 +18,7 @@ import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Map;
@@ -33,13 +34,14 @@ class RuntimeServerTest {
     IllegalStateException failure = new IllegalStateException("private message", root);
     assertEquals(
         "runtime server failed classes=[java.lang.IllegalStateException,java.io.IOException]"
-            + " category=runtime",
+            + " cause=IOException category=runtime",
         RuntimeServer.failureDiagnostic(failure));
-    assertEquals("runtime server failed classes=[unknown] category=runtime",
+    assertEquals("runtime server failed classes=[unknown] cause=unknown category=runtime",
         RuntimeServer.failureDiagnostic(new Throwable("private message")));
     root.initCause(new IOException("private cyclic message", root));
     assertEquals("runtime server failed classes=["
-        + String.join(",", Collections.nCopies(8, "java.io.IOException")) + "] category=io",
+        + String.join(",", Collections.nCopies(8, "java.io.IOException"))
+        + "] cause=IOException category=io",
         RuntimeServer.failureDiagnostic(root));
   }
 
@@ -47,10 +49,11 @@ class RuntimeServerTest {
   void classifiesWrappedCompletionFailures() {
     IOException inner = new IOException("private host and path");
     assertEquals("runtime server failed classes=[java.util.concurrent.CompletionException,"
-        + "java.io.IOException] category=completion",
+        + "java.io.IOException] cause=IOException category=completion",
         RuntimeServer.failureDiagnostic(new CompletionException(inner)));
     assertEquals("runtime server failed classes=[java.io.IOException,"
-        + "java.util.concurrent.ExecutionException,java.io.IOException] category=completion",
+        + "java.util.concurrent.ExecutionException,java.io.IOException]"
+        + " cause=IOException category=completion",
         RuntimeServer.failureDiagnostic(
             new IOException("private wrapper", new ExecutionException(inner))));
   }
@@ -211,8 +214,37 @@ class RuntimeServerTest {
     assertEquals(1, result);
     String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
     assertTrue(diagnostic.contains(
-        "runtime server failed classes=[java.nio.file.NoSuchFileException] category=io"), diagnostic);
+        "runtime server failed classes=[java.nio.file.NoSuchFileException]"
+            + " cause=NoSuchFileException category=io"), diagnostic);
     assertFalse(diagnostic.contains(missing.toString()), diagnostic);
+  }
+
+  @Test
+  void reportsDeepestWrappedIoFailureWithoutMessages() {
+    String outerMessage = "outer credential=secret-outer";
+    String middleMessage = "middle credential=secret-middle";
+    String innerMessage = "inner credential=secret-inner";
+    var failure = new IOException(
+        outerMessage,
+        new ExecutionException(middleMessage, new NoSuchFileException(innerMessage)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertEquals(
+        "runtime server failed classes=[java.io.IOException,"
+            + "java.util.concurrent.ExecutionException,java.nio.file.NoSuchFileException]"
+            + " cause=NoSuchFileException category=completion",
+        diagnostic);
+    assertFalse(diagnostic.contains(outerMessage), diagnostic);
+    assertFalse(diagnostic.contains(middleMessage), diagnostic);
+    assertFalse(diagnostic.contains(innerMessage), diagnostic);
+  }
+
+  @Test
+  void omitsTheDeepestClassWhenItIsOutsideTheAllowedNames() {
+    assertEquals("runtime server failed classes=[java.io.IOException] cause=unknown category=io",
+        RuntimeServer.failureDiagnostic(
+            new IOException("private wrapper", new Throwable("private cause"))));
   }
 
   private ObjectNode example() throws Exception {
