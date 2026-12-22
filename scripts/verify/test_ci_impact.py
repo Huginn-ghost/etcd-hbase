@@ -484,6 +484,10 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual({"surefire", "failsafe"},
                          {candidate["runner"] for candidate in result["indexed_candidates"]})
         self.assertEqual([production, "pom.xml"], [entry["path"] for entry in result["changed_paths"]])
+        registered_tasks = {candidate["runner"]: candidate["registered_tasks"]
+                            for candidate in result["indexed_candidates"]}
+        self.assertEqual([], registered_tasks["surefire"])
+        self.assertEqual([{"group": "m5", "task": "J54"}], registered_tasks["failsafe"])
 
     def test_observed_service_loader_consumers_do_not_shrink_the_production_gate(self):
         from ci_test_index import dependent_tests, service_loader_edges
@@ -677,7 +681,7 @@ class FocusedSelectionTest(unittest.TestCase):
             for suite in EXACT_STAGE_TEST_TASKS:
                 name = suite.rsplit(".", 1)[-1]
                 matches = re.findall(rf"\b{name}\b", content)
-                expected = 2 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
+                expected = 1 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
                 self.assertEqual(expected, len(matches), str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):

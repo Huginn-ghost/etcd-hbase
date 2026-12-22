@@ -32,7 +32,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M4LeaseBindingRpcIT` | J41 |
 | `M4LeaseKeepAliveRpcIT` | J42、J43 |
 | `M4LeaseRevokeRpcIT` | J43 |
-| `M4WatchRpcIT` | J46 整类、J47 登记方法 |
+| `M4WatchRpcIT` | 同时选择 J46、J47 的普通 PR 由 J47 执行四个登记方法，J46 执行其余方法。单独运行 J46 时仍执行整类。 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |
 | J57.1 status 命令与登记的普通单测 | 独立 `j57-backup` 任务组与 Admin 单测 |
@@ -96,7 +96,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 
 两份索引按实际 Git 提交缓存，用于分析测试关联。当前 PR 计划不依据索引加跑或跳过验证组。观察索引也包含测试源码和夹具的传递消费者，并把 Maven 模块内 `META-INF/services` 登记的服务消费者关联到实际 provider，实现类的静态引用为空时仍可列出可能受影响的服务消费者。反射、脚本和跨进程消费者仍需核实。定向 Maven 清理旧结果后执行，当前 checkout 上的报告缺失、跳过或失败都会使门禁失败。
 
-在实际测试 checkout 上可并列查看当前选择和静态依赖候选。两个索引参数可选，分别用 Git merge base 和实际 checkout 编译生成。输出会列出各文件的路径规则，以及缺失、为空或无法解析的依赖。动态加载、跨进程和配置消费者仍需独立核实。普通 CI 的摘要列出最多 200 个文件各自命中的规则、独立触发的任务和回退原因。选择器的 `--print-selection` 输出完整清单，整轮选择仍取累计变更。
+在实际测试 checkout 上可并列查看当前选择和静态依赖候选。两个索引参数可选，分别用 Git merge base 和实际 checkout 编译生成。输出会列出各文件的路径规则，以及缺失、为空或无法解析的依赖。动态加载、跨进程和配置消费者仍需独立核实。观察结果列出每个候选 IT 的已登记任务，空列表表示尚无登记证据。普通 CI 的摘要列出最多 200 个文件各自命中的规则、独立触发的任务和回退原因。选择器的 `--print-selection` 输出完整清单，整轮选择仍取累计变更。
 
 ```sh
 python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD_SHA" \
@@ -116,7 +116,7 @@ python3 scripts/verify/ci_impact_observation.py --base "$BASE_SHA" --head "$HEAD
 
 已选任务保留各自登记的 `clean verify`、专用 profile、打包 CLI 命令及断言，不共享不同 profile 的 `target` 目录，也不把实际未执行的测试报告复制成新证据。部分重复工作可以在保留完整门禁的前提下合并。J10 在汇总要求 J09 或共享任务提供完整 UT 时只执行四个必选 UT 类，仍运行并校验 HBase 探针。J05 在同轮完整提供者的 Surefire 配置等价时只重复运行 6 个报告必选 UT 类，同时保留真实初始化、盐分布、HBase 探针与打包 CLI 的完整证据。手动运行 J05 和 J10 默认执行完整原命令。J11 和 M1 同时被选中时共用一次相同 profile 的干净 Maven 执行，各自校验其报告。M1 的独立门禁要求共用任务成功，并且报告对应当前 checkout。任一任务单独选中时仍可独立执行。J57.1 一次打包后启动两个独立的真实 CLI 进程，分别核对 plan、status 和文件副作用。
 
-M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。J45 继续在自己的运行目录执行 Watch Go 互通并核对 trace。J40–J44 不额外重复执行该类，完整 UT 提供者仍运行常规测试。J30 的报告只要求 Failsafe。在 J09 或共享任务提供完整 UT，且三个 J30 profile 均通过等价检查时，J30 保留测试编译、完整 Failsafe 和原生对照，由完整提供者执行 UT。J46 和 J47 沿用原命令。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
+M3 J28.2、J31–J35 和 M4 J40–J45 在有完整 UT 提供者时，从现有报告登记中选择专项需要的 Java 单测类，保留原 Go 测试、Failsafe 选择、必选方法和报告检查。J45 继续在自己的运行目录执行 Watch Go 互通并核对 trace。J40–J44 不额外重复执行该类，完整 UT 提供者仍运行常规测试。J30 的报告只要求 Failsafe。在 J09 或共享任务提供完整 UT，且三个 J30 profile 均通过等价检查时，J30 保留测试编译、完整 Failsafe 和原生对照，由完整提供者执行 UT。J46 和 J47 保留各自的单测和 Go oracle。同一普通 PR 同时选中两者时，由 J47 执行四个生命周期方法，J46 保留分片、续读及其余整类方法。两项都必须成功。阶段验收、合并队列和手动默认入口保留原范围。没有完整提供者、profile 缺失或 profile 会影响 Surefire 时，沿用原验证。手动 runner 默认仍执行原范围。
 
 同一 CI 选中多个 M3 专项时，锁定 Go 执行的完整测试报告通过当前运行的制品共享。每个专项核对报告所属 checkout，并继续验证分别登记的 Go 用例和各自的 Java、原生 etcd 与故障恢复证据。单个专项和手动运行仍独立执行 Go 测试。
 

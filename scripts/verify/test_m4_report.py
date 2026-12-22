@@ -442,6 +442,48 @@ class M4ReportTest(unittest.TestCase):
             with self.assertRaisesRegex(m4_report.ReportError, "only the registered unit and MiniCluster"):
                 m4_report.validate_artifact(m4_report.REPO, artifact, self.registry)
 
+    def test_paired_j46_requires_its_own_methods_and_rejects_j47_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            artifact = Path(temporary)
+            self._write_valid_artifact(artifact, "J46")
+            run_path = artifact / "run.json"
+            run = json.loads(run_path.read_text(encoding="utf-8"))
+            run["j46_with_j47"] = True
+            maven = next(command for command in run["commands"] if command["name"] == "maven-verify")
+            index = maven["argv"].index(m4_report.J46_MAVEN_IT_SELECTOR)
+            maven["argv"][index] = m4_report.J46_WITH_J47_IT_SELECTOR
+            run_path.write_text(json.dumps(run), encoding="utf-8")
+
+            summary = m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, j46_with_j47=True)
+            self.assertTrue(summary["j46_with_j47"])
+            with self.assertRaisesRegex(m4_report.ReportError, "requested J46 mode"):
+                m4_report.validate_artifact(m4_report.REPO, artifact, self.registry)
+
+            report = artifact / "server/target/failsafe-reports/TEST-io.etcdhbase.server.M4WatchRpcIT.xml"
+            tree = ET.parse(report)
+            suite = tree.getroot()
+            method = m4_report.J47_WATCH_RPC_METHODS[0]
+            suite.set("tests", "2")
+            ET.SubElement(suite, "testcase", {"name": method, "classname": suite.get("name")})
+            tree.write(report, encoding="utf-8")
+            with self.assertRaisesRegex(m4_report.ReportError, "repeated Watch RPC"):
+                m4_report.validate_artifact(m4_report.REPO, artifact, self.registry, j46_with_j47=True)
+
+    def test_watch_rpc_profiles_use_equivalent_runtime_settings(self) -> None:
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        profiles = ET.parse(m4_report.REPO / "server/pom.xml").findall("m:profiles/m:profile", namespace)
+        watch_profiles = {}
+        for profile in profiles:
+            identifier = profile.find("m:id", namespace)
+            if identifier.text not in {"m4-j46-public", "m4-j47-public"}:
+                continue
+            profile.remove(identifier)
+            config = profile.find("m:build/m:plugins/m:plugin/m:configuration", namespace)
+            includes = config.find("m:includes", namespace)
+            config.remove(includes)
+            watch_profiles[identifier.text] = ET.tostring(profile)
+        self.assertEqual(watch_profiles["m4-j46-public"], watch_profiles["m4-j47-public"])
+
     def test_completed_j46_artifact_can_be_revalidated_after_self_check(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             artifact = Path(temporary)
