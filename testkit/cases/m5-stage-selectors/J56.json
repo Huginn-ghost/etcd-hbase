@@ -1,0 +1,160 @@
+{
+  "schema": "etcd-hbase-m5-task-cases/v1",
+  "task": "J56",
+  "selectors": {
+    "packaged-runtime-lifecycle": [
+      {
+        "suite": "J56.2/io.etcdhbase.server.BootstrapTest",
+        "test": "failedStartupDrainsAuthenticatedRequestBeforeClosingGroupResources"
+      },
+      {
+        "suite": "J56.2/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "failedStartupWaitsForRequestAndRecoveryPhysicalDrainBeforeClosingResources"
+      },
+      {
+        "suite": "J56.2/io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+        "test": "authenticatesDuringRecoveryAndGatesDataUntilReady"
+      },
+      {
+        "suite": "J56.2/io.etcdhbase.server.RuntimeLifecycleTest",
+        "test": "projectsIndependentGroupCapabilitiesOnlyAfterRecovery"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.grpc.RequestScopeInterceptorTest",
+        "test": "drainDefersTransportCloseUntilResponseSendReturns"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.grpc.RequestScopeInterceptorTest",
+        "test": "drainKeepsRequestAdmittedUntilItsPhysicalProducerStops"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.grpc.RequestScopeInterceptorTest",
+        "test": "drainRejectsKeepAliveChildrenButAllowsWatchCancellation"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.grpc.RequestScopeInterceptorTest",
+        "test": "drainStopsNewCallsAndCancelsExistingStreamScopes"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3ProcessRecoveryIT",
+        "test": "selectedDeleteIsRecoveredAfterPublisherProcessExits"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3ProcessRecoveryIT",
+        "test": "selectedPutIsRecoveredAfterPublisherProcessExits"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3ProcessRecoveryIT",
+        "test": "selectedPutSurvivesForcedExitAfterShutdownBudgetExpires"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3ProcessRecoveryIT",
+        "test": "sigtermAtPreparedAndPostPublicationStages"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3PutCommitIT",
+        "test": "drainWaitsForRealGrpcResponseSerialization"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "backendFactoryWaitsForRuntimeScannerAndRequestDrain"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "failedStartupKeepsResourcesOpenWhenAdmissionCannotBeStopped"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "failedStartupKeepsResourcesOpenWhenListenerReturnsNullDrain"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "halfOpenedResourceRetriesOnlyItsFailedCloseStep"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "memberAdvertisementDrainPreservesCleanupAndProducerFailuresAfterWorkIsRemoved"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "runtimeStartupListenerStopsAdmissionOnFailure"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "startupFailureStopsAuthAdmissionAndWaitsForRequestDrainBeforeClosingGroupResources"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M3RuntimeGroupsTest",
+        "test": "startupRollbackSharesItsDeadlineAndStopsOwnersRegisteredBeforeAndAfterExpiry"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+        "test": "shutdownBudgetExpiryStopsOwnerRenewalBeforeForcedExitAndRecovery"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+        "test": "sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.M5AuthenticateGatewayProcessIT",
+        "test": "sigtermDuringPackagedPutResponseFramingPreservesCommittedResult"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.RuntimeRpcAdmissionTest",
+        "test": "withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.RuntimeServerTest",
+        "test": "startsMultipleLoopbackAliasesAndClosesIdempotently"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.RuntimeShutdownBudgetTest",
+        "test": "allShutdownPhasesAndOperationScopesUseTheSameAbsoluteDeadline"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.RuntimeShutdownBudgetTest",
+        "test": "expiredDeadlineCannotGiveAWaiterANewBudget"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+        "test": "closeWaitsForAcceptedWorkAndActualServiceCleanup"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+        "test": "closedRequestCancelsBeforeTransferWithoutStartingServiceWork"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+        "test": "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.M3OwnerLeaseTest",
+        "test": "shutdownDeadlineStopsRenewalButKeepsTheDurableFenceForHigherEpochRecovery"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest",
+        "test": "lateTailerIsClosedAfterTheRuntimeHasStartedDraining"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest",
+        "test": "repeatedCloseContinuesIndependentReleaseStepsAfterFailures"
+      },
+      {
+        "suite": "J56.3/io.etcdhbase.server.commit.M3TableGroupRuntimeWorkerLifecycleTest",
+        "test": "shutdownDeadlineStopsResolvedAndLateOwnerLeases"
+      },
+      {
+        "suite": "io.etcdhbase.server.M3RuntimeIT",
+        "test": "developmentQuickstartInitializesAndServesPinnedEtcdctlPutAndGet"
+      }
+    ]
+  }
+}

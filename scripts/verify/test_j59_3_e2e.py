@@ -3240,7 +3240,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("pull-requests: write", workflow)
         self.assertNotIn("after_ci", workflow)
         self.assertNotIn("cache: maven", workflow)
-        self.assertNotIn("distribution: jdkfile", workflow)
+        self.assertNotIn("distribution: jdkfile", workflow.split("\n  m5-profile:")[0])
         self.assertIn("ETCD_HBASE_JDK21_HOME=%s", workflow)
         self.assertIn("JAVA_HOME=%s", workflow)
         self.assertIn("${GITHUB_PATH}", workflow)

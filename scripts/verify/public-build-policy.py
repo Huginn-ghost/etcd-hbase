@@ -39,7 +39,7 @@ CI_WORKFLOW_CALL_ORDER = (
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
 MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 11})
-MAVEN_VALIDATION_JOB_COUNT = 41
+MAVEN_VALIDATION_JOB_COUNT = 42
 SELECTED_TASKS_BY_JOB = {
     "m3": {
         "j28-history": "J28.2", "j30": "J30", "j31": "J31", "j32": "J32",
@@ -199,6 +199,7 @@ def require_ci_status_summary(block, job_ids):
         "WORKFLOW_CHECKOUT_SHA": dollar + "{{ github.sha }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
         "STAGE_CANDIDATE_GATE_RESULT": dollar + "{{ needs.stage-candidate-gate.result }}",
+        "RESULT_M5_STAGE_AGGREGATE": dollar + "{{ needs.m5-stage-aggregate.result }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
         "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
         "DOCS_RESULT": dollar + "{{ needs.docs-validation.result }}",
@@ -558,6 +559,37 @@ def _maven_group_policy(workflow, content, jobs):
     return len(jobs)
 
 
+def require_m5_aggregate_call(block):
+    required = (
+        "    needs: [plan, maven-dependencies]\n",
+        "needs.plan.outputs.stage == 'M5'",
+        "needs.plan.outputs.stage_valid == 'true'",
+        "needs.maven-dependencies.result == 'success'",
+        "    uses: ./.github/workflows/j59-3-e2e.yml\n",
+        "      m5_stage: true\n",
+        "      candidate_head: ${{ needs.plan.outputs.candidate_sha }}\n",
+        "      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}\n",
+    )
+    if any(item not in block for item in required):
+        raise ValueError("M5 aggregate must run only for a valid stage decision with prepared Maven dependencies")
+
+
+def require_m5_profile_workflow(jobs, cache_jobs):
+    matrix = jobs.get("m5-profile", "")
+    summary = jobs.get("m5-required-summary", "")
+    if ([job for job, _ in cache_jobs] != ["m5-profile"]
+            or "inputs.m5_stage" not in matrix
+            or "task: [J50, J51, J52, J53, J54, J55, J56, J57, J58]" not in matrix
+            or "key: ${{ inputs.maven_cache_key }}" not in matrix
+            or '--profile-task "$TASK"' not in matrix
+            or "needs: [m5-profile, published-runtime-e2e]" not in summary
+            or '${CANDIDATE_HEAD}^{tree}' not in summary
+            or '--compose-predecessor-root "$RUNNER_TEMP/m5-receipts"' not in summary
+            or '--j59-evidence-root "$RUNNER_TEMP/m5-j59"' not in summary):
+        raise ValueError("M5 aggregate must consume all profiles and J59 evidence from the same workflow")
+    return len(cache_jobs)
+
+
 def maven_cache_policy(workflow, content):
     """Return counted preparation/shared jobs or validation jobs; independent jobs count as zero."""
     jobs = workflow_job_blocks(content)
@@ -565,6 +597,8 @@ def maven_cache_policy(workflow, content):
         return _maven_preparation_policy(list(jobs.items()), content)
     cache_jobs = [(job_id, block) for job_id, block in jobs.items()
                   if MAVEN_RESTORE_ACTION in block]
+    if workflow.name == "j59-3-e2e.yml":
+        return require_m5_profile_workflow(jobs, cache_jobs)
     if not cache_jobs and workflow.name in ("j09.yml", "ci-focused-regression.yml", "java-test-index.yml"):
         raise ValueError("independent verification must restore its read-only Maven cache")
     if not cache_jobs and Path(workflow).stem in MAVEN_CONSUMER_JOB_COUNTS:
@@ -653,7 +687,7 @@ def ci_orchestration_policy(root, content=None):
     jobs = workflow_job_blocks(content)
     expected_job_ids = {
         "stage-candidate-gate", "plan", "maven-dependencies", "shared-unit-tests",
-        "docs-validation", "ci-result",
+        "docs-validation", "ci-result", "m5-stage-aggregate",
         *CI_WORKFLOW_CALLS,
     }
     if set(jobs) != expected_job_ids:
@@ -765,6 +799,8 @@ def ci_orchestration_policy(root, content=None):
             or 'env J56_TEST_RUNTIME_DIR="$package_root/runtime"' not in m5_script):
         raise ValueError("J56.3 must add and verify complete suites on its bound runtime")
 
+    require_m5_aggregate_call(jobs["m5-stage-aggregate"])
+
     docs = jobs["docs-validation"]
     if ("    needs: plan\n" not in docs
             or "needs.plan.outputs.docs == 'true'" not in docs
@@ -774,7 +810,7 @@ def ci_orchestration_policy(root, content=None):
     summary = jobs["ci-result"]
     expected_summary_jobs = [
         "plan", "stage-candidate-gate", "maven-dependencies", "shared-unit-tests",
-        "docs-validation", *CI_WORKFLOW_CALL_ORDER,
+        "docs-validation", *CI_WORKFLOW_CALL_ORDER, "m5-stage-aggregate",
     ]
     require_ci_status_summary(summary, expected_summary_jobs)
     return {

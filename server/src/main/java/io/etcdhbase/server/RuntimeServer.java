@@ -88,10 +88,23 @@ public final class RuntimeServer implements AutoCloseable {
         Objects.requireNonNull(startupObserver, "startupObserver"));
   }
 
+  static RuntimeServer startM3ForCacheEvidence(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, Consumer<M3TableGroupRuntime> cacheObserver) throws IOException {
+    return startM3Internal(configuration, activation, Optional.empty(), NO_STARTUP_OBSERVER,
+        Objects.requireNonNull(cacheObserver, "cacheObserver"));
+  }
+
   private static RuntimeServer startM3Internal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
       Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
       StartupObserver startupObserver) throws IOException {
+    return startM3Internal(configuration, activation, leaseTimeSourceFactory, startupObserver, null);
+  }
+
+  private static RuntimeServer startM3Internal(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      StartupObserver startupObserver, Consumer<M3TableGroupRuntime> cacheObserver) throws IOException {
     RuntimeConfigurationValidator.validate(configuration, 1);
     requireRuntimeActivation(configuration, true);
     BackendIdentityProviderFactories providerFactories =
@@ -108,7 +121,7 @@ public final class RuntimeServer implements AutoCloseable {
       bindStartupListeners(configuration, lifecycle, metricsByGroup, opened);
       M3RuntimeGroups.StartupListener startupListener =
           startupListener(opened, lifecycle, startupObserver,
-              deadline -> startupRollbackDeadline.compareAndSet(null, deadline));
+              deadline -> startupRollbackDeadline.compareAndSet(null, deadline), cacheObserver);
 
       groups = M3RuntimeGroups.openForRuntimeServer(configuration, activation, leaseTimeSourceFactory,
           metricsByGroup, startupListener, providerFactories);
@@ -143,12 +156,13 @@ public final class RuntimeServer implements AutoCloseable {
 
   static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
       RuntimeLifecycle lifecycle, StartupObserver observer) {
-    return startupListener(opened, lifecycle, observer, ignored -> {});
+    return startupListener(opened, lifecycle, observer, ignored -> {}, null);
   }
 
   private static M3RuntimeGroups.StartupListener startupListener(List<Bootstrap> opened,
       RuntimeLifecycle lifecycle, StartupObserver observer,
-      Consumer<RuntimeShutdownDeadline> rollbackDeadlineObserver) {
+      Consumer<RuntimeShutdownDeadline> rollbackDeadlineObserver,
+      Consumer<M3TableGroupRuntime> cacheObserver) {
     return new M3RuntimeGroups.StartupListener() {
       @Override
       public void servicesReady(String group, M3TableGroupRuntime runtime,
@@ -164,7 +178,11 @@ public final class RuntimeServer implements AutoCloseable {
       @Override
       public void groupReady(String group, M3TableGroupRuntime runtime) {
         lifecycle.refreshGroupHealth(group);
+        if (cacheObserver != null) cacheObserver.accept(runtime);
       }
+
+      @Override
+      public boolean collectCacheEvidence() { return cacheObserver != null; }
 
       @Override
       public java.util.concurrent.CompletionStage<Void> startupFailed(

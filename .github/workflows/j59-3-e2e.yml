@@ -11,6 +11,17 @@ on:
     types:
       - checks_requested
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      m5_stage:
+        required: true
+        type: boolean
+      candidate_head:
+        required: true
+        type: string
+      maven_cache_key:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,7 +30,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: j59-3-${{ github.event.pull_request.number || github.ref }}
+  group: j59-3-${{ inputs.m5_stage && 'aggregate' || 'standalone' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -160,3 +171,94 @@ jobs:
           path: ${{ runner.temp }}/j59-3/evidence/
           if-no-files-found: error
           retention-days: 14
+
+  m5-profile:
+    if: ${{ !cancelled() && inputs.m5_stage }}
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [J50, J51, J52, J53, J54, J55, J56, J57, J58]
+    name: M5 · ${{ matrix.task }} 组合收据
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore the locked Temurin JDK archive
+        id: jdk-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+          key: locked-jdk21-${{ runner.os }}-${{ hashFiles('build/dependency-lock.json') }}
+      - name: 下载锁定的 Java 21
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/dev/download-locked-jdk.py --output "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - name: Verify the locked Temurin JDK archive checksum
+        run: python3 scripts/dev/download-locked-jdk.py --verify "$RUNNER_TEMP/locked-temurin-jdk.tar.gz"
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: jdkfile
+          java-version: '21'
+          jdk-file: ${{ runner.temp }}/locked-temurin-jdk.tar.gz
+      - name: 恢复 Maven 快照
+        uses: ./.github/actions/restore-maven-cache
+        with:
+          key: ${{ inputs.maven_cache_key }}
+      - name: 执行本候选的组合 profile
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+          TASK: ${{ matrix.task }}
+        run: scripts/verify/m5.sh --scope public --profile-task "$TASK" --artifact-root ".artifacts/m5/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$TASK"
+      - name: 保存已核验的任务收据
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m5-stage-receipt-${{ matrix.task }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/m5/${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.task }}/required-summary-${{ matrix.task }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  m5-required-summary:
+    if: ${{ !cancelled() && inputs.m5_stage }}
+    needs: [m5-profile, published-runtime-e2e]
+    name: M5 · 同候选组合报告门禁
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检查同一运行的验证结果
+        env:
+          PROFILE_RESULT: ${{ needs.m5-profile.result }}
+          J59_RESULT: ${{ needs.published-runtime-e2e.result }}
+        run: |
+          test "$PROFILE_RESULT" = success && test "$J59_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: m5-stage-receipt-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m5-receipts
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m5-j59
+      - name: 核对同一候选的全部收据
+        env:
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse "${CANDIDATE_HEAD}^{tree}")" = "$(git rev-parse 'HEAD^{tree}')"
+          python3 -B scripts/verify/m5-j59-report.py \
+            --compose-predecessor-root "$RUNNER_TEMP/m5-receipts" \
+            --j59-evidence-root "$RUNNER_TEMP/m5-j59" \
+            --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" > "$RUNNER_TEMP/m5-required-summary.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m5-required-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m5-required-summary.json
+          if-no-files-found: error
+          retention-days: 90

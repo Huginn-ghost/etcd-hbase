@@ -740,6 +740,11 @@ def validate_results(
         issues.append("selection docs flag is missing or invalid")
 
     issues.extend(_validate_result_statuses(groups, selection, statuses))
+    if event_name:
+        expected = "success" if selection.get("stage") == "M5" else "skipped"
+        actual = statuses.get("m5-stage-aggregate", "missing")
+        if actual != expected:
+            issues.append(f"m5-stage-aggregate: expected {expected}, received {actual or 'missing'}")
     return issues
 
 
@@ -945,6 +950,7 @@ def _statuses_from_environment() -> dict[str, str]:
         "shared-unit-tests": os.environ.get("SHARED_UNIT_TESTS_RESULT", ""),
         "docs-validation": os.environ.get("DOCS_RESULT", ""),
         "stage-candidate-gate": os.environ.get("STAGE_CANDIDATE_GATE_RESULT", ""),
+        "m5-stage-aggregate": os.environ.get("RESULT_M5_STAGE_AGGREGATE", ""),
     }
     for group in WORKFLOW_GROUPS:
         env_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()

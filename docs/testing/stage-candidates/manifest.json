@@ -145,7 +145,7 @@
         {"id": "J51", "status": "aggregate", "pull_requests": [], "subtasks": ["J51.1", "J51.2", "J51.3"]},
         {"id": "J51.1", "status": "registered", "pull_requests": [63]},
         {"id": "J51.2", "status": "registered", "pull_requests": [63]},
-        {"id": "J51.3", "status": "unregistered", "pull_requests": []},
+        {"id": "J51.3", "status": "registered", "pull_requests": [163]},
         {"id": "J52", "status": "aggregate", "pull_requests": [64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76], "subtasks": ["J52.1", "J52.2"]},
         {"id": "J52.1", "status": "registered", "pull_requests": [75]},
         {"id": "J52.2", "status": "aggregate", "pull_requests": [], "subtasks": ["J52.2a", "J52.2b", "J52.2c", "J52.2d"]},
@@ -194,7 +194,7 @@
         "checks": [],
         "required_tasks": ["J57", "J59.4", "J59.5"],
         "entries": [".github/workflows/m5.yml", "scripts/verify/m5.sh"],
-        "reason": "J59 的正式 profile 与 selector 已接入同候选收据校验；仍需 J50–J58 的组合 profile、selector 和 M5 完整报告门禁。"
+        "reason": "J50–J59 profile、selector 和同候选报告门禁已接入。仍缺在临时 Kubernetes 环境中验证 J56.4 生命周期的候选绑定收据。"
       },
       "production_only": []
     },

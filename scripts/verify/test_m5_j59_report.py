@@ -426,7 +426,7 @@ class RegistryTest(unittest.TestCase):
                     m5.validate_registry_document(registry)
 
     def test_repository_j59_selector_binds_only_the_real_receipt_matrix(self):
-        registry = m5.expand_maven_profiles(m5.REPOSITORY, m5.read_json(m5.REGISTRY))
+        registry = m5.expand_public_profiles(m5.REPOSITORY, m5.read_json(m5.REGISTRY))
         selector = m5.read_json(m5.SELECTOR_ROOT / "J59.json")
         profiles = m5.validate_task_selector(registry, "J59", selector)
         profile = next(task for task in registry["tasks"] if task["id"] == "J59")["profiles"][0]
@@ -606,6 +606,33 @@ class PredecessorSummaryTest(unittest.TestCase):
         self.assertEqual(self.tree, manifest["source_tree"])
         self.assertEqual(set(m5.PREDECESSOR_TASKS), set(manifest["predecessors"]))
         self.assertEqual("summary-j50", manifest["predecessors"]["J50"]["run_id"])
+
+    def test_composition_rejects_missing_stage_coverage_despite_passing_task_reports(self):
+        j59 = task_summary(self.registry, "J59", self.commit, self.tree, "composed")
+        with mock.patch.object(m5, "validate_j59_3_input_root", return_value={"summary": j59}):
+            with self.assertRaisesRegex(ValueError, "lack required evidence"):
+                m5.compose_stage_summary(
+                    self.summary_root, self.root, self.registry, self.commit, self.tree, "composed")
+
+    def test_composition_binds_all_receipts_and_totals_the_registered_cases(self):
+        first = self.registry["tasks"][0]["profiles"][0]
+        first["requirements"] = sorted(set(m5.REQUIREMENTS) - {"runtime-image"})
+        self.registry["tasks"][-1]["profiles"][0]["requirements"] = ["runtime-image"]
+        self.registry["tasks"][-1]["profiles"][0]["runtime_image"] = {
+            "runtime_root": "runtime", "archive": "image.tar", "observation": "observation.json",
+        }
+        (self.summary_root / "required-summary-J50.json").write_text(json.dumps(
+            task_summary(self.registry, "J50", self.commit, self.tree, "summary-j50")),
+            encoding="utf-8")
+        j59 = task_summary(self.registry, "J59", self.commit, self.tree, "composed")
+        with mock.patch.object(m5, "validate_j59_3_input_root",
+                               return_value={"summary": j59, "report_sha256": "1" * 64}):
+            result = m5.compose_stage_summary(
+                self.summary_root, self.root, self.registry, self.commit, self.tree, "composed")
+        self.assertEqual("passed", result["summary"]["status"])
+        self.assertEqual(len(self.registry["tasks"]), result["summary"]["tests"])
+        self.assertEqual(set(m5.PREDECESSOR_TASKS), set(result["predecessor_evidence"]["predecessors"]))
+        self.assertEqual({"report_sha256": "1" * 64}, result["j59_evidence"])
 
     def test_report_cli_validates_predecessor_task_summaries(self):
         registry_path = self.root / "registry.json"

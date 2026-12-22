@@ -110,7 +110,7 @@ class ManifestValidationTest(unittest.TestCase):
 
         _, m5_blockers = STAGE_ACCEPTANCE.validate_manifest(manifest, "M5")
         self.assertEqual(
-            ["J51.3: task/PR mapping not registered"],
+            [],
             [blocker for blocker in m5_blockers if not blocker.startswith("runner:")],
         )
         self.assertTrue(any(blocker.startswith("runner:") for blocker in m5_blockers))

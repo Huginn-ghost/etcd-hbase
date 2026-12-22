@@ -22,7 +22,7 @@ import sys
 import time
 
 from build_process import run_logged
-from m5_profile_registry import expand_maven_profiles, profile_selector_path, task_selector_path
+from m5_profile_registry import expand_public_profiles, profile_selector_path, task_selector_path
 from m5_j59_evidence import EvidenceError, candidate_source_identity
 
 
@@ -51,7 +51,7 @@ J59_E2E_LIFECYCLE = (
 )
 J59_E2E_REQUIREMENTS = frozenset({
     "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
-    "native-client-end-to-end", "restart-and-shutdown",
+    "native-client-end-to-end", "restart-and-shutdown", "secure-quickstart",
 })
 REQUIRED_STAGE_REQUIREMENTS = frozenset({
     "history-table-layout",
@@ -168,7 +168,7 @@ def report_contract_ready(root):
     if not committed_file(root, REPORT_PATH) or not committed_file(root, REGISTRY_PATH):
         return False
     try:
-        registry = expand_maven_profiles(
+        registry = expand_public_profiles(
             root, read_json_file(Path(root) / REGISTRY_PATH, "M5 case registry"))
         result = report_command(root, ["--validate-registry"], timeout=30)
         if result.returncode != 0:
@@ -403,7 +403,7 @@ def load_committed_registry(root):
     if not report_contract_ready(root):
         raise NotReady("committed M5 registry/report contract is unavailable or invalid")
     data = (Path(root) / REGISTRY_PATH).read_bytes()
-    registry = expand_maven_profiles(root, decode_json(data, "M5 case registry"))
+    registry = expand_public_profiles(root, decode_json(data, "M5 case registry"))
     return registry, hashlib.sha256(data).hexdigest()
 
 

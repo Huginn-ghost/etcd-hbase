@@ -184,14 +184,43 @@ public final class M3TableGroupRuntime implements AutoCloseable {
       AuthSessionFactory authSessionFactory, RequestMetrics metrics,
       Consumer<M3TableGroupRuntime> servicesReady,
       Optional<String> authControlBindingFingerprint) throws Exception {
+    return openDuringRuntimeStartup(plan, activation, limits, connections, identity, memberAuthorizer,
+        memberConfiguration, budgets, scans, startup, leaseTimeSourceFactory, ownerForwarding,
+        leaseTimers, authSessionFactory, metrics, servicesReady, authControlBindingFingerprint, false);
+  }
+
+  /** Internal assembly for cache evidence. Public configuration retains its activation guard. */
+  public static M3TableGroupRuntime openDuringRuntimeStartup(M3TableGroupPlan plan,
+      M3RuntimeConfiguration activation, RuntimeConfiguration.ResourceBudgets limits,
+      HBaseConnectionFactory connections, AuthorizedBackendIdentity identity,
+      BackendIdentityProvider memberAuthorizer,
+      Optional<LongFunction<DeploymentMemberConfiguration>> memberConfiguration,
+      BudgetManager budgets, ScanScheduler scans, RequestScope startup,
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      OwnerForwardingRuntime ownerForwarding, ScheduledExecutorService leaseTimers,
+      AuthSessionFactory authSessionFactory, RequestMetrics metrics,
+      Consumer<M3TableGroupRuntime> servicesReady,
+      Optional<String> authControlBindingFingerprint, boolean cacheEvidence) throws Exception {
+    if (cacheEvidence && (activation.activationProfile() != M3RuntimeConfiguration.ActivationProfile.PUBLIC_TEST
+        || authSessionFactory == null)) {
+      throw new IllegalArgumentException("cache evidence requires the authenticated public test profile");
+    }
+    Optional<CacheLimits> cache = cacheEvidence ? Optional.of(publicCacheEvidenceLimits()) : Optional.empty();
     BiFunction<Long, Integer, LeaseTimeSource> timeSourceFactory = leaseTimeSourceFactory
         .<BiFunction<Long, Integer, LeaseTimeSource>>map(factory ->
             (uncertaintyMillis, ignoredDriftPpm) -> factory.apply(uncertaintyMillis))
         .orElse(SYSTEM_LEASE_TIME_SOURCE);
     return openInternal(plan, activation, limits, connections, identity, budgets, scans, startup,
-        Optional.empty(), timeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
+        cache, timeSourceFactory, ownerForwarding, leaseTimers, authSessionFactory,
         metrics, servicesReady, authControlBindingFingerprint, memberAuthorizer,
         memberConfiguration);
+  }
+
+  private static CacheLimits publicCacheEvidenceLimits() {
+    return new CacheLimits(1L << 20, 8, 8, 8, 8L << 20,
+        new BudgetManager.Reservation(8192, 8192, 256L << 20, 8192, 8192),
+        new BudgetManager.ReadLimits(1000, 4L << 30, 1000, 1000, 1000),
+        8, 512L << 20, 8, Duration.ofSeconds(30).toNanos());
   }
 
   /** Preserves callers without configured deployment-member advertising. */
@@ -1462,7 +1491,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
   public long clusterId() { return clusterId; }
   public long memberId() { return memberId; }
   public RequestMetrics metrics() { return metrics; }
-  long cacheHitCount() { return resources.cache == null ? 0 : resources.cache.hitCount(); }
+  public long cacheHitCount() { return resources.cache == null ? 0 : resources.cache.hitCount(); }
   static boolean runtimeReady(boolean ownerReady, Optional<LeaseTimeSource> leaseTime) {
     Objects.requireNonNull(leaseTime, "leaseTime");
     return ownerReady && leaseTime.map(source -> source.observe().healthy()).orElse(true);

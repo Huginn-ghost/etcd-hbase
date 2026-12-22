@@ -349,6 +349,11 @@ class M5AuthenticateGatewayProcessIT {
   }
 
   @Test
+  void warmedCachesOnBothRuntimesRejectThePreviousCredentialGeneration() throws Exception {
+    exerciseAuthenticatedRuntimes(Scenario.CACHE_ROTATION);
+  }
+
+  @Test
   void idleWatchesOnBothRuntimesEndAfterExternalAclRemoval() throws Exception {
     exerciseAuthenticatedRuntimes(Scenario.WATCH_ACL);
   }
@@ -398,12 +403,14 @@ class M5AuthenticateGatewayProcessIT {
   }
 
   private enum Scenario {
-    BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
+    BASELINE, CACHE_ROTATION, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
     STARTUP_READINESS, SIGTERM_SHUTDOWN, SIGTERM_OUTBOUND, SIGTERM_OUTBOUND_FORCED
   }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
-    boolean publicTestLease = scenario == Scenario.WATCH_ACL || scenario == Scenario.KEEP_ALIVE_ACL;
+    boolean cacheRotation = scenario == Scenario.CACHE_ROTATION;
+    boolean publicTestLease = cacheRotation || scenario == Scenario.WATCH_ACL || scenario == Scenario.KEEP_ALIVE_ACL;
+    Map<String, String> cacheEnvironment = cacheRotation ? Map.of("J51_3_CACHE_EVIDENCE", "true") : Map.of();
     boolean compactRejection = scenario == Scenario.COMPACT_REJECTION;
     int ownerLeaseMs = compactRejection ? 600_000 : OWNER_LEASE_MS;
     int heartbeatMs = compactRejection ? 180_000 : HEARTBEAT_MS;
@@ -519,7 +526,7 @@ class M5AuthenticateGatewayProcessIT {
             ? j56PackageRuntimeDirectory() : null;
         processA = startRuntime(apiServerFile, activationA, hbaseSite, krb5Configuration,
             "runtime-a.log", apiPortA, publicTestLease, packagedRuntime,
-            scenario == Scenario.STARTUP_READINESS);
+            scenario == Scenario.STARTUP_READINESS, cacheEnvironment);
         if (scenario == Scenario.STARTUP_READINESS) {
           verifyStartupReadiness(processA, apiCertificate.certificate(), realm);
           return;
@@ -533,7 +540,7 @@ class M5AuthenticateGatewayProcessIT {
               "A's persisted owner lease must still be active");
 
           processB = startRuntime(apiServerBFile, activationB, hbaseSite, krb5Configuration,
-              "runtime-b.log", apiPortB, publicTestLease);
+              "runtime-b.log", apiPortB, publicTestLease, null, false, cacheEnvironment);
           assertNotEquals(ProcessHandle.current().pid(), processA.pid());
           assertNotEquals(ProcessHandle.current().pid(), processB.pid());
           assertNotEquals(processA.pid(), processB.pid());
@@ -562,6 +569,32 @@ class M5AuthenticateGatewayProcessIT {
                 ownerControl);
           }
 
+          if (cacheRotation) {
+            var range = Rpc.RangeRequest.newBuilder()
+                .setKey(ByteString.copyFromUtf8("j50-cross-process-put")).build();
+            warmReadCache(processA, apiCertificate.certificate(), token, range);
+            warmReadCache(processB, apiCertificate.certificate(), token, range);
+            rotateCacheTestCredentials(apiServerFile, apiServerCFile, secrets.directory(),
+                repositoryRoot, clusters.tableGroupClusterId());
+            verifyRotatedTokenRejected(processA, apiCertificate.certificate(), token, range);
+            verifyRotatedTokenRejected(processB, apiCertificate.certificate(), token, range);
+            processC = startRuntime(apiServerCFile, activationC, hbaseSite, krb5Configuration,
+                "runtime-c.log", apiPortC, true, null, false, cacheEnvironment);
+            ManagedChannel channel = tlsChannel(processC.port(), apiCertificate.certificate());
+            try {
+              String freshToken = AuthGrpc.newBlockingStub(channel)
+                  .withDeadlineAfter(60, TimeUnit.SECONDS)
+                  .authenticate(Rpc.AuthenticateRequest.newBuilder().setName("alice@" + realm)
+                      .setPassword(fixturePassword()).build()).getToken();
+              assertNotEquals(token, freshToken);
+              assertEquals(1, authenticatedKv(channel, freshToken)
+                  .withDeadlineAfter(60, TimeUnit.SECONDS).range(range).getKvsCount());
+            } finally {
+              closeChannel(channel);
+            }
+            verifyRotatedTokenRejected(processC, apiCertificate.certificate(), token, range);
+            return;
+          }
           if (compactRejection) return;
           // Stop the standby first so it cannot take over while A releases its owner lease.
           processB.close();
@@ -869,6 +902,65 @@ class M5AuthenticateGatewayProcessIT {
       if (!terminated.isDone()) requests.onCompleted();
       closeChannel(channel);
     }
+  }
+
+  private static void warmReadCache(ProcessNode process, Path certificate, String token,
+      Rpc.RangeRequest range) throws Exception {
+    ManagedChannel channel = tlsChannel(process.port(), certificate);
+    try {
+      var client = authenticatedKv(channel, token).withDeadlineAfter(60, TimeUnit.SECONDS);
+      long before = process.cacheHits();
+      for (int attempt = 0; attempt < 8; attempt++) {
+        assertEquals(1, client.range(range).getKvsCount());
+        if (process.cacheHits() > before) return;
+      }
+      throw new AssertionError("the replica did not serve any authenticated cache hit on port "
+          + process.port());
+    } finally {
+      closeChannel(channel);
+    }
+  }
+
+  private static void verifyRotatedTokenRejected(ProcessNode process, Path certificate, String token,
+      Rpc.RangeRequest range) throws Exception {
+    long before = process.cacheHits();
+    ManagedChannel channel = tlsChannel(process.port(), certificate);
+    try {
+      var client = authenticatedKv(channel, token).withDeadlineAfter(30, TimeUnit.SECONDS);
+      var failure = assertThrows(StatusRuntimeException.class, () -> client.range(range));
+      assertTrue(Set.of(Status.Code.UNAVAILABLE, Status.Code.PERMISSION_DENIED,
+          Status.Code.UNAUTHENTICATED).contains(failure.getStatus().getCode()), failure::toString);
+      assertEquals(before, process.cacheHits(), "the previous credential generation must not hit the cache");
+    } finally {
+      closeChannel(channel);
+    }
+  }
+
+  private void rotateCacheTestCredentials(Path oldConfiguration, Path newConfiguration, Path secretDirectory,
+      Path repository, long clusterId) throws Exception {
+    var mapper = new ObjectMapper();
+    var document = mapper.readTree(Files.readString(newConfiguration));
+    var version = (ObjectNode) document.path("authentication").path("client_profiles").get(1)
+        .path("credential_versions").get(0);
+    version.put("generation", 2).put("credential_reference", "secret://alice-v2");
+    Path nextCredential = secretDirectory.resolve("alice-v2");
+    Files.copy(secretDirectory.resolve("alice-v1"), nextCredential);
+    makePrivate(nextCredential);
+    Files.writeString(newConfiguration, document.toString());
+    var inventory = mapper.createObjectNode();
+    inventory.putArray("groups").addObject()
+        .put("configuration_file", newConfiguration.toAbsolutePath().toString())
+        .put("table_group_id", TABLE_GROUP).put("cluster_id", Long.toUnsignedString(clusterId))
+        .put("enabled", true);
+    Path path = temporary.resolve("auth-inventory-v2.json");
+    Files.writeString(path, inventory.toString());
+    var output = new java.io.ByteArrayOutputStream();
+    var error = new java.io.ByteArrayOutputStream();
+    int result = AuthRegistryAdminCommand.run(new String[] {"update", "--config", oldConfiguration.toString(),
+        "--m3-config", repository.resolve("config/examples/m3/activation.json").toString(),
+        "--inventory", path.toString(), "--expected-generation", "1"},
+        new java.io.PrintStream(output), new java.io.PrintStream(error), Map.of());
+    assertEquals(0, result, () -> "credential configuration update failed: " + error);
   }
 
   private void verifyExternalAclRemoval(Configuration configuration, M3TableGroupPlan plan,
@@ -2099,6 +2191,7 @@ class M5AuthenticateGatewayProcessIT {
     private boolean closed;
     private boolean startupReleased;
     private boolean suspended;
+    private int cacheQuery;
 
     private ProcessNode(Process process, Path log, int expectedPort,
         boolean holdsAuthenticationReady, boolean usesProductionShutdownHook) {
@@ -2136,6 +2229,16 @@ class M5AuthenticateGatewayProcessIT {
         throw new AssertionError("could not signal the test runtime process: "
             + new String(command.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
       }
+    }
+
+    private long cacheHits() throws Exception {
+      int query = ++cacheQuery;
+      String prefix = "M5_CACHE_HITS\t" + query + "\t";
+      process.getOutputStream().write(("CACHE_HITS " + query + "\n").getBytes(StandardCharsets.UTF_8));
+      process.getOutputStream().flush();
+      awaitMarker(prefix, "M5 runtime did not report a cache counter");
+      return readLog().lines().filter(line -> line.startsWith(prefix))
+          .findFirst().map(line -> Long.parseLong(line.substring(prefix.length()))).orElseThrow();
     }
 
     private void awaitReady() throws Exception {

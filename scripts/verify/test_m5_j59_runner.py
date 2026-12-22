@@ -76,7 +76,7 @@ if sys.argv[1:] == ["--validate-task-contract", "J59"]:
 
 if len(sys.argv) == 3 and sys.argv[1] == "--validate-task-selector":
     task_id = sys.argv[2]
-    selector_path = root / "testkit/cases/m5" / f"{task_id}.json"
+    selector_path = root / "testkit/cases/m5-stage-selectors" / f"{task_id}.json"
     document = json.loads(selector_path.read_text())
     task = next(item for item in registry["tasks"] if item["id"] == task_id)
     expected = {

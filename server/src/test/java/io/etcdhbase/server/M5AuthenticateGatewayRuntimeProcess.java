@@ -49,17 +49,29 @@ public final class M5AuthenticateGatewayRuntimeProcess {
     try (var input = Files.newInputStream(activationFile)) {
       activation = activationLoader.load(input);
     }
+    var cacheRuntime = new java.util.concurrent.atomic.AtomicReference<
+        io.etcdhbase.server.commit.M3TableGroupRuntime>();
+    boolean cacheEvidence = "true".equals(System.getenv("J51_3_CACHE_EVIDENCE"));
     try (var control = new BufferedReader(
              new InputStreamReader(System.in, StandardCharsets.UTF_8));
          var server = options.contains("HOLD_AUTH_READY")
              ? RuntimeServer.startM3WithStartupObserver(runtimeConfiguration, activation,
                  (group, snapshot) -> pauseAfterAuthenticationReady(
                      runtimeConfiguration, control, group, snapshot))
-             : RuntimeServer.startM3(runtimeConfiguration, activation)) {
+             : cacheEvidence
+                 ? RuntimeServer.startM3ForCacheEvidence(runtimeConfiguration, activation, cacheRuntime::set)
+                 : RuntimeServer.startM3(runtimeConfiguration, activation)) {
       if (!server.dataReady()) throw new IllegalStateException("M5 runtime did not recover before readiness");
       System.out.println("M5_GATEWAY_READY\t" + server.boundListeners().getFirst().port());
       System.out.flush();
-      if (!"STOP".equals(control.readLine())) {
+      String command = control.readLine();
+      while (cacheEvidence && command != null && command.matches("CACHE_HITS [0-9]+")) {
+        System.out.println("M5_CACHE_HITS\t" + command.substring("CACHE_HITS ".length())
+            + "\t" + cacheRuntime.get().cacheHitCount());
+        System.out.flush();
+        command = control.readLine();
+      }
+      if (!"STOP".equals(command)) {
         throw new IllegalStateException("M5 runtime process received no graceful-stop command");
       }
       server.close();

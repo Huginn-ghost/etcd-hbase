@@ -1511,6 +1511,7 @@ class StableSummaryGateTest(unittest.TestCase):
             "maven-dependencies": "success",
             "shared-unit-tests": "skipped",
             "docs-validation": "success",
+            "m5-stage-aggregate": "skipped",
             "stage-candidate-gate": "success",
             **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
@@ -1541,6 +1542,7 @@ class StableSummaryGateTest(unittest.TestCase):
             "maven-dependencies": "success",
             "shared-unit-tests": "skipped",
             "docs-validation": "success",
+            "m5-stage-aggregate": "skipped",
             **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
         issues = CI_IMPACT.validate_results(
@@ -1551,6 +1553,27 @@ class StableSummaryGateTest(unittest.TestCase):
         self.assertEqual([], CI_IMPACT.validate_results(
             "success", selection, statuses, "", "workflow_dispatch"
         ))
+
+    def test_m5_stage_requires_a_successful_composed_report(self):
+        candidate_sha = "a" * 40
+        selection = CI_IMPACT.classify_event(
+            "pull_request", head_sha=candidate_sha, stage="M5", final_task="J59.5",
+            candidate_sha=candidate_sha,
+        )
+        selection["stage_valid"] = True
+        selection["workflow_task_inputs"] = selection["tasks"]
+        statuses = {
+            "maven-dependencies": "success", "shared-unit-tests": "skipped",
+            "docs-validation": "success", "stage-candidate-gate": "success",
+            **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        for result in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(result=result):
+                issues = CI_IMPACT.validate_results(
+                    "success", selection, {**statuses, "m5-stage-aggregate": result}, "", "pull_request")
+                self.assertEqual([] if result == "success" else [
+                    f"m5-stage-aggregate: expected success, received {result}",
+                ], issues)
 
     def test_registered_future_stages_fail_closed_until_their_runner_is_registered(self):
         candidate_sha = "a" * 40

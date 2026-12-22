@@ -24,6 +24,12 @@
           "id": "public-j51",
           "selector": "public-j51",
           "requirements": []
+        },
+        {
+          "source": "public-cache-rotation",
+          "id": "public-j51-cache-rotation",
+          "selector": "public-j51-cache-rotation",
+          "requirements": []
         }
       ]
     },
@@ -79,7 +85,19 @@
     },
     {
       "id": "J56",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-packaged-runtime",
+          "id": "packaged-runtime-lifecycle",
+          "selector": "packaged-runtime-lifecycle",
+          "requirements": [
+            "development-quickstart",
+            "restart-and-shutdown",
+            "runtime-package",
+            "two-processes"
+          ]
+        }
+      ]
     },
     {
       "id": "J57",
@@ -99,7 +117,16 @@
     },
     {
       "id": "J58",
-      "profiles": []
+      "profiles": [
+        {
+          "source": "public-provider",
+          "id": "provider-and-default-isolation",
+          "selector": "provider-and-default-isolation",
+          "requirements": [
+            "independent-extension"
+          ]
+        }
+      ]
     },
     {
       "id": "J59",
@@ -142,6 +169,7 @@
             "restart-and-shutdown",
             "runtime-image",
             "runtime-package",
+            "secure-quickstart",
             "two-processes"
           ],
           "image": null
