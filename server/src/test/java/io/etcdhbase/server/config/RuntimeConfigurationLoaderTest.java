@@ -92,7 +92,7 @@ class RuntimeConfigurationLoaderTest {
 
   @Test
   void loadsJ54MemberDirectoryCategoriesFromRuntimeConfiguration() throws Exception {
-    var tree = mapper.readTree(example());
+    var tree = mapper.readTree(RuntimeConfigurationFixtures.example());
     var categories =
         (com.fasterxml.jackson.databind.node.ArrayNode)
             tree.path("table_groups")
