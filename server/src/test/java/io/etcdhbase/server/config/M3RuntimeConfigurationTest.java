@@ -130,7 +130,8 @@ class M3RuntimeConfigurationTest {
         + "\"incarnation\":1,\"instance_id\":\"member-7\","
         + "\"client_urls\":[\"https://127.0.0.1:2379\"],"
         + "\"permissions\":[\"read\",\"write\"],\"binding_ttl_millis\":60000}";
-    var parsed = load(withAdvertisements(advertisement)).memberAdvertisements().getFirst();
+    var parsed = load(staticOwnerConfiguration(advertisement))
+        .memberAdvertisements().getFirst();
     assertFalse(parsed.identityFromAssertion());
     assertEquals("7", parsed.memberId());
     assertEquals(1L, parsed.incarnation());
@@ -285,13 +286,19 @@ class M3RuntimeConfigurationTest {
   }
 
   private static String staticOwnerConfiguration() {
+    return staticOwnerConfiguration(null);
+  }
+
+  private static String staticOwnerConfiguration(String advertisement) {
     String ownerForwarding = "\"owner_instance_id\":\"owner-one\","
         + "\"owner_forwarding\":{\"bind_host\":\"127.0.0.1\",\"port\":2380,"
         + "\"certificate_file\":\"/owner/tls.crt\",\"private_key_file\":\"/owner/tls.key\","
         + "\"trusted_ca_file\":\"/owner/ca.crt\",\"peers\":[{"
         + "\"instance_id\":\"owner-one\",\"host\":\"127.0.0.1\",\"port\":2380,"
         + "\"peer_identity\":\"owner-one.example\"}]}";
-    return valid().replace("}", "," + ownerForwarding + "}");
+    String advertisements = advertisement == null
+        ? "" : ",\"member_advertisements\":[" + advertisement + "]";
+    return valid().replace("}", "," + ownerForwarding + advertisements + "}");
   }
 
 }
