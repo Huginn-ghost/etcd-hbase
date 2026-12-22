@@ -29,12 +29,167 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.junit.jupiter.api.Test;
 
 class ProviderSessionIdentityManagerTest {
   private static final AuthenticationScope SCOPE = new AuthenticationScope("group", "profile");
+
+  @Test
+  void serialRequestsReuseIdleConnectionAndRecheckPermissions() throws Exception {
+    var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+    var provider = provider();
+    var identity = identity("idle-context");
+    when(provider.authenticate(any(), eq(SCOPE)))
+        .thenReturn(CompletableFuture.completedFuture(identity));
+    when(provider.verifyCurrentAccess(identity)).thenReturn(
+        CompletableFuture.completedFuture(null), CompletableFuture.completedFuture(null),
+        CompletableFuture.failedFuture(new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION)));
+
+    try (router; var manager = new ProviderSessionIdentityManager(
+        () -> provider, router, SCOPE, "provider", 1, 1);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var first = manager.activate(session(), credentials).toCompletableFuture().get(5, TimeUnit.SECONDS);
+      first.release().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      verify(provider, never()).close();
+
+      var second = manager.activate(session(), credentials).toCompletableFuture().get(5, TimeUnit.SECONDS);
+      assertSame(first.identity(), second.identity());
+      second.release().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      var denied = assertThrows(CompletionException.class,
+          () -> manager.activate(session(), credentials).toCompletableFuture().join());
+      assertEquals(Reason.INSUFFICIENT_PERMISSION,
+          ((BackendIdentityException) denied.getCause()).reason());
+      verify(provider).authenticate(any(), eq(SCOPE));
+      verify(provider, times(3)).verifyCurrentAccess(identity);
+      verify(provider).close();
+    }
+  }
+
+  @Test
+  void evictsLeastRecentlyReleasedIdentityAndReusesRemainingConnection() {
+    var first = authenticatedProvider("first");
+    var second = authenticatedProvider("second");
+    var third = authenticatedProvider("third");
+    var providers = java.util.List.of(first, second, third).iterator();
+    try (var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+         var manager = new ProviderSessionIdentityManager(providers::next, router, SCOPE, "provider", 2, 2);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      for (byte subject : new byte[] {0, 1, 0, 2, 0}) {
+        var lease = manager.activate(sessionWithSubject(subject), credentials).toCompletableFuture().join();
+        lease.release().toCompletableFuture().join();
+      }
+      verify(second).close();
+      verify(first, never()).close();
+      verify(third, never()).close();
+      assertEquals(new ProviderSessionIdentityManager.ConnectionStats(3, 2, 1, 1, 2),
+          manager.connectionStats());
+    }
+    verify(first).close();
+    verify(third).close();
+  }
+
+  @Test
+  void newGenerationCannotReuseOrEvictBorrowedIdentity() {
+    var first = authenticatedProvider("first");
+    var second = authenticatedProvider("second");
+    var providers = java.util.List.of(first, second).iterator();
+    try (var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+         var manager = new ProviderSessionIdentityManager(providers::next, router, SCOPE, "provider", 1, 1);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var lease = manager.activate(session(), credentials).toCompletableFuture().join();
+      var next = sessionWithGeneration((byte) 0, 2);
+      var rejected = assertThrows(CompletionException.class,
+          () -> manager.activate(next, credentials).toCompletableFuture().join());
+      assertEquals(Reason.RESOURCE_LIMIT, ((BackendIdentityException) rejected.getCause()).reason());
+      verify(first, never()).close();
+      lease.release().toCompletableFuture().join();
+      var replacement = manager.activate(next, credentials).toCompletableFuture().join();
+      verify(first).close();
+      assertEquals("second", replacement.identity().contextRef());
+      replacement.release().toCompletableFuture().join();
+    }
+  }
+
+  @Test
+  void loginCanReclaimIdleCapacity() {
+    var first = authenticatedProvider("first");
+    var second = authenticatedProvider("second");
+    var providers = java.util.List.of(first, second).iterator();
+    try (var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+         var manager = new ProviderSessionIdentityManager(providers::next, router, SCOPE, "provider", 1, 1);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var lease = manager.activate(session(), credentials).toCompletableFuture().join();
+      lease.release().toCompletableFuture().join();
+      var login = manager.authenticate(credentials, SCOPE).toCompletableFuture().join();
+      verify(first).close();
+      manager.discardUnpublished(login).toCompletableFuture().join();
+    }
+  }
+
+  @Test
+  void pendingEvictionDoesNotCascadeOrReleaseCapacityEarly() {
+    var first = authenticatedProvider("first");
+    var second = authenticatedProvider("second");
+    var third = authenticatedProvider("third");
+    var providers = java.util.List.of(first, second, third).iterator();
+    var drain = new CompletableFuture<Void>();
+    when(first.accessChecksDrained()).thenReturn(drain);
+    try (var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+         var manager = new ProviderSessionIdentityManager(providers::next, router, SCOPE, "provider", 2, 2);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      for (byte subject : new byte[] {0, 1}) {
+        var lease = manager.activate(sessionWithSubject(subject), credentials).toCompletableFuture().join();
+        lease.release().toCompletableFuture().join();
+      }
+      var next = sessionWithSubject((byte) 2);
+      for (int i = 0; i < 2; i++) {
+        var failure = assertThrows(CompletionException.class,
+            () -> manager.activate(next, credentials).toCompletableFuture().join());
+        assertEquals(Reason.RESOURCE_LIMIT, ((BackendIdentityException) failure.getCause()).reason());
+      }
+      verify(first).close();
+      verify(second, never()).close();
+      drain.complete(null);
+      var lease = manager.activate(next, credentials).toCompletableFuture().join();
+      assertEquals("third", lease.identity().contextRef());
+      lease.release().toCompletableFuture().join();
+    } finally {
+      drain.complete(null);
+    }
+  }
+
+  @Test
+  void idleLimitRetainsMostRecentConnectionAndExplicitRetirementRemovesIt() {
+    var first = authenticatedProvider("first");
+    var second = authenticatedProvider("second");
+    var providers = java.util.List.of(first, second).iterator();
+    try (var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+         var manager = new ProviderSessionIdentityManager(providers::next, router, SCOPE, "provider", 2, 1);
+         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var metrics = new io.etcdhbase.server.observability.RequestMetrics();
+      metrics.bindIdentityConnections(manager::connectionStats);
+      var a = manager.activate(session(), credentials).toCompletableFuture().join();
+      var b = manager.activate(sessionWithSubject((byte) 1), credentials).toCompletableFuture().join();
+      a.release().toCompletableFuture().join();
+      b.release().toCompletableFuture().join();
+      verify(first).close();
+      verify(second, never()).close();
+      assertEquals(1, metrics.identityConnections().idle());
+      b.retire().toCompletableFuture().join();
+      verify(second).close();
+      assertEquals(0, metrics.identityConnections().idle());
+    }
+  }
+
+  private static HBaseBackendIdentityProvider authenticatedProvider(String context) {
+    var provider = provider();
+    when(provider.authenticate(any(), eq(SCOPE)))
+        .thenReturn(CompletableFuture.completedFuture(identity(context)));
+    return provider;
+  }
 
   @Test
   void explicitRetirementStopsNewBorrowsAndWaitsForExistingOnes() throws Exception {
@@ -178,14 +333,15 @@ class ProviderSessionIdentityManagerTest {
     var calls = new AtomicInteger();
     var manager = new ProviderSessionIdentityManager(
         () -> calls.getAndIncrement() == 0 ? firstProvider : secondProvider,
-        router, SCOPE, "provider", 1);
+        router, SCOPE, "provider", 1, 1);
     try (var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
       var first = manager.activate(session(), credentials).toCompletableFuture().get();
       first.release().toCompletableFuture().get();
-      verify(firstProvider).close();
+      verify(firstProvider, never()).close();
       var failure = assertThrows(CompletionException.class,
           () -> manager.activate(sessionWithSubject((byte) 2), credentials).toCompletableFuture().join());
       assertEquals(Reason.RESOURCE_LIMIT, ((BackendIdentityException) failure.getCause()).reason());
+      verify(firstProvider).close();
       assertEquals(1, calls.get());
       callbackDrain.complete(null);
       var second = manager.activate(sessionWithSubject((byte) 2), credentials).toCompletableFuture().get();
@@ -609,6 +765,10 @@ class ProviderSessionIdentityManagerTest {
   }
 
   private static AuthSession sessionWithSubject(byte marker) {
+    return sessionWithGeneration(marker, 1);
+  }
+
+  private static AuthSession sessionWithGeneration(byte marker, long generation) {
     byte[] subjectDigest = new byte[32];
     subjectDigest[0] = marker;
     var envelope = new CredentialEnvelope("key-1", CredentialEnvelope.CURRENT_AAD_VERSION,
@@ -616,6 +776,6 @@ class ProviderSessionIdentityManagerTest {
     return new AuthSession(ByteKey.copyOf(new byte[16]), ByteKey.copyOf(new byte[32]),
         ByteKey.copyOf(subjectDigest), "milvus", "provider", SCOPE,
         ByteKey.copyOf(new byte[32]),
-        1, 1, 1, 2, 0, 1, AuthSession.Status.ACTIVE, envelope);
+        1, generation, 1, 2, 0, 1, AuthSession.Status.ACTIVE, envelope);
   }
 }

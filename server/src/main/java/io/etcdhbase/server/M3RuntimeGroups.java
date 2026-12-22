@@ -633,6 +633,9 @@ final class M3RuntimeGroups implements AutoCloseable {
         if (!resources.recoveryReady()) {
           throw new IllegalStateException("authentication recovery lost readiness during startup");
         }
+        if (resources.sessionIdentities != null) {
+          runtime.metrics().bindIdentityConnections(resources.sessionIdentities::connectionStats);
+        }
         return new ManagedGroup(runtime, resources);
       } catch (RuntimeException | Error failure) {
         providerCloseDeferred = true;
@@ -785,8 +788,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         scope, dataAccess, activation, providerFactories, true, auth.secretDirectory(),
         roleCapabilities(false, true));
     ProviderSessionIdentityManager identities = new ProviderSessionIdentityManager(
-        endpointProviders, router, scope, endpoint.providerId(),
-        auth.maximumIdentityContainers());
+        endpointProviders, router, scope, endpoint.providerId(), auth.maximumIdentityContainers(),
+        Math.min(16, auth.maximumIdentityContainers()));
     resources.sessionIdentities = identities;
     return new SecureBusinessIdentity(router, serviceIdentity, identities, scope,
         endpoint.providerId());
@@ -992,7 +995,8 @@ final class M3RuntimeGroups implements AutoCloseable {
         });
     var timeout = Duration.ofMillis(Math.min(activation.startupTimeoutMs(), 300_000));
     var construction = new HBaseProviderConstruction(
-        configuration, authenticator, verifiedAccess, 1, 1, timeout);
+        configuration, authenticator, verifiedAccess, 1, 1,
+        userCredentials ? Math.min(runtime.resources().maxConcurrentRequests(), 32) : 1, timeout);
     var settings = secureProviderConfiguration(client);
     return () -> createIdentityProvider(providerFactories, providerId, scope, construction,
         settings, required);
