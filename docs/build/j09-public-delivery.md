@@ -1,6 +1,6 @@
 # J09 公开构建与运行包
 
-J09 的 `m0.sh --scope public` 验证 M0/J06 协议骨架、运行包及镜像，不代表独立 M3 table-group runtime 的业务 handler。M3 runtime 已在源码中装配 KV/Watch/Auth/成员列表/Maintenance handler，Lease 受 M4 激活条件限制；完整调用和目标 HBase 组合仍需对应任务的实际报告。J09 的运行包启动、错误互通与关闭证据也不表示 M5 组合或目标集群已验收。当前兼容矩阵见[服务兼容与镜像边界](service-image-release.md)。
+J09 的 `m0.sh --scope public` 验证 M0/J06 协议骨架、运行包及镜像，不代表独立 M3 table-group runtime 的业务 handler。M3 runtime 已在源码中装配 KV/Auth/成员列表/Maintenance handler，Lease 和 Watch 受 M4 激活条件限制；完整调用和目标 HBase 组合仍需对应任务的实际报告。J09 的运行包启动、错误互通与关闭证据也不表示 M5 组合或目标集群已验收。当前兼容矩阵见[服务兼容与镜像边界](service-image-release.md)。
 
 ## 1 公开完整验证
 

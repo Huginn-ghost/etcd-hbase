@@ -1,71 +1,39 @@
-# J59 / M5 候选阶段证据
+# J59 / M5 阶段证据
 
-更新日期：2026-12-12。状态：J59.5 文档定向检查已通过；文档定向检查通过后由托管执行器创建开放 PR，PR 编号与最终 head 待执行器回填。源码事实取自当前 checkout；PR/check/artifact 状态采用上级于 2026-12-11 现场刷新快照。报告和制品摘要绑定到表中对应 run；不从 pending/missing、失败或不同 candidate 的结果推导通过。
+[J59.5 文档候选（PR #138）](https://github.com/Reidddddd/etcd-hbase/pull/138/files)基于 `main` 的 `7c81a26ab915d73a019ec9f8272aa8c20925303c`，包含[发行包端到端验证 #112](https://github.com/Reidddddd/etcd-hbase/pull/112)和[组合 runner #104](https://github.com/Reidddddd/etcd-hbase/pull/104)的合入结果。PR 的提交列表记录本次评审的实际 head。M5 阶段验收仍待同候选证据。
 
-## 1. 候选身份与 PR 边界
+## 兼容与发行边界
 
-| 对象 | PR / base | Head | 状态 |
-|---|---|---|---|
-| J59.4 前置 | PR #104 上级本轮现场刷新为 OPEN；base `main` at `df9bcbd17b85fecd5cb6022415367522f77af063` | 上级本轮刷新确认 PR head `7ee6bac52d55d62e1d5eb683c6302260790dd68d`；J59.5 pinned 起点 `90b19c4cb01eaec823935fb24b44bab454e0b172` 保持不变 | refs/checks 来自上级本轮现场刷新。PR head 后于 J59.5 pinned 起点，当前候选未变基。 |
-| J59.3 前置 | PR #112 上级本轮现场刷新为 OPEN；base `main` at `2bbf28606566278aed59e8a84f6b5fdfa7b00706` | 上级本轮刷新确认 PR head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d` | 上级本轮现场刷新确认 `J59.3 实际发行工件端到端链路` 为 `FAILURE`。 |
-| J59.5 当前候选 | PR 编号与 refs 待托管发布后登记；目标 `Reidddddd/etcd-hbase:main`，head owner `Huginn-ghost/etcd-hbase` | 提交前候选基线 `8a49702db484763a8823630e0d78bf22add152da`；任务 pinned 起点 `90b19c4cb01eaec823935fb24b44bab454e0b172`；最终 PR head 待托管执行器回填。 | 文档定向检查通过后由托管执行器创建开放 PR，并在同一 PR 后续补充阶段证据。J59.3/J59.4 同候选报告、J50–J58 收据/manifest 与 J59 gate 仍为 `pending/missing`；不表示 J59/M5 已验收。 |
+- [API 矩阵](../api-matrix.md)记录 CountOnly、认证桥接、非 Raft 状态和 Compact 的行为差异。
+- [服务兼容矩阵](../build/service-image-release.md)记录锁定依赖、目标 HBase 组合的验收边界以及备份恢复限制。
+- [公开发行策略](../build/open-source-policy.md)列出许可与发布所需的决策。I07/I08 仍为 `waiting_input`。
 
-J59.4 pinned 前三提交的本地历史为 `c7a2f776e5f43d29fde6e00d5132397446b60f1a`（parent `0950173cd4257ba54b62fef8568281cc2b8cbc3b`）、`ef05a2ca1799621b5e85fd5ab16ff701d522c176`、`90b19c4cb01eaec823935fb24b44bab454e0b172`；`df9bcbd17b85fecd5cb6022415367522f77af063` 在本地 Git 图中也是 pinned head 的祖先。PR #104 refs/checks 与 PR #112 的 OPEN/base/head/run 状态来自上级于 2026-12-11 现场刷新。下表保留对应 artifact/report 摘要，并区分诊断 ZIP digest 与被测输入包 digest。不访问 J59.4 工作树；J59.5 `codex/j59.5-workflow` 的提交前候选基线为 `8a49702db484763a8823630e0d78bf22add152da`，任务 pinned 起点保持为 `90b19c4cb01eaec823935fb24b44bab454e0b172`。
+## 可核对的基线证据
 
-## 2. 源码事实及摘要
+| 检查 | 实际候选 | 验证范围 |
+| --- | --- | --- |
+| [J59.3 基线端到端](https://github.com/Reidddddd/etcd-hbase/actions/runs/50952020428) | `7c81a26ab915d73a019ec9f8272aa8c20925303c` | 报告通过。实际启动的发行工件来自 `86407d9e885f1ac9ba80bcba2fe61f88c5a9a05e`。候选和工件的身份分别由 `report.json` 和 `provenance.json` 记录。 |
+| [#104 合入前的组合 CI](https://github.com/Reidddddd/etcd-hbase/actions/runs/50847955102/attempts/2) | 合成提交 `e2171bcd9485ec6e4592c6c67a4fb616afb8a7b6` | J59.4 专项检查和 CI 汇总通过。J59 阶段门禁仍要求与最终候选匹配的提交、树和收据。 |
 
-下表的 SHA-256 标识当前 checkout 中用来核验文档事实的文件；它们不是测试报告摘要。列出的测试源码证明仓库有对应断言，不表示本切片运行了这些测试。
+## 验收入口
 
-| 文档事实 | 实现来源与 SHA-256 | 对应源码测试/覆盖边界 |
-|---|---|---|
-| CountOnly 的形态、早停、revision filter 与 metadata 投影 | `core/src/main/java/io/etcdhbase/core/kv/RangeSelector.java` — `ce24f44f1c8b14611fa129344a9c4457211ccb3bd2e46132cdcbdd74ed97784d`；`core/src/main/java/io/etcdhbase/core/commit/ReadViewRecordStore.java` — `8987c22541468d21d1a8de7ee8061795a1d7f34917357eaf2540220412bd6905` | `RangeSelectorTest`、`ReadViewRecordStoreTest.rangeCountOnlyStopsAfterAMatchButChecksEveryBucketForAbsence`；源断言不等于本轮 M3/client 对照报告。 |
-| M3 服务装配、Lease/Watch 条件、Auth/MemberList/Maintenance 接线 | `server/src/main/java/io/etcdhbase/server/commit/M3TableGroupRuntime.java` — `adfaf220d011c37405ab9947008a2f74a433acabb320d4fe585b7d1ed22267e2` | `M3TableGroupRuntimeMaintenanceServiceTest` 等为源码级覆盖；没有同候选 C28/C32 或跨副本报告。 |
-| Authenticate 与 AuthStatus bridge、认证管理拒绝 | `server/src/main/java/io/etcdhbase/server/auth/AuthSessionService.java` — `18baf1995bb55d6af1e9600317c91f8f65eab11b51c4a6c49f8e1bb88fc7e82f`；`AuthenticateRpcHandler.java` — `a4b629d64a175fdae6c6c9a5fa8f72ce3d3a8e03082a56d0d80c7e3f0e442d70`；`AuthStatusRpcHandler.java` — `75fa99a890c01c5f1d15cee02229ae7e59d4c7a52ce6d57c6b34a69365b627ff` | `AuthServiceTest` 等源码覆盖；不能替代 C29–C31、后端 ACL 或跨副本验收。 |
-| Auth 管理 RPC 默认拒绝 | `grpc/src/main/java/io/etcdhbase/grpc/service/AuthService.java` — `79883cf1863d0a252b9d8cd3bc8751fc5d7a1ecfee8db80d5eb8951a8d4ac62c` | `AuthServiceTest`；不能替代 C29–C31、后端 ACL 或跨副本验收。 |
-| `physical=true` 等待服务侧完成回执 | `server/src/main/java/io/etcdhbase/server/commit/CompactGateway.java` — `07ce8f52dfa6ee5eac29acf333c2842a54fb71d9bd79ebc90b30cc5b270ff284` | `CompactGatewayTest`、J52.2 任务报告；HFile reclaim 不是该投影，J52.2d/同候选门禁未提供。 |
-| Status 的非 Raft 字段来源/错误及表大小采样 | `server/src/main/java/io/etcdhbase/server/commit/M3MaintenanceStatusReader.java` — `a8bea1dc032e141bfb0c34ef786dc00cf4ebccd507a294ba470ac6c28d2b24e9`；`HBaseTableGroupSizeReader.java` — `43c0b5eb2af282c0122254d1086c4a43295e857e8d383517d6f3e652973c9545` | `M3MaintenanceStatusReaderTest`、`M3MaintenanceNoOwnerStatusIT`；没有 J54/C32 同候选报告。 |
-| 备份 fence、cut 协调、export 消费和新 clusterId | `core/src/main/java/io/etcdhbase/core/commit/CommitState.java`、`admin/src/main/java/io/etcdhbase/admin/backup/BackupConsistentCutCoordinator.java`、`admin/src/main/java/io/etcdhbase/admin/backup/BackupSnapshotExportCommand.java`、`admin/src/main/java/io/etcdhbase/admin/BackupRestoreImporter.java`；SHA-256 依次为 `3b43743cf34ee225012d4373e8562c37b7f370b462f3b89699e0c767204db7e2`、`60aea2a5bbcd573b758e82bdba1ab6737954556f3566d9cb61f1842dbf281a53`、`eb9294a3bc1a4fb167964b6874ddb24b5e83e3f92eed7b83f326d31f7eeb88b2`、`aad334fa63b50363962c9d20efbe377610f08f628f4ee16cbee6b77f7d7aaf4c`。 | `BackupWriterTicketTest`、`BackupMaintenanceFenceTest`、J57 snapshot/restore IT 源码；当前记录的 J57 run 是 failed，且本 checkout 无其 artifact，不能当通过。 |
-| 缓存配置默认关闭且拒绝启用 | `server/src/main/java/io/etcdhbase/server/config/RuntimeConfigurationValidator.java` — `bb302cfc8cba6b286b8789fd1d9f09080600e00f184825e57b46bcc102ed9a07`；`config/schema/server.schema.json` — `b56ebcfbf041c2c4332e9113575f0c974a666b83500bcba3c41376dbc80a105f` | `RuntimeConfigurationValidatorTest`；J36 身份失效联动和缓存覆盖证明仍缺。 |
-| 锁定版本、消费端与发行输入 | `build/dependency-lock.json` — `6de2735dee2397c2a39cd6bb454c3752dde30f565c45654a58276ebd71f08165`；`docs/milvus-etcd-usage.md` — `9c878137f6ee07c47f64a95c8ffe2aec7cf11f5cad3c2447d96749b8b1d8c899`；`build/release-decisions.json` — `e2a0b6ed6666b8d3f990bf4eb577595b74e4cbeb2c53d36faa923f13f4688d40` | 本地锁定与静态审计只证明候选输入；不证明目标 HBase 版本或镜像通过。I07/I08 仍为 `waiting_input`。 |
+用以下命令检查文档断言、相对链接及发行决策边界。
 
-## 3. 最近可核验的检查、报告与制品
+```bash
+python3 -B scripts/verify/test_m5_j59_docs.py
+```
 
-| 所需证据 | 检查名 / 绑定条件 | 状态 | 报告 / 制品 SHA-256 | 覆盖与缺口 |
-|---|---|---|---|---|
-| J59.3 历史失败 run | PR #112 check `J59.3`；run `48739626301`，PR head `01fa3de4f063f058abd3f670f9348686d3373d9d`，job `149828389693` | 上级最近一次核验确认该 run 为历史失败；stage=`table-initialization-command-execution`，class=`java-no-such-field`；report `candidate_sha=350d6910edb6f387203d9494a3690484bf93d0a9`（merge candidate，不是 PR head） | artifact ID `16498392633`，名 `j59-3-e2e-48739626301-1`，GitHub digest `sha256:6f802b5cabef6171a9e25872211a9d760600d5fb247513979bf6722e553c76c0`；`report.json` SHA-256 `2a4b42ee54e4dded5653f0fbe6da40e4dc7ff02adb9aaf789701332e5d09ddb0`；`provenance.json` SHA-256 `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f`；上轮由上级协调器下载并核验 | 失败报告不能作为成功收据；后续 runs `48743657947`、`48744799699`、`48749380054`、`48751982698` 和 `48758787894` 也失败。 |
-| J59.3 历史失败 run | PR #112 check `J59.3`；run `48743657947`，PR head `317da2cdc4ff427b3b8d1f737c9ae10de2eed873`，job `149841818959` | 上级最近一次核验确认该 run 为历史失败；stage=`table-initialization-command-execution`，class=`java-no-such-field`；report `candidate_sha=f02f084264e12f56eaaa1d4a1b42913698bb154d` | artifact ID `16500470582`、名 `j59-3-e2e-48743657947-1`、digest `sha256:cc05fa742bdc446eab386291689718026dd5085aab2a717452b397ef4adbcac7`、report/provenance SHA `5e5e0af5a724abe05bdc29198161386d90a8e7326e0d9993d02f1c999fc89e4e` / `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f`；后续 artifact 对应 run `48744799699`，最新对应 `48758787894` | 上级最近一次快照确认该 run 已被后续失败取代；不作为成功收据。 |
-| J59.3 历史失败 run | PR #112 check `J59.3`；run `48744799699` 绑定当时 PR head `cf4612802046d6c1fad44a7f41dba93a20cb244d`，job `149845624114` | 上级通过 run logs 与下载报告核验 `failed`；stage=`table-initialization-command-execution`，class=`java-timeout`，failure_detail=`null`；report `candidate_sha=319fe0395cb296fc585f10b1925ff88bcb19d075` | artifact ID `16500432305`，名 `j59-3-e2e-48744799699-1`，GitHub digest `sha256:f51c64370f0440bfb4512eb5bd49ced623749d18ecdc009360eb0b2bb04cb76d`；`report.json` SHA-256 `e3410a7dda667c006782d046dd23b946c9267737ed61f4e8fca58d59fd423807`；`provenance.json` SHA-256 `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f` | 该失败报告已由后续 failed runs `48749380054`、`48751982698` 和最近一次已核验 run `48758787894` 取代；不作为通过收据。 |
-| J59.3 历史失败 run | PR #112 check `J59.3 实际发行工件端到端链路`；run `48749380054` 绑定当时 PR head `ecab93c98b780f7955312f850df4db4521443450`，job `149861002792` | 上级通过 run logs 与下载报告核验 `failed`；report status=`failed`，candidate_sha=`5b6945c72c55921a3ab230dcca4bd7b2217b11af`，failure_stage=`table-initialization-command-execution`，failure_class=`java-timeout`，failure_detail=`j59-3-fixture:InitializeFixture#await.timeout.tableGroupTableCreation` | artifact ID `16501808141`，名 `j59-3-e2e-48749380054-1`，GitHub digest `sha256:b3298e864a587b41077e267ef788f6d7b7431f7866e19b8d120b7f90d9d737e4`；`report.json` SHA-256 `34640d1776ff1c19fab7e4b66befad0af670c7976295c84b8fb1c529b2553e95`；`provenance.json` SHA-256 `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f` | 历史失败报告不是通过收据；后续 head/run 为 `49fec9f…` / `48751982698`，其后再次更新。 |
-| J59.3 历史失败 run | PR #112 check `J59.3 实际发行工件端到端链路`；run `48751982698` 绑定当时 PR head `49fec9f22d9d03a7f4c2b203aaa7aace4350343d`，job `149869751975` | 上级核验 `FAILURE`；run log `GITHUB_SHA=a3d7e350f5e3b532bb57e0fc5d65e9775205852a`，stage=`table-initialization-command-execution`，class=`java-timeout`，位置=`InitializeFixture#await.timeout.tableGroupCreateTable`，cause=`unknown`；未提供 report candidate_sha | artifact ID、名称、GitHub digest、report.json/provenance.json SHA-256 均为 `missing` | 历史失败，不能作为通过收据；后续 run `48758787894` 失败。 |
-| J59.3 上级本轮刷新确认的专属检查 | PR #112 check `J59.3 实际发行工件端到端链路`；run `48758787894` 绑定当时 PR head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d`，job `149893019066` | 上级本轮现场刷新确认报告 `FAILURE`；`report.candidate_sha=GITHUB_SHA=a3d7e350f5e3b532bb57e0fc5d65e9775205852a`，failure_stage=`table-initialization-command-execution`，failure_class=`java-timeout`，failure_detail=`j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable`，failure_cause_category=`unknown` | artifact ID `16506619351`，名 `j59-3-e2e-48758787894-1`；GitHub diagnostic ZIP digest `sha256:542ad991a2b645e3809b947090a1da875ccac62e98d95c085d97e3efd3c47d24`；`report.json` SHA-256 `f7ca06891faa2eb0a9b2c335a9da7843bf5ae5d54d176dc8c710ccea6ccc01e0`；`provenance.json` SHA-256 `241241b2fa16507cc0e9ac4ebd7d2f80663c8ddf7142998381ea31feb8bc9b6f`；provenance `artifact_digest=sha256:522618a19010e2990d539ef753714e92f076430bc7e48ba923df765898b2fda0` 是被测 J59.1 输入包 digest，不是 diagnostic ZIP digest | 上级本轮报告的失败状态不能作为通过收据；它也不证明 J59.4 同候选通过。 |
-| PR #112 同 head 的部分 checks 快照（较早查询） | PR head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d`；J09=`IN_PROGRESS`、J59.1a=`IN_PROGRESS`；多个 M3/M4/M5 checks=`IN_PROGRESS` | 同一 PR head 较早一次状态快照；未提供这些 checks 的完整名称、job ID 或聚合 run；不作为当前 check 状态 | 未提供这些 checks 的 report/artifact digest | 只保留明确提供的 J09/J59.1a 名称；未具名 checks 不能当作通过或失败证据。 |
-| J59.3 较早失败 run（历史） | run `48737919942`，job `149822787423`；当时 PR #112 head 为 `71b77567220dc652f0656f719f387d72af248153`；run SHA `1787449a7c4b69a4e209082049e433f3863a997a` | `failed`，stage=`table-initialization-command-execution`，class=`java-linkage` | artifact `16498111474`，名 `j59-3-e2e-48737919942-1`，digest `sha256:4872448c307855b1966d34d414040e6d1894fcdc9e45c7223b19bd10d9389a0f`；上级协调器已下载并核对 report | 后续核验 runs `48739626301`、`48743657947`、`48744799699`、`48749380054`、`48751982698` 和最近一次已核验 run `48758787894` 均失败。 |
-| PR #112 上一轮 checks 快照（head `cf461…`） | 主 run `48744799818`=`queued`。check `J09` job `149845845288`=`pending`；`J59.1a` run `48744799712` / job `149845764312`=`pending`；CI 文档 job `149845844765`=`passed` | 上级上一轮通过 `gh pr checks` 核验；M5 中 J50/J51/J52/J53.2/J54/J55/J56.2 等检查当时为 `pending`，快照未列出各自 job ID | CI 文档和 pending 检查未提供可用的阶段报告/制品摘要 | 这是旧 head `cf461…` 的状态快照；不能外推为后续 PR head `4d4daa…` 的 check 状态；CI 文档检查通过不能替代 J59.3/J59.4 报告或 J50–J58 task-summary receipts。 |
-| J59.4 上级本轮刷新确认的报告 | PR #104 run `48734691518`，绑定 head `7ee6bac52d55d62e1d5eb683c6302260790dd68d`；J59.4 dedicated job `149812562574`=`SUCCESS`；required M5 job `149819122025`=`FAILURE`；CI summary job `149819808184`=`FAILURE` | required M5 与 CI summary 失败，该 run 不是可接受的完整 J59.4 阶段收据 | 未提供 report/artifact digest | dedicated job 成功不能抵消 required M5/CI summary 失败；head `7ee6…` 不同于 J59.5 pinned `90b19c4…` 和 J59.3 上级本轮刷新 head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d`；该 J59.4 run 的 merge-candidate SHA/tree 未提供，不能证明同候选。 |
-| #104 M5 required job 中的前置状态 | 上级报告 run `48734691518` 的 job `149819122025` 输入状态：J50/J52/J54/J55=`failure`；J51/J53.2/J53.4/J56/J56.2/J56.3/J59.4=`success` | 聚合 required job=`failed`；各单项状态只按该失败 run 记录 | 未提供九份 J50–J58 task-summary 文件、逐项 report/artifact digest 或匹配 `source_commit/source_tree` 的 manifest | 这些状态不能代替 J59 runner 要求的同候选 receipts；J57/J58 未列于上级这次提供的门禁输入状态。 |
-| PR #104 CI 文档差异校验 | PR #104 head `7ee6bac52d55d62e1d5eb683c6302260790dd68d`；check `CI 文档差异校验` | 上级此前核验状态为 `passed` | 未提供 run/job ID 或报告/制品摘要 | 仅证明文档差异校验通过；不替代 J59.4/J59.3 阶段报告或 M5 required job。 |
-| J59.3/J59.4 同候选绑定 | J59.3 上级本轮刷新 check 报告 candidate/GITHUB_SHA=`a3d7e350f5e3b532bb57e0fc5d65e9775205852a`、状态 `FAILURE`；J59.4 上级本轮刷新 run 绑定 PR head `7ee6bac52d55d62e1d5eb683c6302260790dd68d`，merge-candidate SHA/tree 未提供 | `missing/invalid`：无共同 source commit/tree/report manifest；上级本轮刷新显示 J59.3 检查失败、J59.4 required M5/CI summary 失败 | J59.3 失败 artifact 与报告摘要已记录；两者共同候选的通过报告/制品摘要缺失 | PR #112 head `4d4daa0a6aa3c0d18f48b2ceae21e8a8d33b8e3d` 与 run source SHA `a3d7…` 分开记录。该缺口阻塞最终 J59/M5 gate；相关通过报告和收据将作为同一 J59.5 PR 的后续证据补充。 |
-| J50–J58 前置摘要集合 | J59 runner 的 `scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root ...` 校验 manifest `source_commit/source_tree` 与 J59 候选相同，并核对 `required-summary-J50.json` 至 `required-summary-J58.json` 各自的 report digest、run ID 与测试数 | `missing/invalid`：首轮 `candidates=[]`、`ci=[]`；当前 `.artifacts/m5` 没有摘要文件。#104 的失败 M5 run 虽报告部分单项状态，但不包含可核验的九份 task-summary receipts | 九份同候选 task summary、manifest 与逐项 SHA-256 均未提供 | #104 输入状态：J50/J52/J54/J55 failure；J51/J53.2/J53.4/J56/J56.2/J56.3/J59.4 success；J57/J58 未列出。单项状态都不能代替有效同候选摘要。 |
-| 既有 J57 临时集群尝试 | 文档引用 `.artifacts/m5/j57-6b-20261209-final/run.json`，状态 `failed` | `failed`，不是证据 | 当前 checkout 不包含该 artifact，摘要不可核验 | 既有记录称 runner 在进入测试前遇到 `SocketException: Operation not permitted`，没有 RPO/RTO measurements；必须在可启动临时 HBase 的 runner 重跑。 |
-| J59 同候选阶段 gate | `scripts/verify/m5.sh --scope public --task J59 --predecessor-summary-root <J50-J58> --artifact-root <fresh-run>`；报告须绑定同一个 source commit/tree | 当前 J59.5 候选 `not run`：先决摘要缺失，完整 gate 由调度器执行。上级已核验 #104 run `48734691518` 的 required M5 job `149819122025` 为 failed | 当前候选无 report/run artifact；#104 run 的 report digest 未提供 | 不将 pending、未运行、失败、skipped 或不同 head 的结果记为通过；M5 正式验收未执行、未批准。 |
-| J59.5 文档定向检查 | `python3 -B scripts/verify/test_m5_j59_docs.py`；`git diff --check`；本地 Markdown 链接检查 | `passed`：本次验证时的候选基线为 `8a49702db484763a8823630e0d78bf22add152da`，并包含尚未提交的文档修正 | 命令未生成持久化报告或 artifact；无报告/制品 digest | 覆盖文档断言、release-decisions.json 未改、链接和跟踪文件空白；不执行 Java、Go、HBase、CI 或 M5/J59 gate。 |
+在待验收提交的干净检出中，将同候选的 J59.3 `report.json` 和 `provenance.json` 放入独立输入目录。另一个目录提供从 `required-summary-J50.json` 到 `required-summary-J58.json` 的九份收据。将环境变量指向各自的输入目录，再执行以下命令。
 
-## 4. J50–J58 收据缺口明细
+```bash
+scripts/verify/m5.sh --scope public --task J59 \
+  --predecessor-summary-root "${M5_PREDECESSOR_ROOT}" \
+  --j59-evidence-root "${J59_EVIDENCE_ROOT}" \
+  --artifact-root .artifacts/m5/j59-verification
+```
 
-J59 runner 要求每个任务都提供当前候选对应的 task summary；仅有旧 PR 合并或旧 head 的成功报告不足以替代。当前证据输入没有任何 `required-summary-J50.json` … `required-summary-J58.json`，也没有汇总 manifest。恢复时应提供完整 9 项文件及 manifest；每项至少要能核验候选 `source_commit/source_tree`、实际报告摘要、run ID 和非零测试数。具体覆盖要求如下：
+使用新的工件目录。runner 核对 `source_commit`、`source_tree`、报告摘要、run ID 和非零测试数，并在输出中保存 `predecessor-summary-manifest.json`。实际发行镜像和端到端重建镜像的验证范围见[发行工件端到端验证](../verification/j59-3-package-e2e.md)。完整 M5 验收使用同一候选的 `scripts/verify/m5.sh --scope public --all`，以组合报告中的必需任务、profile 和阶段条件为准。
 
-| 任务 | 必需收据覆盖 | 当前缺口 |
-|---|---|---|
-| J50 | Authenticate→后续 RPC、跨副本身份/owner 转发、账号隔离、轮换/失效、全 Pod 重建 | 无同候选 task summary/report digest。 |
-| J51 | 后端身份生命周期与权限、轮换/后台授权；每个 Auth 管理 RPC 映射或明确拒绝；若启用缓存则 J36 失效联动 | RPC 代码有默认拒绝，行为矩阵和消费者错误识别报告缺失；无 summary。 |
-| J52 | 双历史布局原型及完整 Compact/GC；包含 J52.2d 跨副本与当前 candidate 门禁 | DEVELOPMENT_PLAN 记录 PR #71–#73 已合并，PR #74 当前 CI/正式 review 待完成，#75/#76 报告对应候选待更新；这些记录都不是本 integration candidate receipt。 |
-| J53 | J53.1–J53.4 GC、Lease 索引/检查点与增长上界的域级字节/增长报告 | DEVELOPMENT_PLAN 记录 PR #77 当前 head CI/review 待完成，J53.2–.4 未完成；无同候选 summary。 |
-| J54 | C28 MemberList/health/Alarm，C32 Status/Alarm 字段与负例，C33 unsupported RPC | 源码有实现/拒绝边界，缺真实协议报告及同候选 summary。 |
-| J55 | 空表初始化/schema/salt 幂等、身份激活、重启恢复与后台检查点 | 无同候选 summary/report digest。 |
-| J56 | JDK 21 包、数据 readiness/auth readiness、优雅关闭、扩缩容/K8s 模板与指标 | J09 文档不替代 J56 同候选的 packaged runtime / lifecycle 收据；无 summary。 |
-| J57 | 两种 history layout 的 snapshot/export/restore/verify、crash/ACK、ACL、RPO/RTO 实测与 artifact hashes | 现有记录的尝试 failed 且本 checkout 无 artifact；需要成功的完整 J57 gate 报告和两个 layout 制品摘要。 |
-| J58 | SPI/API 版本矩阵、源码/二进制兼容、未公开包引用、默认与示例扩展契约 | 无同候选 summary/report digest。 |
+## 阶段状态
 
-## 5. 本候选可交付边界
-
-文档定向检查通过后由托管执行器创建开放 PR；J59.3/J59.4 同一集成候选报告、J50–J58 必需收据与 manifest、J59 gate 可在同一 PR 后续补充，状态如实保持 `pending/missing`。PR 编号和最终 head 待托管发布后登记。上级本轮刷新仍显示 J59.3 检查失败、J59.4 required M5 检查失败，未获得的收据不能推导为通过。不得据此或仅凭文档检查标记 J59 完成或正式 M5 验收；正式阶段验收与维护者评审另行完成。
+#138 提供文档与定向检查。基线检查和文档定向检查各自只覆盖对应范围。当前缺少绑定本候选的完整 J50–J58 收据及 J59 组合通过报告，M5 阶段验收仍待执行。

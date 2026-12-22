@@ -11,7 +11,7 @@ scripts/verify/j06.sh
 scripts/dev/runtime-server.sh --config config/examples/j06/server.json
 ```
 
-配置启动实际绑定多个 gRPC listener，启动中途失败时回收已绑定端口；J03 三参数入口继续可用。J06 的显式 `DEV_NO_AUTH` 路径仍是本地协议骨架，不装配业务 handler；该路径未接线的方法返回 `UNIMPLEMENTED`，也不创建表、KV、revision 或 token。独立的 M3 table-group runtime 在表组恢复、身份和 owner 校验后装配 Range/Put/DeleteRange/Txn/Compact、Watch、Authenticate/AuthStatus、MemberList、Maintenance Alarm/Status；Lease handler 仅在 `m4_lease_api_enabled` 和恢复/时钟/身份前置条件通过后装配。它们的存在不代表 M5 组合或目标环境已验收。安全 profile 可离线校验，但 J06 本地模式不装配目标身份、TLS 或 token 会话；J04 认证扩展并不等同于完整 etcd Authenticate 会话。
+配置启动实际绑定多个 gRPC listener，启动中途失败时回收已绑定端口；J03 三参数入口继续可用。J06 的显式 `DEV_NO_AUTH` 路径仍是本地协议骨架，不装配业务 handler；该路径未接线的方法返回 `UNIMPLEMENTED`，也不创建表、KV、revision 或 token。独立的 M3 table-group runtime 在表组恢复、身份和 owner 校验后装配 Range/Put/DeleteRange/Txn/Compact、Authenticate/AuthStatus、MemberList、Maintenance Alarm/Status；Lease 与 Watch handler 仅在 `m4_lease_api_enabled` 和恢复/时钟/身份前置条件通过后装配。它们的存在不代表 M5 组合或目标环境已验收。安全 profile 可离线校验，但 J06 本地模式不装配目标身份、TLS 或 token 会话；J04 认证扩展并不等同于完整 etcd Authenticate 会话。
 
 每个 listener 独立限制并发请求数、单条入站 RPC 字节及一次调用累计 protobuf 请求字节。没有排队实现，因此 `max_queued_requests` 必须为 0；超额立即返回 RESOURCE_EXHAUSTED。scanner 上限由 M3 存储 adapter 使用，不能将其解释为所有请求、全表或目标 HBase 的统一容量保证。范围结果缓存目前只能保持关闭：`read_cache_enabled` 默认 `false`，公开配置校验拒绝 `true`；内部装配路径不构成受支持的运行时启用入口。启用前仍需 J36 身份失效联动和覆盖证明。排队、提交等待、连接池等业务指标随实际 owner 实现，不填虚假测量值。
 

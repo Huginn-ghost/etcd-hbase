@@ -4,7 +4,7 @@
 
 ## 1. 版本与兼容范围
 
-| 层 | 本 checkout 中的版本/坐标 | 当前能证明的范围 | 未证明的范围 |
+| 层 | 锁定版本或坐标 | 当前能证明的范围 | 未证明的范围 |
 |---|---|---|---|
 | Java runtime | Eclipse Temurin JDK `21.0.12.1+1`，见 `build/dependency-lock.json` | 构建锁定到 Java 21；J09 文档描述 M0 包和镜像检查入口 | 本轮没有同候选的镜像或目标运行报告，不能据此声称镜像发布或生产运行验收 |
 | HBase client | `org.apache.hbase:hbase-shaded-client-byo-hadoop:2.6.6-hadoop3` | 锁文件标为 `compile-candidate-only` | 目标 HBase server 版本为空，B02 未关闭；没有当前候选的真实 HBase/client 组合报告 |
@@ -30,7 +30,7 @@ Apache HBase 当前 Java 支持矩阵列出的 Java 21 版本包括 HBase `2.6.8
 
 一致切点协调器会关闭持久 writer admission，等待已登记 writer 和 publication 排空，核对 published/finalized 位置并检查物理闭包，然后持久化 cut。`CUT_ESTABLISHED` 后 source 继续处于写冻结状态；该状态不提供 abort/thaw。当前 snapshot-export 命令读取并校验已持久化 cut，不启动 cut coordinator；目前源码中 coordinator 的调用来自集成测试。因此 plan/status 与 export 组件不等于完整可操作的生产备份入口。
 
-隔离 restore 写入全新物理目标，并由 restore operation ID 推导非零且不同于来源的 `clusterId`。目标不继承源 owner 或 Auth session/token；客户端须对新 endpoint 重新认证。J57 的两个 history layout、真实 snapshot/export、故障恢复、ACL 和只读 verify 门禁尚无通过报告；已有文档记录的临时集群尝试为 failed，不能作为验收证据。操作细节和恢复边界见[备份计划与状态](../admin/j57-backup-plan-status.md)。
+隔离 restore 写入全新物理目标，并由 restore operation ID 推导非零且不同于来源的 `clusterId`。目标不继承源 owner 或 Auth session/token；客户端须对新 endpoint 重新认证。J57 阶段收据需覆盖两个 history layout、真实 snapshot/export、故障恢复、ACL 和只读 verify。操作细节和恢复边界见[备份计划与状态](../admin/j57-backup-plan-status.md)。
 
 ## 4. 发行边界
 
