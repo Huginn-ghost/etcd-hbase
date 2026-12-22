@@ -241,6 +241,28 @@ class ImpactSelectionTest(unittest.TestCase):
         self.assertTrue(unregistered_backup_source["full"])
         self.assertEqual("unrecognized-path", unregistered_backup_source["reason"])
 
+    def test_shared_specialized_unit_policy_requires_all_consumers(self):
+        path = "scripts/verify/ci_specialized_units.py"
+        selection = summary_selection_for_paths((path,))
+        self.assertTrue(selection["full"])
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+        self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, selection["modules"])
+        self.assertEqual(CI_IMPACT.STAGE_TASKS, selection["tasks"])
+        self.assertTrue(selection["maven"])
+
+        statuses = completed_group_statuses(selection["groups"], "skipped")
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+        for consumer in ("j05", "j57-backup"):
+            for result in (None, "failure"):
+                with self.subTest(consumer=consumer, result=result):
+                    invalid = statuses.copy()
+                    if result is None:
+                        invalid.pop(consumer)
+                    else:
+                        invalid[consumer] = result
+                    self.assertIn(f"{consumer}: expected success, received {result or 'missing'}",
+                                  CI_IMPACT.validate_results("success", selection, invalid))
+
     def test_task_specific_scripts_and_chart_use_registered_checks(self):
         cases = (
             ("scripts/verify/m5-report.py", ["m5"], True),

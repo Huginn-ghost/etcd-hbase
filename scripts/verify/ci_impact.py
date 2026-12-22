@@ -136,7 +136,6 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/m3-go-tests.sh": frozenset({"m3"}),
     "scripts/verify/test_m3_report.py": frozenset({"m3"}),
     "scripts/verify/m4-report.py": frozenset({"m4"}),
-    "scripts/verify/ci_specialized_units.py": frozenset({"m3", "m4"}),
     "scripts/verify/m4.sh": frozenset({"m4"}),
     "scripts/verify/test_m4_report.py": frozenset({"m4"}),
     "scripts/verify/m5-report.py": frozenset({"m5"}),
