@@ -13,6 +13,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | 仅 `*.md` | 文档差异空白校验（`git diff --check`） |
 | `core/src/**/io/etcdhbase/core/lease/**` | 完整 M4 J40–J47；J47 混合 Lease/Watch 集成直接消费 Lease 状态与时间规则 |
 | `testkit/go/internal/scenario/m4_lease*.go` | M4 J40–J43 |
+| 普通 PR 仅修改现有 `WatchResponseFragmenter.java` | 跳过 J10、J11、J24、M1 的 HBase reactor。继续要求 J09 完整单测和其余原有验证组，包括所有 M3、M4、M5 专项。 |
 | Watch Java/Go 实现 | M4 J44–J47；路径影响只选择 M4 回归，不构成阶段签收 |
 | `testkit/go/internal/scenario/m3_put.go` | M3 J30–J35；共享 `m3Put` 被事务、嵌套事务、删除、Range 和排序场景调用 |
 | `testkit/go/internal/scenario/m3_txn.go` | M3 J31–J35；共享 `m3Txn`、`m3Range`、`m3PutOp` 被这些任务的场景调用 |
@@ -50,6 +51,8 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | 未列出的路径 | 全部验证组 |
 
 完整组共 19 个：J03、J04、J05、J06、J07、J08、J09、J10、J11、J23、J24、J36-proof、M1、M3、M4、M5、J53-1、J56 Kubernetes、J57.1 backup。组内任务由同一选择器输出给 reusable workflow；已选任务必须成功，未选任务必须跳过。J57.1 独立验证受限于清单 plan/status；M5 的 J50–J56 注册表不代表 J57 完整备份验收。不能通过改少断言或跳过真实后端来缩小覆盖。
+
+Watch 分片的单文件规则同时校验 PR 差异和实际 checkout。排除的四个组经由 `-pl hbase -am` 构建 SPI、Core、HBase，无法加载 server 模块。守卫比对已审核的构建、workflow、测试与报告脚本输入，并检查 CI 中这四个 job 的接线。相关输入变化、混合差异、添加删除、缺少审计基线、合并队列或阶段验收时，使用原有范围。
 
 ### 1.1. 专用 M5 集成测试
 

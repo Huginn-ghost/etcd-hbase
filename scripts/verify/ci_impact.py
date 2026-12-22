@@ -150,6 +150,22 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/test_j56_kubernetes_cluster.py": frozenset({"j56-kubernetes"}),
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
+WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
+WATCH_STORAGE_AUDIT = "bd3290b4a6cca082b202542058b9ec989099ec25"
+WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
+# The omitted runners use hbase -am. Changes to their reactor, build inputs,
+# workflow wiring or report scripts invalidate the audit until it is refreshed.
+WATCH_STORAGE_INPUTS = (
+    "pom.xml", ".mvn", "mvnw", "build", "config", "spi", "core", "hbase", "testkit", "scripts/dev",
+    ".github/actions", ".github/workflows/maven-dependencies.yml",
+    *(f".github/workflows/{group}.yml" for group in sorted(WATCH_STORAGE_GROUPS)),
+    *(f"scripts/verify/{name}" for name in (
+        "j10.sh", "j11.sh", "j24.sh", "m1.sh", "storage-validation.sh",
+        "j11-report.py", "m1-report.py", "j24-report.py", "evidence.py", "benchmark_evidence.py",
+        "j06-source.py", "source-frozen.py", "m0-spi.py", "test_evidence.py",
+        "test_j11_report.py", "test_m1_report.py", "test_j24_report.py", "test_benchmark_evidence.py",
+    )),
+)
 J57_1_STANDALONE_COMMAND = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
 J57_1_MANIFEST_PATHS = frozenset({
     J57_1_STANDALONE_COMMAND,
@@ -476,6 +492,50 @@ def j57_units_already_covered(root: Path, selection: dict[str, object]) -> bool:
         return False
 
 
+def watch_storage_audit_matches(root: Path) -> bool:
+    try:
+        diff = subprocess.run(
+            ["git", "diff", "--quiet", WATCH_STORAGE_AUDIT, "HEAD", "--", *WATCH_STORAGE_INPUTS],
+            cwd=root, check=False,
+        )
+        if diff.returncode:
+            return False
+        workflow_path = ".github/workflows/ci.yml"
+        audited = subprocess.check_output(
+            ["git", "show", f"{WATCH_STORAGE_AUDIT}:{workflow_path}"], cwd=root, text=True,
+        )
+        actual = (root / workflow_path).read_text(encoding="utf-8")
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+    def jobs(workflow: str) -> dict[str, str]:
+        blocks = re.split(r"(?m)^  ([\w-]+):[ \t]*$", workflow.split("\njobs:\n", 1)[-1])
+        return dict(zip(blocks[1::2], blocks[2::2]))
+
+    audited_jobs = jobs(audited)
+    actual_jobs = jobs(actual)
+    return all(group in audited_jobs and audited_jobs[group].rstrip() == actual_jobs.get(group, "").rstrip()
+               for group in WATCH_STORAGE_GROUPS)
+
+
+def restrict_watch_fragmenter_storage(
+    root: Path, base: str, head: str, selection: dict[str, object],
+) -> None:
+    if (selection["full"] is not True or git_changed_paths(base, head, root) != [WATCH_FRAGMENTER]
+            or not single_modified_path(root, base, WATCH_FRAGMENTER) or not watch_storage_audit_matches(root)):
+        return
+    groups = [group for group in selection["groups"] if group not in WATCH_STORAGE_GROUPS]
+    reason = "watch-fragmenter-hbase-reactor-excluded"
+    selection.update(groups=groups, full=False, modules=_maven_modules_for_groups(groups), reason=reason)
+    selection["changed_path_decisions"] = [{
+        "path": WATCH_FRAGMENTER,
+        "reason": reason,
+        "checks": [check for group in groups
+                   for check in ([f"{group}/{task}" for task in selection["tasks"][group]]
+                                 if group in STAGE_TASKS else [group])],
+    }]
+
+
 def classify_event(
     event_name: str,
     base_sha: str = "",
@@ -498,6 +558,8 @@ def classify_event(
         return selection
     if event_name in {"push", "pull_request"}:
         selection = classify_candidate(base_sha, head_sha, root)
+        if event_name == "pull_request":
+            restrict_watch_fragmenter_storage(root, base_sha, head_sha, selection)
         if event_name == "pull_request" and selection["groups"] == ["j57-backup"]:
             paths = git_changed_paths(base_sha, head_sha, root)
             if paths and j57_status_units_only(root, base_sha, paths):

@@ -926,6 +926,37 @@ class FocusedSelectionTest(unittest.TestCase):
         statuses["shared-unit-tests"] = "success"
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
 
+    def test_watch_fragmenter_removes_only_audited_storage_checks(self):
+        path = CI_IMPACT.WATCH_FRAGMENTER
+        base = "a" * 40
+        head = "b" * 40
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", base, head)
+            self.assertFalse(selection["full"])
+            self.assertEqual({"j10", "j11", "j24", "m1"},
+                             set(CI_IMPACT.WORKFLOW_GROUPS) - set(selection["groups"]))
+            self.assertEqual(CI_IMPACT.STAGE_TASKS, selection["tasks"])
+            self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
+            self.assertTrue(CI_IMPACT.classify_event("push", base, head)["full"])
+            self.assertTrue(CI_IMPACT.classify_event("merge_group", base, head)["full"])
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head, stage="M4")["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=False)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=False)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path, "README.md"]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
     def test_j57_production_change_scopes_units_only_for_the_exact_pr_checkout(self):
         source = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
         with tempfile.TemporaryDirectory() as directory:
