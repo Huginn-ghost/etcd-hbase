@@ -461,8 +461,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: ${{ (needs.plan.outputs.reason == 'watch-rpc-it-task-units' || needs.plan.outputs.reason == 'watch-fragmenter-hbase-reactor-excluded') && '0' || '1' }}
       - name: 检查已选验证组均成功且未选组均已跳过
         env:
+          SELECTION_REASON: ${{ needs.plan.outputs.reason }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PLAN_RESULT: ${{ needs.plan.result }}
           SELECTED_GROUPS: ${{ needs.plan.outputs.groups }}
           SELECTED_TASKS: ${{ needs.plan.outputs.tasks }}

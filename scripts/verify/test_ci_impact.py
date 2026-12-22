@@ -957,6 +957,27 @@ class FocusedSelectionTest(unittest.TestCase):
               patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
             self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
 
+    def test_watch_rpc_it_leaves_unit_tests_to_both_required_tasks(self):
+        path = CI_IMPACT.WATCH_RPC_IT
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+            self.assertEqual("m4-watch-tasks", CI_IMPACT.planned_unit_test_provider(selection))
+            self.assertEqual(["J46", "J47"], selection["tasks"]["m4"])
+            self.assertEqual([], selection["modules"])
+            selection["workflow_task_inputs"] = selection["tasks"]
+            statuses = completed_group_statuses(["m4"], "skipped")
+            self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+            statuses["m4"] = "failure"
+            self.assertIn("m4: expected success, received failure",
+                          CI_IMPACT.validate_results("success", selection, statuses))
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path, "README.md"]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+            self.assertEqual("shared-unit-tests", CI_IMPACT.planned_unit_test_provider(selection))
+            self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, selection["modules"])
+
     def test_j57_production_change_scopes_units_only_for_the_exact_pr_checkout(self):
         source = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
         with tempfile.TemporaryDirectory() as directory:

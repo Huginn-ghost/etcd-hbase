@@ -153,6 +153,10 @@ TASK_SCRIPT_GROUPS = {
 WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
 WATCH_STORAGE_AUDIT = "bd3290b4a6cca082b202542058b9ec989099ec25"
 WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
+WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
+WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"
+WATCH_RPC_TASK_UNITS_REASON = "watch-rpc-it-task-units"
+WATCH_SCOPED_REASONS = {WATCH_STORAGE_REASON, WATCH_RPC_TASK_UNITS_REASON}
 # The omitted runners use hbase -am. Changes to their reactor, build inputs,
 # workflow wiring or report scripts invalidate the audit until it is refreshed.
 WATCH_STORAGE_INPUTS = (
@@ -525,7 +529,7 @@ def restrict_watch_fragmenter_storage(
             or not single_modified_path(root, base, WATCH_FRAGMENTER) or not watch_storage_audit_matches(root)):
         return
     groups = [group for group in selection["groups"] if group not in WATCH_STORAGE_GROUPS]
-    reason = "watch-fragmenter-hbase-reactor-excluded"
+    reason = WATCH_STORAGE_REASON
     selection.update(groups=groups, full=False, modules=_maven_modules_for_groups(groups), reason=reason)
     selection["changed_path_decisions"] = [{
         "path": WATCH_FRAGMENTER,
@@ -534,6 +538,14 @@ def restrict_watch_fragmenter_storage(
                    for check in ([f"{group}/{task}" for task in selection["tasks"][group]]
                                  if group in STAGE_TASKS else [group])],
     }]
+
+
+def select_watch_rpc_task_units(root: Path, base: str, head: str, selection: dict[str, object]) -> None:
+    if (selection["groups"] == ["m4"] and selection["tasks"]["m4"] == ["J46", "J47"]
+            and not selection.get("focused_tests")
+            and git_changed_paths(base, head, root) == [WATCH_RPC_IT]
+            and single_modified_path(root, base, WATCH_RPC_IT)):
+        selection.update(modules=[], reason=WATCH_RPC_TASK_UNITS_REASON)
 
 
 def classify_event(
@@ -560,6 +572,7 @@ def classify_event(
         selection = classify_candidate(base_sha, head_sha, root)
         if event_name == "pull_request":
             restrict_watch_fragmenter_storage(root, base_sha, head_sha, selection)
+            select_watch_rpc_task_units(root, base_sha, head_sha, selection)
         if event_name == "pull_request" and selection["groups"] == ["j57-backup"]:
             paths = git_changed_paths(base_sha, head_sha, root)
             if paths and j57_status_units_only(root, base_sha, paths):
@@ -743,8 +756,16 @@ def _validate_selection_metadata(
     expected_maven = any(group in MAVEN_GROUPS for group in groups) or bool(tests)
     if selection.get("maven") is not expected_maven:
         issues.append("selection Maven flag does not match the selected groups")
-    if selection.get("modules") != _maven_modules_for_groups(groups):
-        issues.append("shared unit-test module selection does not match the validation groups")
+    task_units_only = selection.get("reason") == WATCH_RPC_TASK_UNITS_REASON
+    task_selection = selection.get("tasks")
+    if task_units_only and (
+        groups != ["m4"] or not isinstance(task_selection, dict)
+        or task_selection.get("m4") != ["J46", "J47"]
+    ):
+        issues.append("Watch RPC task unit tests require both J46 and J47")
+    expected_modules = [] if task_units_only else _maven_modules_for_groups(groups)
+    if selection.get("modules") != expected_modules:
+        issues.append("shared unit-test module selection does not match the validation plan")
     tests = selection.get("focused_tests", [])
     if not valid_plan(tests) or any(test["module"] not in ALL_MAVEN_MODULES for test in tests):
         issues.append("focused test selection is missing, invalid, or duplicated")
@@ -841,7 +862,7 @@ def _validate_result_statuses(
     required = {
         "maven-dependencies": expected_maven,
         "shared-unit-tests": (
-            unit_test_provider(groups) == "shared-unit-tests"
+            planned_unit_test_provider(selection) == "shared-unit-tests"
             or bool(selection.get("focused_tests"))
         ),
         "docs-validation": expected_docs,
@@ -868,6 +889,12 @@ def unit_test_provider(groups: list[str]) -> str:
     return "none"
 
 
+def planned_unit_test_provider(selection: dict[str, object]) -> str:
+    if selection.get("reason") == WATCH_RPC_TASK_UNITS_REASON:
+        return "m4-watch-tasks"
+    return unit_test_provider(selection["groups"])
+
+
 def _read_bool_environment(name: str) -> bool:
     value = os.environ.get(name)
     if value not in {"true", "false"}:
@@ -886,6 +913,7 @@ def _selection_from_environment() -> dict[str, object]:
     groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
     return {
         "groups": groups,
+        "reason": os.environ.get("SELECTION_REASON", ""),
         "full": _read_bool_environment("RUN_FULL"),
         "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
         "modules": json.loads(os.environ.get("MAVEN_MODULES", "")),
@@ -961,6 +989,13 @@ def check_results_from_environment() -> int:
     event_name = os.environ.get("EVENT_NAME", "")
     stage_error = _stage_error_from_environment(event_name, selection)
     issues = validate_results(os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error, event_name)
+    if selection["reason"] in WATCH_SCOPED_REASONS:
+        verified = classify_event(
+            event_name, os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", ""),
+            stage=selection["stage"], final_task=selection["final_task"], candidate_sha=selection["candidate_sha"],
+        )
+        if any(verified[key] != selection[key] for key in ("reason", "groups", "tasks", "modules")):
+            issues.append("scoped Watch plan differs from the plan for the actual checkout")
     for check_id, status in statuses.items():
         print(f"{check_id}: {status or 'missing'}")
     if issues:
@@ -1042,7 +1077,7 @@ def run_shared_unit_tests(modules: list[str]) -> int:
 
 
 def write_github_outputs(selection: dict[str, object], output_path: Path) -> None:
-    provider = unit_test_provider(selection["groups"])
+    provider = planned_unit_test_provider(selection)
     values = {
         "groups": json.dumps(selection["groups"], separators=(",", ":")),
         "tasks": json.dumps(selection["tasks"], separators=(",", ":")),
@@ -1087,7 +1122,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
             f"- 完整回归：`{str(selection['full']).lower()}`\n"
             f"- 验证组：{groups}\n"
             f"- Maven 公共准备：`{str(selection['maven']).lower()}`\n"
-            f"- 完整 Java 单测执行安排：`{provider}`\n"
+            f"- Java 单测执行安排：`{provider}`\n"
             f"- 文档校验：`{str(selection['docs']).lower()}`\n"
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:
