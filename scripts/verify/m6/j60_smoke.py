@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -657,8 +657,6 @@ def _validate_apply_configuration(
         raise ExternalBlockerError("live smoke requires a chart and J55 bootstrap status inputs")
     if not re.fullmatch(r"[1-9][0-9]{0,2}:[1-9][0-9]{0,2}:[1-9][0-9]{0,5}", arguments.pin_registry):
         raise M6VerificationError("pin registry dimensions are invalid")
-    if not arguments.milvus_uri.startswith(("http://", "https://")) or "@" in arguments.milvus_uri:
-        raise M6VerificationError("Milvus URI is invalid or contains inline credentials")
     if values["milvus"]["auth"]["enabled"] and not arguments.milvus_token_env:
         raise M6VerificationError("authenticated Milvus smoke requires a token environment variable name")
     token_env = arguments.milvus_token_env or ""
@@ -694,8 +692,13 @@ def _validate_apply_resources(arguments: argparse.Namespace) -> None:
         raise M6VerificationError("a command executable name is invalid")
     if arguments.release and re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,51}[a-z0-9])?", arguments.release) is None:
         raise M6VerificationError("Helm release name is invalid")
+    if arguments.milvus_uri:
+        _parse_milvus_uri(arguments.milvus_uri)
+
+
+def _parse_milvus_uri(value: str) -> SplitResult:
     try:
-        uri = urlsplit(arguments.milvus_uri)
+        uri = urlsplit(value)
         port = uri.port
     except ValueError as error:
         raise M6VerificationError("Milvus URI is invalid") from error
@@ -703,6 +706,7 @@ def _validate_apply_resources(arguments: argparse.Namespace) -> None:
         or uri.path not in {"", "/"} or uri.query or uri.fragment
         or (port is not None and not 1 <= port <= 65535)):
         raise M6VerificationError("Milvus URI is invalid or contains inline credentials")
+    return uri
 
 
 def _prepare_apply_context(
@@ -860,9 +864,41 @@ def _render_chart_values(values: dict[str, Any], release: str) -> dict[str, Any]
     return chart_values
 
 
+def _release_proxy_uri(
+    runner: CommandRunner, arguments: argparse.Namespace, context: ApplyContext, service: str,
+) -> str:
+    document = _json_command(runner, [
+        arguments.kubectl_bin, "--context", arguments.context, "--namespace", arguments.namespace,
+        "get", "service", service, "--output=json",
+    ], context.operation_deadline)
+    metadata = document.get("metadata", {}) if isinstance(document, dict) else {}
+    spec = document.get("spec", {}) if isinstance(document, dict) else {}
+    annotations = metadata.get("annotations", {})
+    selector = spec.get("selector", {})
+    if (metadata.get("namespace") != arguments.namespace or metadata.get("name") != service
+        or annotations.get("meta.helm.sh/release-name") != context.release
+        or annotations.get("meta.helm.sh/release-namespace") != arguments.namespace
+        or selector.get("app.kubernetes.io/instance") != context.release
+        or selector.get("component") != "proxy"):
+        raise M6VerificationError("proxy Service does not belong to the smoke release")
+    ports = [
+        entry.get("port") for entry in spec.get("ports", [])
+        if isinstance(entry, dict) and entry.get("name") == "milvus" and entry.get("protocol") == "TCP"
+    ]
+    if len(ports) != 1 or type(ports[0]) is not int or not 1 <= ports[0] <= 65535:
+        raise M6VerificationError("proxy Service must expose a single Milvus TCP port")
+    host = f"{service}.{arguments.namespace}.svc"
+    if not arguments.milvus_uri:
+        return f"http://{host}:{ports[0]}"
+    uri = _parse_milvus_uri(arguments.milvus_uri)
+    if uri.port != ports[0] or uri.hostname not in {host, f"{host}.cluster.local", spec.get("clusterIP")}:
+        raise M6VerificationError("Milvus URI must target the smoke release's proxy Service")
+    return arguments.milvus_uri
+
+
 def _deploy_smoke_milvus(
     arguments: argparse.Namespace, values: dict[str, Any], runner: CommandRunner,
-    context: ApplyContext, stages: dict[str, bool],
+    context: ApplyContext, stages: dict[str, bool], *, live: bool,
 ) -> None:
     chart = str(ClusterHandle._chart_path(arguments.chart))
     with tempfile.TemporaryDirectory(prefix="m6-milvus-values-") as directory:
@@ -877,9 +913,11 @@ def _deploy_smoke_milvus(
         ], context.operation_deadline)
     with ClusterHandle(arguments.namespace, arguments.context, runner, command_timeout=60.0,
                        kubectl=arguments.kubectl_bin, helm=arguments.helm_bin) as cluster:
-        for service in (arguments.rootcoord_service or f"{context.release}-mixcoord",
-                        arguments.proxy_service or context.release):
+        proxy_service = arguments.proxy_service or context.release
+        for service in (arguments.rootcoord_service or f"{context.release}-mixcoord", proxy_service):
             cluster.wait_for_service_ready(service, deadline=context.operation_deadline)
+        if live:
+            arguments.milvus_uri = _release_proxy_uri(runner, arguments, context, proxy_service)
         stages["collection"] = True
         _run_milvus_operations(
             runner, arguments, context.token_env, context.collection, context.operation_deadline,
@@ -893,6 +931,8 @@ def _execute_apply(
     policy: dict[str, Any],
     runner: CommandRunner,
     context: ApplyContext,
+    *,
+    live: bool,
 ) -> tuple[M6VerificationError | None, list[str], dict[str, bool], int]:
     stage_state = {
         "policy": False, "release": False, "topic": False, "collection": False,
@@ -902,7 +942,7 @@ def _execute_apply(
     failure: M6VerificationError | None = None
     try:
         _apply_namespace_preflight(arguments, values, manifest, policy, runner, context, stage_state)
-        _deploy_smoke_milvus(arguments, values, runner, context, stage_state)
+        _deploy_smoke_milvus(arguments, values, runner, context, stage_state, live=live)
     except M6VerificationError as error:
         failure = error
     finally:
@@ -978,7 +1018,7 @@ def run_apply(
         _verify_live_chart(arguments.chart)
     context = _prepare_apply_context(arguments, token_env, manifest, runner, started_at)
     failure, cleanup_errors, stages, duration_ms = _execute_apply(
-        arguments, values, manifest, policy, runner, context,
+        arguments, values, manifest, policy, runner, context, live=execution_mode == "live-l3",
     )
     evidence = _live_evidence(
         manifest, manifest_bytes, case, context.source_commit, execution_mode, failure,
@@ -1047,7 +1087,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--etcdctl-key")
     parser.add_argument("--kafka-topics-bin", default="kafka-topics.sh")
     parser.add_argument("--kafka-command-config")
-    parser.add_argument("--milvus-uri")
+    parser.add_argument("--milvus-uri", help="optional URI of the smoke release Proxy Service")
     parser.add_argument("--milvus-token-env")
     parser.add_argument("--etcd-hbase-namespace")
     parser.add_argument("--etcd-hbase-deployment")
@@ -1065,7 +1105,7 @@ def main(argv: list[str] | None = None, *, runner: CommandRunner | None = None) 
         return 2
     if arguments.apply:
         required = (arguments.manifest, arguments.evidence_dir, arguments.context, arguments.namespace,
-                    arguments.etcd_hbase_namespace, arguments.chart, arguments.milvus_uri,
+                    arguments.etcd_hbase_namespace, arguments.chart,
                     arguments.etcd_hbase_deployment, arguments.j55_config,
                     arguments.bootstrap_input, arguments.bootstrap_operator_config)
         if any(not value for value in required):

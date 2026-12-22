@@ -22,7 +22,7 @@ Offline success means only that the values, manifest, policy and case declaratio
 
 ## Isolated Smoke Run
 
-Only run against disposable namespaces and an independently provisioned empty table group. The required local inputs include the [Milvus 5.0.30 chart archive](https://github.com/zilliztech/milvus-helm/releases/tag/milvus-5.0.30), whose SHA-256 the runner verifies, J55 bootstrap status files, and (for secure auth) J51 registry status files. The smoke runner's Python environment needs `pymilvus` for the fixed Milvus version, and the supplied Milvus URI must be reachable from that environment. The runner maps the validated smoke profile to Helm values. Each Milvus role uses the pinned image digest. Etcd TLS uses a Secret with `tls.crt`, `tls.key` and `ca.crt`. Etcd authentication uses Secret references for `username` and `password`. Secure preflight requires `ETCDCTL_USER`, a password environment variable selected by `--password-env` and the etcdctl TLS paths. The manifest and the smoke profile must agree on TLS and authentication. Milvus reads configuration under `rootPath/config`.
+Only run against disposable namespaces and an independently provisioned empty table group. The required local inputs include the [Milvus 5.0.30 chart archive](https://github.com/zilliztech/milvus-helm/releases/tag/milvus-5.0.30), whose SHA-256 the runner verifies, J55 bootstrap status files, and (for secure auth) J51 registry status files. The smoke runner's Python environment needs `pymilvus` for the fixed Milvus version, and must reach the isolated cluster's Proxy Service. The runner derives the service DNS name and verifies release ownership before any collection operation. An explicit `--milvus-uri` must match that service's DNS name or ClusterIP and Milvus port. The runner maps the validated smoke profile to Helm values. Each Milvus role uses the pinned image digest. Etcd TLS uses a Secret with `tls.crt`, `tls.key` and `ca.crt`. Etcd authentication uses Secret references for `username` and `password`. Secure preflight requires `ETCDCTL_USER`, a password environment variable selected by `--password-env` and the etcdctl TLS paths. The manifest and the smoke profile must agree on TLS and authentication. Milvus reads configuration under `rootPath/config`.
 
 ```sh
 python3 -B scripts/verify/m6/j60_smoke.py --apply \
@@ -34,7 +34,6 @@ python3 -B scripts/verify/m6/j60_smoke.py --apply \
   --j55-config /path/to/initialization.json \
   --bootstrap-input /path/to/bootstrap-input.json \
   --bootstrap-operator-config /path/to/bootstrap-operator.json \
-  --milvus-uri http://milvus-proxy.example.invalid:19530 \
   --pin-registry 2:16:60000 \
   --auth-registry-config /path/to/auth-operator.json \
   --m3-config /path/to/activation.json \

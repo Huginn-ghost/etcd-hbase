@@ -23,6 +23,7 @@ from scripts.verify.m6.j60_smoke import (
     _parse_json_yaml,
     _prepare_apply_context,
     _render_chart_values,
+    _release_proxy_uri,
     _verify_all_selected_egress_policies,
     _verify_empty_table_group,
     _verify_live_chart,
@@ -301,6 +302,26 @@ class J60SmokeTests(unittest.TestCase):
         self.assertIn("--limit=1", runner.commands[0])
         with self.assertRaisesRegex(M6VerificationError, "unexpected cluster ID"):
             _verify_empty_table_group(runner, arguments, self.values, 43, 10**12)
+
+    def test_live_operations_bind_uri_to_the_owned_proxy_service(self) -> None:
+        arguments = Namespace(kubectl_bin="kubectl", context="temporary", namespace="isolated", milvus_uri=None)
+        context = Namespace(release="smoke", operation_deadline=time.monotonic() + 5)
+        service = {
+            "metadata": {"name": "smoke", "namespace": "isolated", "annotations": {
+                "meta.helm.sh/release-name": "smoke", "meta.helm.sh/release-namespace": "isolated",
+            }},
+            "spec": {"selector": {"app.kubernetes.io/instance": "smoke", "component": "proxy"},
+                     "clusterIP": "192.0.2.21", "ports": [{"name": "milvus", "protocol": "TCP", "port": 19530}]},
+        }
+        with patch("scripts.verify.m6.j60_smoke._json_command", return_value=service):
+            self.assertEqual("http://smoke.isolated.svc:19530",
+                             _release_proxy_uri(FakeCommandRunner(self.policy), arguments, context, "smoke"))
+            arguments.milvus_uri = "http://other-service.example.invalid:19530"
+            with self.assertRaisesRegex(M6VerificationError, "must target"):
+                _release_proxy_uri(FakeCommandRunner(self.policy), arguments, context, "smoke")
+            service["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
+            with self.assertRaisesRegex(M6VerificationError, "does not belong"):
+                _release_proxy_uri(FakeCommandRunner(self.policy), arguments, context, "smoke")
 
     def test_live_chart_requires_the_locked_archive(self) -> None:
         with RepositoryTemporaryDirectory() as directory:
