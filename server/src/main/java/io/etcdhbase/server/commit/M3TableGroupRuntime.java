@@ -76,6 +76,7 @@ import io.etcdhbase.server.membership.DeploymentMemberConfiguration;
 import io.etcdhbase.server.membership.MemberDirectoryService;
 import io.etcdhbase.spi.identity.BackendIdentityProvider;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.time.Duration;
 import java.time.Clock;
 import java.util.Objects;
@@ -1531,17 +1532,28 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         startup.physicalProducersCompletion().toCompletableFuture());
   }
 
+  /** Bounded startup stage for safe operator diagnostics. */
+  public enum StartupFailure {
+    UNSPECIFIED,
+    ACTIVATION
+  }
+
   /** Startup failed; callers retain the factory until this completion has settled successfully. */
   public static final class StartupException extends Exception {
     private static final long serialVersionUID = 1L;
     private final CompletableFuture<Void> cleanup;
     private final Pending pending;
+    private final StartupFailure reason;
 
-    private StartupException(Throwable cause, CompletableFuture<Void> cleanup, Pending pending) {
+    StartupException(Throwable cause, CompletableFuture<Void> cleanup, Pending pending) {
       super("M3 table-group startup failed", cause);
       this.cleanup = cleanup;
       this.pending = pending;
+      this.reason = cause instanceof BackendIdentityException
+          ? StartupFailure.ACTIVATION : StartupFailure.UNSPECIFIED;
     }
+
+    public StartupFailure reason() { return reason; }
 
     public CompletionStage<Void> cleanup() { return cleanup.minimalCompletionStage(); }
 
