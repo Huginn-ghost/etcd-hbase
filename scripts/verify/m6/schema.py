@@ -175,13 +175,17 @@ def _validate_value(
     _validate_composition(value, rule, root, location)
 
 
-def _validate(kind: str, document: Any) -> dict[str, Any]:
-    if not isinstance(document, dict):
-        raise M6VerificationError("M6 artifact must be a JSON object")
+def validate_schema_document(document: Any, schema: Any, *, label: str) -> dict[str, Any]:
+    """Validate an object with the M6 schema subset and its local references."""
+    if not isinstance(document, dict) or not isinstance(schema, dict):
+        raise M6VerificationError(f"{label} document and schema must be JSON objects")
     require_non_sensitive(document)
-    schema = _schema(kind)
-    _validate_value(document, schema, schema, kind)
+    _validate_value(document, schema, schema, label)
     return document
+
+
+def _validate(kind: str, document: Any) -> dict[str, Any]:
+    return validate_schema_document(document, _schema(kind), label=kind)
 
 
 def validate_environment_manifest(manifest: Any) -> dict[str, Any]:

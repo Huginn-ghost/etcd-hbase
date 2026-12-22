@@ -42,6 +42,7 @@ from scripts.verify.m6.schema import (
     validate_catalog_coverage,
     validate_environment_manifest,
     validate_evidence,
+    validate_schema_document,
 )
 
 SOURCE_COMMIT = "a" * 40
@@ -132,6 +133,20 @@ class FakeCommandRunner:
 
 
 class M6CommonTest(unittest.TestCase):
+    def test_values_schema_uses_shared_references_and_array_bounds(self):
+        schema = {
+            "type": "object",
+            "$defs": {"item": {"type": "string"}},
+            "properties": {"items": {"type": "array", "maxItems": 1, "items": {"$ref": "#/$defs/item"}}},
+        }
+        values = {"items": ["first"]}
+        self.assertEqual(values, validate_schema_document(values, schema, label="values"))
+        with self.assertRaisesRegex(M6VerificationError, "invalid number of items"):
+            validate_schema_document({"items": ["first", "second"]}, schema, label="values")
+        with self.assertRaisesRegex(M6VerificationError, "invalid type"):
+            validate_schema_document({"items": [1]}, schema, label="values")
+
+
     def test_safe_read_hash_and_atomic_json_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
