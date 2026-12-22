@@ -182,6 +182,8 @@ class ZookeeperClusterIdTest {
     Configuration configuration = HBaseConfiguration.create();
     configuration.set("hbase.zookeeper.quorum", "127.0.0.1");
     configuration.setInt("hbase.zookeeper.property.clientPort", port);
+    // The loopback socket exercises discovery timeouts without a ZooKeeper authentication server.
+    configuration.setBoolean("hbase.zookeeper.property.sasl.client", false);
     return configuration;
   }
 
