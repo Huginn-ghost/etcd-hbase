@@ -45,7 +45,12 @@ def make_session_observation() -> dict[str, object]:
     return {
         "allocated_id": 7,
         "counter_after": 8,
-        "registration_succeeded": [True, False],
+        "registration_attempts": [
+            {"attempt_id": "create-a", "round_id": "registration-7", "target_key": "/root/session/MixCoord-7",
+             "expected_version": 0, "succeeded": True},
+            {"attempt_id": "create-b", "round_id": "registration-7", "target_key": "/root/session/MixCoord-7",
+             "expected_version": 0, "succeeded": False},
+        ],
         "lease_id": "lease-7",
         "subject_key": {"key": "/root/session/MixCoord-7", "lease_id": "lease-7"},
         "role_keys": [
@@ -74,7 +79,10 @@ def make_failover_observation() -> dict[str, object]:
             {"active_ids": ["coord-new"]},
             {"phase": "after-old-active-restore", "active_ids": ["coord-new"]},
         ],
-        "writes": [{"phase": "after-takeover", "writer_id": "coord-new"}],
+        "writes": [
+            {"phase": "after-takeover", "writer_id": "coord-new"},
+            {"phase": "after-old-active-restore", "writer_id": "coord-new"},
+        ],
         "business_proof": {"ddl_succeeded": True, "query_succeeded": True},
     }
 
@@ -154,6 +162,30 @@ class J62SessionWatchTests(unittest.TestCase):
     def test_valid_session_registration_records_atomic_revokes(self) -> None:
         validate_session_registration(make_session_observation())
 
+    def test_session_registration_requires_two_same_round_same_key_attempts(self) -> None:
+        observation = make_session_observation()
+        observation["registration_attempts"] = observation["registration_attempts"][:1]
+        with self.assertRaisesRegex(M6VerificationError, "at least two competing"):
+            validate_session_registration(observation)
+
+        observation = make_session_observation()
+        observation["registration_attempts"][1]["target_key"] = "/root/session/MixCoord-8"
+        with self.assertRaisesRegex(M6VerificationError, "same key"):
+            validate_session_registration(observation)
+
+        observation = make_session_observation()
+        observation["registration_attempts"][1]["round_id"] = "other-round"
+        with self.assertRaisesRegex(M6VerificationError, "one competition round"):
+            validate_session_registration(observation)
+
+    def test_session_registration_requires_exactly_one_racing_winner(self) -> None:
+        for outcomes in ([True, True], [False, False]):
+            observation = make_session_observation()
+            for attempt, succeeded in zip(observation["registration_attempts"], outcomes):
+                attempt["succeeded"] = succeeded
+            with self.subTest(outcomes=outcomes), self.assertRaisesRegex(M6VerificationError, "exactly one winner"):
+                validate_session_registration(observation)
+
     def test_session_delete_without_prevkv_is_rejected(self) -> None:
         observation = make_session_observation()
         events = make_delete_events(24)
@@ -180,6 +212,17 @@ class J62SessionWatchTests(unittest.TestCase):
         with self.assertRaisesRegex(M6VerificationError, "atomically"):
             validate_session_registration(observation)
 
+    def test_session_registration_requires_distinct_physical_keys(self) -> None:
+        observation = make_session_observation()
+        observation["role_keys"][0]["key"] = observation["subject_key"]["key"]
+        with self.assertRaisesRegex(M6VerificationError, "physically distinct"):
+            validate_session_registration(observation)
+
+        observation = make_session_observation()
+        observation["role_keys"][1]["key"] = observation["role_keys"][0]["key"]
+        with self.assertRaisesRegex(M6VerificationError, "physically distinct"):
+            validate_session_registration(observation)
+
     def test_keepalive_must_not_create_revision_or_put(self) -> None:
         observation = make_session_observation()
         observation["keepalive"]["revision_after"] += 1
@@ -193,9 +236,19 @@ class J62SessionWatchTests(unittest.TestCase):
             validate_failover(observation)
 
     def test_coordinator_failover_rejects_old_metadata_writer(self) -> None:
+        for phase in ("after-takeover", "after-old-active-restore"):
+            observation = make_failover_observation()
+            observation["writes"] = [
+                {"phase": "after-takeover", "writer_id": "coord-new"},
+                {"phase": phase, "writer_id": "coord-old"},
+            ]
+            with self.subTest(phase=phase), self.assertRaisesRegex(M6VerificationError, "old active wrote"):
+                validate_failover(observation)
+
+    def test_coordinator_failover_rejects_unknown_write_phase(self) -> None:
         observation = make_failover_observation()
-        observation["writes"] = [{"phase": "after-takeover", "writer_id": "coord-old"}]
-        with self.assertRaisesRegex(M6VerificationError, "old active wrote"):
+        observation["writes"].append({"phase": "after-some-future-phase", "writer_id": "coord-new"})
+        with self.assertRaisesRegex(M6VerificationError, "phase is unknown"):
             validate_failover(observation)
 
     def test_expired_session_must_stop_serving(self) -> None:

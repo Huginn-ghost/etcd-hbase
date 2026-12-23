@@ -31,6 +31,7 @@ EXPECTED_DISRUPTIONS = frozenset({
     "delete-one-etcd-pod", "restart-all-etcd-pods", "list-watch-handoff-race",
 })
 EXPECTED_LEGACY_ROLES = frozenset({"QueryCoord", "DataCoord", "RootCoord"})
+EXPECTED_COORDINATOR_WRITE_PHASES = frozenset({"after-takeover", "after-old-active-restore"})
 
 
 def _require(condition: bool, message: str) -> None:
@@ -115,9 +116,31 @@ def _validate_session_id_allocation(item: Mapping[str, Any]) -> None:
     allocated_id = _positive_integer(item.get("allocated_id"), "allocated_id")
     counter_after = _positive_integer(item.get("counter_after"), "counter_after")
     _expect_equal(counter_after, allocated_id + 1, "session id counter did not advance once")
-    successes = item.get("registration_succeeded")
-    _require(isinstance(successes, list) and all(type(value) is bool for value in successes),
-             "registration outcomes must be booleans")
+    attempts = item.get("registration_attempts")
+    _require(isinstance(attempts, list) and len(attempts) >= 2,
+             "VERSION=0 registration requires at least two competing attempts")
+    attempt_ids: set[str] = set()
+    rounds: set[str] = set()
+    targets: set[str] = set()
+    successes: list[bool] = []
+    for attempt in attempts:
+        entry = _mapping(attempt, "registration attempt")
+        attempt_id = entry.get("attempt_id")
+        round_id = entry.get("round_id")
+        target_key = entry.get("target_key")
+        _require(isinstance(attempt_id, str) and attempt_id, "registration attempt id is missing")
+        _require(isinstance(round_id, str) and round_id, "registration competition round is missing")
+        _require(isinstance(target_key, str) and target_key, "registration target key is missing")
+        _require(type(entry.get("expected_version")) is int and entry["expected_version"] == 0,
+                 "registration attempts must compare VERSION=0")
+        _require(type(entry.get("succeeded")) is bool, "registration outcomes must be booleans")
+        attempt_ids.add(attempt_id)
+        rounds.add(round_id)
+        targets.add(target_key)
+        successes.append(entry["succeeded"])
+    _expect_equal(len(attempt_ids), len(attempts), "registration attempt ids must be unique")
+    _expect_equal(len(rounds), 1, "registration attempts must belong to one competition round")
+    _expect_equal(len(targets), 1, "registration attempts must target the same key")
     _expect_equal(sum(successes), 1, "VERSION=0 conflict must have exactly one winner")
 
 
@@ -143,6 +166,8 @@ def _validate_shared_lease_keys(item: Mapping[str, Any]) -> tuple[str, set[str]]
         _expect_equal(entry.get("lease_id"), lease_id, "role keys do not share one lease")
     _expect_equal(len(roles), len(role_keys), "coordinator role keys must be unique")
     _expect_equal(roles, set(EXPECTED_LEGACY_ROLES), "coordinator registration lacks legacy role keys")
+    _expect_equal(len(key_names), 1 + len(role_keys),
+                  "subject and coordinator role keys must be physically distinct")
     return lease_id, key_names
 
 
@@ -241,12 +266,18 @@ def _validate_failover_timeline(timeline: Any, active_id: str, standby_id: str) 
 
 
 def _validate_coordinator_writes(writes: Any, active_id: str) -> None:
-    _require(isinstance(writes, list), "coordinator writes are missing")
+    _require(isinstance(writes, list) and writes, "coordinator writes are missing")
+    observed_phases: set[str] = set()
     for write in writes:
         entry = _mapping(write, "coordinator write")
-        if entry.get("phase") == "after-takeover":
-            _expect_equal(entry.get("writer_id"), active_id,
-                          "old active wrote coordinator metadata after takeover")
+        phase = entry.get("phase")
+        _require(isinstance(phase, str) and phase in EXPECTED_COORDINATOR_WRITE_PHASES,
+                 "coordinator write phase is unknown")
+        observed_phases.add(phase)
+        _expect_equal(entry.get("writer_id"), active_id,
+                      "old active wrote coordinator metadata after takeover")
+    _expect_equal(observed_phases, set(EXPECTED_COORDINATOR_WRITE_PHASES),
+                  "coordinator writes must cover takeover and old-active restoration")
 
 
 def _validate_business_proof(value: Any) -> None:

@@ -15,12 +15,12 @@
   "scenarios": {
     "J62.1": {
       "id": "J62.1-session-registration-renewal-loss",
-      "contract": "atomic-role-registration-shared-lease-and-revoke-or-expiry-prevkv",
+      "contract": "atomic-role-registration-with-two-same-round-version-zero-attempts-and-distinct-shared-lease-keys",
       "coordinator_legacy_roles": ["QueryCoord", "DataCoord", "RootCoord"],
       "assertions": [
         "session-id-counter-advances-once",
-        "version-zero-registration-has-one-winner",
-        "role-keys-share-one-lease",
+        "at-least-two-unique-version-zero-attempts-share-round-and-key-with-one-winner",
+        "subject-and-three-coordinator-role-keys-are-physically-distinct-and-share-one-lease",
         "version-key-is-unleased-and-survives-expiry",
         "keepalive-does-not-advance-business-revision-or-emit-put",
         "graceful-revoke-and-expiry-delete-with-prevkv-at-one-revision",
@@ -35,6 +35,7 @@
         "standby-waits-on-active-key-watch",
         "exactly-one-active-throughout-transition",
         "restored-old-active-is-fenced-and-demotes-or-restarts",
+        "coordinator-writes-are-fenced-after-takeover-and-old-active-restore",
         "takeover-performs-real-ddl-and-query"
       ]
     },
