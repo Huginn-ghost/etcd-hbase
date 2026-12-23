@@ -2,6 +2,7 @@ name: J58.5 默认包隔离与兼容性
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/j58-5-default-isolation.yml'
       - 'docs/spi/j58-extension-compatibility.md'
@@ -48,6 +49,7 @@ permissions:
 
 jobs:
   default-isolation:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: J58.5 默认包隔离与兼容性
     runs-on: ubuntu-24.04
     timeout-minutes: 180

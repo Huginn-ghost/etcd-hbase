@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
   merge_group:
@@ -35,6 +36,7 @@ concurrency:
 
 jobs:
   published-runtime-e2e:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: J59.3 实际发行工件端到端链路
     runs-on: ubuntu-24.04
     timeout-minutes: 150

@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
   merge_group:
@@ -36,7 +37,7 @@ concurrency:
 jobs:
   stage-candidate-gate:
     name: CI · 校验阶段候选 PR 身份与证据
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     outputs:
       stage: ${{ steps.candidate.outputs.stage }}
@@ -66,7 +67,7 @@ jobs:
   plan:
     name: CI · 计算影响范围
     needs: [stage-candidate-gate]
-    if: ${{ always() && needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}
     runs-on: ubuntu-24.04
     outputs:
       groups: ${{ steps.selection.outputs.groups }}
@@ -471,7 +472,7 @@ jobs:
       - j56-kubernetes
       - j57-backup
       - m5-stage-aggregate
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
