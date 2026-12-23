@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "m6-catalog-coverage/v1",
+  "title": "M6 catalog operation coverage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "task", "source_commit", "coverage", "not_covered"],
+  "properties": {
+    "schema": {"const": "m6-catalog-coverage/v1"},
+    "task": {"enum": ["J61.1", "J61.2", "J61.3"]},
+    "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "coverage": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["operation", "case_id", "status"],
+        "properties": {
+          "operation": {"type": "string", "minLength": 1},
+          "case_id": {"type": "string", "minLength": 1},
+          "status": {"enum": ["passed", "failed", "skipped", "not-covered"]},
+          "evidence_ref": {"type": "string", "minLength": 1},
+          "notes": {"type": "string"}
+        }
+      }
+    },
+    "not_covered": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  }
+}
