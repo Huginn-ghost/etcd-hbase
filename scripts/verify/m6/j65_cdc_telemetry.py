@@ -30,12 +30,17 @@ from scripts.verify.m6.schema import validate_environment_manifest, validate_evi
 DEFAULT_CASE = ROOT / "testkit/cases/m6/J65.json"
 DEFAULT_MANIFEST = ROOT / "config/examples/m6/smoke-manifest.example.json"
 DRIVER_DIRECTORY = ROOT / "testkit/m6/j65"
-CDC_SCOPE = "single-cluster-meta-and-controller"
+CDC_SCOPE_BY_MODE = {
+    "offline-unit": "offline-preflight",
+    "live-protocol": "single-cluster-etcd-protocol-driver",
+}
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _DRIVER_SCENARIOS = frozenset({"J65-cdc-conditional-delete", "J65-telemetry-global-prefix"})
 _EVIDENCE_NOT_COVERED = (
     "dual-cluster CDC data replication",
     "HBase backend read fault injection",
+    "Milvus replicate_meta CDC consumer execution",
+    "Milvus CDC controller execution",
     "Milvus Telemetry manager loadCache consumer logging and retained-cache behavior",
     "target-environment acceptance",
 )
@@ -80,8 +85,11 @@ def validate_j65_evidence(
     manifest_sha256: str | None = None,
     required_scenarios: tuple[str, ...] = tuple(sorted(_DRIVER_SCENARIOS)),
 ) -> dict[str, Any]:
-    if not isinstance(evidence, dict) or evidence.get("cdc_execution_scope") != CDC_SCOPE:
-        raise M6VerificationError("J65 evidence must declare single-cluster CDC scope")
+    if not isinstance(evidence, dict):
+        raise M6VerificationError("J65 evidence must declare its CDC execution scope")
+    expected_scope = CDC_SCOPE_BY_MODE.get(evidence.get("execution_mode"))
+    if expected_scope is None or evidence.get("cdc_execution_scope") != expected_scope:
+        raise M6VerificationError("J65 CDC execution scope does not match its execution mode")
     not_covered = evidence.get("not_covered")
     if not isinstance(not_covered, list) or not all(
         isinstance(item, str) and item.strip() for item in not_covered
@@ -101,7 +109,7 @@ def validate_j65_evidence(
     if checked["status"] != expected_status:
         raise M6VerificationError("J65 evidence status does not match scenarios and cleanup")
     result = dict(checked)
-    result["cdc_execution_scope"] = CDC_SCOPE
+    result["cdc_execution_scope"] = expected_scope
     return result
 
 
@@ -278,7 +286,7 @@ def _evidence(
             "temp_secrets_removed": True,
             "table_group_isolated": False,
         },
-        "cdc_execution_scope": CDC_SCOPE,
+        "cdc_execution_scope": CDC_SCOPE_BY_MODE.get(execution_mode),
     }
     return validate_j65_evidence(
         evidence, manifest=manifest if execution_mode == "live-l3" else None,
@@ -334,9 +342,9 @@ def run(
         "source_commit": source_commit,
         "manifest_sha256": sha256_bytes(manifest_bytes),
         "execution_mode": "live-protocol",
-        "scope": "etcd-protocol-driver",
+        "scope": CDC_SCOPE_BY_MODE["live-protocol"],
         "result": driver_result,
-        "not_covered": [*case["not_covered"], "actual Milvus CDC and Telemetry consumer execution"],
+        "not_covered": case["not_covered"],
     }
     write_json_atomic(evidence_directory / "protocol-J65.json", protocol_report)
     if command_result.returncode != 0 or driver_result["status"] != "passed":

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from scripts.verify.m6.common import M6VerificationError, read_json_safely
 from scripts.verify.m6.j65_cdc_telemetry import (
-    CDC_SCOPE,
+    CDC_SCOPE_BY_MODE,
     DEFAULT_CASE,
     DEFAULT_MANIFEST,
     _evidence,
@@ -31,6 +31,8 @@ class J65CdcTelemetryTests(unittest.TestCase):
         self.assertEqual(2, len(checked["scenario_ids"]))
         self.assertIn("dual-cluster CDC data replication", checked["not_covered"])
         self.assertIn("HBase backend read fault injection", checked["not_covered"])
+        self.assertIn("Milvus replicate_meta CDC consumer execution", checked["not_covered"])
+        self.assertIn("Milvus CDC controller execution", checked["not_covered"])
         self.assertIn(
             "Milvus Telemetry manager loadCache consumer logging and retained-cache behavior",
             checked["not_covered"],
@@ -51,7 +53,8 @@ class J65CdcTelemetryTests(unittest.TestCase):
             self.case, self.manifest_bytes, self.manifest["source_commit"],
             "offline-unit", None, self.manifest,
         )
-        self.assertEqual(CDC_SCOPE, evidence["cdc_execution_scope"])
+        self.assertEqual("offline-preflight", evidence["cdc_execution_scope"])
+        self.assertEqual(CDC_SCOPE_BY_MODE["offline-unit"], evidence["cdc_execution_scope"])
         self.assertEqual("offline-unit", evidence["execution_mode"])
         self.assertFalse(evidence["cleanup"]["table_group_isolated"])
         self.assertTrue(all("no etcd service" in item["notes"] for item in evidence["scenarios"]))
@@ -61,7 +64,7 @@ class J65CdcTelemetryTests(unittest.TestCase):
             self.case, self.manifest_bytes, self.manifest["source_commit"],
             "offline-unit", None, self.manifest,
         )
-        for scope in (None, "dual-cluster-full-replication"):
+        for scope in (None, "dual-cluster-full-replication", "single-cluster-etcd-protocol-driver"):
             with self.subTest(scope=scope):
                 candidate = copy.deepcopy(valid)
                 if scope is None:
@@ -74,6 +77,14 @@ class J65CdcTelemetryTests(unittest.TestCase):
         incomplete["not_covered"].remove("dual-cluster CDC data replication")
         with self.assertRaises(M6VerificationError):
             validate_j65_evidence(incomplete, required_scenarios=tuple(self.case["scenario_ids"]))
+
+    def test_live_mode_is_labeled_as_protocol_driver_with_consumer_gaps(self) -> None:
+        self.assertEqual(
+            "single-cluster-etcd-protocol-driver",
+            CDC_SCOPE_BY_MODE["live-protocol"],
+        )
+        self.assertIn("Milvus replicate_meta CDC consumer execution", self.case["not_covered"])
+        self.assertIn("Milvus CDC controller execution", self.case["not_covered"])
 
     def test_live_driver_receives_environment_names_not_secret_values(self) -> None:
         arguments = Namespace(

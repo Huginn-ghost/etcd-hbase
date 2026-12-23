@@ -23,6 +23,8 @@
   "not_covered": [
     "dual-cluster CDC data replication",
     "HBase backend read fault injection",
+    "Milvus replicate_meta CDC consumer execution",
+    "Milvus CDC controller execution",
     "Milvus Telemetry manager loadCache consumer logging and retained-cache behavior",
     "target-environment acceptance"
   ]
