@@ -1,0 +1,62 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J64",
+  "scenario_ids": [
+    "J64.1-metadata-before-checkpoint",
+    "J64.2-streamingnode-kafka-replay",
+    "J64.3-streamingcoord-reallocation-fencing",
+    "J64.4-etcd-hbase-cross-fault-recovery",
+    "J64.5-zero-kafka-dependencies-static",
+    "J64.6-zero-kafka-runtime-process"
+  ],
+  "live_scenario_ids": [
+    "J64.1-metadata-before-checkpoint",
+    "J64.2-streamingnode-kafka-replay",
+    "J64.3-streamingcoord-reallocation-fencing",
+    "J64.4-etcd-hbase-cross-fault-recovery",
+    "J64.6-zero-kafka-runtime-process"
+  ],
+  "streaming_scenario_ids": [
+    "J64.1-metadata-before-checkpoint",
+    "J64.2-streamingnode-kafka-replay",
+    "J64.3-streamingcoord-reallocation-fencing",
+    "J64.4-etcd-hbase-cross-fault-recovery"
+  ],
+  "runtime_inspection_not_covered": "live etcd-hbase process environment, configuration JSON, and connection-table inspection",
+  "recovery_not_covered": "public temporary L3 recovery against Milvus v3.0.1, Kafka, and an isolated etcd-hbase package",
+  "live_observation_schema": "m6-j64-live-observation/v1",
+  "live_observation_contract": {
+    "J64.1-metadata-before-checkpoint": ["metadata_events"],
+    "J64.2-streamingnode-kafka-replay": [
+      "component", "signal", "kafka_replay_completed", "flush_load_query_completed",
+      "metadata_events", "replay"
+    ],
+    "J64.3-streamingcoord-reallocation-fencing": [
+      "streamingcoord_restarted", "pchannel_reallocated", "reassignment"
+    ],
+    "J64.4-etcd-hbase-cross-fault-recovery": [
+      "fault", "business_writes_resumed", "metadata_events", "replay"
+    ]
+  },
+  "usage_ids": ["U12"],
+  "case_ids": ["C24"],
+  "operations": [
+    "create-collection",
+    "batched-insert-delete",
+    "streamingnode-sigkill",
+    "kafka-wal-replay",
+    "streamingcoord-reallocation",
+    "etcd-hbase-owner-fault",
+    "runtime-environment-config-and-connections"
+  ],
+  "offline_negative_cases": [
+    "checkpoint-before-submetadata",
+    "missing-acknowledged-primary-key",
+    "kafka-clients-runtime-manifest"
+  ],
+  "not_covered": [
+    "public temporary L3 recovery against Milvus v3.0.1, Kafka, and an isolated etcd-hbase package",
+    "target-environment recovery acceptance",
+    "live etcd-hbase process environment, configuration JSON, and connection-table inspection"
+  ]
+}
