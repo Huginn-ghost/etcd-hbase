@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Validate the J24 MiniCluster report without treating it as target acceptance."""
+import argparse
 import datetime
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
+from ci_specialized_units import J24_REQUIRED_UNITS
 from evidence import java_reports
 
 
@@ -46,7 +47,9 @@ def inspect_report(root: Path):
     return source, counts
 
 
-def collect(root: Path, output: Path) -> None:
+def collect(root: Path, output: Path, focused_units: bool = False) -> None:
+    if focused_units:
+        java_reports(root, J24_REQUIRED_UNITS, ("core", "hbase"), report_kinds=("surefire-reports",))
     source, counts = inspect_report(root)
     shutil.copyfile(source, output / source.name)
     base_commit = subprocess.run(
@@ -87,7 +90,11 @@ def collect(root: Path, output: Path) -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--focused-units", action="store_true")
+    args = parser.parse_args()
     try:
-        collect(Path(__file__).resolve().parents[2], Path(sys.argv[1]))
+        collect(Path(__file__).resolve().parents[2], args.output, args.focused_units)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError, IndexError):
         raise SystemExit("J24 verification evidence rejected") from None

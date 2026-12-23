@@ -2,6 +2,10 @@ name: "J24 · 提交物化与迟到写隔离"
 on:
   workflow_call:
     inputs:
+      unit_test_provider:
+        description: Complete Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -51,4 +55,6 @@ jobs:
         with:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J24 HISTORY 与 NATIVE MiniCluster 物化和 fencing
+        env:
+          UNIT_TEST_PROVIDER: ${{ inputs.unit_test_provider }}
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" bash scripts/verify/j24.sh

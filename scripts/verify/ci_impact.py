@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
+import hashlib
 import html
 import json
 import os
@@ -202,7 +203,8 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
 WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
-WATCH_STORAGE_AUDIT = "1fdbc3db48810db951b52c250a8826129f025654"
+# Digest of the audited Git tree entries and the four CI job definitions.
+WATCH_STORAGE_AUDIT = "8ec44381115f0eb90987535ade58702d601c687900ed3f092c25c51cb12057ab"
 WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
 WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
 WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"
@@ -216,6 +218,7 @@ WATCH_STORAGE_INPUTS = (
     *(f".github/workflows/{group}.yml" for group in sorted(WATCH_STORAGE_GROUPS)),
     *(f"scripts/verify/{name}" for name in (
         "j10.sh", "j11.sh", "j24.sh", "m1.sh", "storage-validation.sh",
+        "ci_specialized_units.py", "ci_test_index.py",
         "j11-report.py", "m1-report.py", "j24-report.py", "evidence.py", "benchmark_evidence.py",
         "j06-source.py", "source-frozen.py", "m0-spi.py", "test_evidence.py",
         "test_j11_report.py", "test_m1_report.py", "test_j24_report.py", "test_benchmark_evidence.py",
@@ -552,26 +555,21 @@ def _workflow_job_blocks(workflow: str) -> dict[str, str]:
     return dict(zip(blocks[1::2], blocks[2::2]))
 
 
+def watch_storage_audit_digest(root: Path) -> str:
+    entries = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "HEAD", "--", *WATCH_STORAGE_INPUTS], cwd=root,
+    )
+    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = _workflow_job_blocks(workflow)
+    definitions = [jobs[group].rstrip() for group in sorted(WATCH_STORAGE_GROUPS)]
+    return hashlib.sha256(entries + json.dumps(definitions).encode("utf-8")).hexdigest()
+
+
 def watch_storage_audit_matches(root: Path) -> bool:
     try:
-        diff = subprocess.run(
-            ["git", "diff", "--quiet", WATCH_STORAGE_AUDIT, "HEAD", "--", *WATCH_STORAGE_INPUTS],
-            cwd=root, check=False,
-        )
-        if diff.returncode:
-            return False
-        workflow_path = ".github/workflows/ci.yml"
-        audited = subprocess.check_output(
-            ["git", "show", f"{WATCH_STORAGE_AUDIT}:{workflow_path}"], cwd=root, text=True,
-        )
-        actual = (root / workflow_path).read_text(encoding="utf-8")
-    except (OSError, subprocess.CalledProcessError):
+        return watch_storage_audit_digest(root) == WATCH_STORAGE_AUDIT
+    except (KeyError, OSError, subprocess.CalledProcessError):
         return False
-
-    audited_jobs = _workflow_job_blocks(audited)
-    actual_jobs = _workflow_job_blocks(actual)
-    return all(group in audited_jobs and audited_jobs[group].rstrip() == actual_jobs.get(group, "").rstrip()
-               for group in WATCH_STORAGE_GROUPS)
 
 
 def restrict_watch_fragmenter_storage(

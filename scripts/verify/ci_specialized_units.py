@@ -37,6 +37,13 @@ J23_REQUIRED_UNITS = frozenset({
     "io.etcdhbase.hbase.codec.CommitDecisionMessagesTest",
 })
 
+J24_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.core.commit.CommitFinalizationServiceTest",
+    "io.etcdhbase.core.commit.CommitPublisherTest",
+    "io.etcdhbase.hbase.storage.HBaseCommitControlStoreCompletionTest",
+    "io.etcdhbase.hbase.storage.HBaseMaterializationStoreTest",
+})
+
 EARLY_TASK_PROFILES = {
     ("j03", "J03"): {"j03-wire"},
     ("j04", "J04"): {"j04-hbase-local"},
@@ -44,6 +51,7 @@ EARLY_TASK_PROFILES = {
     ("j06", "J06"): {"j03-wire", "j04-hbase-local"},
     ("j08", "J08"): set(),
     ("j23", "J23"): {"j23-review-local"},
+    ("j24", "J24"): {"j24-hbase-local"},
 }
 
 
@@ -99,6 +107,8 @@ def required_units(root: Path, stage: str, task: str) -> set[str]:
         return set(J05_REQUIRED_UNITS)
     if stage == "j23":
         return set(J23_REQUIRED_UNITS)
+    if stage == "j24":
+        return set(J24_REQUIRED_UNITS)
     report = runpy.run_path(str(root / "scripts/verify" / f"{stage}-report.py"))
     if stage in {"j06", "j08"}:
         return set(report["REQUIRED_UNITS"])
@@ -143,7 +153,7 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("j03", "j04", "j05", "j06", "j08", "j23", "m3", "m4"))
+    parser.add_argument("stage", choices=("j03", "j04", "j05", "j06", "j08", "j23", "j24", "m3", "m4"))
     parser.add_argument("task")
     parser.add_argument("profiles")
     parser.add_argument("provider")

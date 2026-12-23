@@ -308,6 +308,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.maven-dependencies.result == 'success' && needs.shared-unit-tests.result == needs.plan.outputs.expected_shared_unit_result && contains(fromJSON(needs.plan.outputs.groups), 'j24') }}
     uses: ./.github/workflows/j24.yml
     with:
+      unit_test_provider: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' && needs.plan.outputs.unit_test_provider || 'none' }}
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 

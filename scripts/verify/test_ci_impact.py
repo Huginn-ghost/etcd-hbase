@@ -1022,12 +1022,19 @@ class FocusedSelectionTest(unittest.TestCase):
             self.git(root, "commit", "--quiet", "-m", "audited inputs")
             audit = self.git(root, "rev-parse", "HEAD")
 
-            for drift in (False, True):
-                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", audit):
+            digest = CI_IMPACT.watch_storage_audit_digest(root)
+
+            for drift in (None, "storage", "workflow"):
+                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", digest):
                     self.git(root, "switch", "--detach", "--quiet", audit)
-                    if drift:
+                    if drift == "storage":
                         storage.write_text("<project><!-- new input --></project>\n", encoding="utf-8")
                         self.git(root, "commit", "--quiet", "-am", "advance audited storage input")
+                    if drift == "workflow":
+                        content = workflow.read_text(encoding="utf-8")
+                        workflow.write_text(content.replace("  j24:\n", "  j24:\n    # audited job changed\n", 1),
+                                            encoding="utf-8")
+                        self.git(root, "commit", "--quiet", "-am", "change audited workflow job")
                     base = self.git(root, "rev-parse", "HEAD")
                     fragmenter.write_text("final class WatchResponseFragmenter { int limit; }\n",
                                           encoding="utf-8")
@@ -2040,6 +2047,7 @@ class UnitTestProviderTest(unittest.TestCase):
             ("j06", {"j03-wire", "j04-hbase-local"}, 7),
             ("j08", set(), 7),
             ("j23", {"j23-review-local"}, 4),
+            ("j24", {"j24-hbase-local"}, 4),
         )
         for stage, profiles, count in cases:
             with self.subTest(stage=stage):
