@@ -132,6 +132,7 @@ final class M3RuntimeGroups implements AutoCloseable {
     void servicesReady(String group, M3TableGroupRuntime runtime,
         RuntimeLifecycle.RuntimeHealthSource healthSource);
     void groupReady(String group, M3TableGroupRuntime runtime);
+    default boolean collectCacheEvidence() { return false; }
     CompletionStage<Void> startupFailed(Throwable failure, RuntimeShutdownDeadline deadline);
   }
 
@@ -611,7 +612,8 @@ final class M3RuntimeGroups implements AutoCloseable {
             identity.connections(), identity.identity(), identity.backendProvider(),
             memberConfiguration, startup, leaseTimeSourceFactory,
             ownerForwarding, leaseTimers, identity.sessionFactory(), identity.authControlFingerprint(),
-            metrics, ready -> notifyServicesReady(plan, activation, resources, startupListener, ready));
+            metrics, ready -> notifyServicesReady(plan, activation, resources, startupListener, ready),
+            startupListener.collectCacheEvidence());
         startupRollback.registerOwnerDeadlineStop(runtime::stopOwnerRenewalsAfterShutdownDeadline);
       } catch (M3TableGroupRuntime.StartupException failure) {
         var requestsDrained = startupRollback.begin(failure);
@@ -890,7 +892,7 @@ final class M3RuntimeGroups implements AutoCloseable {
       OwnerForwardingRuntime ownerForwarding, ScheduledThreadPoolExecutor leaseTimers,
       M3TableGroupRuntime.AuthSessionFactory authSessionFactory,
       Optional<String> authControlFingerprint, RequestMetrics metrics,
-      Consumer<M3TableGroupRuntime> servicesReady) throws Exception {
+      Consumer<M3TableGroupRuntime> servicesReady, boolean cacheEvidence) throws Exception {
     if (authSessionFactory != null) {
       if (leaseTimeSourceFactory.isPresent()) {
         throw new IllegalArgumentException("authenticated M4 test clock activation is not configured");
@@ -900,7 +902,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         connections, identity, memberAuthorizer, memberConfiguration, budgets, scans, startup,
         leaseTimeSourceFactory,
         ownerForwarding, leaseTimers, authSessionFactory, metrics, servicesReady,
-        authControlFingerprint);
+        authControlFingerprint, cacheEvidence);
   }
 
   private static DeploymentMemberConfiguration deploymentMemberConfiguration(

@@ -25,6 +25,15 @@
 python3 -B scripts/verify/test_m5_j59_docs.py
 ```
 
+在同一个干净候选上运行某个组合 profile，生成对应任务收据。J51 profile 分别执行公共授权门禁和双 JVM 缓存轮换检查。
+
+```bash
+scripts/verify/m5.sh --scope public --profile-task J51 \
+  --artifact-root .artifacts/m5/j51-profile-<run-id>
+```
+
+J50–J58 的任务收据可以并行生成。同一个候选及 workflow attempt 的九份收据和 J59.3 工件对均齐备后，组合门禁校验提交、树、必需场景和证据摘要。需要重试已下载工件的门禁时重跑完整 workflow，以便所有工件来自同一 attempt。
+
 在待验收提交的干净检出中，将同候选的 J59.3 `report.json` 和 `provenance.json` 放入独立输入目录。另一个目录提供从 `required-summary-J50.json` 到 `required-summary-J58.json` 的九份收据。将环境变量指向各自的输入目录，再执行以下命令。
 
 ```bash
@@ -38,4 +47,4 @@ scripts/verify/m5.sh --scope public --task J59 \
 
 ## 4. 阶段状态
 
-#138 提供文档与定向检查。基线检查和文档定向检查各自只覆盖对应范围。当前缺少绑定本候选的完整 J50–J58 收据及 J59 组合通过报告，M5 阶段验收仍待执行。
+#138 提供文档与定向检查。基线检查和文档定向检查各自只覆盖对应范围。临时 Kubernetes 生命周期检查需独立可达的临时集群、待验收镜像和完整 Helm 配置。J56 本地运行包和进程生命周期收据保留其实际范围。缺少 J56.4 同候选收据时，组合报告门禁继续拒绝 M5 验收。

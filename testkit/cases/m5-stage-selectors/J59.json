@@ -1,0 +1,84 @@
+{
+  "schema": "etcd-hbase-m5-task-cases/v1",
+  "task": "J59",
+  "selectors": {
+    "j59-published-runtime-e2e": [
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "authenticate"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "authenticate-rejection"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "cancel-cleanup"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "compact"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "container-stop"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "credential-cleanup"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "dual-instance"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "graceful-close"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "graceful-shutdown"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "kv"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "lease-expiry"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "lease-grant-register"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "lease-keepalive"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "lease-revoke"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "request-cancellation"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "request-timeout"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "service-recreation"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "txn"
+      },
+      {
+        "suite": "published-runtime-end-to-end",
+        "test": "watch"
+      }
+    ]
+  }
+}

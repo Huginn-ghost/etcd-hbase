@@ -491,22 +491,21 @@ J02/J03/J07 等基础交付按所需工程输入推进，不能等待 J00 的全
 
 ### 7.4 独立阶段验收候选 PR
 
-M0–M8 各自使用独立阶段验收候选 PR。候选清单 `docs/testing/stage-candidates/manifest.json` 是阶段任务、最终任务、来源 PR、组合 runner 和目标线上专属例外的登记入口；新增阶段只扩展清单，不在 CLI 或 workflow 中增加阶段常量。reconcile 在一次上游 `main` 快照上读取清单，逐阶段核对登记的来源 PR 是否合并到该快照、runner 是否存在，并为可验收阶段更新或创建对应的 `codex/stage-acceptance-mx` 分支及单一生成记录 `docs/testing/stage-candidates/Mx.json`。`--stage all` 隔离各阶段失败，单阶段仍可用 `--stage Mx`。
+M0–M8 各自使用独立阶段验收候选 PR。候选清单 `docs/testing/stage-candidates/manifest.json` 登记阶段任务、最终任务、来源 PR、组合 runner 和目标线上专属例外。上游 `main` 每次收到 push 后，`stage-candidate-reconcile.yml` 检查一个最新主干快照。登记来源 PR 的 merge commit 必须已进入该快照，组合 runner 也须已登记。经核对的主干重放在清单中固定原 PR merge SHA 与重放 SHA，来源校验同时核对 GitHub 记录和重放提交的主干祖先关系。条件齐全后，工作流在登记 fork 上生成 `codex/stage-acceptance-mx` 分支和单一记录 `docs/testing/stage-candidates/Mx.json`，向上游创建同阶段唯一的 PR。自动运行使用 `--create-only`，避免后续主干提交打断已开放候选的验证。需要更新基线时，可从上游 `main` 手动调度对应阶段并打开 `refresh`。
+
+上游仓库管理员需为 `stage-acceptance-publisher` 环境配置只允许 `main` 分支的部署规则，并设置环境 secret `STAGE_ACCEPTANCE_PUBLISHER_TOKEN`。凭据身份须为登记发布者 `Huginn-ghost`，可推送候选分支到该 fork，并可在上游创建 PR。若候选推送引入 fork 尚无的 workflow 文件，GitHub 还要求该凭据允许更新 workflow。仅上游 `main` 的发布步骤读取此 secret。缺少 secret 时工作流发出警告并只读检查。也可从本地查看单阶段或全部阶段的状态：
 
 ```sh
 python3 -B scripts/verify/stage_acceptance.py reconcile \
   --repo Reidddddd/etcd-hbase \
   --fork Huginn-ghost/etcd-hbase \
   --stage all \
-  --gh /absolute/path/to/gh \
-  --apply
+  --gh "$(command -v gh)"
 ```
 
-不带 `--apply` 时只输出逐阶段 JSON 状态；带 `--apply` 时只推送由清单生成的阶段记录，并复用同一阶段唯一候选 PR。已有候选分支须与生成文件、父提交、提交摘要及上游历史一致；相同基线和内容复用原提交，基线或内容变化才用精确远端 SHA lease 更新，无法识别的分支改动停止该阶段。阶段 PR 事件仅接受上游 `main`、登记 fork 与派生分支，且差异必须仅含该阶段生成记录；CI 强制全部 19 个验证组和阶段 runner 组合门禁。普通 PR 继续按现有影响选择器运行。
+显式传入 `--apply` 才发布。相同基线和内容复用原提交。更新已有候选时使用精确远端 SHA lease，拒绝覆盖无法识别的分支改动。候选 PR CI 校验上游基线、登记 fork、派生分支和生成记录，再运行全量验证与登记的组合门禁。候选发布与阶段签署分别记录，任务勾选、维护者评审和目标环境验收仍以相应证据为准。
 
-当前清单仅对已有依据登记来源 PR 和 runner：M0、M4 runner 可执行；M3 runner 已登记但任务 PR 映射未登记；M1、M2、M5、M6、M7、M8 仍因任务或组合 runner 缺失而阻塞，不能据此生成通过证据。M5 J59.2 的 PR #107 作为来源记录；其最终组合 runner 未就绪。M5 的 #104 尚未完成合并，`m5.yml`/`m5.sh` 的登记组合入口不能视为可用；自动创建候选或调度成功也不等于 M5 组合验收通过。M7 仅将 J71.1 的生产请求分布和 J75 的生产指标列为目标环境专属证据；J71.2、J75.1、J75.2 等可复现任务仍须执行。自动生成候选不修改任务勾选、阶段验收状态、维护者 review 或目标环境验收结论。
-
-本地自动化变更以 PR #106 的接入点 `d65ccfe31b869dd287be7d4d75f6b67c06a268f3` 为分层边界；相对该接入点只重放 9 个独立阶段自动化文件，并同步到最新上游 `main` `014dd0a4c8d42ba8b451a00041701db8b026bdf4`。重放保留主线现行影响选择、单测提供者、summary、Maven 消费者、J57 与测试归属；不从旧前置恢复已淘汰的阶段常量或门禁。PR 说明应分别列出接入提交、当前上游 main 和重放后的候选 head，累计 main 差异仍以实际 base/head 计算。
+M0、M4 已登记组合 runner 和来源映射。M3 已登记 runner，仍缺来源映射。M1、M2、M6、M7、M8 仍有未登记任务或 runner。M5 已补登记可追溯的来源（含 J59.3 的 #112 和 J59.5 的 #138）。J51.2 的管理 RPC 拒绝矩阵和 AuthStatus 由 #63 提供。J51.3 的测试在隔离 PUBLIC_TEST profile 内启动两个带缓存的 JVM，验证真实命中、持久凭据代次轮换和旧令牌拒绝。公开缓存启用仍依赖既有 J36 门禁。#112 的原合并 SHA 和主干重放提交 `2b06d2c7` 已成对登记。J59 的 profile 和 selector 在 J59.3 工作流校验同一候选收据。J50–J58 的组合 profile 与 selector 复用专项验证，M5 候选的 CI 汇总要求同一运行产生的九份任务收据与 J59.3 报告。临时 Kubernetes 的 J56.4 生命周期验证仍需接入候选绑定的完整收据，阶段 runner 保持待登记。M7 的 J71.1 请求分布和 J75 生产指标仍是目标环境专属证据，J71.2、J75.1、J75.2 等可复现任务仍须执行。
 
 ## 8. 分阶段开发任务
 

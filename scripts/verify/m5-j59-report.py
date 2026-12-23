@@ -21,11 +21,12 @@ import time
 import xml.etree.ElementTree as ET
 
 import j59_3_e2e as j59_verifier
+from m5_profile_registry import expand_public_profiles, task_selector_path
 from m5_j59_evidence import validate_runtime_package, validate_runtime_package_summary
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 REGISTRY = REPOSITORY / "testkit/cases/m5-cases.json"
-SELECTOR_ROOT = REPOSITORY / "testkit/cases/m5"
+SELECTOR_ROOT = REPOSITORY / "testkit/cases/m5-stage-selectors"
 IMAGE_OBSERVER = Path(__file__).with_name("m5-j59-image-observer.py")
 IMAGE_OBSERVER_MODULE = "m5_report_runtime_image_observer"
 TASKS = {f"J{number}" for number in range(50, 60)}
@@ -56,7 +57,7 @@ J59_E2E_LIFECYCLE = (
 )
 J59_E2E_REQUIREMENTS = frozenset({
     "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
-    "native-client-end-to-end", "restart-and-shutdown",
+    "native-client-end-to-end", "restart-and-shutdown", "secure-quickstart",
 })
 J59_E2E_REPORT_FIELDS = j59_verifier.REPORT_IDENTITY_FIELDS | frozenset({
     "status", "client_version", "image_digest", "endpoints", "runs",
@@ -140,7 +141,7 @@ def validate_registry_document(registry):
         names = set()
         selectors = set()
         for profile in task["profiles"]:
-            validate_profile(profile)
+            validate_profile(profile, receipt_only=task_id == "J59")
             if "runtime-image" in profile["requirements"] and task_id != "J59":
                 raise ValueError("runtime-image profile must belong to J59")
             if profile["id"] in names:
@@ -169,7 +170,10 @@ def _suite_evidence_paths(suites):
         raise ValueError("profile suites are missing")
     names = set()
     for suite in suites:
-        if (not isinstance(suite, dict) or set(suite) != {"name", "path", "tests"}
+        fields = {"name", "path", "tests"}
+        if (not isinstance(suite, dict) or set(suite) not in (fields, fields | {"report_name"})
+                or ("report_name" in suite and (not isinstance(suite["report_name"], str)
+                    or not suite["report_name"].strip()))
                 or not isinstance(suite["name"], str) or not suite["name"].strip()
                 or suite["name"] in names):
             raise ValueError("invalid or duplicate suite")
@@ -206,17 +210,23 @@ def _runtime_image_paths(runtime_image):
             evidence_path(runtime_image["observation"]))
 
 
-def validate_profile(profile):
+def validate_profile(profile, *, receipt_only=False):
     profile_fields = {"id", "selector", "producer", "suites", "artifacts", "requirements", "image"}
     allowed_fields = {frozenset(profile_fields), frozenset(profile_fields | {"runtime_image"})}
     if (not isinstance(profile, dict) or frozenset(profile) not in allowed_fields
             or not isinstance(profile["id"], str) or not NAME.fullmatch(profile["id"])
             or not isinstance(profile["selector"], str) or not NAME.fullmatch(profile["selector"])):
         raise ValueError("invalid profile or selector")
-    _validate_profile_producer(profile["producer"])
     requirements = unique_strings(profile["requirements"], "profile requirements", nonempty=False)
     if not set(requirements).issubset(REQUIREMENTS):
         raise ValueError("unknown profile requirement")
+    if receipt_only and profile["producer"] is None:
+        if (profile["artifacts"] != [] or profile["image"] is not None or "runtime_image" in profile
+                or set(_suite_evidence_paths(profile["suites"])) != {"report.json"}
+                or len(profile["suites"]) != 1):
+            raise ValueError("J59 receipt profile must use only J59.3 report evidence")
+        return
+    _validate_profile_producer(profile["producer"])
 
     paths = set()
     for evidence_paths in (_suite_evidence_paths(profile["suites"]),
@@ -295,17 +305,36 @@ def validate_task_selector(registry, task_id, selector_document):
     return profile_selectors
 
 
+def generated_maven_selector(registry, task_id):
+    task = next(item for item in registry["tasks"] if item["id"] == task_id)
+    return {
+        "schema": TASK_SELECTOR_SCHEMA, "task": task_id,
+        "selectors": {
+            profile["selector"]: [
+                {"suite": suite["name"], "test": test}
+                for suite in sorted(profile["suites"], key=lambda item: item["name"])
+                for test in sorted(suite["tests"])
+            ]
+            for profile in task["profiles"]
+        },
+    }
+
+
 def load_task_selector(registry, task_id, *, require_committed=False):
     if not isinstance(task_id, str) or task_id not in TASKS:
         raise ValueError("selector task is not registered")
-    relative = f"testkit/cases/m5/{task_id}.json"
-    selector_path = SELECTOR_ROOT / f"{task_id}.json"
+    relative = task_selector_path(registry, task_id)
+    selector_path = (SELECTOR_ROOT / Path(relative).name
+                     if relative.startswith("testkit/cases/m5-stage-selectors/")
+                     else REPOSITORY / relative)
     current = REPOSITORY
     for component in PurePosixPath(relative).parts:
         current = current / component
         if current.is_symlink():
             raise ValueError("task selector path is linked")
-    selector_document = read_json(selector_path)
+    public_task = not relative.startswith("testkit/cases/m5-stage-selectors/")
+    selector_document = (generated_maven_selector(registry, task_id) if public_task
+                         else read_json(selector_path))
     data = selector_path.read_bytes()
     profiles = validate_task_selector(registry, task_id, selector_document)
     if require_committed:
@@ -709,7 +738,8 @@ def validate_suite(data, suite, run_id, commit, task_id, profile_id, selector):
     if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise ValueError("XML declarations are not allowed")
     root = ET.fromstring(text)
-    if root.tag != "testsuite" or root.get("name") != suite["name"]:
+    report_name = suite.get("report_name", suite["name"])
+    if root.tag != "testsuite" or root.get("name") != report_name:
         raise ValueError("suite identity differs")
     required_properties = {"m5.run.id": run_id, "m5.source.commit": commit, "m5.task.id": task_id,
                            "m5.profile.id": profile_id, "m5.selector": selector}
@@ -727,11 +757,11 @@ def validate_suite(data, suite, run_id, commit, task_id, profile_id, selector):
     if (counts["tests"] <= 0 or len(cases) != counts["tests"]
             or any(counts[key] != 0 for key in ("failures", "errors", "skipped"))
             or any(item.tag in {"failure", "error", "skipped"} for item in root.iter())
-            or any(not name or case.get("classname") != suite["name"] for name, case in zip(names, cases))
+            or any(not name or case.get("classname") != report_name for name, case in zip(names, cases))
             or len(names) != len(set(names))
             or not set(suite["tests"]).issubset(names)):
         raise ValueError("suite has missing, empty, failed or skipped tests")
-    return counts["tests"]
+    return len(suite["tests"])
 
 
 def validate_image(data, layers, spec, image_digest, commit):
@@ -834,6 +864,8 @@ def validate_profile_result(root, profile, result, commit, tree, task_id, run_id
         raise ValueError("profile identity differs")
     if result.get("status") == "pending" and set(result) == {"id", "status"}:
         return None
+    if profile["producer"] is None:
+        raise ValueError("J59 receipt must be verified through the J59.3 evidence bundle")
     fields = {"id", "task", "status", "selector", "source_commit", "run_id", "started_ns", "finished_ns",
               "exit_code", "evidence", "image_digest"}
     if (set(result) != fields or result.get("status") != "passed"
@@ -1080,6 +1112,36 @@ def validate_j59_3_input_root(evidence_root, registry, commit, tree, run_id):
     }
 
 
+def compose_stage_summary(summary_root, j59_root, registry, commit, tree, run_id):
+    """Combine independently executed task reports for one candidate."""
+    predecessors = collect_predecessor_summaries(summary_root, registry, commit, tree)
+    j59_evidence = validate_j59_3_input_root(j59_root, registry, commit, tree, run_id)
+    reports = [j59_evidence["summary"]]
+    for task, entry in predecessors["predecessors"].items():
+        raw, summary = read_task_summary(Path(summary_root) / entry["file"], registry, commit, tree, task)
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            raise ValueError(f"{task} receipt changed during composition")
+        reports.append(summary)
+    summary = pending_summary(registry)
+    summary.update(source_commit=commit, source_tree=tree, run_id=run_id, tests=0)
+    for report in reports:
+        task = report["task"]
+        summary["tasks"][task] = report["status"]
+        summary["profiles"][task] = report["profiles"]
+        summary["tests"] += report["tests"]
+        for requirement, status in report["stage_requirements"].items():
+            if status == "passed":
+                summary["stage_requirements"][requirement] = status
+    missing = [name for name, status in summary["stage_requirements"].items() if status != "passed"]
+    if missing:
+        raise ValueError("M5 composed receipts lack required evidence: " + ", ".join(sorted(missing)))
+    summary["status"] = "passed"
+    return {
+        "summary": summary, "predecessor_evidence": predecessors,
+        "j59_evidence": {key: value for key, value in j59_evidence.items() if key != "summary"},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1089,8 +1151,10 @@ def main():
     mode.add_argument("--validate-task-selector", choices=sorted(TASKS))
     mode.add_argument("--validate-predecessor-summaries", type=Path)
     mode.add_argument("--validate-j59-3-evidence-root", type=Path)
+    mode.add_argument("--compose-predecessor-root", type=Path)
     parser.add_argument("--task", choices=sorted(TASKS))
     parser.add_argument("--run-id")
+    parser.add_argument("--j59-evidence-root", type=Path)
     args = parser.parse_args()
     try:
         if args.task is not None and args.artifact_root is None:
@@ -1099,9 +1163,25 @@ def main():
                                       or args.validate_predecessor_summaries is not None
                                       or args.validate_j59_3_evidence_root is not None):
             raise ValueError("--task cannot be combined with task-input validation")
-        if args.run_id is not None and args.validate_j59_3_evidence_root is None:
-            raise ValueError("--run-id only applies to J59.3 evidence validation")
-        registry = read_json(REGISTRY)
+        if args.run_id is not None and args.validate_j59_3_evidence_root is None and args.compose_predecessor_root is None:
+            raise ValueError("--run-id only applies to J59.3 evidence validation or M5 composition")
+        if args.compose_predecessor_root is not None and args.run_id is None:
+            raise ValueError("M5 composition requires --run-id")
+        if bool(args.j59_evidence_root) != bool(args.compose_predecessor_root):
+            raise ValueError("--compose-predecessor-root requires --j59-evidence-root")
+        registry = expand_public_profiles(REPOSITORY, read_json(REGISTRY))
+        if args.compose_predecessor_root is not None:
+            identity = committed_registry()
+            for task_id in PREDECESSOR_TASKS:
+                load_task_selector(registry, task_id, require_committed=True)
+            summary = compose_stage_summary(
+                args.compose_predecessor_root, args.j59_evidence_root, registry,
+                identity[0], identity[1], args.run_id,
+            )
+            if committed_registry() != identity:
+                raise ValueError("candidate changed during M5 composition")
+            print(json.dumps(summary, sort_keys=True))
+            return 0
         if args.validate_registry:
             summary = pending_summary(registry)
         elif args.validate_task_contract is not None:

@@ -22,6 +22,7 @@ import sys
 import time
 
 from build_process import run_logged
+from m5_profile_registry import expand_public_profiles, profile_selector_path, task_selector_path
 from m5_j59_evidence import EvidenceError, candidate_source_identity
 
 
@@ -30,7 +31,7 @@ PRODUCER_TERMINATION_GRACE_SECONDS = 45
 REPORT_VALIDATION_TIMEOUT_SECONDS = 3600
 RUNTIME_IMAGE_OBSERVER_TIMEOUT_SECONDS = 20 * 60
 REGISTRY_PATH = "testkit/cases/m5-cases.json"
-TASK_CASE_ROOT = "testkit/cases/m5"
+TASK_CASE_ROOT = "testkit/cases/m5-stage-selectors"
 REPORT_PATH = "scripts/verify/m5-j59-report.py"
 TASK_REPORT_SCHEMA = "etcd-hbase-m5-task-report/v1"
 RUNTIME_IMAGE_OBSERVER_PATH = "scripts/verify/m5-j59-image-observer.py"
@@ -50,7 +51,7 @@ J59_E2E_LIFECYCLE = (
 )
 J59_E2E_REQUIREMENTS = frozenset({
     "authenticated-identity", "two-processes", "runtime-package", "runtime-image",
-    "native-client-end-to-end", "restart-and-shutdown",
+    "native-client-end-to-end", "restart-and-shutdown", "secure-quickstart",
 })
 REQUIRED_STAGE_REQUIREMENTS = frozenset({
     "history-table-layout",
@@ -167,7 +168,8 @@ def report_contract_ready(root):
     if not committed_file(root, REPORT_PATH) or not committed_file(root, REGISTRY_PATH):
         return False
     try:
-        registry = read_json_file(Path(root) / REGISTRY_PATH, "M5 case registry")
+        registry = expand_public_profiles(
+            root, read_json_file(Path(root) / REGISTRY_PATH, "M5 case registry"))
         result = report_command(root, ["--validate-registry"], timeout=30)
         if result.returncode != 0:
             return False
@@ -189,7 +191,7 @@ def report_contract_ready(root):
             return False
         runtime_image_profiles = [
             (task["id"], profile) for task in registry["tasks"] for profile in task["profiles"]
-            if "runtime-image" in profile["requirements"]
+            if "runtime-image" in profile["requirements"] and profile["producer"] is not None
         ]
         if any(task_id != "J59" or not isinstance(profile.get("runtime_image"), dict)
                or set(profile["runtime_image"]) != {"runtime_root", "archive", "observation"}
@@ -202,9 +204,6 @@ def report_contract_ready(root):
 
 def task_selector_contract_ready(root, task_id):
     """Delegate selector parsing and profile binding to the committed report CLI."""
-    relative = f"{TASK_CASE_ROOT}/{task_id}.json"
-    if not committed_file(root, relative):
-        return False
     try:
         result = report_command(root, ["--validate-task-selector", task_id], timeout=30)
         if result.returncode != 0:
@@ -404,7 +403,7 @@ def load_committed_registry(root):
     if not report_contract_ready(root):
         raise NotReady("committed M5 registry/report contract is unavailable or invalid")
     data = (Path(root) / REGISTRY_PATH).read_bytes()
-    registry = decode_json(data, "M5 case registry")
+    registry = expand_public_profiles(root, decode_json(data, "M5 case registry"))
     return registry, hashlib.sha256(data).hexdigest()
 
 
@@ -431,9 +430,9 @@ def require_complete_registry(root, registry):
         raise NotReady("M5 stage requirements have no registered profile: " + ", ".join(missing_requirements))
 
     missing_selectors = [
-        f"{TASK_CASE_ROOT}/{task_id}.json"
+        task_selector_path(registry, task_id)
         for task_id in TASKS
-        if not committed_file(root, f"{TASK_CASE_ROOT}/{task_id}.json")
+        if not committed_file(root, task_selector_path(registry, task_id))
     ]
     if missing_selectors:
         raise NotReady("committed per-task selector registries are missing: " + ", ".join(missing_selectors))
@@ -597,7 +596,7 @@ def prepare_profile_execution(root, task_id, profile, candidate, run_started):
     profile_root.mkdir(parents=True, mode=0o700)
     log_root = root / "runner-logs" / task_id
     log_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    task_case_file = f"{TASK_CASE_ROOT}/{task_id}.json"
+    task_case_file = profile_selector_path(task_id, profile)
     environment = os.environ.copy()
     environment.update({
         "M5_RUN_ID": root.name,
@@ -834,13 +833,19 @@ def report_task(root, registry, candidate, task_id):
 
 
 def execute_all(root, registry, registry_digest, candidate, j59_evidence_manifest, j59_evidence_bytes):
+    execute_profiles(root, registry, registry_digest, candidate, PREDECESSOR_TASKS,
+                     j59_evidence_manifest, j59_evidence_bytes)
+    return report_aggregate(root, registry, candidate)
+
+
+def execute_profiles(root, registry, registry_digest, candidate, task_ids,
+                     j59_evidence_manifest=None, j59_evidence_bytes=None):
     run_started = time.time_ns()
     completed = {task_id: {} for task_id in TASKS}
     try:
-        copy_j59_evidence(root, j59_evidence_manifest, j59_evidence_bytes)
-        for task_id in TASKS:
-            if task_id == "J59":
-                continue
+        if j59_evidence_manifest is not None:
+            copy_j59_evidence(root, j59_evidence_manifest, j59_evidence_bytes)
+        for task_id in task_ids:
             task = next(item for item in registry["tasks"] if item["id"] == task_id)
             for profile in task["profiles"]:
                 completed[task_id][profile["id"]] = execute_profile(
@@ -859,7 +864,6 @@ def execute_all(root, registry, registry_digest, candidate, j59_evidence_manifes
             # Preserve the original execution failure; the incomplete run directory remains inspectable.
             pass
         raise
-    return report_aggregate(root, registry, candidate)
 
 
 def execute_task_only(root, registry, registry_digest, candidate, task_id,
@@ -887,6 +891,17 @@ def execute_task_only(root, registry, registry_digest, candidate, task_id,
     return report_task(root, registry, candidate, task_id)
 
 
+def run_profile_task(task_id, artifact_request):
+    registry, digest = load_committed_registry(ROOT)
+    task = next(item for item in registry["tasks"] if item["id"] == task_id)
+    if not task["profiles"] or not task_selector_contract_ready(ROOT, task_id):
+        raise NotReady(f"{task_id} aggregate profile or selector is not registered")
+    candidate = candidate_source_identity(ROOT)
+    root = fresh_root(artifact_request)
+    execute_profiles(root, registry, digest, candidate, (task_id,))
+    return report_task(root, registry, candidate, task_id)
+
+
 def main(argv=None):
     previous_umask = os.umask(0o077)
     try:
@@ -900,12 +915,19 @@ def _main(argv=None):
     parser.add_argument("--scope", choices=["public"], required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--task", choices=["J59"])
+    mode.add_argument("--profile-task", choices=PREDECESSOR_TASKS)
     mode.add_argument("--all", action="store_true")
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--predecessor-summary-root", type=Path)
     parser.add_argument("--j59-evidence-root", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.profile_task:
+            if args.predecessor_summary_root is not None or args.j59_evidence_root is not None:
+                raise ValueError("--profile-task does not consume predecessor or J59 evidence")
+            summary = run_profile_task(args.profile_task, args.artifact_root)
+            print(json.dumps(summary, sort_keys=True))
+            return 0
         if args.task == "J59" and args.predecessor_summary_root is None:
             raise NotReady("J59 task requires same-candidate J50-J58 task summaries")
         if args.j59_evidence_root is None:

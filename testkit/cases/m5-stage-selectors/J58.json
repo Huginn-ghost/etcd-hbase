@@ -1,0 +1,12 @@
+{
+  "schema": "etcd-hbase-m5-task-cases/v1",
+  "task": "J58",
+  "selectors": {
+    "provider-and-default-isolation": [
+      {
+        "suite": "io.etcdhbase.example.minimal.MinimalProviderTckTest",
+        "test": "packagedProviderLoadsInForkedJvmAndPassesTckWithSecureHBase"
+      }
+    ]
+  }
+}

@@ -363,6 +363,21 @@ jobs:
       stage_tests: ${{ needs.plan.outputs.stage_tests }}
       parallel_j52: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' }}
 
+  m5-stage-aggregate:
+    name: M5 · 独立阶段组合验收
+    needs: [plan, maven-dependencies]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stage == 'M5' && needs.plan.outputs.stage_valid == 'true' && needs.maven-dependencies.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    uses: ./.github/workflows/j59-3-e2e.yml
+    with:
+      m5_stage: true
+      candidate_head: ${{ needs.plan.outputs.candidate_sha }}
+      maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
+
   j53-1:
     name: J53.1 · 后台 GC 调度与准备闭包回收
     needs: [plan, maven-dependencies, shared-unit-tests]
@@ -455,6 +470,7 @@ jobs:
       - j53-1
       - j56-kubernetes
       - j57-backup
+      - m5-stage-aggregate
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -513,6 +529,7 @@ jobs:
           RESULT_J53_1: ${{ needs.j53-1.result }}
           RESULT_J56_KUBERNETES: ${{ needs.j56-kubernetes.result }}
           RESULT_J57_BACKUP: ${{ needs.j57-backup.result }}
+          RESULT_M5_STAGE_AGGREGATE: ${{ needs.m5-stage-aggregate.result }}
         run: python3 scripts/verify/ci_impact.py --check-results
       - name: 保存阶段候选证据
         if: ${{ always() && needs.plan.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.plan.outputs.stage != '')) }}

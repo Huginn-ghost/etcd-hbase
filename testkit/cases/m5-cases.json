@@ -1,0 +1,197 @@
+{
+  "schema": "etcd-hbase-m5-case-registry/v1",
+  "tasks": [
+    {
+      "id": "J50",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j50",
+          "selector": "public-j50",
+          "requirements": [
+            "authenticated-identity",
+            "two-processes",
+            "restart-and-shutdown"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J51",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j51",
+          "selector": "public-j51",
+          "requirements": []
+        },
+        {
+          "source": "public-cache-rotation",
+          "id": "public-j51-cache-rotation",
+          "selector": "public-j51-cache-rotation",
+          "requirements": []
+        }
+      ]
+    },
+    {
+      "id": "J52",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j52",
+          "selector": "public-j52",
+          "requirements": [
+            "history-table-layout",
+            "native-cell-versions-layout",
+            "garbage-collection"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J53",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j53",
+          "selector": "public-j53",
+          "requirements": [
+            "garbage-collection"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J54",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j54",
+          "selector": "public-j54",
+          "requirements": []
+        }
+      ]
+    },
+    {
+      "id": "J55",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j55",
+          "selector": "public-j55",
+          "requirements": []
+        }
+      ]
+    },
+    {
+      "id": "J56",
+      "profiles": [
+        {
+          "source": "public-packaged-runtime",
+          "id": "packaged-runtime-lifecycle",
+          "selector": "packaged-runtime-lifecycle",
+          "requirements": [
+            "development-quickstart",
+            "restart-and-shutdown",
+            "runtime-package",
+            "two-processes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J57",
+      "profiles": [
+        {
+          "source": "public-maven-task",
+          "id": "public-j57",
+          "selector": "public-j57",
+          "requirements": [
+            "backup",
+            "restore",
+            "history-table-layout",
+            "native-cell-versions-layout"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J58",
+      "profiles": [
+        {
+          "source": "public-provider",
+          "id": "provider-and-default-isolation",
+          "selector": "provider-and-default-isolation",
+          "requirements": [
+            "independent-extension"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J59",
+      "profiles": [
+        {
+          "id": "j59-published-runtime-e2e",
+          "selector": "j59-published-runtime-e2e",
+          "producer": null,
+          "suites": [
+            {
+              "name": "published-runtime-end-to-end",
+              "path": "report.json",
+              "tests": [
+                "authenticate",
+                "authenticate-rejection",
+                "cancel-cleanup",
+                "compact",
+                "container-stop",
+                "credential-cleanup",
+                "dual-instance",
+                "graceful-close",
+                "graceful-shutdown",
+                "kv",
+                "lease-expiry",
+                "lease-grant-register",
+                "lease-keepalive",
+                "lease-revoke",
+                "request-cancellation",
+                "request-timeout",
+                "service-recreation",
+                "txn",
+                "watch"
+              ]
+            }
+          ],
+          "artifacts": [],
+          "requirements": [
+            "authenticated-identity",
+            "native-client-end-to-end",
+            "restart-and-shutdown",
+            "runtime-image",
+            "runtime-package",
+            "secure-quickstart",
+            "two-processes"
+          ],
+          "image": null
+        }
+      ]
+    }
+  ],
+  "stage_requirements": [
+    "authenticated-identity",
+    "backup",
+    "development-quickstart",
+    "garbage-collection",
+    "history-table-layout",
+    "independent-extension",
+    "native-cell-versions-layout",
+    "native-client-end-to-end",
+    "restart-and-shutdown",
+    "restore",
+    "runtime-image",
+    "runtime-package",
+    "secure-quickstart",
+    "temporary-kubernetes",
+    "two-processes"
+  ]
+}

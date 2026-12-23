@@ -1,0 +1,57 @@
+name: CI · 创建阶段验收候选
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 阶段 ID 或 all
+        default: all
+        type: string
+      refresh:
+        description: 同步已开放候选到最新主干并重新运行验证
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: stage-candidate-publisher
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.repository == 'Reidddddd/etcd-hbase' && github.ref == 'refs/heads/main'
+    environment: stage-acceptance-publisher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 检查阶段前置并创建候选
+        env:
+          STAGE_PUBLISHER_TOKEN: ${{ secrets.STAGE_ACCEPTANCE_PUBLISHER_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          STAGE: ${{ inputs.stage || 'all' }}
+          REFRESH: ${{ inputs.refresh || false }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ -n "$STAGE_PUBLISHER_TOKEN" ]]; then
+            export GH_TOKEN="$STAGE_PUBLISHER_TOKEN"
+            options+=(--apply)
+          else
+            echo "::warning::STAGE_ACCEPTANCE_PUBLISHER_TOKEN is missing; checking prerequisites without publishing."
+          fi
+          unset STAGE_PUBLISHER_TOKEN
+          if [[ "$REFRESH" != true ]]; then
+            options+=(--create-only)
+          fi
+          python3 -B scripts/verify/stage_acceptance.py reconcile \
+            --repo Reidddddd/etcd-hbase --fork Huginn-ghost/etcd-hbase \
+            --stage "$STAGE" --gh "$(command -v gh)" "${options[@]}"
