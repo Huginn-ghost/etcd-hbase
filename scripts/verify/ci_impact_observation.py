@@ -11,7 +11,8 @@ import re
 import subprocess
 
 from ci_focused_tests import TEST_PATH, discover_test, maven_modules
-from ci_impact import ROOT, classify_candidate, classify_paths, git_changed_paths, git_checkout
+from ci_impact import ROOT, classify_event, classify_paths, git_changed_paths, git_checkout
+from ci_stage_runners import integration_routes
 from ci_test_index import MAX_INDEX_BYTES, SCHEMA
 
 
@@ -63,12 +64,20 @@ def explain_paths(root: Path, paths: list[str], base_index: dict, checkout_index
             indexed_tests[test_path].add(path)
 
     tests = []
+    registered_routes = integration_routes(root) if indexed_tests else {}
     for test_path, affected_sources in sorted(indexed_tests.items()):
         test = discover_test(root, test_path, modules)
         if test is None:
             missing_tests.add(test_path)
             continue
-        tests.append({**test._asdict(), "sources": sorted(affected_sources)})
+        routes = registered_routes.get(test.classname, ()) if test.runner == "failsafe" else ()
+        tests.append({
+            **test._asdict(),
+            "sources": sorted(affected_sources),
+            "registered_tasks": [
+                {"group": group, "task": task} for group, task in sorted(routes)
+            ],
+        })
     return {
         "changed_paths": changed_paths,
         "indexed_candidates": tests,
@@ -81,7 +90,7 @@ def observe(root: Path, base: str, head: str, base_path: Path | None,
             checkout_path: Path | None) -> dict:
     paths = git_changed_paths(base, head, root)
     checkout = git_checkout(root)
-    active = classify_candidate(base, head, root)
+    active = classify_event("pull_request", base, head, root)
     if paths is None:
         return {"active_plan": active, "checkout": checkout, "observation": "incomplete-git-diff"}
     merge_base = subprocess.check_output(

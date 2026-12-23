@@ -53,12 +53,15 @@ J47_MAVEN_TEST_SELECTOR = (
     "EventHistoryWorkerTest,M3TableGroupRuntimeWorkerLifecycleTest,"
     "SealedEventCursorTest,M3RuntimeConfigurationTest"
 )
-J47_MAVEN_IT_SELECTOR = (
-    "-Dit.test=J47WatchReplayGcIT,M4WatchRpcIT#"
-    "pinnedGoClientVerifiesHalfCloseAndDeadlineLifecycleOnBothLayouts+"
-    "pinnedGoClientVerifiesRuntimeShutdownCancelsHalfClosedWatchOnBothLayouts+"
-    "pinnedGoClientVerifiesRegistrationDiscoveryLifecycleOnBothLayouts+"
-    "pinnedGoClientVerifiesCombinedLeaseAndWatchReplayLoadOnBothLayouts"
+J47_WATCH_RPC_METHODS = (
+    "pinnedGoClientVerifiesHalfCloseAndDeadlineLifecycleOnBothLayouts",
+    "pinnedGoClientVerifiesRuntimeShutdownCancelsHalfClosedWatchOnBothLayouts",
+    "pinnedGoClientVerifiesRegistrationDiscoveryLifecycleOnBothLayouts",
+    "pinnedGoClientVerifiesCombinedLeaseAndWatchReplayLoadOnBothLayouts",
+)
+J47_MAVEN_IT_SELECTOR = "-Dit.test=J47WatchReplayGcIT,M4WatchRpcIT#" + "+".join(J47_WATCH_RPC_METHODS)
+J46_WITH_J47_IT_SELECTOR = J46_MAVEN_IT_SELECTOR + "".join(
+    f",!M4WatchRpcIT#{method}" for method in J47_WATCH_RPC_METHODS
 )
 J47_FAILSAFE_EMPTY_MODULES = "-Dfailsafe.failIfNoSpecifiedTests=false"
 J45_VERIFICATION_BOUNDARY = (
@@ -1645,9 +1648,11 @@ def _validate_commands(artifact: Path, run: dict[str, object], task: dict[str, o
                        for tests in J46_GO_TESTS.values() for test_name in tests)):
             raise ReportError("J46 Go tests must run the registered etcd v3.5.23 raw-proto progress oracle")
         maven = next(command for command in commands if command["name"] == "maven-verify")
+        expected_it = J46_WITH_J47_IT_SELECTOR if run.get("j46_with_j47") else J46_MAVEN_IT_SELECTOR
+        it_selectors = [arg for arg in maven["argv"] if arg.startswith("-Dit.test=")]
         if ("-Pm4-j46-public" not in maven["argv"] or "verify" not in maven["argv"]
                 or J46_MAVEN_TEST_SELECTOR not in maven["argv"]
-                or J46_MAVEN_IT_SELECTOR not in maven["argv"]
+                or it_selectors != [expected_it]
                 or J46_FAILSAFE_EMPTY_MODULES not in maven["argv"]
                 or "-Dsurefire.failIfNoSpecifiedTests=false" not in maven["argv"]):
             raise ReportError("J46 Maven verification must run registered Surefire and Failsafe suites")
@@ -1840,7 +1845,9 @@ def _validate_required_java_suites(
             raise ReportError(f"required Maven test cases are missing in {class_name}")
 
 
-def _validate_java_tests(artifact: Path, task: dict[str, object], j43_shard: str = "full") -> int:
+def _validate_java_tests(
+    artifact: Path, task: dict[str, object], j43_shard: str = "full", *, j46_with_j47: bool = False,
+) -> int:
     reports = _java_test_report_paths(artifact)
     if not reports:
         raise ReportError("Maven XML evidence is missing")
@@ -1855,6 +1862,8 @@ def _validate_java_tests(artifact: Path, task: dict[str, object], j43_shard: str
     if j43_shard == "load" and set(suites) != J43_LOAD_SUITES:
         raise ReportError("J43 load shard has missing or unexpected Maven suites")
     _validate_required_java_suites(task, suites)
+    if j46_with_j47 and suites["io.etcdhbase.server.M4WatchRpcIT"][2].intersection(J47_WATCH_RPC_METHODS):
+        raise ReportError("J46 repeated Watch RPC methods assigned to J47")
     return sum(len(item[2]) for item in suites.values())
 
 
@@ -2965,8 +2974,12 @@ def _validate_j45_artifact(
 
 def validate_artifact(
     repository: Path, artifact: Path, registry: dict[str, object], j43_shard: str = "full",
+    *, j46_with_j47: bool = False,
 ) -> dict[str, object]:
     run, task = _load_run_and_task(artifact, registry)
+    if (run.get("j46_with_j47", False) is not j46_with_j47
+            or (j46_with_j47 and task["id"] != "J46")):
+        raise ReportError("M4 report does not match the requested J46 mode")
     if j43_shard not in ("full", *J43_SHARDS) or (j43_shard != "full" and task["id"] != "J43"):
         raise ReportError("invalid J43 shard")
     if run.get("j43_shard", "full") != j43_shard:
@@ -2976,7 +2989,7 @@ def validate_artifact(
             suite for suite in task["maven_tests"] if (suite["class"] in J43_LOAD_SUITES) == (j43_shard == "load")
         ]}
     _validate_commands(artifact, run, task)
-    java_test_count = _validate_java_tests(artifact, task, j43_shard)
+    java_test_count = _validate_java_tests(artifact, task, j43_shard, j46_with_j47=j46_with_j47)
     if j43_shard == "load":
         j29_4 = _validate_j29_4_evidence(repository, _task_artifact_root(artifact, task), run)
         return {
@@ -3021,6 +3034,7 @@ def validate_artifact(
             "evidence_class": "official-clean" if run["worktree_clean"] else "development-dirty",
             "go_test_count": go_test_count,
             "java_test_count": java_test_count,
+            "j46_with_j47": j46_with_j47,
             "evidence": "J46.1-replay-J46.2-progress-J46.3-fragment-Go-client-MiniCluster-HISTORY-NATIVE",
             "scope": "public-local-minicluster",
         }
@@ -3089,11 +3103,16 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--validate-all", action="store_true")
     group.add_argument("--artifact-root")
     group.add_argument("--j43-load-suites", action="store_true")
+    group.add_argument("--watch-it-selector", choices=("paired-j46", "j47"))
+    parser.add_argument("--j46-with-j47", action="store_true")
     parser.add_argument("--j43-shard", choices=("full", *J43_SHARDS), default="full")
     arguments = parser.parse_args(argv)
     try:
         if arguments.j43_load_suites:
             print(",".join(sorted(J43_LOAD_SUITES)))
+            return 0
+        if arguments.watch_it_selector:
+            print(J46_WITH_J47_IT_SELECTOR if arguments.watch_it_selector == "paired-j46" else J47_MAVEN_IT_SELECTOR)
             return 0
         registry = load_registry()
         if arguments.validate_registry:
@@ -3104,7 +3123,9 @@ def main(argv: list[str] | None = None) -> int:
             print("All M4 task registrations are available")
             return 0
         artifact = artifact_location(REPO, arguments.artifact_root)
-        summary = validate_artifact(REPO, artifact, registry, arguments.j43_shard)
+        summary = validate_artifact(
+            REPO, artifact, registry, arguments.j43_shard, j46_with_j47=arguments.j46_with_j47,
+        )
         run = read_json(artifact / "run.json")
         if not isinstance(run, dict):
             raise ReportError("M4 run manifest is malformed")

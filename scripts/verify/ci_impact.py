@@ -150,6 +150,26 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/test_j56_kubernetes_cluster.py": frozenset({"j56-kubernetes"}),
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
+WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
+WATCH_STORAGE_AUDIT = "d94046fe678df5aec9772bd618e38f7015d5ca44"
+WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
+WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
+WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"
+WATCH_RPC_TASK_UNITS_REASON = "watch-rpc-it-task-units"
+WATCH_SCOPED_REASONS = {WATCH_STORAGE_REASON, WATCH_RPC_TASK_UNITS_REASON}
+# The omitted runners use hbase -am. Changes to their reactor, build inputs,
+# workflow wiring or report scripts invalidate the audit until it is refreshed.
+WATCH_STORAGE_INPUTS = (
+    "pom.xml", ".mvn", "mvnw", "build", "config", "spi", "core", "hbase", "testkit", "scripts/dev",
+    ".github/actions", ".github/workflows/maven-dependencies.yml",
+    *(f".github/workflows/{group}.yml" for group in sorted(WATCH_STORAGE_GROUPS)),
+    *(f"scripts/verify/{name}" for name in (
+        "j10.sh", "j11.sh", "j24.sh", "m1.sh", "storage-validation.sh",
+        "j11-report.py", "m1-report.py", "j24-report.py", "evidence.py", "benchmark_evidence.py",
+        "j06-source.py", "source-frozen.py", "m0-spi.py", "test_evidence.py",
+        "test_j11_report.py", "test_m1_report.py", "test_j24_report.py", "test_benchmark_evidence.py",
+    )),
+)
 J57_1_STANDALONE_COMMAND = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
 J57_1_MANIFEST_PATHS = frozenset({
     J57_1_STANDALONE_COMMAND,
@@ -476,6 +496,59 @@ def j57_units_already_covered(root: Path, selection: dict[str, object]) -> bool:
         return False
 
 
+def _workflow_job_blocks(workflow: str) -> dict[str, str]:
+    blocks = re.split(r"(?m)^  ([\w-]+):[ \t]*$", workflow.split("\njobs:\n", 1)[-1])
+    return dict(zip(blocks[1::2], blocks[2::2]))
+
+
+def watch_storage_audit_matches(root: Path) -> bool:
+    try:
+        diff = subprocess.run(
+            ["git", "diff", "--quiet", WATCH_STORAGE_AUDIT, "HEAD", "--", *WATCH_STORAGE_INPUTS],
+            cwd=root, check=False,
+        )
+        if diff.returncode:
+            return False
+        workflow_path = ".github/workflows/ci.yml"
+        audited = subprocess.check_output(
+            ["git", "show", f"{WATCH_STORAGE_AUDIT}:{workflow_path}"], cwd=root, text=True,
+        )
+        actual = (root / workflow_path).read_text(encoding="utf-8")
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+    audited_jobs = _workflow_job_blocks(audited)
+    actual_jobs = _workflow_job_blocks(actual)
+    return all(group in audited_jobs and audited_jobs[group].rstrip() == actual_jobs.get(group, "").rstrip()
+               for group in WATCH_STORAGE_GROUPS)
+
+
+def restrict_watch_fragmenter_storage(
+    root: Path, base: str, head: str, selection: dict[str, object],
+) -> None:
+    if (selection["full"] is not True or git_changed_paths(base, head, root) != [WATCH_FRAGMENTER]
+            or not single_modified_path(root, base, WATCH_FRAGMENTER) or not watch_storage_audit_matches(root)):
+        return
+    groups = [group for group in selection["groups"] if group not in WATCH_STORAGE_GROUPS]
+    reason = WATCH_STORAGE_REASON
+    selection.update(groups=groups, full=False, modules=_maven_modules_for_groups(groups), reason=reason)
+    selection["changed_path_decisions"] = [{
+        "path": WATCH_FRAGMENTER,
+        "reason": reason,
+        "checks": [check for group in groups
+                   for check in ([f"{group}/{task}" for task in selection["tasks"][group]]
+                                 if group in STAGE_TASKS else [group])],
+    }]
+
+
+def select_watch_rpc_task_units(root: Path, base: str, head: str, selection: dict[str, object]) -> None:
+    if (selection["groups"] == ["m4"] and selection["tasks"]["m4"] == ["J46", "J47"]
+            and not selection.get("focused_tests")
+            and git_changed_paths(base, head, root) == [WATCH_RPC_IT]
+            and single_modified_path(root, base, WATCH_RPC_IT)):
+        selection.update(modules=[], reason=WATCH_RPC_TASK_UNITS_REASON)
+
+
 def classify_event(
     event_name: str,
     base_sha: str = "",
@@ -498,6 +571,9 @@ def classify_event(
         return selection
     if event_name in {"push", "pull_request"}:
         selection = classify_candidate(base_sha, head_sha, root)
+        if event_name == "pull_request":
+            restrict_watch_fragmenter_storage(root, base_sha, head_sha, selection)
+            select_watch_rpc_task_units(root, base_sha, head_sha, selection)
         if event_name == "pull_request" and selection["groups"] == ["j57-backup"]:
             paths = git_changed_paths(base_sha, head_sha, root)
             if paths and j57_status_units_only(root, base_sha, paths):
@@ -681,8 +757,16 @@ def _validate_selection_metadata(
     expected_maven = any(group in MAVEN_GROUPS for group in groups) or bool(tests)
     if selection.get("maven") is not expected_maven:
         issues.append("selection Maven flag does not match the selected groups")
-    if selection.get("modules") != _maven_modules_for_groups(groups):
-        issues.append("shared unit-test module selection does not match the validation groups")
+    task_units_only = selection.get("reason") == WATCH_RPC_TASK_UNITS_REASON
+    task_selection = selection.get("tasks")
+    if task_units_only and (
+        groups != ["m4"] or not isinstance(task_selection, dict)
+        or task_selection.get("m4") != ["J46", "J47"]
+    ):
+        issues.append("Watch RPC task unit tests require both J46 and J47")
+    expected_modules = [] if task_units_only else _maven_modules_for_groups(groups)
+    if selection.get("modules") != expected_modules:
+        issues.append("shared unit-test module selection does not match the validation plan")
     tests = selection.get("focused_tests", [])
     if not valid_plan(tests) or any(test["module"] not in ALL_MAVEN_MODULES for test in tests):
         issues.append("focused test selection is missing, invalid, or duplicated")
@@ -779,7 +863,7 @@ def _validate_result_statuses(
     required = {
         "maven-dependencies": expected_maven,
         "shared-unit-tests": (
-            unit_test_provider(groups) == "shared-unit-tests"
+            planned_unit_test_provider(selection) == "shared-unit-tests"
             or bool(selection.get("focused_tests"))
         ),
         "docs-validation": expected_docs,
@@ -806,6 +890,12 @@ def unit_test_provider(groups: list[str]) -> str:
     return "none"
 
 
+def planned_unit_test_provider(selection: dict[str, object]) -> str:
+    if selection.get("reason") == WATCH_RPC_TASK_UNITS_REASON:
+        return "m4-watch-tasks"
+    return unit_test_provider(selection["groups"])
+
+
 def _read_bool_environment(name: str) -> bool:
     value = os.environ.get(name)
     if value not in {"true", "false"}:
@@ -824,6 +914,7 @@ def _selection_from_environment() -> dict[str, object]:
     groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
     return {
         "groups": groups,
+        "reason": os.environ.get("SELECTION_REASON", ""),
         "full": _read_bool_environment("RUN_FULL"),
         "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
         "modules": json.loads(os.environ.get("MAVEN_MODULES", "")),
@@ -899,6 +990,13 @@ def check_results_from_environment() -> int:
     event_name = os.environ.get("EVENT_NAME", "")
     stage_error = _stage_error_from_environment(event_name, selection)
     issues = validate_results(os.environ.get("PLAN_RESULT", ""), selection, statuses, stage_error, event_name)
+    if selection["reason"] in WATCH_SCOPED_REASONS:
+        verified = classify_event(
+            event_name, os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", ""),
+            stage=selection["stage"], final_task=selection["final_task"], candidate_sha=selection["candidate_sha"],
+        )
+        if any(verified[key] != selection[key] for key in ("reason", "groups", "tasks", "modules")):
+            issues.append("scoped Watch plan differs from the plan for the actual checkout")
     for check_id, status in statuses.items():
         print(f"{check_id}: {status or 'missing'}")
     if issues:
@@ -980,7 +1078,7 @@ def run_shared_unit_tests(modules: list[str]) -> int:
 
 
 def write_github_outputs(selection: dict[str, object], output_path: Path) -> None:
-    provider = unit_test_provider(selection["groups"])
+    provider = planned_unit_test_provider(selection)
     values = {
         "groups": json.dumps(selection["groups"], separators=(",", ":")),
         "tasks": json.dumps(selection["tasks"], separators=(",", ":")),
@@ -1025,7 +1123,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
             f"- 完整回归：`{str(selection['full']).lower()}`\n"
             f"- 验证组：{groups}\n"
             f"- Maven 公共准备：`{str(selection['maven']).lower()}`\n"
-            f"- 完整 Java 单测执行安排：`{provider}`\n"
+            f"- Java 单测执行安排：`{provider}`\n"
             f"- 文档校验：`{str(selection['docs']).lower()}`\n"
         )
         with Path(summary_path).open("a", encoding="utf-8") as output:

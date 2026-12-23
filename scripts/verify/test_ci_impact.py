@@ -484,6 +484,10 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertEqual({"surefire", "failsafe"},
                          {candidate["runner"] for candidate in result["indexed_candidates"]})
         self.assertEqual([production, "pom.xml"], [entry["path"] for entry in result["changed_paths"]])
+        registered_tasks = {candidate["runner"]: candidate["registered_tasks"]
+                            for candidate in result["indexed_candidates"]}
+        self.assertEqual([], registered_tasks["surefire"])
+        self.assertEqual([{"group": "m5", "task": "J54"}], registered_tasks["failsafe"])
 
     def test_observed_service_loader_consumers_do_not_shrink_the_production_gate(self):
         from ci_test_index import dependent_tests, service_loader_edges
@@ -677,7 +681,7 @@ class FocusedSelectionTest(unittest.TestCase):
             for suite in EXACT_STAGE_TEST_TASKS:
                 name = suite.rsplit(".", 1)[-1]
                 matches = re.findall(rf"\b{name}\b", content)
-                expected = 2 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
+                expected = 1 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
                 self.assertEqual(expected, len(matches), str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):
@@ -921,6 +925,96 @@ class FocusedSelectionTest(unittest.TestCase):
         self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
         statuses["shared-unit-tests"] = "success"
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_watch_fragmenter_removes_only_audited_storage_checks(self):
+        path = CI_IMPACT.WATCH_FRAGMENTER
+        base = "a" * 40
+        head = "b" * 40
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", base, head)
+            self.assertFalse(selection["full"])
+            self.assertEqual({"j10", "j11", "j24", "m1"},
+                             set(CI_IMPACT.WORKFLOW_GROUPS) - set(selection["groups"]))
+            self.assertEqual(CI_IMPACT.STAGE_TASKS, selection["tasks"])
+            self.assertEqual("j09", CI_IMPACT.unit_test_provider(selection["groups"]))
+            self.assertTrue(CI_IMPACT.classify_event("push", base, head)["full"])
+            self.assertTrue(CI_IMPACT.classify_event("merge_group", base, head)["full"])
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head, stage="M4")["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=False)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=False)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path, "README.md"]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True),
+              patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
+            self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
+
+    def test_watch_fragmenter_real_git_falls_back_when_audited_inputs_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "--quiet")
+            self.git(root, "config", "user.name", "CI fixture")
+            self.git(root, "config", "user.email", "ci@example.invalid")
+            workflow = root / ".github/workflows/ci.yml"
+            storage = root / "hbase/pom.xml"
+            fragmenter = root / CI_IMPACT.WATCH_FRAGMENTER
+            for file in (workflow, storage, fragmenter):
+                file.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
+            storage.write_text("<project/>\n", encoding="utf-8")
+            fragmenter.write_text("final class WatchResponseFragmenter {}\n", encoding="utf-8")
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "audited inputs")
+            audit = self.git(root, "rev-parse", "HEAD")
+
+            for drift in (False, True):
+                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", audit):
+                    self.git(root, "switch", "--detach", "--quiet", audit)
+                    if drift:
+                        storage.write_text("<project><!-- new input --></project>\n", encoding="utf-8")
+                        self.git(root, "commit", "--quiet", "-am", "advance audited storage input")
+                    base = self.git(root, "rev-parse", "HEAD")
+                    fragmenter.write_text("final class WatchResponseFragmenter { int limit; }\n",
+                                          encoding="utf-8")
+                    self.git(root, "commit", "--quiet", "-am", "modify existing fragmenter")
+                    head = self.git(root, "rev-parse", "HEAD")
+                    self.assertEqual([CI_IMPACT.WATCH_FRAGMENTER],
+                                     CI_IMPACT.git_changed_paths(base, head, root))
+                    selection = CI_IMPACT.classify_event("pull_request", base, head, root)
+                    expected = set(CI_IMPACT.WORKFLOW_GROUPS)
+                    if not drift:
+                        expected -= CI_IMPACT.WATCH_STORAGE_GROUPS
+                    self.assertEqual(drift, selection["full"])
+                    self.assertEqual(expected, set(selection["groups"]))
+
+    def test_watch_rpc_it_leaves_unit_tests_to_both_required_tasks(self):
+        path = CI_IMPACT.WATCH_RPC_IT
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+            self.assertEqual("m4-watch-tasks", CI_IMPACT.planned_unit_test_provider(selection))
+            self.assertEqual(["J46", "J47"], selection["tasks"]["m4"])
+            self.assertEqual([], selection["modules"])
+            selection["workflow_task_inputs"] = selection["tasks"]
+            statuses = completed_group_statuses(["m4"], "skipped")
+            self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+            statuses["m4"] = "failure"
+            self.assertIn("m4: expected success, received failure",
+                          CI_IMPACT.validate_results("success", selection, statuses))
+
+        with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path, "README.md"]),
+              patch.object(CI_IMPACT, "single_modified_path", return_value=True)):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+            self.assertEqual("shared-unit-tests", CI_IMPACT.planned_unit_test_provider(selection))
+            self.assertEqual(CI_IMPACT.ALL_MAVEN_MODULES, selection["modules"])
 
     def test_j57_production_change_scopes_units_only_for_the_exact_pr_checkout(self):
         source = "admin/src/main/java/io/etcdhbase/admin/backup/BackupStatusCommand.java"
