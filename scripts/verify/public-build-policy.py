@@ -184,8 +184,11 @@ def require_ci_status_summary(block, job_ids):
     expected_needs = "    needs:\n" + "".join(f"      - {job_id}\n" for job_id in job_ids)
     if expected_needs not in block:
         raise ValueError("CI summary must depend on the plan and every validation job")
-    if "    if: " + dollar + "{{ always() }}\n" not in block:
-        raise ValueError("CI summary must run after every validation result, including cancellation")
+    summary_condition = (
+        "    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}\n"
+    )
+    if summary_condition not in block:
+        raise ValueError("CI summary must run after every non-draft validation result, including cancellation")
 
     expected_environment = {
         "PLAN_RESULT": dollar + "{{ needs.plan.result }}",
@@ -216,7 +219,7 @@ def require_ci_status_summary(block, job_ids):
 
 def require_stage_candidate_gate(block):
     required = (
-        "    if: ${{ github.event_name == 'pull_request' }}\n",
+        "    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}\n",
         "    runs-on: ubuntu-24.04\n",
         "      stage: ${{ steps.candidate.outputs.stage }}\n",
         "      final_task: ${{ steps.candidate.outputs.final_task }}\n",
@@ -652,6 +655,7 @@ def ci_orchestration_policy(root, content=None):
         "    branches:\n"
         "      - main\n"
         "  pull_request:\n"
+        "    types: [opened, synchronize, reopened, ready_for_review]\n"
         "    branches:\n"
         "      - main\n"
         "  merge_group:\n"
@@ -696,10 +700,13 @@ def ci_orchestration_policy(root, content=None):
     require_stage_candidate_gate(jobs["stage-candidate-gate"])
 
     plan = jobs["plan"]
+    plan_condition = (
+        "    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) "
+        "&& needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}\n"
+    )
     if ("    name: CI · 计算影响范围\n" not in plan
             or "    needs: [stage-candidate-gate]\n" not in plan
-            or "needs.stage-candidate-gate.result != 'failure'" not in plan
-            or "needs.stage-candidate-gate.result != 'cancelled'" not in plan
+            or plan_condition not in plan
             or "python3 scripts/verify/test_ci_impact.py\n" not in plan
             or "python3 scripts/verify/ci_impact.py" not in plan
             or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan
