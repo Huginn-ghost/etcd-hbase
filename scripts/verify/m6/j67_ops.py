@@ -450,10 +450,14 @@ def _run_with_password_prompt(arguments: list[str], *, timeout: float, password:
             readable, _, _ = select.select(read_fds, [], [], min(remaining, 0.2))
             if readable:
                 terminal_open = _capture_terminal_output(terminal_fd, captured)
-                if terminal_open and child_status is None and not password_sent:
-                    if re.search(rb"password:\s*$", captured, re.IGNORECASE):
-                        _write_terminal(terminal_fd, password.encode("utf-8") + b"\n")
-                        password_sent = True
+                if (
+                    terminal_open
+                    and child_status is None
+                    and not password_sent
+                    and re.search(rb"password:\s*$", captured, re.IGNORECASE)
+                ):
+                    _write_terminal(terminal_fd, password.encode("utf-8") + b"\n")
+                    password_sent = True
             if child_status is None:
                 waited_pid, status = os.waitpid(child_pid, os.WNOHANG)
                 if waited_pid == child_pid:
