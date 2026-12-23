@@ -1,0 +1,59 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J61",
+  "scenario_ids": [
+    "j61.1-catalog",
+    "j61.2-catalog",
+    "j61.3-catalog"
+  ],
+  "usage_ids": {
+    "j61.1-catalog": ["U01", "U03", "U04", "U11"],
+    "j61.2-catalog": ["U01", "U02", "U03", "U04", "U10"],
+    "j61.3-catalog": ["U01", "U02", "U03", "U04"]
+  },
+  "catalog_tables": {
+    "J61.1": {
+      "required_operations": [
+        "database-crud",
+        "collection-schema-scalar-vector-dynamic-bm25",
+        "collection-create-concurrent-version-zero-txn",
+        "partition-crud",
+        "alias-create-switch",
+        "index-metadata",
+        "privilege-rbac-when-enabled",
+        "legacy-tombstone-gc-empty-prefix-walk",
+        "legacy-snapshot-gc-empty-prefix-walk"
+      ]
+    },
+    "J61.2": {
+      "required_operations": [
+        "insert-flush-multiple-segments",
+        "insert-delta-stats-bm25-binlog-metadata",
+        "concurrent-multi-collection-recovery-scan",
+        "record-read-concurrency-and-five-scan-results",
+        "walk-with-prefix-paginated-no-loss-no-duplication",
+        "compaction-task-metadata-advance",
+        "has-prefix-presence",
+        "gc-confirm-complete-prefix-read",
+        "gc-confirm-backend-error-returns-false"
+      ]
+    },
+    "J61.3": {
+      "required_operations": [
+        "load-multi-replica-resource-group",
+        "target-channel-segment-distribution",
+        "search-query",
+        "upsert-delete-search-query",
+        "balance-release",
+        "querycoordv2-metakv-prefix-inventory"
+      ]
+    }
+  },
+  "not_covered": [
+    "offline evidence is not a Milvus L3 result",
+    "no fixed Milvus v3.0.1 source checkout is present for independent MetaKv prefix enumeration",
+    "no isolated Milvus plus Kafka plus etcd-hbase environment was provided",
+    "live coordinator restart and post-restart business operations were not executed",
+    "runtime R10 Count counters were not available to this offline verifier"
+  ]
+}
