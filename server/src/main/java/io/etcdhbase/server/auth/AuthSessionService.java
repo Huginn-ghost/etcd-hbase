@@ -473,6 +473,48 @@ public final class AuthSessionService implements AutoCloseable {
         .thenCompose(ignored -> runtimeLeaseCoordinator.ensureAvailable(requestScope, true));
   }
 
+  /**
+   * Revalidates an existing request borrow before response emission. The caller retains the borrow
+   * until physical request work drains, so no second durable borrow is necessary.
+   */
+  public CompletionStage<Void> revalidateHeldIdentity(
+      ResolvedIdentity held, RequestScope requestScope) {
+    Objects.requireNonNull(held, "held");
+    Objects.requireNonNull(requestScope, "requestScope");
+    if (held.owner != this || !held.identityLease.availableForRevalidation() || held.release.get() != null) {
+      return CompletableFuture.failedFuture(new AuthSessionException(
+          AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+    }
+    return verifyHeldIdentityFences(held, requestScope)
+        .thenCompose(ignored -> held.identityLease.revalidate())
+        .thenCompose(ignored -> verifyHeldIdentityFences(held, requestScope))
+        .thenCompose(ignored -> {
+          if (held.release.get() != null || !held.identityLease.availableForRevalidation()
+              || requestScope.isClosed()
+              || requestScope.isDeadlineExceeded()) {
+            return CompletableFuture.failedFuture(new AuthSessionException(
+                AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+          }
+          return CompletableFuture.<Void>completedFuture(null);
+        }).exceptionallyCompose(failure -> {
+          Throwable cause = unwrap(failure);
+          return CompletableFuture.failedFuture(
+              cause instanceof Error ? cause : mapIdentityFailure(cause));
+        });
+  }
+
+  private CompletionStage<Void> verifyHeldIdentityFences(
+      ResolvedIdentity held, RequestScope requestScope) {
+    return verifyResolvedSessionStillActive(held.session, requestScope).thenCombine(
+        store.readBorrow(held.borrow.tokenDigest(), held.borrow.borrowId(), requestScope),
+        (ignored, stored) -> {
+          if (stored.isEmpty() || !stored.orElseThrow().equals(held.borrow)) {
+            throw new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE);
+          }
+          return null;
+        });
+  }
+
   /** An activated handle is not published to the request until all durable fences are rechecked. */
   private CompletionStage<ResolvedIdentity> discardResolvedIdentity(
       SessionIdentityLease lease, AuthSessionBorrow borrow, RuntimeException failure) {
@@ -1149,6 +1191,7 @@ public final class AuthSessionService implements AutoCloseable {
       this.borrow = borrow;
     }
 
+    public boolean supportsRevalidation() { return identityLease.supportsRevalidation(); }
     public AuthSession session() { return session; }
     public AuthorizedBackendIdentity identity() { return identityLease.identity(); }
     public CompletionStage<Void> release() {

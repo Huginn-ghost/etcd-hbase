@@ -518,7 +518,8 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
           BackendIdentityBorrow selectedBorrow = providerBorrow;
           lease = new SessionIdentityLease(selected.identity(),
               () -> releaseBorrow(entry, selected, selectedBorrow),
-              () -> retireBorrowedIdentity(entry, selected));
+              () -> retireBorrowedIdentity(entry, selected),
+              () -> selected.provider().verifyCurrentAccess(selected.identity()));
         }
       } else if (failure == null) {
         failure = new BackendIdentityException(Reason.CANCELLED);

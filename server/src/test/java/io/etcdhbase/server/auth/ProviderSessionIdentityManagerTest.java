@@ -69,6 +69,30 @@ class ProviderSessionIdentityManagerTest {
   }
 
   @Test
+  void heldLeaseRechecksBackendAccessWithoutCreatingAnotherProvider() throws Exception {
+    var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+    var provider = provider();
+    var identity = identity("held-revalidation");
+    when(provider.authenticate(any(), eq(SCOPE)))
+        .thenReturn(CompletableFuture.completedFuture(identity));
+    when(provider.verifyCurrentAccess(identity)).thenReturn(
+        CompletableFuture.completedFuture(null),
+        CompletableFuture.failedFuture(new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION)));
+    try (router; var manager = new ProviderSessionIdentityManager(
+        () -> provider, router, SCOPE, "provider", 1, 1);
+        var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var lease = manager.activate(session(), credentials).toCompletableFuture().get();
+      assertTrue(lease.supportsRevalidation());
+      var denied = assertThrows(CompletionException.class, () -> lease.revalidate().toCompletableFuture().join());
+      assertEquals(Reason.INSUFFICIENT_PERMISSION, ((BackendIdentityException) denied.getCause()).reason());
+      verify(provider).authenticate(any(), eq(SCOPE));
+      verify(provider, times(2)).verifyCurrentAccess(identity);
+      lease.release().toCompletableFuture().get();
+      assertThrows(CompletionException.class, () -> lease.revalidate().toCompletableFuture().join());
+    }
+  }
+
+  @Test
   void evictsLeastRecentlyReleasedIdentityAndReusesRemainingConnection() {
     var first = authenticatedProvider("first");
     var second = authenticatedProvider("second");

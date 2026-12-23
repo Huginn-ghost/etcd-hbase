@@ -78,6 +78,27 @@ class AuthenticatedRequestIdentityResolverTest {
   }
 
   @Test
+  void revalidationUsesHeldBorrowWhenProviderSupportsIt() {
+    var sessions = mock(AuthSessionService.class);
+    var held = mock(AuthSessionService.ResolvedIdentity.class);
+    var session = mock(AuthSession.class);
+    var identity = identity("hbase-provider");
+    var digest = AuthorizationScopeDigest.fromIdentity(identity);
+    var requestIdentity = new AuthenticatedRequestIdentityResolver.ResolvedRequestIdentity(
+        identity, digest, digest, held);
+    when(held.session()).thenReturn(session);
+    when(held.identity()).thenReturn(identity);
+    when(held.supportsRevalidation()).thenReturn(true);
+    when(sessions.revalidateHeldIdentity(eq(held), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.completedFuture(null));
+    try (RequestScope scope = RequestScope.withoutDeadline()) {
+      resolver(identity, sessions).revalidate(requestIdentity, scope).join();
+      verify(sessions).revalidateHeldIdentity(held, scope);
+      verify(sessions, never()).resolveByDigest(any(), any());
+    }
+  }
+
+  @Test
   void revalidationRetiresOnlyOnExplicitSessionRejection() {
     var failures = java.util.List.of(
         new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN),

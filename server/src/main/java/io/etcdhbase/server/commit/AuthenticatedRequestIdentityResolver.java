@@ -69,23 +69,36 @@ final class AuthenticatedRequestIdentityResolver {
         new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
 
     AuthSession expectedSession = held.session();
-    return sessions.resolveByDigest(expectedSession.tokenDigest(), scope).thenCompose(current -> {
-      boolean sameAuthorization = expectedSession.equals(current.session())
-          && expected.authorizationDigest().equals(
-              AuthorizationScopeDigest.fromIdentity(current.identity()))
-          && tableGroup.equals(current.identity().scope().tableGroupId())
-          && current.identity().allowedTableGroupIds().contains(tableGroup);
-      return current.release().handle((ignored, releaseFailure) -> {
-        if (releaseFailure != null) {
-          throw new java.util.concurrent.CompletionException(
-              new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
-        }
-        if (!sameAuthorization) {
-          throw new AuthSessionException(AuthSessionException.Reason.PERMISSION_DENIED);
-        }
-        return (Void) null;
-      });
-    }).whenComplete((ignored, failure) -> {
+    CompletableFuture<Void> revalidation;
+    if (held.supportsRevalidation()) {
+      boolean sameAuthorization = expected.authorizationDigest().equals(
+          AuthorizationScopeDigest.fromIdentity(held.identity()))
+          && tableGroup.equals(held.identity().scope().tableGroupId())
+          && held.identity().allowedTableGroupIds().contains(tableGroup);
+      revalidation = sameAuthorization
+          ? sessions.revalidateHeldIdentity(held, scope).toCompletableFuture()
+          : CompletableFuture.failedFuture(
+              new AuthSessionException(AuthSessionException.Reason.PERMISSION_DENIED));
+    } else {
+      revalidation = sessions.resolveByDigest(expectedSession.tokenDigest(), scope).thenCompose(current -> {
+        boolean sameAuthorization = expectedSession.equals(current.session())
+            && expected.authorizationDigest().equals(
+                AuthorizationScopeDigest.fromIdentity(current.identity()))
+            && tableGroup.equals(current.identity().scope().tableGroupId())
+            && current.identity().allowedTableGroupIds().contains(tableGroup);
+        return current.release().handle((ignored, releaseFailure) -> {
+          if (releaseFailure != null) {
+            throw new java.util.concurrent.CompletionException(
+                new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
+          }
+          if (!sameAuthorization) {
+            throw new AuthSessionException(AuthSessionException.Reason.PERMISSION_DENIED);
+          }
+          return (Void) null;
+        });
+      }).toCompletableFuture();
+    }
+    return revalidation.whenComplete((ignored, failure) -> {
       if (failure != null
           && CompletionFailures.unwrapCompletion(failure) instanceof AuthSessionException) {
         if (expected.retireOnAuthorizationFailure(failure) && invalidateReadAuthorization != null) {

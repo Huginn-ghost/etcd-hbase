@@ -491,6 +491,143 @@ class AuthSessionServiceTest {
   }
 
   @Test
+  void heldBorrowRevalidationAvoidsNewBorrowAndRejectsRevocationDuringAccessCheck() throws Exception {
+    var store = new FakeStore();
+    var identities = new FakeIdentityManager();
+    identities.enableRevalidation = true;
+    try (var keys = keyProvider("key-1", temporary.resolve("held-revalidation-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credential = credentials()) {
+      var service = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()), identities, 4);
+      var issued = service.authenticate(credential, request).toCompletableFuture().get();
+      var held = service.resolve(issued.tokenForResponse(), request).toCompletableFuture().get();
+      assertEquals(1, store.borrows.size());
+      int initialActivations = identities.activations;
+      int createsBefore = store.borrowCreates;
+      int admissionsBefore = store.borrowAdmissions;
+      int releasesBefore = store.borrowReleases;
+      service.revalidateHeldIdentity(held, request).toCompletableFuture().get();
+      assertEquals(initialActivations, identities.activations);
+      assertEquals(createsBefore, store.borrowCreates);
+      assertEquals(admissionsBefore, store.borrowAdmissions);
+      assertEquals(releasesBefore, store.borrowReleases);
+      assertEquals(1, store.borrows.size());
+      assertEquals(1, identities.revalidations);
+
+      identities.revalidation = new CompletableFuture<>();
+      var inFlight = service.revalidateHeldIdentity(held, request).toCompletableFuture();
+      assertFalse(inFlight.isDone());
+      store.sessions.remove(held.session().tokenDigest());
+      identities.revalidation.complete(null);
+      var revoked = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> inFlight.get(3, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(AuthSessionException.Reason.INVALID_TOKEN,
+          ((AuthSessionException) revoked.getCause()).reason());
+      assertEquals(1, store.borrows.size());
+      held.release().toCompletableFuture().get();
+      assertTrue(store.borrows.isEmpty());
+      service.close();
+    }
+  }
+
+  @Test
+  void heldBorrowRevalidationFailsClosedAfterReleaseAndOnBackendDenial() throws Exception {
+    var store = new FakeStore();
+    var identities = new FakeIdentityManager();
+    identities.enableRevalidation = true;
+    try (var keys = keyProvider("key-1", temporary.resolve("held-denial-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credential = credentials()) {
+      var service = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()), identities, 4);
+      var issued = service.authenticate(credential, request).toCompletableFuture().get();
+      var held = service.resolve(issued.tokenForResponse(), request).toCompletableFuture().get();
+      identities.revalidation = CompletableFuture.failedFuture(
+          new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
+      var denied = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> service.revalidateHeldIdentity(held, request).toCompletableFuture().get());
+      assertEquals(AuthSessionException.Reason.PERMISSION_DENIED,
+          ((AuthSessionException) denied.getCause()).reason());
+      held.release().toCompletableFuture().get();
+      var released = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> service.revalidateHeldIdentity(held, request).toCompletableFuture().get());
+      assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+          ((AuthSessionException) released.getCause()).reason());
+      service.close();
+    }
+  }
+
+  @Test
+  void heldBorrowCannotValidateAfterReleaseRacesWithAccessCheck() throws Exception {
+    var store = new FakeStore();
+    var identities = new FakeIdentityManager();
+    identities.enableRevalidation = true;
+    try (var keys = keyProvider("key-1", temporary.resolve("held-release-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credential = credentials()) {
+      var service = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()), identities, 4);
+      var issued = service.authenticate(credential, request).toCompletableFuture().get();
+      var held = service.resolve(issued.tokenForResponse(), request).toCompletableFuture().get();
+      identities.revalidation = new CompletableFuture<>();
+      var checking = service.revalidateHeldIdentity(held, request).toCompletableFuture();
+      assertFalse(checking.isDone());
+      held.release().toCompletableFuture().get();
+      identities.revalidation.complete(null);
+      var released = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> checking.get(3, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+          ((AuthSessionException) released.getCause()).reason());
+      service.close();
+    }
+  }
+
+  @Test
+  void heldBorrowCannotValidateAfterRetirementRacesWithAccessCheck() throws Exception {
+    var store = new FakeStore();
+    var identities = new FakeIdentityManager();
+    identities.enableRevalidation = true;
+    try (var keys = keyProvider("key-1", temporary.resolve("held-retire-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credential = credentials()) {
+      var service = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()), identities, 4);
+      var issued = service.authenticate(credential, request).toCompletableFuture().get();
+      var held = service.resolve(issued.tokenForResponse(), request).toCompletableFuture().get();
+      identities.revalidation = new CompletableFuture<>();
+      var checking = service.revalidateHeldIdentity(held, request).toCompletableFuture();
+      assertFalse(checking.isDone());
+      held.retire().toCompletableFuture().get();
+      identities.revalidation.complete(null);
+      var retired = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> checking.get(3, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+          ((AuthSessionException) retired.getCause()).reason());
+      held.release().toCompletableFuture().get();
+      service.close();
+    }
+  }
+
+  @Test
+  void missingHeldDurableBorrowPreventsRevalidation() throws Exception {
+    var store = new FakeStore();
+    var identities = new FakeIdentityManager();
+    identities.enableRevalidation = true;
+    try (var keys = keyProvider("key-1", temporary.resolve("held-missing-key.bin"));
+        var request = RequestScope.withTimeout(Duration.ofSeconds(10));
+        var credential = credentials()) {
+      var service = service(store, new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom()), identities, 4);
+      var issued = service.authenticate(credential, request).toCompletableFuture().get();
+      var held = service.resolve(issued.tokenForResponse(), request).toCompletableFuture().get();
+      store.borrows.clear();
+      var absent = assertThrows(java.util.concurrent.ExecutionException.class,
+          () -> service.revalidateHeldIdentity(held, request).toCompletableFuture().get());
+      assertEquals(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE,
+          ((AuthSessionException) absent.getCause()).reason());
+      assertEquals(0, identities.revalidations);
+      held.release().toCompletableFuture().get();
+      service.close();
+    }
+  }
+
+  @Test
   void experimentalSubjectV1TokenFailsClosedAndRequiresReauthentication() throws Exception {
     var store = new FakeStore();
     var identities = new FakeIdentityManager();
@@ -1850,6 +1987,9 @@ class AuthSessionServiceTest {
   }
 
   private static final class FakeIdentityManager implements SessionIdentityManager {
+    private boolean enableRevalidation;
+    private int revalidations;
+    private CompletableFuture<Void> revalidation;
     private int restorableVerifications;
     private int activations;
     private int discardedIdentities;
@@ -1894,7 +2034,11 @@ class AuthSessionServiceTest {
         releasedIdentityLeases++;
         if (liveIdentity == activated) liveIdentity = null;
         return CompletableFuture.completedFuture(null);
-      }));
+      }, () -> CompletableFuture.completedFuture(null),
+          enableRevalidation ? () -> {
+            revalidations++;
+            return revalidation == null ? CompletableFuture.completedFuture(null) : revalidation;
+          } : null));
     }
 
     @Override
@@ -1985,6 +2129,9 @@ class AuthSessionServiceTest {
         new FakeControlStore(), Clock.fixed(Instant.ofEpochMilli(10), ZoneOffset.UTC));
     private final Map<ByteKey, AuthSession> sessions = new HashMap<>();
     private final Map<BorrowKey, AuthSessionBorrow> borrows = new HashMap<>();
+    private int borrowCreates;
+    private int borrowAdmissions;
+    private int borrowReleases;
     private final Map<ByteKey, AuthSessionRuntimeLease> runtimeLeases = new HashMap<>();
     private final Map<ByteKey, AuthSessionRetirementTodo> retirementTodos = new HashMap<>();
     private final Map<Integer, AuthSlot> slots = new HashMap<>();
@@ -2037,6 +2184,7 @@ class AuthSessionServiceTest {
     }
     @Override public synchronized CompletionStage<Boolean> createBorrowIfAbsent(
         AuthSessionBorrow borrow, RequestScope scope) {
+      borrowCreates++;
       BorrowKey key = new BorrowKey(borrow.tokenDigest(), borrow.borrowId());
       if (borrows.containsKey(key)) return CompletableFuture.completedFuture(false);
       borrows.put(key, borrow);
@@ -2044,6 +2192,7 @@ class AuthSessionServiceTest {
     }
     @Override public synchronized CompletionStage<Boolean> compareAndSetBorrow(
         AuthSessionBorrow observed, AuthSessionBorrow replacement, RequestScope scope) {
+      borrowAdmissions++;
       BorrowKey key = new BorrowKey(observed.tokenDigest(), observed.borrowId());
       if (observed.state() != AuthSessionBorrow.State.PENDING
           || !replacement.equals(observed.admitted()) || !observed.equals(borrows.get(key))) {
@@ -2063,6 +2212,7 @@ class AuthSessionServiceTest {
     }
     @Override public synchronized CompletionStage<Boolean> releaseBorrowIfUnchanged(
         AuthSessionBorrow observed, RequestScope scope) {
+      borrowReleases++;
       if (observed.state() != AuthSessionBorrow.State.ACTIVE) {
         return CompletableFuture.failedFuture(new IllegalArgumentException(
             "only active borrows can be released after drain"));
