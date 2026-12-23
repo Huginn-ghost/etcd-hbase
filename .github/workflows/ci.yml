@@ -6,8 +6,6 @@ on:
       - main
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches:
-      - main
   merge_group:
     types:
       - checks_requested
@@ -50,6 +48,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: 校验阶段候选事件及基线证据
+        if: github.base_ref == 'main'
         id: candidate
         env:
           EVENT_PATH: ${{ github.event_path }}
@@ -67,10 +66,11 @@ jobs:
   plan:
     name: CI · 计算影响范围
     needs: [stage-candidate-gate]
-    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.stage-candidate-gate.result == 'success') }}
     runs-on: ubuntu-24.04
     outputs:
       groups: ${{ steps.selection.outputs.groups }}
+      pr_checks: ${{ steps.selection.outputs.pr_checks }}
       tasks: ${{ steps.selection.outputs.tasks }}
       modules: ${{ steps.selection.outputs.modules }}
       focused_tests: ${{ steps.selection.outputs.focused_tests }}
@@ -109,6 +109,7 @@ jobs:
         id: selection
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           STAGE: ${{ inputs.stage || needs.stage-candidate-gate.outputs.stage || '' }}
@@ -117,6 +118,7 @@ jobs:
         run: >-
           python3 scripts/verify/ci_impact.py
           --event "$EVENT_NAME"
+          --base-ref "$BASE_REF"
           --base "$BASE_SHA"
           --head "$HEAD_SHA"
           --stage "$STAGE"
@@ -444,6 +446,36 @@ jobs:
             git diff --check "$BASE_SHA...$HEAD_SHA"
           fi
 
+  ci-focused-regression:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.pr_checks), 'ci-focused-regression') }}
+    uses: ./.github/workflows/ci-focused-regression.yml
+
+  j58-5-default-isolation:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.pr_checks), 'j58-5-default-isolation') }}
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    uses: ./.github/workflows/j58-5-default-isolation.yml
+
+  j59-1-public-build:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.pr_checks), 'j59-1-public-build') }}
+    uses: ./.github/workflows/j59-1-public-build.yml
+
+  j59-3-e2e:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.pr_checks), 'j59-3-e2e') }}
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    uses: ./.github/workflows/j59-3-e2e.yml
+
   ci-result:
     name: CI · 所有验证组汇总
     needs:
@@ -472,7 +504,11 @@ jobs:
       - j56-kubernetes
       - j57-backup
       - m5-stage-aggregate
-    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+      - ci-focused-regression
+      - j58-5-default-isolation
+      - j59-1-public-build
+      - j59-3-e2e
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.stage-candidate-gate.result != 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -485,6 +521,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PLAN_RESULT: ${{ needs.plan.result }}
           SELECTED_GROUPS: ${{ needs.plan.outputs.groups }}
+          SELECTED_PR_CHECKS: ${{ needs.plan.outputs.pr_checks }}
           SELECTED_TASKS: ${{ needs.plan.outputs.tasks }}
           MAVEN_MODULES: ${{ needs.plan.outputs.modules }}
           RUN_FULL: ${{ needs.plan.outputs.full }}
@@ -531,6 +568,10 @@ jobs:
           RESULT_J56_KUBERNETES: ${{ needs.j56-kubernetes.result }}
           RESULT_J57_BACKUP: ${{ needs.j57-backup.result }}
           RESULT_M5_STAGE_AGGREGATE: ${{ needs.m5-stage-aggregate.result }}
+          RESULT_CI_FOCUSED_REGRESSION: ${{ needs.ci-focused-regression.result }}
+          RESULT_J58_5_DEFAULT_ISOLATION: ${{ needs.j58-5-default-isolation.result }}
+          RESULT_J59_1_PUBLIC_BUILD: ${{ needs.j59-1-public-build.result }}
+          RESULT_J59_3_E2E: ${{ needs.j59-3-e2e.result }}
         run: python3 scripts/verify/ci_impact.py --check-results
       - name: 保存阶段候选证据
         if: ${{ always() && needs.plan.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.plan.outputs.stage != '')) }}

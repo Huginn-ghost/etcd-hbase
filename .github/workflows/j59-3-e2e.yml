@@ -4,10 +4,6 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches:
-      - main
   merge_group:
     types:
       - checks_requested
@@ -15,13 +11,13 @@ on:
   workflow_call:
     inputs:
       m5_stage:
-        required: true
+        required: false
         type: boolean
       candidate_head:
-        required: true
+        required: false
         type: string
       maven_cache_key:
-        required: true
+        required: false
         type: string
 
 permissions:
@@ -36,7 +32,6 @@ concurrency:
 
 jobs:
   published-runtime-e2e:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: J59.3 实际发行工件端到端链路
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -160,7 +155,7 @@ jobs:
       - name: 保存 J59 profile 收据
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: j59-profile-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.m5_stage && 'm5-' || '' }}j59-profile-summary-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/j59-3/j59-profile-summary.json
           if-no-files-found: error
           retention-days: 14
@@ -169,7 +164,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.m5_stage && 'm5-' || '' }}j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/j59-3/evidence/
           if-no-files-found: error
           retention-days: 14
@@ -245,7 +240,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          name: m5-j59-3-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/m5-j59
       - name: 核对同一候选的全部收据
         env:

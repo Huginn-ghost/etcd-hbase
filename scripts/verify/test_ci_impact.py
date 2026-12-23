@@ -128,7 +128,53 @@ class PublicBuildOrchestrationPolicyTest(unittest.TestCase):
             PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT, damaged)
 
 
+    def test_policy_rejects_new_pr_entrypoint_in_either_workflow_extension(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow_dir = Path(directory)
+            for suffix, event in (
+                (".yml", "on:\n  push:\n\n  pull_request:\n"),
+                (".yaml", "'on': [workflow_dispatch, pull_request_target]\n"),
+            ):
+                with self.subTest(suffix=suffix):
+                    workflow = workflow_dir / f"new-check{suffix}"
+                    workflow.write_text("name: New check\n" + event + "jobs: {}\n")
+                    with self.assertRaisesRegex(ValueError, "must register PR checks through ci.yml"):
+                        PUBLIC_BUILD_POLICY.require_single_pr_entrypoint(workflow_dir)
+                    workflow.unlink()
+
+
 class ImpactSelectionTest(unittest.TestCase):
+    def test_pr_check_selection_preserves_paths_and_target_branches(self):
+        cases = (
+            ("main", ["docs/usage.md"], {"j59-1-public-build", "j59-3-e2e"}),
+            ("main", ["scripts/verify/ci_impact.py"],
+             {"ci-focused-regression", "j59-1-public-build", "j59-3-e2e"}),
+            ("release", ["scripts/verify/ci_impact.py"], set()),
+            ("release", ["server/src/main/Example.java"], {"j58-5-default-isolation"}),
+            ("release", ["examples/lib/pom.xml"], {"j58-5-default-isolation"}),
+            ("release", ["server/src-alternate/Example.java"], set()),
+            ("release", None, {"j58-5-default-isolation"}),
+        )
+        for target, paths, selected in cases:
+            with self.subTest(target=target, paths=paths):
+                self.assertEqual(selected, set(CI_IMPACT.select_pr_checks(target, paths)))
+
+    def test_selected_pr_check_failure_fails_the_summary(self):
+        selection = {"groups": [], "maven": False, "docs": False, "pr_checks": ["j59-3-e2e"]}
+        statuses = dict.fromkeys((*CI_IMPACT.WORKFLOW_GROUPS, *CI_IMPACT.PR_CHECKS), "skipped")
+        statuses.update({
+            "maven-dependencies": "skipped",
+            "shared-unit-tests": "skipped",
+            "docs-validation": "skipped",
+            "j59-3-e2e": "success",
+        })
+        self.assertEqual([], CI_IMPACT._validate_result_statuses([], selection, statuses))
+        statuses["j59-3-e2e"] = "failure"
+        self.assertEqual(
+            ["j59-3-e2e: expected success, received failure"],
+            CI_IMPACT._validate_result_statuses([], selection, statuses),
+        )
+
     def test_markdown_only_change_runs_document_validation(self):
         selection = CI_IMPACT.classify_paths(("README.md", "docs/build/j09-public-delivery.md"))
         self.assertEqual([], selection["groups"])
@@ -1612,7 +1658,11 @@ class StableSummaryGateTest(unittest.TestCase):
     def test_all_selector_groups_are_wired_to_a_reusable_job_and_summary(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         summary = workflow.split("\n  ci-result:\n", maxsplit=1)[1]
-        self.assertIn("    if: ${{ always() }}", summary)
+        self.assertIn(
+            "    if: ${{ always() && (github.event_name != 'pull_request' "
+            "|| needs.stage-candidate-gate.result != 'skipped') }}",
+            summary,
+        )
         for group in CI_IMPACT.WORKFLOW_GROUPS:
             env_name = re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
             with self.subTest(group=group):

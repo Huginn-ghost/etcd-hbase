@@ -1,15 +1,7 @@
 name: CI · 定向测试执行链回归
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
-    paths:
-      - .github/workflows/ci-focused-regression.yml
-      - .github/workflows/ci.yml
-      - scripts/verify/ci_focused_tests.py
-      - scripts/verify/ci_impact.py
-      - scripts/verify/evidence.py
+  workflow_call:
 
 permissions:
   contents: read
@@ -17,7 +9,6 @@ permissions:
 
 jobs:
   focused-regression:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     name: 定向单测选择、执行和报告核验
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -37,6 +37,9 @@ CI_WORKFLOW_CALL_ORDER = (
     "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
     "j56-kubernetes", "j57-backup",
 )
+PR_WORKFLOW_CALLS = (
+    "ci-focused-regression", "j58-5-default-isolation", "j59-1-public-build", "j59-3-e2e",
+)
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
 MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 11})
 MAVEN_VALIDATION_JOB_COUNT = 42
@@ -185,7 +188,7 @@ def require_ci_status_summary(block, job_ids):
     if expected_needs not in block:
         raise ValueError("CI summary must depend on the plan and every validation job")
     summary_condition = (
-        "    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}\n"
+        "    if: ${{ always() && (github.event_name != 'pull_request' || needs.stage-candidate-gate.result != 'skipped') }}\n"
     )
     if summary_condition not in block:
         raise ValueError("CI summary must run after every non-draft validation result, including cancellation")
@@ -193,6 +196,7 @@ def require_ci_status_summary(block, job_ids):
     expected_environment = {
         "PLAN_RESULT": dollar + "{{ needs.plan.result }}",
         "SELECTED_GROUPS": dollar + "{{ needs.plan.outputs.groups }}",
+        "SELECTED_PR_CHECKS": dollar + "{{ needs.plan.outputs.pr_checks }}",
         "RUN_MAVEN": dollar + "{{ needs.plan.outputs.maven }}",
         "FOCUSED_TESTS": dollar + "{{ needs.plan.outputs.focused_tests }}",
         "FOCUSED_CHECKOUT": dollar + "{{ needs.plan.outputs.focused_checkout }}",
@@ -207,7 +211,7 @@ def require_ci_status_summary(block, job_ids):
         "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
         "DOCS_RESULT": dollar + "{{ needs.docs-validation.result }}",
     }
-    for group in CI_WORKFLOW_CALL_ORDER:
+    for group in (*CI_WORKFLOW_CALL_ORDER, *PR_WORKFLOW_CALLS):
         result_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
         expected_environment[result_name] = dollar + "{{ needs." + group + ".result }}"
     for name, value in expected_environment.items():
@@ -227,6 +231,7 @@ def require_stage_candidate_gate(block):
         "      production_only: ${{ steps.candidate.outputs.production_only }}\n",
         "          fetch-depth: 0\n",
         "          persist-credentials: false\n",
+        "        if: github.base_ref == 'main'\n",
         "          EVENT_PATH: ${{ github.event_path }}\n",
         "          REPOSITORY: ${{ github.repository }}\n",
         "          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
@@ -646,6 +651,18 @@ def locked_jdk_archive_policy(workflow, content):
     return len(setup_jobs)
 
 
+def require_single_pr_entrypoint(workflow_dir):
+    for workflow in sorted(workflow_dir.iterdir()):
+        if workflow.suffix not in {".yml", ".yaml"} or workflow.name == Path(MAVEN_ORCHESTRATION).name:
+            continue
+        # Restrict the search to the event declaration, including YAML flow syntax.
+        event = re.search(r"""(?m)^(?:on|'on'|"on")[ \t]*:[^\n]*(?:\n(?:[ \t#-][^\n]*|(?=\n|$)))*""",
+                          workflow.read_text())
+        if event and re.search(r"(?<![\w-])pull_request(?:_target)?(?![\w-])",
+                               re.sub(r"(?m)#.*$", "", event.group())):
+            raise ValueError(f"{workflow.name} must register PR checks through ci.yml")
+
+
 def ci_orchestration_policy(root, content=None):
     path = root / MAVEN_ORCHESTRATION
     content = content if content is not None else path.read_text()
@@ -656,8 +673,6 @@ def ci_orchestration_policy(root, content=None):
         "      - main\n"
         "  pull_request:\n"
         "    types: [opened, synchronize, reopened, ready_for_review]\n"
-        "    branches:\n"
-        "      - main\n"
         "  merge_group:\n"
         "    types:\n"
         "      - checks_requested\n"
@@ -680,6 +695,7 @@ def ci_orchestration_policy(root, content=None):
     if events != expected_events:
         raise ValueError("CI triggers and extensible stage inputs must match the public policy")
 
+    require_single_pr_entrypoint(path.parent)
     reusable_workflows = {MAVEN_PREPARATION, *CI_WORKFLOW_CALLS.values()}
     for reusable_workflow in reusable_workflows:
         reusable_content = (root / reusable_workflow).read_text()
@@ -692,7 +708,7 @@ def ci_orchestration_policy(root, content=None):
     expected_job_ids = {
         "stage-candidate-gate", "plan", "maven-dependencies", "shared-unit-tests",
         "docs-validation", "ci-result", "m5-stage-aggregate",
-        *CI_WORKFLOW_CALLS,
+        *CI_WORKFLOW_CALLS, *PR_WORKFLOW_CALLS,
     }
     if set(jobs) != expected_job_ids:
         raise ValueError("CI orchestration must call every expected verification workflow exactly once")
@@ -701,14 +717,16 @@ def ci_orchestration_policy(root, content=None):
 
     plan = jobs["plan"]
     plan_condition = (
-        "    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) "
-        "&& needs.stage-candidate-gate.result != 'failure' && needs.stage-candidate-gate.result != 'cancelled' }}\n"
+        "    if: ${{ always() && (github.event_name != 'pull_request' "
+        "|| needs.stage-candidate-gate.result == 'success') }}\n"
     )
     if ("    name: CI · 计算影响范围\n" not in plan
             or "    needs: [stage-candidate-gate]\n" not in plan
             or plan_condition not in plan
             or "python3 scripts/verify/test_ci_impact.py\n" not in plan
             or "python3 scripts/verify/ci_impact.py" not in plan
+            or "      pr_checks: ${{ steps.selection.outputs.pr_checks }}\n" not in plan
+            or '          --base-ref "$BASE_REF"\n' not in plan
             or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan
             or "      unit_test_provider: " + dollar + "{{ steps.selection.outputs.unit_test_provider }}\n" not in plan
             or "      expected_shared_unit_result: " + dollar + "{{ steps.selection.outputs.expected_shared_unit_result }}\n" not in plan):
@@ -814,10 +832,20 @@ def ci_orchestration_policy(root, content=None):
             or "git diff --check" not in docs):
         raise ValueError("CI must run the document diff check only when documents changed")
 
+    for check in PR_WORKFLOW_CALLS:
+        expected = (
+            "    needs: plan\n",
+            "needs.plan.result == 'success'",
+            f"contains(fromJSON(needs.plan.outputs.pr_checks), '{check}')",
+            f"    uses: ./.github/workflows/{check}.yml\n",
+        )
+        if any(item not in jobs[check] for item in expected):
+            raise ValueError(f"{check} must run only when selected by the PR plan")
+
     summary = jobs["ci-result"]
     expected_summary_jobs = [
         "plan", "stage-candidate-gate", "maven-dependencies", "shared-unit-tests",
-        "docs-validation", *CI_WORKFLOW_CALL_ORDER, "m5-stage-aggregate",
+        "docs-validation", *CI_WORKFLOW_CALL_ORDER, "m5-stage-aggregate", *PR_WORKFLOW_CALLS,
     ]
     require_ci_status_summary(summary, expected_summary_jobs)
     return {
@@ -907,7 +935,8 @@ def static_policy(root=ROOT):
         raise ValueError("runtime platform and locked JDK patch differ")
     if (root / "server/src/main/docker/Dockerfile.m0").read_text().splitlines()[0] != "FROM " + runtime["reference"]:
         raise ValueError("Dockerfile does not use the exact locked image")
-    workflows = sorted((root / ".github/workflows").glob("*.yml"))
+    workflows = sorted(path for path in (root / ".github/workflows").iterdir()
+                       if path.suffix in {".yml", ".yaml"})
     if not workflows:
         raise ValueError("public verification workflows are missing")
     preparation_jobs = 0

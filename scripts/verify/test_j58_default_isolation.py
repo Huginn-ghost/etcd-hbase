@@ -162,7 +162,8 @@ class J58DefaultIsolationTest(unittest.TestCase):
         self.assertIn('echo "$jdk_home/bin" >> "$GITHUB_PATH"', workflow)
 
     def test_dedicated_workflow_tracks_runtime_tck_and_packaging_inputs(self):
-        workflow = (ROOT / ".github/workflows/j58-5-default-isolation.yml").read_text()
+        from ci_impact import PR_CHECK_PATHS
+
         required_paths = {f"{module}/src/**" for module in VERIFY.RUNTIME_MODULES}
         required_paths.update({
             "testkit/src/**",
@@ -176,8 +177,7 @@ class J58DefaultIsolationTest(unittest.TestCase):
             "scripts/verify/test_mvn21_args.sh",
         })
 
-        for path in required_paths:
-            self.assertIn(f"      - '{path}'", workflow)
+        self.assertTrue(required_paths.issubset(PR_CHECK_PATHS["j58-5-default-isolation"]))
 
     def test_temporary_artifact_directory_creates_missing_parent_and_cleans_up(self):
         fresh_checkout = self.directory / "fresh-checkout"
