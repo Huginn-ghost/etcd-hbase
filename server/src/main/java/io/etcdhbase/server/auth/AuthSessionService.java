@@ -1191,7 +1191,6 @@ public final class AuthSessionService implements AutoCloseable {
       this.borrow = borrow;
     }
 
-    public boolean supportsRevalidation() { return identityLease.supportsRevalidation(); }
     public AuthSession session() { return session; }
     public AuthorizedBackendIdentity identity() { return identityLease.identity(); }
     public CompletionStage<Void> release() {

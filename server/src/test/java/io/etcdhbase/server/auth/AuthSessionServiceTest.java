@@ -1593,7 +1593,8 @@ class AuthSessionServiceTest {
                 () -> {
                   activating.releasedIdentityLeases++;
                   return CompletableFuture.completedFuture(null);
-                }));
+                }, () -> CompletableFuture.completedFuture(null),
+                () -> CompletableFuture.completedFuture(null)));
 
         var failure = assertThrows(java.util.concurrent.ExecutionException.class,
             () -> resolution.get(3, java.util.concurrent.TimeUnit.SECONDS));
@@ -1685,7 +1686,8 @@ class AuthSessionServiceTest {
           FakeIdentityManager.identity("milvus-service", persisted.scope()), () -> {
             activating.releasedIdentityLeases++;
             return CompletableFuture.completedFuture(null);
-          }));
+          }, () -> CompletableFuture.completedFuture(null),
+          () -> CompletableFuture.completedFuture(null)));
 
       var failure = assertThrows(java.util.concurrent.ExecutionException.class,
           () -> resolution.get(3, java.util.concurrent.TimeUnit.SECONDS));
@@ -2034,11 +2036,11 @@ class AuthSessionServiceTest {
         releasedIdentityLeases++;
         if (liveIdentity == activated) liveIdentity = null;
         return CompletableFuture.completedFuture(null);
-      }, () -> CompletableFuture.completedFuture(null),
-          enableRevalidation ? () -> {
-            revalidations++;
-            return revalidation == null ? CompletableFuture.completedFuture(null) : revalidation;
-          } : null));
+      }, () -> CompletableFuture.completedFuture(null), () -> {
+        if (!enableRevalidation) return CompletableFuture.completedFuture(null);
+        revalidations++;
+        return revalidation == null ? CompletableFuture.completedFuture(null) : revalidation;
+      }));
     }
 
     @Override

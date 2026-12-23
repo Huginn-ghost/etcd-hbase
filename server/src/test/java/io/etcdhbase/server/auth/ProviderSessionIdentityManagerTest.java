@@ -82,7 +82,6 @@ class ProviderSessionIdentityManagerTest {
         () -> provider, router, SCOPE, "provider", 1, 1);
         var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
       var lease = manager.activate(session(), credentials).toCompletableFuture().get();
-      assertTrue(lease.supportsRevalidation());
       var denied = assertThrows(CompletionException.class, () -> lease.revalidate().toCompletableFuture().join());
       assertEquals(Reason.INSUFFICIENT_PERMISSION, ((BackendIdentityException) denied.getCause()).reason());
       verify(provider).authenticate(any(), eq(SCOPE));

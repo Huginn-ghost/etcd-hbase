@@ -78,17 +78,14 @@ class AuthenticatedRequestIdentityResolverTest {
   }
 
   @Test
-  void revalidationUsesHeldBorrowWhenProviderSupportsIt() {
+  void revalidationAlwaysUsesTheHeldBorrow() {
     var sessions = mock(AuthSessionService.class);
     var held = mock(AuthSessionService.ResolvedIdentity.class);
-    var session = mock(AuthSession.class);
     var identity = identity("hbase-provider");
     var digest = AuthorizationScopeDigest.fromIdentity(identity);
     var requestIdentity = new AuthenticatedRequestIdentityResolver.ResolvedRequestIdentity(
         identity, digest, digest, held);
-    when(held.session()).thenReturn(session);
     when(held.identity()).thenReturn(identity);
-    when(held.supportsRevalidation()).thenReturn(true);
     when(sessions.revalidateHeldIdentity(eq(held), any(RequestScope.class)))
         .thenReturn(CompletableFuture.completedFuture(null));
     try (RequestScope scope = RequestScope.withoutDeadline()) {
@@ -99,7 +96,7 @@ class AuthenticatedRequestIdentityResolverTest {
   }
 
   @Test
-  void revalidationRetiresOnlyOnExplicitSessionRejection() {
+  void heldBorrowRevalidationRetiresOnlyOnExplicitSessionRejection() {
     var failures = java.util.List.of(
         new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN),
         new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE),
@@ -108,12 +105,12 @@ class AuthenticatedRequestIdentityResolverTest {
       var sessions = mock(AuthSessionService.class);
       var held = mock(AuthSessionService.ResolvedIdentity.class);
       var session = mock(AuthSession.class);
-      var digest = ByteKey.copyOf(new byte[32]);
-      when(session.tokenDigest()).thenReturn(digest);
-      when(held.session()).thenReturn(session);
-      when(sessions.resolveByDigest(eq(digest), any(RequestScope.class)))
-          .thenReturn(CompletableFuture.failedFuture(recheckFailure));
       var identity = identity("hbase-provider");
+      var digest = AuthorizationScopeDigest.fromIdentity(identity);
+      when(held.identity()).thenReturn(identity);
+      when(held.session()).thenReturn(session);
+      when(sessions.revalidateHeldIdentity(eq(held), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.failedFuture(recheckFailure));
       var requestIdentity = new AuthenticatedRequestIdentityResolver.ResolvedRequestIdentity(
           identity, digest, digest, held);
       try (RequestScope scope = RequestScope.withoutDeadline()) {
@@ -125,6 +122,7 @@ class AuthenticatedRequestIdentityResolverTest {
         } else {
           verify(held, never()).retire();
         }
+        verify(sessions, never()).resolveByDigest(any(), any());
       }
     }
   }
@@ -140,12 +138,13 @@ class AuthenticatedRequestIdentityResolverTest {
         ByteKey.copyOf(new byte[32]), 0, 1, 1, 2, 0, 1, AuthSession.Status.ACTIVE, envelope);
     var identity = identity("hbase-provider");
     var invalidated = new AtomicReference<ByteKey>();
-    when(held.session()).thenReturn(session);
-    when(sessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
+    when(held.identity()).thenReturn(identity);
+    when(sessions.revalidateHeldIdentity(eq(held), any(RequestScope.class)))
         .thenReturn(CompletableFuture.failedFuture(
             new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN)));
     var resolver = new AuthenticatedRequestIdentityResolver(TABLE_GROUP, identity,
         ByteKey.copyOf(new byte[32]), sessions, invalidated::set);
+    when(held.session()).thenReturn(session);
     var captured = new AuthenticatedRequestIdentityResolver.ResolvedRequestIdentity(identity,
         AuthorizationScopeDigest.fromIdentity(identity), ByteKey.copyOf(new byte[32]), held);
     try (RequestScope scope = RequestScope.withoutDeadline()) {
@@ -160,15 +159,13 @@ class AuthenticatedRequestIdentityResolverTest {
   void unavailableRevalidationDoesNotInvalidateOrRetireAnIdentity() {
     var sessions = mock(AuthSessionService.class);
     var held = mock(AuthSessionService.ResolvedIdentity.class);
-    var session = mock(AuthSession.class);
-    var digest = ByteKey.copyOf(new byte[32]);
+    var identity = identity("hbase-provider");
+    var digest = AuthorizationScopeDigest.fromIdentity(identity);
     var invalidated = new AtomicReference<ByteKey>();
-    when(session.tokenDigest()).thenReturn(digest);
-    when(held.session()).thenReturn(session);
-    when(sessions.resolveByDigest(eq(digest), any(RequestScope.class)))
+    when(held.identity()).thenReturn(identity);
+    when(sessions.revalidateHeldIdentity(eq(held), any(RequestScope.class)))
         .thenReturn(CompletableFuture.failedFuture(
             new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE)));
-    var identity = identity("hbase-provider");
     var resolver = new AuthenticatedRequestIdentityResolver(TABLE_GROUP, identity, digest,
         sessions, invalidated::set);
     var captured = new AuthenticatedRequestIdentityResolver.ResolvedRequestIdentity(

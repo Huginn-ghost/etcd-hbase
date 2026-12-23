@@ -25,18 +25,12 @@ public final class SessionIdentityLease {
 
   public SessionIdentityLease(AuthorizedBackendIdentity identity,
       Supplier<? extends CompletionStage<Void>> releaser,
-      Supplier<? extends CompletionStage<Void>> retirer) {
-    this(identity, releaser, retirer, null);
-  }
-
-  public SessionIdentityLease(AuthorizedBackendIdentity identity,
-      Supplier<? extends CompletionStage<Void>> releaser,
       Supplier<? extends CompletionStage<Void>> retirer,
       Supplier<? extends CompletionStage<Void>> revalidator) {
     this.identity = Objects.requireNonNull(identity, "identity");
     this.releaser = Objects.requireNonNull(releaser, "releaser");
     this.retirer = Objects.requireNonNull(retirer, "retirer");
-    this.revalidator = revalidator;
+    this.revalidator = Objects.requireNonNull(revalidator, "revalidator");
   }
 
   /** Binds this lease to the provider that owns the identity and its connection resources. */
@@ -45,15 +39,13 @@ public final class SessionIdentityLease {
     Objects.requireNonNull(provider, "provider");
     Objects.requireNonNull(identity, "identity");
     return new SessionIdentityLease(identity, () -> provider.release(identity),
-        () -> provider.retire(identity));
+        () -> provider.retire(identity), () -> provider.verifyCurrentAccess(identity));
   }
 
   public AuthorizedBackendIdentity identity() { return identity; }
 
-  boolean supportsRevalidation() { return revalidator != null; }
-
   boolean availableForRevalidation() {
-    return revalidator != null && release.get() == null && retirement.get() == null;
+    return release.get() == null && retirement.get() == null;
   }
 
   CompletionStage<Void> revalidate() {
