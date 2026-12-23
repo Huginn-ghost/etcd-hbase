@@ -144,7 +144,7 @@ J07 建立请求/结果驱动；对应功能阶段执行协议对照；M6 再执
 | C23 | 5 秒 Serializable 配置轮询与线性化写后刷新，错误不清空配置，身份/视图缓存隔离 | M6 |
 | C24 | 子元数据写成功→salvage checkpoint→consume checkpoint，逐步失败/重启仍保序 | M6 |
 | C25 | CDC 列表/事件/revision、MOD 条件删除和重复/迟到任务 | M6 |
-| C26 | TSO/ID 高水位读取后端失败的真实错误链；修复调用方或验证隔离方案后证明不回退初始化 | M6 |
+| C26 | TSO/ID 高水位读取后端失败须传播到 Go client，成功空读单独验证。原版 Milvus 的故障消费记录为开放的上游风险 R08 | M6 |
 | C27 | 全局 Telemetry 前缀和 point key、root 前缀外 key；失败消费与 best-effort 删除记录 | M6 |
 | C28 | MemberList 非空可达 ClientURLs→health Get→Alarm GET，全副本及失败路径 | M5/M6 |
 | C29 | Authenticate 实际身份/权限/TLS→token→后续 RPC，密码不入输出 | M5 |
