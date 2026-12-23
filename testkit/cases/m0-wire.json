@@ -2931,7 +2931,7 @@
     },
     {
       "id": "C26",
-      "description": "TSO/ID 高水位读取后端失败的真实错误链；修复调用方或验证隔离方案后证明不回退初始化",
+      "description": "TSO/ID 高水位读取失败传播到 Go client，成功空读独立验证，并记录原版 Milvus 的错误消费行为和开放的上游风险",
       "usage_ids": [
         "U14"
       ],

@@ -1,0 +1,17 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J66.2",
+  "case_id": "C26",
+  "usage_ids": ["U14"],
+  "consumers": ["tso", "global_id"],
+  "scenarios": [
+    {"id": "first-start", "event": "E02", "preexisting_key": false},
+    {"id": "unavailable-empty", "event": "E01", "preexisting_key": false},
+    {"id": "unavailable-existing", "event": "E01", "preexisting_key": true},
+    {"id": "timeout-empty", "event": "E01", "preexisting_key": false},
+    {"id": "timeout-existing", "event": "E01", "preexisting_key": true},
+    {"id": "authentication", "event": "E05", "preexisting_key": true},
+    {"id": "authorization", "event": "E06", "preexisting_key": true},
+    {"id": "read-failure-write-available", "event": "E01", "preexisting_key": true}
+  ]
+}
