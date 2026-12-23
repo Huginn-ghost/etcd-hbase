@@ -702,6 +702,10 @@ class FocusedSelectionTest(unittest.TestCase):
             "M4LeaseBindingRpcIT": ("m4", ["J41"]),
             "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
             "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
+            "M3CacheOversizeIT": ("j36-proof", []),
+            "M3CacheProcessIT": ("j36-proof", []),
+            "M3CacheProofIT": ("j36-proof", []),
+            "M3CacheRuntimeIT": ("j36-proof", []),
             "M4WatchRpcIT": ("m4", ["J46", "J47"]),
             "commit/J47WatchReplayGcIT": ("m4", ["J47"]),
         }
@@ -710,7 +714,9 @@ class FocusedSelectionTest(unittest.TestCase):
                 path = f"{self.SERVER_TESTS}/{name}.java"
                 selection = self.candidate([path])
                 self.assertEqual([group], selection["groups"])
-                self.assertEqual(tasks, selection["tasks"][group])
+                self.assertEqual(tasks, selection["tasks"].get(group, []))
+                self.assertEqual([f"{group}/{task}" for task in tasks] or [group],
+                                 selection["changed_path_decisions"][0]["checks"])
                 self.assertNotIn("focused_tests", selection)
                 self.assertEqual([], selection["stage_tests"])
                 # Keep the broad fallback if a test starts supplying another suite.
@@ -725,10 +731,13 @@ class FocusedSelectionTest(unittest.TestCase):
         ]
         for consumer in consumer_files:
             content = consumer.read_text(encoding="utf-8")
-            for suite in EXACT_STAGE_TEST_TASKS:
+            for suite, (group, _) in EXACT_STAGE_TEST_TASKS.items():
                 name = suite.rsplit(".", 1)[-1]
                 matches = re.findall(rf"\b{name}\b", content)
-                expected = 1 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
+                expected = int(
+                    (name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh")
+                    or (group == "j36-proof" and consumer == ROOT / "scripts/verify/j36-proof.sh")
+                )
                 self.assertEqual(expected, len(matches), str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):

@@ -46,6 +46,10 @@ EXACT_STAGE_TEST_TASKS = {
     "io.etcdhbase.server.M4LeaseRevokeRpcIT": ("m4", {"J43"}),
     "io.etcdhbase.server.M4WatchRpcIT": ("m4", {"J46", "J47"}),
     "io.etcdhbase.server.commit.J47WatchReplayGcIT": ("m4", {"J47"}),
+    "io.etcdhbase.server.M3CacheOversizeIT": ("j36-proof", {""}),
+    "io.etcdhbase.server.M3CacheProcessIT": ("j36-proof", {""}),
+    "io.etcdhbase.server.M3CacheProofIT": ("j36-proof", {""}),
+    "io.etcdhbase.server.M3CacheRuntimeIT": ("j36-proof", {""}),
 }
 
 
@@ -224,10 +228,12 @@ def existing_runner_covers_full_suite(path: str, test: JavaTest, includes: Maven
             return True
         if group == "m4" and task == "J47" and test.classname.endswith(".J47WatchReplayGcIT"):
             return True
-        if group == "j36-proof" and test.classname.rsplit(".", 1)[-1] in {
-            "M2ReadViewIT", "M3CacheProofIT", "M3CacheRuntimeIT", "M3CacheProcessIT", "M3CacheOversizeIT"
-        }:
-            return True
+        if group == "j36-proof":
+            script = includes.root / "scripts/verify/j36-proof.sh"
+            if script.is_file():
+                match = re.search(r"(?m)^base_selector='([^'\n]+)'$", script.read_text(encoding="utf-8"))
+                if match and test.classname.rsplit(".", 1)[-1] in match.group(1).split(","):
+                    return True
     return False
 
 
@@ -240,7 +246,8 @@ def has_exact_stage_route(root: Path, path: str, test: JavaTest, includes: Maven
     if routes != {(group, task) for task in tasks}:
         return False
     profile_overrides = {"J28.2": "m3-j28-history-public", "J30": "m3-public"}
-    expected_profiles = {profile_overrides.get(task, f"{group}-{task.lower()}-public") for task in tasks}
+    expected_profiles = ({profile_overrides.get(task, f"{group}-{task.lower()}-public") for task in tasks}
+                         if group != "j36-proof" else set())
     return (includes.profiles(path, test.module, test.runner) == expected_profiles
             and not referenced_by_other_test(root, test, path))
 

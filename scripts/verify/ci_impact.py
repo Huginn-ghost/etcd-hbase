@@ -669,7 +669,8 @@ def describe_changed_paths(root: Path, paths: list[str], covered: set[str]) -> l
             routes = sorted(includes.routes(test)) if test and includes else []
             reason = ("registered-integration-test" if routes else
                       "focused-unit-test" if test else "focused-test-source")
-            decisions.append({"path": path, "reason": reason, "checks": ["/".join(route) for route in routes]})
+            checks = [f"{group}/{task}" if task else group for group, task in routes]
+            decisions.append({"path": path, "reason": reason, "checks": checks})
             continue
         path_selection = classify_paths([path])
         checks = [
