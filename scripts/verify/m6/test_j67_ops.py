@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 import secrets
@@ -10,6 +11,7 @@ import sys
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import call, patch
 
 from scripts.verify.m6 import j67_ops
 
@@ -343,7 +345,7 @@ class EtcdctlMatrixTest(unittest.TestCase):
         password = secrets.token_urlsafe(16)
         child_script = (
             "import sys; print('Password: ', end='', flush=True); "
-            "sys.stdin.readline(); print('{\"ok\": true}')"
+            "sys.stdin.readline(); print('{\"value\": \"' + 'x' * 8192 + '\"}')"
         )
         returncode, output = j67_ops._run_with_password_prompt(
             [sys.executable, "-c", child_script], timeout=5, password=password
@@ -351,7 +353,66 @@ class EtcdctlMatrixTest(unittest.TestCase):
 
         self.assertEqual(returncode, 0)
         self.assertNotIn(password, output)
-        self.assertEqual(json.loads(output), {"ok": True})
+        self.assertEqual(json.loads(output), {"value": "x" * 8192})
+
+    def test_password_prompt_drains_json_after_child_exit(self) -> None:
+        expected = {"members": ["x" * 8192]}
+        payload = json.dumps(expected).encode()
+        for end in (b"", OSError(errno.EIO, "PTY hangup")):
+            with (
+                self.subTest(end=end),
+                patch.object(j67_ops.pty, "fork", return_value=(123, 42)),
+                patch.object(j67_ops.select, "select", return_value=([42], [], [])),
+                patch.object(j67_ops.os, "read", side_effect=[
+                    b"Password: ", payload[:4096], payload[4096:8192], payload[8192:], end,
+                ]),
+                patch.object(j67_ops.os, "waitpid", side_effect=[(0, 0), (123, 0)]) as wait,
+                patch.object(j67_ops.os, "close") as close,
+                patch.object(j67_ops.os, "kill") as kill,
+                patch.object(j67_ops, "_write_terminal") as write,
+            ):
+                code, output = j67_ops._run_with_password_prompt(
+                    ["etcdctl"], timeout=5, password="test-password"
+                )
+                self.assertEqual(j67_ops._decode_json_output("member list", code, output), expected)
+                self.assertEqual(wait.call_count, 2)
+                write.assert_called_once_with(42, b"test-password\n")
+                close.assert_called_once_with(42)
+                kill.assert_not_called()
+
+    def test_password_prompt_bounds_output_after_child_exit(self) -> None:
+        with (
+            patch.object(j67_ops.pty, "fork", return_value=(123, 42)),
+            patch.object(j67_ops.select, "select", return_value=([42], [], [])),
+            patch.object(j67_ops.os, "read", side_effect=[b"Password: "] + [b"x" * 4096] * 256),
+            patch.object(j67_ops.os, "waitpid", return_value=(123, 0)) as wait,
+            patch.object(j67_ops.os, "close") as close,
+            patch.object(j67_ops.os, "kill") as kill,
+            patch.object(j67_ops, "_write_terminal"),
+        ):
+            with self.assertRaisesRegex(j67_ops.J67Error, "size limit"):
+                j67_ops._run_with_password_prompt(["etcdctl"], timeout=5, password="test-password")
+            wait.assert_called_once_with(123, j67_ops.os.WNOHANG)
+            close.assert_called_once_with(42)
+            kill.assert_not_called()
+
+    def test_password_prompt_reaps_child_when_terminal_drain_times_out(self) -> None:
+        with (
+            patch.object(j67_ops.pty, "fork", return_value=(123, 42)),
+            patch.object(j67_ops.time, "monotonic", side_effect=[0, 0, 2]),
+            patch.object(j67_ops.time, "sleep"),
+            patch.object(j67_ops.select, "select", return_value=([], [], [])),
+            patch.object(j67_ops.os, "waitpid", side_effect=[(0, 0), (0, 0), (123, 9)]) as wait,
+            patch.object(j67_ops.os, "close") as close,
+            patch.object(j67_ops.os, "kill") as kill,
+        ):
+            with self.assertRaises(TimeoutError):
+                j67_ops._run_with_password_prompt(["etcdctl"], timeout=1, password="test-password")
+            self.assertEqual(kill.call_args_list, [
+                call(123, j67_ops.signal.SIGTERM), call(123, j67_ops.signal.SIGKILL),
+            ])
+            self.assertEqual(wait.call_args, call(123, 0))
+            close.assert_called_once_with(42)
 
 
 if __name__ == "__main__":

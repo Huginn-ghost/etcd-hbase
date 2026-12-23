@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -403,22 +404,19 @@ def _base_etcdctl_arguments(options: argparse.Namespace) -> list[str]:
     return arguments
 
 
-def _capture_password_prompt(
-    terminal_fd: int, captured: bytearray, *, password_sent: bool, password: str
-) -> bool:
+def _capture_terminal_output(terminal_fd: int, captured: bytearray) -> bool:
     try:
         chunk = os.read(terminal_fd, 4096)
-    except OSError:
-        return password_sent
+    except OSError as error:
+        # Linux PTY masters report EIO when the slave closes.
+        if error.errno == errno.EIO:
+            return False
+        raise
     if not chunk:
-        return password_sent
+        return False
     captured.extend(chunk)
     if len(captured) > (1 << 20):
         raise J67Error("etcdctl output exceeded the size limit")
-    prompt_visible = re.search(rb"password:\s*$", captured, re.IGNORECASE) is not None
-    if password_sent or not prompt_visible:
-        return password_sent
-    _write_terminal(terminal_fd, password.encode("utf-8") + b"\n")
     return True
 
 
@@ -442,34 +440,38 @@ def _run_with_password_prompt(arguments: list[str], *, timeout: float, password:
     password_sent = False
     deadline = time.monotonic() + timeout
     child_status: int | None = None
+    terminal_open = True
     try:
-        while child_status is None:
+        while child_status is None or terminal_open:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("etcdctl command timed out")
-            readable, _, _ = select.select([terminal_fd], [], [], min(remaining, 0.2))
+            read_fds = [terminal_fd] if terminal_open else []
+            readable, _, _ = select.select(read_fds, [], [], min(remaining, 0.2))
             if readable:
-                password_sent = _capture_password_prompt(
-                    terminal_fd, captured, password_sent=password_sent, password=password
-                )
-            waited_pid, status = os.waitpid(child_pid, os.WNOHANG)
-            if waited_pid == child_pid:
-                child_status = status
+                terminal_open = _capture_terminal_output(terminal_fd, captured)
+                if terminal_open and child_status is None and not password_sent:
+                    if re.search(rb"password:\s*$", captured, re.IGNORECASE):
+                        _write_terminal(terminal_fd, password.encode("utf-8") + b"\n")
+                        password_sent = True
+            if child_status is None:
+                waited_pid, status = os.waitpid(child_pid, os.WNOHANG)
+                if waited_pid == child_pid:
+                    child_status = status
     except BaseException:
-        try:
-            os.kill(child_pid, signal.SIGTERM)
-            waited_pid, child_status = os.waitpid(child_pid, os.WNOHANG)
-            if waited_pid == 0:
-                time.sleep(0.1)
-                os.kill(child_pid, signal.SIGKILL)
-                os.waitpid(child_pid, 0)
-        except (ChildProcessError, ProcessLookupError):
-            pass
+        if child_status is None:
+            try:
+                os.kill(child_pid, signal.SIGTERM)
+                waited_pid, _ = os.waitpid(child_pid, os.WNOHANG)
+                if waited_pid == 0:
+                    time.sleep(0.1)
+                    os.kill(child_pid, signal.SIGKILL)
+                    os.waitpid(child_pid, 0)
+            except (ChildProcessError, ProcessLookupError):
+                pass
         raise
     finally:
         os.close(terminal_fd)
-    if child_status is None:
-        raise J67Error("etcdctl process ended without an exit status")
     if not password_sent:
         raise J67Error("etcdctl did not request the configured password")
     if os.WIFEXITED(child_status):
