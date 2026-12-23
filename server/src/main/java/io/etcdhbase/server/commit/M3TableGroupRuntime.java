@@ -1178,7 +1178,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           plan.system().saltProfile().bucketCount(), 30_000,
           stores.control(), stores.records(), owner, localExpiryRelay, identity, lease.time(), budgets,
           LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, pending.worker, pending.timers(), Clock.systemUTC(),
-          business.metrics());
+          business.metrics(), Optional.of((token, scope) -> SelectedPublicationRecovery.resumeIfPending(
+              stores.control(), invocations, stores.finalizer(), token, Clock.systemUTC(), scope)));
       pending.startExpiryWorker(expiryWorker);
       var backfillPreparation = new EventBackfillPreparation(new LeaseAuxiliaryMutationPreparation(
           new ResultPreparation(stores.resultRepository()), stores.results(),

@@ -348,6 +348,49 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
+  void ownerRecoversSelectedPublicationBeforeInspectingExpiryCheckpoint() {
+    var token = new CommitOwnerService.OwnerToken("owner-a", 7);
+    var owner = mock(M3OwnerLease.class);
+    when(owner.currentToken()).thenReturn(Optional.of(token));
+    var pending = checkpointState(1);
+    when(pending.publication()).thenReturn(Optional.of(mock(PublicationSlot.class)));
+    var stable = checkpointState(1);
+    var control = mock(CommitControlStore.class);
+    when(control.read(any(RequestScope.class))).thenReturn(
+        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(pending, new byte[] {1}))),
+        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(stable, new byte[] {2}))));
+    var records = mock(SystemRecordStore.class);
+    when(records.latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+        any(ByteKey.class), eq(1L), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    var observation = new LeaseTimeObservation(1_000, 1_000, true);
+    var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
+        new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
+    var budgets = regularWorkerBudgets();
+    var recovered = new CompletableFuture<Void>();
+    var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
+        10_000, control, records, owner, mock(MutationRelay.class), identity, () -> observation,
+        budgets, LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run,
+        mock(ScheduledExecutorService.class), Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC),
+        new RequestMetrics(), Optional.of((recoveryOwner, scope) -> {
+          assertEquals(token, recoveryOwner);
+          return recovered;
+        }));
+
+    try (RequestScope scope = RequestScope.withoutDeadline();
+         BudgetManager.Account account = budgets.admit("test-group", scope,
+             LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, LeaseBudgetProfile.EXPIRY_WORKER_READ_LIMITS)) {
+      var inspection = worker.inspectCheckpoint(token, observation, scope, account);
+      assertFalse(inspection.isDone());
+      verify(control).read(any(RequestScope.class));
+      recovered.complete(null);
+      inspection.join();
+      verify(records).latestAtOrBefore(eq(SystemRecordType.LEASE_EXPIRY_CHECKPOINT),
+          any(ByteKey.class), eq(1L), any(RequestScope.class));
+    }
+  }
+
+  @Test
   void pendingPublicationPreservesOnlyAnEstablishedCheckpointForTheSameOwner() throws Exception {
     var token = new CommitOwnerService.OwnerToken("owner-a", 7);
     M3OwnerLease owner = mock(M3OwnerLease.class);
