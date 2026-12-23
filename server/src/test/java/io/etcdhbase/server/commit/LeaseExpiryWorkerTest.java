@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.function.BiFunction;
 import org.junit.jupiter.api.Test;
 
 class LeaseExpiryWorkerTest {
@@ -392,6 +393,16 @@ class LeaseExpiryWorkerTest {
 
   @Test
   void pendingPublicationPreservesOnlyAnEstablishedCheckpointForTheSameOwner() throws Exception {
+    verifyPendingPublicationReadiness(false);
+  }
+
+  @Test
+  void unconfirmedPublicationRecoveryPreservesOnlyAnEstablishedCheckpointForTheSameOwner()
+      throws Exception {
+    verifyPendingPublicationReadiness(true);
+  }
+
+  private void verifyPendingPublicationReadiness(boolean recoverPublication) throws Exception {
     var token = new CommitOwnerService.OwnerToken("owner-a", 7);
     M3OwnerLease owner = mock(M3OwnerLease.class);
     when(owner.currentToken()).thenReturn(Optional.of(token));
@@ -401,11 +412,16 @@ class LeaseExpiryWorkerTest {
     CommitState otherOwner = checkpointState(1);
     when(otherOwner.ownerEpoch()).thenReturn(8L);
     CommitControlStore control = mock(CommitControlStore.class);
-    when(control.read(any(RequestScope.class))).thenReturn(
-        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(pending, new byte[] {1}))),
-        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(stable, new byte[] {2}))),
-        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(pending, new byte[] {3}))),
-        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(otherOwner, new byte[] {4}))));
+    var snapshots = new LinkedBlockingQueue<CommitState>();
+    snapshots.add(pending);
+    if (recoverPublication) snapshots.add(pending);
+    snapshots.add(stable);
+    snapshots.add(pending);
+    if (recoverPublication) snapshots.add(pending);
+    snapshots.add(otherOwner);
+    when(control.read(any(RequestScope.class))).thenAnswer(ignored ->
+        CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(
+            snapshots.remove(), new byte[] {1}))));
     SystemRecordStore records = mock(SystemRecordStore.class);
     var checkpoint = new LeaseExpiryCheckpoint(7, 1, 4, 0, 1_000,
         LeaseExpiryCheckpoint.idleAt(1_001));
@@ -420,10 +436,15 @@ class LeaseExpiryWorkerTest {
     var identity = new AuthorizedBackendIdentity("test-provider", "test-subject", "fixture-context",
         new AuthenticationScope("test-group", "test-profile"), Set.of("test-group"), 0);
     BudgetManager budgets = regularWorkerBudgets();
+    Optional<BiFunction<CommitOwnerService.OwnerToken, RequestScope,
+        CompletableFuture<Void>>> recovery = recoverPublication
+        ? Optional.of((ignored, scope) ->
+            CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE)))
+        : Optional.empty();
     var worker = new LeaseExpiryWorker("test-group", ByteKey.copyOf(new byte[32]), 4,
         10_000, control, records, owner, mock(MutationRelay.class), identity,
         () -> observation, budgets, LeaseBudgetProfile.EXPIRY_WORKER_MEMORY, Runnable::run, timer,
-        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics());
+        Clock.fixed(Instant.ofEpochMilli(1_000), ZoneOffset.UTC), new RequestMetrics(), recovery);
 
     worker.start();
     try (RequestScope scope = RequestScope.withoutDeadline();

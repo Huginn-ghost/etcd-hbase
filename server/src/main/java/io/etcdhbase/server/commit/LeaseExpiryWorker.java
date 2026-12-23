@@ -469,8 +469,18 @@ public final class LeaseExpiryWorker {
         // A selected commit must finish before scanning, but it does not invalidate a checkpoint
         // already verified for this owner. A new owner still waits for its first inspection.
         if (recovery.isPresent()) {
-          return recovery.orElseThrow().apply(token, scope).thenCompose(ignored ->
-              inspectCheckpoint(token, observation, scope, account, Optional.empty()));
+          return recovery.orElseThrow().apply(token, scope)
+              .exceptionally(failure -> {
+                if (CompletionFailures.unwrapCompletion(failure) instanceof BackendFailure unavailable
+                    && unavailable.category() == BackendFailure.Category.UNAVAILABLE) {
+                  // A foreground writer can finish or replace the selected publication.
+                  // Recheck the owner and slot before deciding whether the checkpoint can be read.
+                  return null;
+                }
+                throw new CompletionException(failure);
+              })
+              .thenCompose(ignored ->
+                  inspectCheckpoint(token, observation, scope, account, Optional.empty()));
         }
         return CompletableFuture.completedFuture(new CheckpointStatus(0, false));
       }
