@@ -81,7 +81,10 @@ def _check_failures(observation: dict) -> None:
 
 def _baseline(observation: dict, interval: int) -> dict[str, Any]:
     metrics = observation.get("metrics")
-    integers = {"process_count", "config_count", "response_bytes", "hbase_logical_scans"}
+    integers = {
+        "process_count", "config_count", "response_bytes",
+        "hbase_logical_scans", "hbase_physical_scans",
+    }
     decimals = {"range_qps", "p50_ms", "p95_ms", "p99_ms"}
     if not isinstance(metrics, dict) or set(metrics) != integers | decimals:
         raise M6VerificationError("J63.1 baseline metrics are incomplete")

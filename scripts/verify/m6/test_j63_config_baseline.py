@@ -22,14 +22,27 @@ class ConfigBaselineTest(unittest.TestCase):
                         "previous_config_retained": True, "next_poll_applied": True}
                        for kind, codes in FAULTS.items()],
             "metrics": {"process_count": 5, "config_count": 10, "response_bytes": 1024,
-                        "hbase_logical_scans": 5, "range_qps": 1, "p50_ms": 10, "p95_ms": 15, "p99_ms": 20},
+                        "hbase_logical_scans": 5, "hbase_physical_scans": 4,
+                        "range_qps": 1, "p50_ms": 10, "p95_ms": 15, "p99_ms": 20},
         }
 
     def validate(self):
         return validate_observations(self.observation, self.manifest, self.digest, 5)
 
     def test_exports_no_cache_baseline(self):
-        self.assertFalse(self.validate()["read_cache_enabled"])
+        baseline = self.validate()
+        self.assertFalse(baseline["read_cache_enabled"])
+        self.assertEqual(4, baseline["hbase_physical_scans"])
+
+    def test_requires_physical_scan_count(self):
+        del self.observation["metrics"]["hbase_physical_scans"]
+        with self.assertRaisesRegex(M6VerificationError, "metrics are incomplete"):
+            self.validate()
+
+    def test_rejects_negative_physical_scan_count(self):
+        self.observation["metrics"]["hbase_physical_scans"] = -1
+        with self.assertRaisesRegex(M6VerificationError, "baseline metrics are invalid"):
+            self.validate()
 
     def test_rejects_stale_read(self):
         self.observation["refreshes"][1]["read_revision"] = 1
