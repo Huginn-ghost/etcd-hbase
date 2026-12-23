@@ -146,7 +146,7 @@ public final class MemberListGateway
       RequestScope scope) {
     return directory.map(value -> value.readWithRevision(tableGroup, scope,
         () -> readPublishedRevision(scope))).orElseGet(() -> CompletableFuture.failedFuture(
-            new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+            new MemberDirectoryUnavailable(MemberDirectoryUnavailableReason.CAPABILITY_DISABLED)));
   }
 
   private Rpc.MemberListResponse memberListResponse(
@@ -211,6 +211,9 @@ public final class MemberListGateway
 
   private static StatusRuntimeException project(Throwable failure) {
     Throwable cause = CompletionFailures.unwrapCompletion(failure);
+    if (cause instanceof MemberDirectoryUnavailable unavailable) {
+      return unavailable(unavailable.reason().description());
+    }
     if (cause instanceof MemberDirectoryLifecycle.DirectoryFailure directoryFailure) {
       return switch (directoryFailure.reason()) {
         case UNAVAILABLE -> unavailable("member directory is unavailable");
@@ -228,5 +231,33 @@ public final class MemberListGateway
 
   private static StatusRuntimeException unavailable(String description) {
     return Status.UNAVAILABLE.withDescription(description).asRuntimeException();
+  }
+
+  private enum MemberDirectoryUnavailableReason {
+    CAPABILITY_DISABLED("member directory capability is not enabled");
+
+    private final String description;
+
+    MemberDirectoryUnavailableReason(String description) {
+      this.description = description;
+    }
+
+    private String description() {
+      return description;
+    }
+  }
+
+  private static final class MemberDirectoryUnavailable extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    private final MemberDirectoryUnavailableReason reason;
+
+    private MemberDirectoryUnavailable(MemberDirectoryUnavailableReason reason) {
+      super(reason.description());
+      this.reason = Objects.requireNonNull(reason, "reason");
+    }
+
+    private MemberDirectoryUnavailableReason reason() {
+      return reason;
+    }
   }
 }
