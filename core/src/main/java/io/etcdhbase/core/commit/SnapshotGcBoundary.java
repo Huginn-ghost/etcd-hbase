@@ -8,6 +8,10 @@ import java.util.Optional;
 /** Conservative independent revision and decision-sequence limits for a future GC worker. */
 public record SnapshotGcBoundary(long safeRevision, long safeSequence,
     List<Protection> protections) {
+  public static SnapshotGcBoundary empty() {
+    return new SnapshotGcBoundary(0, 0, List.of());
+  }
+
   public SnapshotGcBoundary {
     protections = List.copyOf(Objects.requireNonNull(protections, "protections"));
     if (safeRevision < 0 || safeSequence < 0) {

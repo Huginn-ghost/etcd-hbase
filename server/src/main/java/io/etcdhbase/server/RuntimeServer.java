@@ -53,6 +53,7 @@ public final class RuntimeServer implements AutoCloseable {
   private final int shutdownTimeoutMs;
   private final RuntimeLifecycle lifecycle;
   private final AtomicBoolean closed = new AtomicBoolean();
+  private RuntimeHealthServer healthServer;
 
   private RuntimeServer(List<Bootstrap> listeners) {
     this(listeners, null, DEFAULT_SHUTDOWN_TIMEOUT_MS, null);
@@ -114,7 +115,13 @@ public final class RuntimeServer implements AutoCloseable {
       if (!groups.isReady() || !lifecycle.snapshot().allDataReady()) {
         throw new IllegalStateException("M3 table group lost readiness during startup");
       }
-      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
+      var runtime = new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
+      var health = configuration.health();
+      if (health != null) {
+        runtime.healthServer = RuntimeHealthServer.start(
+            health.bindHost(), health.port(), runtime::live, runtime::dataReady);
+      }
+      return runtime;
     } catch (IOException | RuntimeException | Error failure) {
       RuntimeShutdownDeadline deadline = startupRollbackDeadline.get();
       if (deadline == null) deadline = RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
@@ -309,6 +316,9 @@ public final class RuntimeServer implements AutoCloseable {
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
+    RuntimeHealthServer currentHealthServer = healthServer;
+    healthServer = null;
+    if (currentHealthServer != null) currentHealthServer.close();
     RuntimeShutdownDeadline shutdownDeadline =
         RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
     Throwable failure = null;

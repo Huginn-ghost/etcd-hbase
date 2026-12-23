@@ -53,6 +53,15 @@
     },
     "authentication": {
       "$ref": "#/$defs/M3AuthenticationConfiguration"
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["port"],
+      "properties": {
+        "bind_host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
     }
   },
   "$defs": {

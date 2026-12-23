@@ -59,11 +59,10 @@ public final class EventBackfillWindow implements AutoCloseable {
     }
     long firstRevision = checkpoint.firstBaseRevision() == Long.MAX_VALUE
         ? Long.MAX_VALUE : checkpoint.firstBaseRevision() + 1;
-    var requirement = new EventHistoryPinManager.Requirement(firstRevision, checkpoint.firstSequence(),
-        authorizationDigest, Optional.empty(), Optional.empty());
     var output = new CompletableFuture<EventBackfillWindow>();
     output.whenComplete((ignored, failure) -> { if (output.isCancelled()) scope.cancel(); });
-    pins.register(requirement, scope).whenComplete((registered, failure) -> {
+    var registration = pins.registerBackfill(firstRevision, checkpoint.firstSequence(), authorizationDigest, scope);
+    registration.whenComplete((registered, failure) -> {
       if (failure != null) {
         scope.close();
         output.completeExceptionally(failure);
@@ -77,7 +76,8 @@ public final class EventBackfillWindow implements AutoCloseable {
       }
       try {
         CompletableFuture<Void> checked = capture
-            ? window.checkHistory(checkpoint, checkpoint.ownerEpoch(), budget)
+            ? verifyRetainedFloors(pins, checkpoint, scope)
+                .thenCompose(ignored -> window.checkHistory(checkpoint, checkpoint.ownerEpoch(), budget))
             : window.check(checkpoint, Optional.empty(), Optional.empty(), budget);
         checked.whenComplete((ignored, checkFailure) -> {
           if (checkFailure != null) {
@@ -94,6 +94,19 @@ public final class EventBackfillWindow implements AutoCloseable {
       }
     });
     return output;
+  }
+
+  private static CompletableFuture<Void> verifyRetainedFloors(EventHistoryPinManager pins,
+      EventIndexBackfillCheckpoint checkpoint, RequestScope scope) {
+    if (checkpoint.retainedRevisionFloor() == 0 && checkpoint.retainedSequenceFloor() == 0) {
+      return CompletableFuture.completedFuture(null);
+    }
+    return pins.readBoundary(scope).thenAccept(boundary -> {
+      if (checkpoint.retainedRevisionFloor() > boundary.safeRevision()
+          || checkpoint.retainedSequenceFloor() > boundary.safeSequence()) {
+        throw new IllegalStateException("backfill checkpoint exceeds the retained history floors");
+      }
+    });
   }
 
   /** Revalidates both the frozen window and the owner/base for an immediately pending M2 commit. */
@@ -126,6 +139,8 @@ public final class EventBackfillWindow implements AutoCloseable {
         || checkpoint.firstBaseRevision() != captured.firstBaseRevision()
         || checkpoint.upperRevision() != captured.upperRevision()
         || checkpoint.compactRevision() != captured.compactRevision()
+        || checkpoint.retainedRevisionFloor() != captured.retainedRevisionFloor()
+        || checkpoint.retainedSequenceFloor() != captured.retainedSequenceFloor()
         || !checkpoint.registryIdentity().equals(captured.registryIdentity())
         || checkpoint.nextSequence() < captured.nextSequence()) {
       return CompletableFuture.failedFuture(new IllegalArgumentException("event backfill window differs from its protection"));

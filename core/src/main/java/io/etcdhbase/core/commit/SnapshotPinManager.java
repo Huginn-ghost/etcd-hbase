@@ -313,6 +313,38 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
         rootIdentity, rootDigest), scope);
   }
 
+  /** Finds a shard that can admit the full backfill window before attempting a pin write. */
+  CompletableFuture<PinLease> registerBackfill(long revision, long sequence, ByteKey digest,
+      RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (!active(scope)) return failed(inactive(scope));
+    if (revision <= 0 || sequence <= 0 || digest == null || digest.length() != 32) {
+      return failed(new IllegalArgumentException("invalid backfill pin requirement"));
+    }
+    var requirement = new PinRequirement(revision, sequence, digest, Optional.empty(),
+        Optional.empty(), Optional.empty());
+    ByteKey pinId = ByteKey.copyOf(TransactionId.create().bytes());
+    return registerBackfillFrom(0, false, pinId, requirement, scope);
+  }
+
+  private CompletableFuture<PinLease> registerBackfillFrom(int shard, boolean admissibleShardSeen,
+      ByteKey pinId, PinRequirement requirement, RequestScope scope) {
+    if (!active(scope)) return failed(inactive(scope));
+    if (shard == configuration.shardCount()) {
+      return failed(admissibleShardSeen ? new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT)
+          : new RegistrationFloorExceeded());
+    }
+    return readShard(shard, scope).thenCompose(stored -> {
+      SnapshotPinShard current = stored.shard();
+      boolean admissible = !belowRegistrationFloor(current, requirement);
+      if (admissible && (reusableSlot(current) >= 0 || expiredPinSlot(current, clock.millis()) >= 0)) {
+        // An uncertain write must be reconciled on the shard we selected.
+        return registerFromShard(stored, pinId, requirement, scope, 0);
+      }
+      return registerBackfillFrom(shard + 1, admissibleShardSeen || admissible, pinId, requirement, scope);
+    });
+  }
+
   private CompletableFuture<PinLease> registerRequirement(PinRequirement requirement, RequestScope scope) {
     ByteKey pinId = ByteKey.copyOf(TransactionId.create().bytes());
     int shard = shardFor(pinId);

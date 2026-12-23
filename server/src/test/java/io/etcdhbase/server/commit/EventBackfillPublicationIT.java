@@ -74,6 +74,7 @@ class EventBackfillPublicationIT {
            var scope = RequestScope.withTimeout(TIMEOUT);
            var backfill = prepareBackfillFixture(fixture, scope, "backfill-cycle-test-owner")) {
         var stores = backfill.stores();
+        backfill.registry().advanceRegistrationFloors(2, 1, scope).join();
         var cycle = backfillCycle(fixture, stores, backfill.registry(), backfill.budgets(),
             backfill.handoff(), backfill.ownerLane());
         var first = cycle.run(backfill.owner(), scope).join();
@@ -82,6 +83,11 @@ class EventBackfillPublicationIT {
         var firstState = stores.control().read(scope).join().orElseThrow().state();
         assertEquals(2, firstState.finalizedSequence());
         assertEquals(2, firstState.finalizedRevision());
+        var storedCheckpoint = stores.records().latestAtOrBefore(SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT,
+            EventIndexBackfillCheckpoint.routePrefix(), firstState.finalizedSequence(), scope).join().orElseThrow();
+        var captured = EventIndexBackfillCheckpoint.decode(storedCheckpoint.value());
+        assertEquals(2, captured.retainedRevisionFloor());
+        assertEquals(1, captured.retainedSequenceFloor());
         assertTrue(new HBaseEventRevisionIndexRepository(stores.records()).read(2, scope).join().isEmpty());
 
         assertOldWriterRejectedWithoutChangingBackfill(fixture, backfill, scope);

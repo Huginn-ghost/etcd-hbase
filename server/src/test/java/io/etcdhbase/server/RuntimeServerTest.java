@@ -8,9 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.core.commit.SnapshotPinManager;
+import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
-import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
+import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.spi.identity.BackendIdentityException;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -377,6 +380,32 @@ class RuntimeServerTest {
     String beyondBound = RuntimeServer.failureDiagnostic(new IOException("sensitive wrapper", failure));
     assertFalse(beyondBound.contains("binding_reason="), beyondBound);
     assertFalse(beyondBound.contains("sensitive"), beyondBound);
+  }
+
+  @Test
+  void classifiesRegistrationFloorFailureWithoutExposingItsMessage() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new IOException(
+            "private-detail",
+            new ExecutionException(
+                "private-cause",
+                new SnapshotPinManager.RegistrationFloorExceeded())));
+
+    assertEquals(M3TableGroupRuntime.StartupFailure.STALE_HISTORY, startup.reason());
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-private", startup));
+    assertTrue(diagnostic.contains("startup_failure=STALE_HISTORY"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
+  @Test
+  void classifiesStartupReadinessTimeoutSeparately() {
+    var startup = M3TableGroupRuntimeStartupFixture.startup(
+        new TimeoutException("private-timeout"));
+
+    assertEquals(M3TableGroupRuntime.StartupFailure.EVENT_HISTORY_READY_TIMEOUT, startup.reason());
+    String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-private", startup));
+    assertTrue(diagnostic.contains("startup_failure=EVENT_HISTORY_READY_TIMEOUT"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
   }
 
   private ObjectNode example() throws Exception {

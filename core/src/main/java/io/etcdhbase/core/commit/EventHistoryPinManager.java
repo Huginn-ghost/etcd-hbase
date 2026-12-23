@@ -164,6 +164,12 @@ public final class EventHistoryPinManager {
     return register(requirement, requirement.sequence(), scope);
   }
 
+  CompletableFuture<Pin> registerBackfill(long revision, long sequence, ByteKey digest,
+      RequestScope scope) {
+    return registry.registerBackfill(revision, sequence, digest, scope)
+        .thenApply(pin -> new EventPin(pin, false));
+  }
+
   /**
    * Protects indexed KV events by revision. Metadata-only sequence floors cannot compact a
    * retained revision; legacy backfill continues to register both independent history bounds.

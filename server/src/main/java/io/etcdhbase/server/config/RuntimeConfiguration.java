@@ -19,12 +19,21 @@ public record RuntimeConfiguration(
     List<SaltProfile> saltProfiles,
     List<TableGroup> tableGroups,
     ResourceBudgets resources,
-    @JsonProperty(required = false) M3AuthenticationConfiguration authentication) {
+    @JsonProperty(required = false) M3AuthenticationConfiguration authentication,
+    @JsonProperty(required = false) HealthListener health) {
   public RuntimeConfiguration {
     listeners = List.copyOf(listeners);
     hbaseProfiles = List.copyOf(hbaseProfiles);
     saltProfiles = List.copyOf(saltProfiles);
     tableGroups = List.copyOf(tableGroups);
+  }
+
+  public RuntimeConfiguration(int schemaVersion, List<Listener> listeners,
+      List<HBaseProfile> hbaseProfiles, List<SaltProfile> saltProfiles,
+      List<TableGroup> tableGroups, ResourceBudgets resources,
+      M3AuthenticationConfiguration authentication) {
+    this(schemaVersion, listeners, hbaseProfiles, saltProfiles, tableGroups, resources,
+        authentication, null);
   }
 
   /** Source-compatible constructor for pre-M5 development configurations. */
@@ -42,6 +51,21 @@ public record RuntimeConfiguration(
       @JsonProperty(required = false) Tls tls) {
     public Listener(String id, String bindHost, int port, String tableGroupId) {
       this(id, bindHost, port, tableGroupId, null);
+    }
+  }
+
+  public record HealthListener(@JsonProperty(required = false) String bindHost, int port) {
+    public HealthListener {
+      if (bindHost == null || bindHost.equals("0.0.0.0")) {
+        bindHost = "0.0.0.0";
+      } else if (bindHost.equals("::") || bindHost.equals("[::]")) {
+        bindHost = "::";
+      } else {
+        bindHost = ListenerAddress.parse(bindHost).connectionName();
+      }
+      if (port < 1 || port > 65_535) {
+        throw new IllegalArgumentException("invalid health listener port");
+      }
     }
   }
 

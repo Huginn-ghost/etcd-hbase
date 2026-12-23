@@ -317,6 +317,39 @@ class SnapshotPinManagerTest {
   }
 
   @Test
+  void backfillUsesAnEligibleShardButCannotRegisterBelowAllAdmissionFloors() {
+    var records = new MemoryRecords();
+    var configuration = new SnapshotPinConfiguration(2, 1, Duration.ofSeconds(20));
+    var manager = open(records, configuration, Clock.systemUTC());
+    try (RequestScope scope = scope()) {
+      manager.advanceRegistrationFloors(3, 4, scope).join();
+      ByteKey identity = activeShardIdentity(records, 0);
+      ByteKey encoded = records.value(SystemRecordType.SNAPSHOT_PIN, identity);
+      var shard = SnapshotPinRecordCodec.decodeShard(encoded);
+      var advanced = shard.update(6, 7, shard.slots());
+      assertTrue(records.compareAndSet(SystemRecordType.SNAPSHOT_PIN, identity,
+          Optional.of(encoded), SnapshotPinRecordCodec.encodeShard(advanced), scope).join());
+
+      var pin = manager.registerBackfill(3, 4, AUTHORIZATION, scope).join();
+      var full = assertInstanceOf(BackendFailure.class,
+          failure(() -> manager.registerBackfill(3, 4, AUTHORIZATION, scope).join()));
+      assertEquals(BackendFailure.Category.RESOURCE_LIMIT, full.category());
+      var protectedBoundary = manager.advanceRegistrationFloors(6, 7, scope).join();
+      assertEquals(1, protectedBoundary.protections().getFirst().shard());
+      assertEquals(3, protectedBoundary.safeRevision());
+      assertEquals(4, protectedBoundary.safeSequence());
+      assertInstanceOf(IllegalStateException.class,
+          failure(() -> manager.registerBackfill(3, 4, AUTHORIZATION, scope).join()));
+      pin.close();
+      pin.releaseCompletion().toCompletableFuture().join();
+      var releasedBoundary = manager.readBoundary(scope).join();
+      assertEquals(6, releasedBoundary.safeRevision());
+      assertEquals(7, releasedBoundary.safeSequence());
+      assertTrue(releasedBoundary.protections().isEmpty());
+    }
+  }
+
+  @Test
   void selectedMetadataDecisionUsesItsOwnSequenceBoundaryAndReference() {
     var records = new MemoryRecords();
     var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofSeconds(2));

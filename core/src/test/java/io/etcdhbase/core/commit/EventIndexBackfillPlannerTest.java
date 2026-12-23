@@ -48,6 +48,40 @@ class EventIndexBackfillPlannerTest {
   }
 
   @Test
+  void startsAfterTheDurableRegistrationFloors() throws Exception {
+    var entries = Map.of(1L, decision(1, 1, true), 2L, decision(2, 2, false),
+        3L, decision(3, 2, true), 4L, decision(4, 3, false), 5L, decision(5, 3, true));
+    try (Fixture fixture = new Fixture(5, 4, 2, entries)) {
+      var result = fixture.plan(new SnapshotGcBoundary(3, 4,
+          java.util.List.of())).join();
+      assertEquals(4, result.firstSequence());
+      assertEquals(3, result.firstBaseRevision());
+      assertEquals(5, result.upperSequence());
+
+      var reopened = EventIndexBackfillCheckpoint.decode(result.encode()).rebindPublication(4, 7);
+      assertEquals(2, reopened.compactRevision());
+      assertEquals(3, reopened.retainedRevisionFloor());
+      assertEquals(4, reopened.retainedSequenceFloor());
+      var retained = Map.of(4L, entries.get(4L), 5L, entries.get(5L));
+      EventIndexBackfillCapture.verifyBoundaries(reopened,
+          sequence -> CompletableFuture.completedFuture(retained.get(sequence))).join();
+
+      var skipped = new EventIndexBackfillCheckpoint(4, 7, 5, 5, 5, 3, 3, 4, 2, REGISTRY, 3, 4);
+      assertThrows(CompletionException.class, () -> EventIndexBackfillCapture.verifyBoundaries(skipped,
+          sequence -> CompletableFuture.completedFuture(retained.get(sequence))).join());
+    }
+  }
+
+  @Test
+  void rejectsRegistrationFloorsBeyondTheFinalizedSequence() throws Exception {
+    var entries = Map.of(1L, decision(1, 1, true), 2L, decision(2, 2, false));
+    try (Fixture fixture = new Fixture(2, 2, 1, entries)) {
+      assertThrows(CompletionException.class, () -> fixture.plan(
+          new SnapshotGcBoundary(0, 3, java.util.List.of())).join());
+    }
+  }
+
+  @Test
   void refusesMissingHistoryAndWrongOwner() throws Exception {
     try (Fixture fixture = new Fixture(5, 4, 3, Map.of())) {
       assertThrows(CompletionException.class, () -> fixture.plan().join());
@@ -100,6 +134,10 @@ class EventIndexBackfillPlannerTest {
 
     private CompletableFuture<EventIndexBackfillCheckpoint> plan() {
       return planner.plan(OWNER, NAMESPACE, REGISTRY, scope, budget());
+    }
+
+    private CompletableFuture<EventIndexBackfillCheckpoint> plan(SnapshotGcBoundary floors) {
+      return planner.plan(OWNER, NAMESPACE, REGISTRY, floors, scope, budget());
     }
 
     @Override public void close() { scope.close(); }

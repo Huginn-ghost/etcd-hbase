@@ -989,7 +989,7 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
         throw new IllegalArgumentException("Lease expiry checkpoint exceeds its encoded size limit");
       }
       if (type == SystemRecordType.EVENT_INDEX_BACKFILL_CHECKPOINT
-          && validatedValueLength(row, binding.family()) != EventIndexBackfillCheckpoint.ENCODED_BYTES) {
+          && !EventIndexBackfillCheckpoint.supportsEncodedLength(validatedValueLength(row, binding.family()))) {
         throw new IllegalArgumentException("event backfill checkpoint has an invalid encoded size");
       }
       latest = Optional.of(new SystemRecordEntry(decoded.identity(),

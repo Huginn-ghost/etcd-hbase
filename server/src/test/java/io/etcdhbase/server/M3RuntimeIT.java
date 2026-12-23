@@ -2,6 +2,7 @@ package io.etcdhbase.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -19,18 +20,25 @@ import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfiguration;
+import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.AuthenticationScope;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import io.etcdhbase.spi.identity.BackendCredentials;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.ByteArrayInputStream;
+import java.net.BindException;
 import java.net.InetAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -100,6 +108,56 @@ class M3RuntimeIT {
                 Math.toIntExact(LONG_QUERY_DEADLINE.toMillis()), 4 << 20, 4 << 20, 4, 0, RuntimeConfiguration.ResourceBudgets.DEFAULT_MAX_QUEUED_OWNER_MUTATIONS));
         try (var server = RuntimeServer.startM3(configuration, activation)) {
           verifyLongDeadlineWrites(server.boundListeners().getFirst().port());
+        }
+      }
+    }
+  }
+
+  @Test
+  void healthConfigurationStartsWithRuntimeAndRollsBackAnOccupiedPort() throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.start()) {
+      var initialization = initialization(cluster.clientConfiguration()
+          .getInt("hbase.zookeeper.property.clientPort", -1));
+      var source = TableGroupPlanFactory.create(initialization, "local", null);
+      var plan = M3TableGroupPlan.from(source);
+      var scope = new AuthenticationScope(source.tableGroupId(), source.hbaseProfile().id());
+      var activation = activation("1");
+      try (var initializer = new HBaseBackendIdentityProvider(source.identityProviderId(), scope,
+              cluster.clientConfiguration(), HBaseAuthenticators.simpleDevelopment(),
+              (connection, ignored) -> connection.getAdmin().listNamespaces().thenApply(names -> null),
+              1, 1, Duration.ofSeconds(30));
+           var credentials = new BackendCredentials("m3-initializer", new char[0])) {
+        var identity = initializer.authenticate(credentials, scope).toCompletableFuture().get(30, TimeUnit.SECONDS);
+        M3TableGroupInitializer.initializeFresh(plan,
+            "sha256:" + source.fingerprint(), identity, initializer, activation.pinConfiguration());
+
+        var loopback = InetAddress.getByName("127.0.0.1");
+        RuntimeConfiguration configuration;
+        try (var occupied = new ServerSocket(0, 1, loopback)) {
+          int grpcPort;
+          try (var reservation = new ServerSocket(0, 1, loopback)) {
+            grpcPort = reservation.getLocalPort();
+          }
+          try (var input = Files.newInputStream(writeRuntimeConfiguration(initialization, grpcPort))) {
+            configuration = new RuntimeConfigurationLoader().load(input, Map.of(
+                "ETCD_HBASE_HEALTH_BIND_HOST", "127.0.0.1",
+                "ETCD_HBASE_HEALTH_PORT", Integer.toString(occupied.getLocalPort())));
+          }
+          assertThrows(BindException.class, () -> RuntimeServer.startM3(configuration, activation));
+          try (var released = new ServerSocket(grpcPort, 1, loopback)) {
+            assertEquals(grpcPort, released.getLocalPort());
+          }
+        }
+        M3TableGroupRuntimeIT.waitForLeaseExpiry(plan, initializer, identity);
+        try (var server = RuntimeServer.startM3(configuration, activation);
+             var client = HttpClient.newHttpClient()) {
+          assertTrue(server.dataReady());
+          var probe = HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
+              + configuration.health().port() + "/readyz")).timeout(Duration.ofSeconds(5)).build();
+          assertEquals(200, client.send(probe, HttpResponse.BodyHandlers.discarding()).statusCode());
+        }
+        try (var released = new ServerSocket(configuration.health().port(), 1, loopback)) {
+          assertEquals(configuration.health().port(), released.getLocalPort());
         }
       }
     }
