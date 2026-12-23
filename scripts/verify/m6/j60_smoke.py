@@ -26,12 +26,16 @@ from scripts.verify.m6.common import (
     read_bytes_safely,
     read_json_safely,
     require_non_sensitive,
-    sha256_bytes,
     sha256_file,
     write_json_atomic,
 )
 from scripts.verify.m6.orchestrator import CommandResult, CommandRunner, ClusterHandle, SubprocessCommandRunner
-from scripts.verify.m6.schema import validate_environment_manifest, validate_evidence, validate_schema_document
+from scripts.verify.m6.schema import (
+    load_environment_manifest,
+    validate_environment_manifest,
+    validate_evidence,
+    validate_schema_document,
+)
 
 DEFAULT_VALUES = ROOT / "deploy/milvus/values-smoke-template.yaml"
 VALUES_SCHEMA = ROOT / "deploy/milvus/values-external-etcd-kafka.schema.json"
@@ -956,7 +960,7 @@ def _execute_apply(
 
 
 def _live_evidence(
-    manifest: dict[str, Any], manifest_bytes: bytes, case: dict[str, Any], source_commit: str,
+    manifest: dict[str, Any], manifest_sha256: str, case: dict[str, Any], source_commit: str,
     execution_mode: str,
     failure: M6VerificationError | None, cleanup_errors: list[str],
     stage_state: dict[str, bool], duration_ms: int,
@@ -967,7 +971,7 @@ def _live_evidence(
         "schema": "m6-evidence/v1",
         "task": "J60.1",
         "execution_mode": execution_mode,
-        "manifest_sha256": sha256_bytes(manifest_bytes),
+        "manifest_sha256": manifest_sha256,
         "source_commit": source_commit,
         "status": "passed" if passed else "failed",
         "scenarios": [{
@@ -983,7 +987,10 @@ def _live_evidence(
             "table_group_isolated": execution_mode == "live-l3" and stage_state["table_group_isolated"],
         },
     }
-    return validate_evidence(evidence, manifest=manifest, required_scenarios=case["scenario_ids"])
+    return validate_evidence(
+        evidence, manifest=manifest, manifest_sha256=manifest_sha256,
+        required_scenarios=case["scenario_ids"],
+    )
 
 
 def _evidence_notes(execution_mode: str, passed: bool) -> str:
@@ -1006,7 +1013,7 @@ def run_apply(
     manifest: dict[str, Any],
     policy: dict[str, Any],
     case: dict[str, Any],
-    manifest_bytes: bytes,
+    manifest_sha256: str,
     runner: CommandRunner,
     execution_mode: str,
 ) -> dict[str, Any]:
@@ -1021,7 +1028,7 @@ def run_apply(
         arguments, values, manifest, policy, runner, context, live=execution_mode == "live-l3",
     )
     evidence = _live_evidence(
-        manifest, manifest_bytes, case, context.source_commit, execution_mode, failure,
+        manifest, manifest_sha256, case, context.source_commit, execution_mode, failure,
         cleanup_errors, stages, duration_ms,
     )
     write_json_atomic(context.evidence_directory / "evidence-J60.1.json", evidence)
@@ -1032,10 +1039,10 @@ def run_apply(
     return evidence
 
 
-def _offline_evidence(manifest: dict[str, Any], manifest_bytes: bytes, case: dict[str, Any]) -> dict[str, Any]:
+def _offline_evidence(manifest: dict[str, Any], manifest_sha256: str, case: dict[str, Any]) -> dict[str, Any]:
     evidence = {
         "schema": "m6-evidence/v1", "task": "J60.1", "execution_mode": "offline-unit",
-        "manifest_sha256": sha256_bytes(manifest_bytes), "source_commit": manifest["source_commit"],
+        "manifest_sha256": manifest_sha256, "source_commit": manifest["source_commit"],
         "status": "passed", "scenarios": [{
             "id": case["scenario_ids"][0], "usage_ids": [], "case_id": case["scenario_ids"][0],
             "status": "passed", "duration_ms": 0, "metrics": {}, "error_chains": [],
@@ -1044,21 +1051,23 @@ def _offline_evidence(manifest: dict[str, Any], manifest_bytes: bytes, case: dic
         "r10_range_audit": empty_range_audit(), "not_covered": case["not_covered"],
         "cleanup": {"containers_removed": True, "temp_secrets_removed": True, "table_group_isolated": False},
     }
-    return validate_evidence(evidence, manifest=manifest, required_scenarios=case["scenario_ids"])
+    return validate_evidence(
+        evidence, manifest=manifest, manifest_sha256=manifest_sha256,
+        required_scenarios=case["scenario_ids"],
+    )
 
 
-def _load_inputs(arguments: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
+def _load_inputs(arguments: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], str]:
     values, _ = _parse_json_yaml(arguments.values, "values")
     policy, _ = _parse_json_yaml(arguments.network_policy, "network policy")
     case, _ = _parse_json_yaml(arguments.case_file, "case manifest")
     schema = read_json_safely(VALUES_SCHEMA)
     manifest_path = arguments.manifest or DEFAULT_MANIFEST
-    manifest = read_json_safely(manifest_path)
-    manifest_bytes = read_bytes_safely(manifest_path)
+    manifest, manifest_sha256 = load_environment_manifest(manifest_path)
     checked_values, checked_manifest, checked_policy, checked_case = validate_offline_inputs(
         values, manifest, policy, case, schema,
     )
-    return checked_values, checked_manifest, checked_policy, checked_case, manifest_bytes
+    return checked_values, checked_manifest, checked_policy, checked_case, manifest_sha256
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1112,14 +1121,14 @@ def main(argv: list[str] | None = None, *, runner: CommandRunner | None = None) 
             print("j60_smoke: --apply is missing required environment inputs", file=sys.stderr)
             return 2
     try:
-        values, manifest, policy, case, manifest_bytes = _load_inputs(arguments)
+        values, manifest, policy, case, manifest_sha256 = _load_inputs(arguments)
         arguments.kafka_address = values["kafka"]["address"]
         if arguments.apply:
-            evidence = run_apply(arguments, values, manifest, policy, case, manifest_bytes,
+            evidence = run_apply(arguments, values, manifest, policy, case, manifest_sha256,
                                  runner or SubprocessCommandRunner(),
                                  "offline-unit" if runner is not None else "live-l3")
         else:
-            evidence = _offline_evidence(manifest, manifest_bytes, case)
+            evidence = _offline_evidence(manifest, manifest_sha256, case)
         print(json.dumps(evidence, ensure_ascii=False, sort_keys=True))
         return 0
     except ExternalBlockerError as error:

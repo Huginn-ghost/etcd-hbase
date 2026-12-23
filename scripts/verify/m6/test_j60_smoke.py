@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import secrets
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 import time
 import unittest
 from argparse import Namespace
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +31,7 @@ from scripts.verify.m6.j60_smoke import (
     _verify_live_chart,
     _command_output,
     _verify_owned_resources_absent,
+    main,
     run_apply,
     validate_offline_inputs,
 )
@@ -273,11 +276,24 @@ class J60SmokeTests(unittest.TestCase):
                 )
             self.assertFalse(evidence_directory.exists())
 
+    def test_offline_cli_binds_evidence_to_exact_manifest_bytes(self) -> None:
+        raw = json.dumps(self.manifest, indent=3).encode() + b"\n"
+        output = io.StringIO()
+        with RepositoryTemporaryDirectory() as temporary_directory, redirect_stdout(output):
+            manifest_path = Path(temporary_directory) / "manifest.json"
+            manifest_path.write_bytes(raw)
+            self.assertEqual(0, main(["--manifest", str(manifest_path)]))
+        self.assertEqual(sha256_bytes(raw), json.loads(output.getvalue())["manifest_sha256"])
+
     def test_skipped_scenario_is_rejected_as_evidence(self) -> None:
-        evidence = _offline_evidence(self.manifest, json.dumps(self.manifest).encode(), self.case)
+        digest = sha256_bytes(json.dumps(self.manifest).encode())
+        evidence = _offline_evidence(self.manifest, digest, self.case)
         evidence["scenarios"][0]["status"] = "skipped"
         with self.assertRaisesRegex(M6VerificationError, "skipped scenarios"):
-            validate_evidence(evidence, manifest=self.manifest, required_scenarios=self.case["scenario_ids"])
+            validate_evidence(
+                evidence, manifest=self.manifest, manifest_sha256=digest,
+                required_scenarios=self.case["scenario_ids"],
+            )
 
     def test_old_or_reused_table_group_is_rejected(self) -> None:
         manifest = copy.deepcopy(self.manifest)
@@ -362,10 +378,13 @@ class J60SmokeTests(unittest.TestCase):
             arguments.evidence_dir = str(evidence_directory)
             evidence = run_apply(
                 arguments, self.values, self.manifest, self.policy, self.case,
-                json.dumps(self.manifest).encode(), runner, "offline-unit",
+                sha256_bytes(json.dumps(self.manifest).encode()), runner, "offline-unit",
             )
             written = read_json_safely(evidence_directory / "evidence-J60.1.json")
-        validate_evidence(written, manifest=self.manifest, required_scenarios=["J60.1-smoke"])
+        validate_evidence(
+            written, manifest=self.manifest, manifest_sha256=sha256_bytes(json.dumps(self.manifest).encode()),
+            required_scenarios=["J60.1-smoke"],
+        )
         self.assertEqual("offline-unit", evidence["execution_mode"])
         self.assertEqual("passed", evidence["status"])
         self.assertEqual(self.manifest["source_commit"], written["source_commit"])
@@ -419,7 +438,7 @@ class J60SmokeTests(unittest.TestCase):
             runner.run = fail_auth_status
             with self.assertRaisesRegex(M6VerificationError, "configuration update"):
                 run_apply(arguments, values, self.manifest, self.policy, self.case,
-                          json.dumps(self.manifest).encode(), runner, "offline-unit")
+                          sha256_bytes(json.dumps(self.manifest).encode()), runner, "offline-unit")
             self.assertTrue(any("auth-registry" in " ".join(command) for command in runner.commands))
 
     def test_cleanup_failure_is_recorded_and_fails_apply(self) -> None:
@@ -459,7 +478,7 @@ class J60SmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(M6VerificationError, "command failed"):
                 run_apply(
                     arguments, self.values, self.manifest, self.policy, self.case,
-                    json.dumps(self.manifest).encode(), runner, "offline-unit",
+                    sha256_bytes(json.dumps(self.manifest).encode()), runner, "offline-unit",
                 )
             written = read_json_safely(evidence_directory / "evidence-J60.1.json")
         self.assertEqual("failed", written["status"])
