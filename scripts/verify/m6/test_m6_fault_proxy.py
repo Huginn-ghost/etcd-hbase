@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.verify.m6.common import M6VerificationError
 from scripts.verify.m6.fault_proxy import FaultMode, FaultProxy, FaultRule, _ConnectionState
 
 
@@ -151,20 +152,19 @@ class FaultProxyTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(forwarding, timeout=1)
 
     async def test_concurrent_connections_are_drained_on_close(self) -> None:
-        self.proxy = FaultProxy("127.0.0.1", 2379, rule=FaultRule(FaultMode.COUNT_CONNECTIONS))
+        self.proxy = FaultProxy("127.0.0.1", 2379, rule=FaultRule(FaultMode.STALL_MS, 30_000))
         fake_server = FakeServer()
         self.proxy._server = fake_server
         forwarding_tasks = []
         proxy_writers = []
         for _ in range(8):
-            proxy_stream, client = await self._open_stream_pair()
-            task = asyncio.create_task(self.proxy._forward(
-                proxy_stream[0], proxy_stream[1], proxy_stream[1], _ConnectionState()))
+            proxy_stream, _ = await self._open_stream_pair()
+            task = asyncio.create_task(self.proxy._handle_connection(*proxy_stream))
             forwarding_tasks.append(task)
             proxy_writers.append(proxy_stream[1])
-            self.proxy._connections.add(task)
-            self.proxy._writers.add(proxy_stream[1])
-        await self.proxy.close(drain_timeout=0.01)
+        await asyncio.sleep(0)
+        self.assertEqual(8, self.proxy.active_connections)
+        await self.proxy.close(drain_timeout=0.2)
         self.assertTrue(fake_server.closed)
         self.assertTrue(all(task.done() for task in forwarding_tasks))
         self.assertTrue(all(writer.is_closing() for writer in proxy_writers))
@@ -185,25 +185,62 @@ class FaultProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, self.proxy.active_connections)
         forward.assert_awaited_once()
 
-    async def test_close_stays_within_its_deadline_when_stream_close_stalls(self) -> None:
-        self.proxy = FaultProxy("127.0.0.1", 2379)
+    async def test_handler_keeps_writer_and_task_registered_until_close_settles(self) -> None:
+        self.proxy = FaultProxy("127.0.0.1", 2379, rule=FaultRule(FaultMode.DROP_IMMEDIATELY))
         stream, _ = await self._open_stream_pair()
-        self.proxy._writers.add(stream[1])
-        blocked_task = asyncio.create_task(asyncio.sleep(30))
-        self.proxy._connections.add(blocked_task)
-        self.proxy._server = FakeServer()
+        writer = stream[1]
+        waiting = asyncio.Event()
+        closed = asyncio.Event()
+        abort = writer.transport.abort
 
-        async def never_closed(writer) -> None:
-            await asyncio.Event().wait()
+        async def wait_closed() -> None:
+            waiting.set()
+            await closed.wait()
 
-        started = asyncio.get_running_loop().time()
-        with patch.object(FaultProxy, "_await_writer_closed", new=staticmethod(never_closed)):
-            await self.proxy.close(drain_timeout=0.05)
-        elapsed = asyncio.get_running_loop().time() - started
-        self.assertLess(elapsed, 0.2)
-        self.assertTrue(blocked_task.done())
-        self.assertTrue(blocked_task.cancelled())
+        def abort_and_settle() -> None:
+            abort()
+            closed.set()
+
+        with (patch.object(writer, "wait_closed", new=wait_closed),
+              patch.object(writer.transport, "abort", side_effect=abort_and_settle) as abort_call):
+            handler = asyncio.create_task(self.proxy._handle_connection(*stream))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=1)
+                self.assertEqual(1, self.proxy.active_connections)
+                self.assertIn(writer, self.proxy._writers)
+                await asyncio.wait_for(self.proxy.close(drain_timeout=0.2), timeout=1)
+                self.assertTrue(handler.done())
+                self.assertEqual(0, self.proxy.active_connections)
+                self.assertNotIn(writer, self.proxy._writers)
+                abort_call.assert_called()
+            finally:
+                closed.set()
+                await asyncio.wait_for(handler, timeout=1)
+
+    async def test_close_reports_pending_handler_when_stream_close_stalls(self) -> None:
+        self.proxy = FaultProxy("127.0.0.1", 2379, rule=FaultRule(FaultMode.DROP_IMMEDIATELY))
+        stream, _ = await self._open_stream_pair()
+        writer = stream[1]
+        waiting = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def wait_closed() -> None:
+            waiting.set()
+            await closed.wait()
+
+        with patch.object(writer, "wait_closed", new=wait_closed):
+            handler = asyncio.create_task(self.proxy._handle_connection(*stream))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=1)
+                with self.assertRaisesRegex(M6VerificationError, "handlers did not settle"):
+                    await asyncio.wait_for(self.proxy.close(drain_timeout=0.05), timeout=1)
+                self.assertFalse(handler.done())
+                self.assertIn(writer, self.proxy._writers)
+            finally:
+                closed.set()
+                await asyncio.wait_for(handler, timeout=1)
         self.assertEqual(0, self.proxy.active_connections)
+        self.assertFalse(self.proxy._writers)
 
     async def test_listener_start_wires_async_server_without_binding_in_unit_test(self) -> None:
         self.proxy = FaultProxy("127.0.0.1", 2379)

@@ -95,11 +95,9 @@ def classify_range_options(options: Mapping[str, Any]) -> RangeOptionClass:
         return RangeOptionClass.RANGE_COUNT_ONLY_OTHER_REJECTED
     if not range_end:
         return RangeOptionClass.EXACT_GET
-    if range_end == b"\x00":
-        return RangeOptionClass.UNLIMITED_RANGE
-    if not key:
+    if not key and range_end != b"\x00":
         raise M6VerificationError("range start key must not be empty")
-    return RangeOptionClass.LIMITED_RANGE
+    return RangeOptionClass.LIMITED_RANGE if limit > 0 else RangeOptionClass.UNLIMITED_RANGE
 
 
 def empty_range_audit() -> dict[str, int | bool]:

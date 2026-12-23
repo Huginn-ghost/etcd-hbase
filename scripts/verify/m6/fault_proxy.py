@@ -96,6 +96,8 @@ class FaultProxy:
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
+        self._closing_connections: set[asyncio.Task[None]] = set()
+        self._shutdown_deadline: float | None = None
         self._connection_count = 0
         self._closed = False
 
@@ -150,14 +152,13 @@ class FaultProxy:
         upstream_writer: asyncio.StreamWriter | None = None
         try:
             rule = self._rule
-            if rule.mode is FaultMode.DROP_IMMEDIATELY:
+            if self._closed or rule.mode is FaultMode.DROP_IMMEDIATELY:
                 return
             if rule.mode is FaultMode.STALL_MS:
                 await asyncio.sleep((rule.value or 0) / 1000)
-            upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(self.upstream_host, self.upstream_port),
-                timeout=self._connect_timeout,
-            )
+            async with asyncio.timeout(self._connect_timeout):
+                upstream_reader, upstream_writer = await asyncio.open_connection(
+                    self.upstream_host, self.upstream_port)
             self._writers.add(upstream_writer)
             state = _ConnectionState()
             await self._forward_bidirectionally(client_reader, client_writer, upstream_reader,
@@ -165,16 +166,41 @@ class FaultProxy:
         except (ConnectionError, OSError, TimeoutError):
             return
         finally:
-            closing_writers = [client_writer]
-            client_writer.close()
-            self._writers.discard(client_writer)
+            writers = [client_writer]
             if upstream_writer is not None:
-                upstream_writer.close()
-                self._writers.discard(upstream_writer)
-                closing_writers.append(upstream_writer)
-            self._connections.discard(task)
-            await asyncio.gather(*(self._await_writer_closed(writer) for writer in closing_writers),
-                                 return_exceptions=True)
+                writers.append(upstream_writer)
+            self._closing_connections.add(task)
+            try:
+                await self._settle_writers(writers)
+            finally:
+                self._writers.difference_update(writers)
+                self._closing_connections.discard(task)
+                self._connections.discard(task)
+
+    async def _settle_writers(self, writers: list[asyncio.StreamWriter]) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        if self._shutdown_deadline is not None:
+            deadline = min(deadline, self._shutdown_deadline)
+        for writer in writers:
+            writer.close()
+        waits = {asyncio.create_task(self._await_writer_closed(writer)): writer
+                 for writer in writers}
+        pending = set(waits)
+        try:
+            _, pending = await asyncio.wait(pending, timeout=max(0.0, (deadline - loop.time()) / 2))
+            for wait in pending:
+                waits[wait].transport.abort()
+            if pending:
+                _, pending = await asyncio.wait(pending, timeout=max(0.0, deadline - loop.time()))
+            for wait in waits.keys() - pending:
+                wait.result()
+            if pending:
+                raise M6VerificationError("fault proxy connection did not close before its deadline")
+        finally:
+            for wait in pending:
+                waits[wait].transport.abort()
+                wait.cancel()
 
     async def _forward_bidirectionally(self, client_reader: asyncio.StreamReader,
                                        client_writer: asyncio.StreamWriter,
@@ -274,30 +300,30 @@ class FaultProxy:
             raise M6VerificationError("drain timeout must be within 30 seconds")
         self._closed = True
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + drain_timeout
-        graceful_deadline = loop.time() + drain_timeout * 0.5
-        if self._server is not None:
-            self._server.close()
-            await _await_before_deadline([self._server.wait_closed()], graceful_deadline)
-        tasks = tuple(self._connections)
-        if tasks and graceful_deadline > loop.time():
-            _, pending = await asyncio.wait(tasks, timeout=graceful_deadline - loop.time())
-        else:
-            pending = set(tasks)
-        writers = tuple(self._writers)
-        for writer in writers:
+        started = loop.time()
+        deadline = started + drain_timeout
+        self._shutdown_deadline = deadline
+        graceful_deadline = started + drain_timeout * 0.5
+        server = self._server
+        if server is not None:
+            server.close()
+        tasks = set(self._connections)
+        if tasks:
+            await asyncio.wait(tasks, timeout=max(0.0, graceful_deadline - loop.time()))
+        tasks.update(self._connections)
+        for writer in self._writers:
             writer.transport.abort()
-            writer.close()
-        for task in pending:
+        for task in self._connections - self._closing_connections:
             task.cancel()
-        await asyncio.sleep(0)
-        if pending and deadline > loop.time():
-            _, pending = await asyncio.wait(pending, timeout=deadline - loop.time())
-        close_waits = [self._await_writer_closed(writer) for writer in writers]
-        await _await_before_deadline(close_waits, deadline)
-        for task in tasks:
-            if task.done() and not task.cancelled():
-                task.exception()
-        self._writers.clear()
-        self._connections.intersection_update(task for task in tasks if not task.done())
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+            if pending:
+                raise M6VerificationError("fault proxy handlers did not settle before shutdown")
+            for task in tasks:
+                if not task.cancelled():
+                    task.result()
+        if server is not None:
+            pending = await _await_before_deadline([server.wait_closed()], deadline)
+            if pending:
+                raise M6VerificationError("fault proxy listener did not close before shutdown")
         self._server = None

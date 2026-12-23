@@ -8,7 +8,14 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .common import M6VerificationError, read_json_safely, require_non_sensitive
+from .common import (
+    M6VerificationError,
+    parse_json_safely,
+    read_bytes_safely,
+    read_json_safely,
+    require_non_sensitive,
+    sha256_bytes,
+)
 
 SCHEMA_DIRECTORY = Path(__file__).with_name("schemas")
 _FAULT_CHAIN_TASKS = {"J62", "J63.1", "J66.2", "J67"}
@@ -220,15 +227,25 @@ def validate_environment_manifest(manifest: Any) -> dict[str, Any]:
     return checked
 
 
+def load_environment_manifest(path: str | Path) -> tuple[dict[str, Any], str]:
+    """Validate and hash the same manifest bytes read from disk."""
+    raw = read_bytes_safely(path)
+    return validate_environment_manifest(parse_json_safely(raw)), sha256_bytes(raw)
+
+
 def validate_evidence(
     evidence: Any,
     *,
     manifest: Mapping[str, Any] | None = None,
+    manifest_sha256: str | None = None,
     required_scenarios: Iterable[str] = (),
 ) -> dict[str, Any]:
+    """Match a manifest digest obtained from the trusted manifest input."""
     checked = _validate("evidence", evidence)
     if checked["execution_mode"] == "live-l3" and manifest is None:
         raise M6VerificationError("live L3 evidence requires its environment manifest")
+    if (manifest is None) != (manifest_sha256 is None):
+        raise M6VerificationError("evidence validation requires both the manifest and its digest")
     scenario_ids: set[str] = set()
     for scenario in checked["scenarios"]:
         if scenario["id"] in scenario_ids:
@@ -245,6 +262,8 @@ def validate_evidence(
         checked_manifest = validate_environment_manifest(manifest)
         if checked["source_commit"] != checked_manifest["source_commit"]:
             raise M6VerificationError("evidence and manifest source commits do not match")
+        if checked["manifest_sha256"] != manifest_sha256:
+            raise M6VerificationError("evidence and manifest digests do not match")
     return checked
 
 

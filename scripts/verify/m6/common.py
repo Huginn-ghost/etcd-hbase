@@ -117,7 +117,7 @@ def read_bytes_safely(path: str | os.PathLike[str], *, max_bytes: int = MAX_INPU
         raise M6VerificationError("invalid file size limit")
     candidate = path_without_symlinks(path)
     parent_descriptor = _open_parent_directory(candidate)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         _reject_final_symlink(candidate, parent_descriptor)
         descriptor = os.open(candidate.name, flags, dir_fd=parent_descriptor)
@@ -165,7 +165,10 @@ def _reject_nonstandard_number(value: str) -> None:
 
 
 def read_json_safely(path: str | os.PathLike[str], *, max_bytes: int = MAX_INPUT_BYTES) -> Any:
-    raw = read_bytes_safely(path, max_bytes=max_bytes)
+    return parse_json_safely(read_bytes_safely(path, max_bytes=max_bytes))
+
+
+def parse_json_safely(raw: bytes) -> Any:
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys,
                            parse_constant=_reject_nonstandard_number)

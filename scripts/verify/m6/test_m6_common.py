@@ -42,6 +42,7 @@ from scripts.verify.m6.orchestrator import (
     redact_log_bytes,
 )
 from scripts.verify.m6.schema import (
+    load_environment_manifest,
     validate_catalog_coverage,
     validate_environment_manifest,
     validate_evidence,
@@ -215,6 +216,45 @@ class M6CommonTest(unittest.TestCase):
             with self.assertRaises(M6VerificationError):
                 read_bytes_safely(artifact, max_bytes=1)
 
+    def test_safe_read_rejects_non_regular_input_and_closes_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "non-regular"
+            os.mkfifo(path)
+            script = textwrap.dedent("""
+                import errno
+                import os
+                import sys
+                from unittest.mock import patch
+                from scripts.verify.m6.common import M6VerificationError, read_bytes_safely
+
+                open_descriptor = os.open
+                opened = []
+
+                def tracked_open(*args, **kwargs):
+                    descriptor = open_descriptor(*args, **kwargs)
+                    opened.append(descriptor)
+                    return descriptor
+
+                with patch("scripts.verify.m6.common.os.open", side_effect=tracked_open):
+                    try:
+                        read_bytes_safely(sys.argv[1])
+                    except M6VerificationError as error:
+                        assert str(error) == "input must be a regular file"
+                    else:
+                        raise AssertionError("non-regular input was accepted")
+                assert opened
+                for descriptor in set(opened):
+                    try:
+                        os.fstat(descriptor)
+                    except OSError as error:
+                        assert error.errno == errno.EBADF
+                    else:
+                        raise AssertionError("file descriptor leaked")
+                """)
+            result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=5, check=False)
+            self.assertEqual(0, result.returncode, result.stderr)
+
     def test_duplicate_json_keys_and_sensitive_patterns_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             artifact = Path(temporary_directory) / "duplicate.json"
@@ -334,18 +374,38 @@ class M6CommonTest(unittest.TestCase):
             validate_evidence(evidence)
 
     def test_manifest_and_evidence_cannot_be_spliced_across_commits(self) -> None:
-        manifest = make_manifest()
-        evidence = make_evidence()
-        evidence["source_commit"] = "f" * 40
-        with self.assertRaises(M6VerificationError):
-            validate_evidence(evidence, manifest=manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            write_json_atomic(path, make_manifest())
+            manifest, digest = load_environment_manifest(path)
+            evidence = {**make_evidence(), "source_commit": "f" * 40, "manifest_sha256": digest}
+            with self.assertRaisesRegex(M6VerificationError, "source commits do not match"):
+                validate_evidence(evidence, manifest=manifest, manifest_sha256=digest)
 
-    def test_live_l3_evidence_requires_manifest(self) -> None:
-        evidence = make_evidence()
-        evidence["execution_mode"] = "live-l3"
-        with self.assertRaises(M6VerificationError):
-            validate_evidence(evidence)
-        self.assertIs(validate_evidence(evidence, manifest=make_manifest()), evidence)
+    def test_live_l3_evidence_is_bound_to_the_exact_manifest_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            original = make_manifest()
+            write_json_atomic(path, original)
+            manifest, digest = load_environment_manifest(path)
+            evidence = {**make_evidence(), "execution_mode": "live-l3", "manifest_sha256": digest}
+            self.assertEqual(sha256_file(path), digest)
+            self.assertIs(validate_evidence(evidence, manifest=manifest, manifest_sha256=digest),
+                          evidence)
+            with self.assertRaisesRegex(M6VerificationError, "requires its environment manifest"):
+                validate_evidence(evidence)
+            with self.assertRaisesRegex(M6VerificationError, "manifest and its digest"):
+                validate_evidence(evidence, manifest=manifest)
+
+            for modified_bytes in (
+                json.dumps(original).encode(),
+                json.dumps({**original, "run_id": "m6-j61-20261218T080000Z-87654321"}).encode(),
+            ):
+                path.write_bytes(modified_bytes)
+                changed, changed_digest = load_environment_manifest(path)
+                self.assertEqual(manifest["source_commit"], changed["source_commit"])
+                with self.assertRaisesRegex(M6VerificationError, "manifest digests do not match"):
+                    validate_evidence(evidence, manifest=changed, manifest_sha256=changed_digest)
 
     def test_required_scenario_coverage_is_enforced(self) -> None:
         with self.assertRaises(M6VerificationError):
@@ -375,8 +435,10 @@ class M6CommonTest(unittest.TestCase):
             validate_error_chain(chain)
         cases = (
             ({"key": b"k"}, RangeOptionClass.EXACT_GET),
-            ({"key": b"k", "range_end": b"\x00"}, RangeOptionClass.UNLIMITED_RANGE),
-            ({"key": b"k", "range_end": b"z"}, RangeOptionClass.LIMITED_RANGE),
+            ({"key": b"k", "range_end": b"\x00", "limit": 0}, RangeOptionClass.UNLIMITED_RANGE),
+            ({"key": b"k", "range_end": b"z", "limit": 0}, RangeOptionClass.UNLIMITED_RANGE),
+            ({"key": b"k", "range_end": b"\x00", "limit": 1}, RangeOptionClass.LIMITED_RANGE),
+            ({"key": b"k", "range_end": b"z", "limit": 1}, RangeOptionClass.LIMITED_RANGE),
             ({"key": b"k", "count_only": True}, RangeOptionClass.EXACT_COUNT_ONLY),
             ({"key": b"k", "range_end": b"\x00", "limit": 1, "count_only": True},
              RangeOptionClass.RANGE_COUNT_ONLY_LIMIT_1),
@@ -388,7 +450,10 @@ class M6CommonTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(expected, classify_range_options(options))
         audit = audit_range_options([entry[0] for entry in cases])
-        self.assertEqual(7, sum(audit[name] for name in audit if name != "unexpected_total_count_dependency_detected"))
+        self.assertEqual(2, audit["unlimited_range"])
+        self.assertEqual(2, audit["limited_range"])
+        self.assertEqual(len(cases), sum(audit[name] for name in audit
+                                         if name != "unexpected_total_count_dependency_detected"))
 
     def test_namespace_label_is_required_before_write_and_logs_are_bounded(self) -> None:
         runner = FakeCommandRunner()
