@@ -53,4 +53,11 @@ python3 -B scripts/verify/m6/j60_formal.py --values deploy/milvus/values-formal-
   --manifest config/examples/m6/formal-manifest.example.json
 ```
 
-正式 profile 与 Helm Chart 使用不同的字段。完成并验证正式角色、TLS Secret 和 J67 initContainer 的 Chart 映射后，再开放 `--apply`。真实冷启动还需独立隔离环境和可追溯的 J59 制品。
+正式 profile 通过锁定的 Milvus 5.0.30 Chart 渲染为 MixCoord、Proxy、DataNode、QueryNode 和 StreamingNode，并为每个部署注入 J67 initContainer。MixCoord 承载协调逻辑，后续场景仍须验证真实组件注册。以下命令只渲染 Deployment 和配置。
+
+```sh
+python3 -B scripts/verify/m6/j60_formal.py --render-chart \
+  --chart /path/to/milvus-5.0.30.tgz --milvus-namespace temporary-milvus
+```
+
+真实冷启动需要独立隔离环境、可追溯的 J59 制品，以及配置好的 Kafka 管理 CLI。`--apply` 在冷启动前确认随机主题前缀为空，卸载本次 Helm release 后只清理已观察到的本次运行主题。

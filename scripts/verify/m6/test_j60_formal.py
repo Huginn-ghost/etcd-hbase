@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts.verify.m6 import j60_formal
 from scripts.verify.m6.common import M6VerificationError
@@ -78,6 +79,51 @@ class FormalContractTest(unittest.TestCase):
             copy.deepcopy(J60_1_POLICY if policy is None else policy),
             copy.deepcopy(self.case if case is None else case),
         )
+
+    def test_formal_chart_maps_roles_tls_and_probe(self):
+        values, manifest, policy, case = self.validate_contract()
+        inputs = j60_formal.FormalInputs(values, manifest, case, b"", policy)
+        chart = j60_formal._formal_chart_values(inputs, "formal", "isolated-topic")
+        runtime = json.loads(chart["extraConfigFiles"]["user.yaml"])
+        self.assertFalse(chart["etcd"]["enabled"])
+        self.assertEqual("kafka", runtime["mq"]["type"])
+        self.assertEqual("isolated-topic", runtime["msgChannel"]["chanNamePrefix"]["cluster"])
+        self.assertEqual("/etc/etcd-hbase/tls/client.crt", runtime["etcd"]["ssl"]["tlsCert"])
+        for chart_key in ("mixCoordinator", "proxy", "streamingNode", "dataNode", "queryNode"):
+            self.assertEqual(1, chart[chart_key]["replicas"])
+            self.assertEqual({"username", "password"}, {
+                item["valueFrom"]["secretKeyRef"]["key"] for item in chart[chart_key]["extraEnv"]
+            })
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            j60_formal._formal_post_renderer(path, inputs, "formal", "kubectl")
+            configuration = json.loads((path / "kustomization.yaml").read_text())
+            self.assertEqual({f"formal-{name}" for name in j60_formal.REQUIRED_COMPONENTS}, {
+                patch["target"]["name"] for patch in configuration["patches"]
+            })
+            for patch in configuration["patches"]:
+                self.assertEqual("wait-for-etcd-hbase-data", json.loads(patch["patch"])[0]["value"][0]["name"])
+
+    def test_existing_topic_prefix_blocks_formal_install(self):
+        runner = FixedRunner(0)
+        state = SimpleNamespace(topic_prefix="owned-run", release_attempted=False)
+        with patch.object(j60_formal, "_list_kafka_topics", return_value=["owned-run-topic"]):
+            with self.assertRaisesRegex(M6VerificationError, "already exists"):
+                j60_formal._deploy_formal_milvus(SimpleNamespace(), None, runner, state, time.monotonic() + 5)
+        self.assertFalse(state.release_attempted)
+        self.assertEqual([], runner.commands)
+
+    def test_failed_release_uninstall_preserves_kafka_topics(self):
+        arguments = SimpleNamespace(helm_bin="helm", context="temporary", milvus_namespace="test")
+        runner = FixedRunner(1)
+        state = SimpleNamespace(
+            release_attempted=True, release="formal", topic_prefix="owned-run",
+            total_deadline=time.monotonic() + 5, cleanup_failed=False,
+        )
+        with patch.object(j60_formal, "_cleanup_kafka_topics") as cleanup:
+            j60_formal._cleanup_release(arguments, runner, state)
+            cleanup.assert_not_called()
+        self.assertTrue(state.cleanup_failed)
 
     def test_formal_template_and_j60_1_policy_pass_offline_contract(self):
         values, manifest, policy, case = self.validate_contract()
