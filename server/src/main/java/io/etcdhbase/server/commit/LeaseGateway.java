@@ -223,14 +223,18 @@ public final class LeaseGateway {
         return;
       }
       submitLeaseWorker("grant", worker, () -> {
+        String phase = "retain_input";
         try {
-          retainInput(scope, account, request.getSerializedSize());
-          if (request.getSerializedSize() > maximumEtcdRequestBytes) {
+          int requestBytes = request.getSerializedSize();
+          retainInput(scope, account, requestBytes);
+          phase = "request_size";
+          if (requestBytes > maximumEtcdRequestBytes) {
             throw new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT);
           }
+          phase = "grant";
           beginGrant(request, observer, scope, authToken, account, terminal, drained);
         } catch (BackendFailure | RuntimeException rejected) {
-          debugLeaseGatewayFailure("admission", rejected);
+          debugLeaseGatewayFailure(phase, rejected);
           drained.complete(null);
           signalError(scope, observer, terminal, rejected);
         } catch (Error fatal) {

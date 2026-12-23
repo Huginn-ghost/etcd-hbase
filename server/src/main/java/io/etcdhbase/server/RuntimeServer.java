@@ -1,5 +1,6 @@
 package io.etcdhbase.server;
 
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.core.lease.LeaseTimeSource;
 import io.etcdhbase.grpc.service.AuthService;
@@ -543,6 +544,13 @@ public final class RuntimeServer implements AutoCloseable {
     Class<?> deepestClass = causes.getLast().getClass();
     String causeName = classes.contains(deepestClass.getName())
         ? deepestClass.getSimpleName() : "unknown";
+    String backendCategory = causes.stream()
+        .filter(BackendFailure.class::isInstance)
+        .map(BackendFailure.class::cast)
+        .map(BackendFailure::category)
+        .findFirst()
+        .map(category -> " backend_category=" + category.name())
+        .orElse("");
     String identityReason = causes.stream()
         .filter(BackendIdentityException.class::isInstance)
         .map(BackendIdentityException.class::cast)
@@ -565,7 +573,7 @@ public final class RuntimeServer implements AutoCloseable {
         .orElse("");
     String category = startup.isPresent() ? "startup" : failureCategory(failure, causes);
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + identityReason + startupFailure + bindingReason + " category=" + category;
+        + backendCategory + identityReason + startupFailure + bindingReason + " category=" + category;
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {

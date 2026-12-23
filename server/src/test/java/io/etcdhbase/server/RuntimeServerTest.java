@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
@@ -34,6 +35,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class RuntimeServerTest {
+  @Test
+  void failureDiagnosticIncludesBackendCategoryWithoutCauseMessage() {
+    var failure = new IOException("private wrapper", new BackendFailure(
+        BackendFailure.Category.RESOURCE_LIMIT, new IllegalStateException("private detail")));
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+    assertTrue(diagnostic.contains("backend_category=RESOURCE_LIMIT"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
   @Test
   void failureDiagnosticRetainsOnlyBoundedThrowableClassNames() {
     IOException root = new IOException("private host and path");
