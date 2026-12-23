@@ -573,7 +573,29 @@ public final class RuntimeServer implements AutoCloseable {
         .orElse("");
     String category = startup.isPresent() ? "startup" : failureCategory(failure, causes);
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + backendCategory + identityReason + startupFailure + bindingReason + " category=" + category;
+        + backendCategory + identityReason + startupFailure + bindingReason
+        + (backendCategory.isEmpty() ? "" : startupGuardPath(causes)) + " category=" + category;
+  }
+
+  private static String startupGuardPath(List<Throwable> causes) {
+    for (Throwable cause : causes.reversed()) {
+      var frames = new ArrayList<String>();
+      for (StackTraceElement frame : cause.getStackTrace()) {
+        String className = frame.getClassName();
+        String method = frame.getMethodName();
+        if (className.length() > 160 || method.length() > 80
+            || !className.matches("io\\.etcdhbase\\.[A-Za-z0-9_$.]+")
+            || !method.matches("[A-Za-z0-9_$]+|<init>|<clinit>")) {
+          continue;
+        }
+        frames.add(className + "." + method);
+        if (frames.size() == 6) break;
+      }
+      if (!frames.isEmpty()) {
+        return " guard_site=" + frames.getFirst() + " guard_path=" + String.join("<", frames);
+      }
+    }
+    return "";
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {
