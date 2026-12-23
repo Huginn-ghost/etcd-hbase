@@ -1,0 +1,18 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J60.2",
+  "scenario_ids": [
+    "J60.2-j55-empty-table-group-active",
+    "J60.2-j51-auth-registry-bound",
+    "J60.2-etcd-members-healthy-and-no-alarms",
+    "J60.2-distributed-milvus-cold-start",
+    "J60.2-global-key-path-crud",
+    "J60.2-no-kafka-client-or-config",
+    "J60.2-kafka-egress-denied"
+  ],
+  "not_covered": [
+    "public temporary L3 does not establish target-environment acceptance",
+    "J60.2 does not replace J61-J66 business-consumer scenario coverage",
+    "production scale, performance, long-duration stability and M7 failure tests"
+  ]
+}

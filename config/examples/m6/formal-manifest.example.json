@@ -1,0 +1,30 @@
+{
+  "schema": "m6-environment-manifest/v1",
+  "run_id": "m6-j60.2-example-replace-before-use",
+  "scope": "public-temporary-l3",
+  "source_commit": "0000000000000000000000000000000000000000",
+  "worktree_clean": true,
+  "etcd_hbase": {
+    "package_or_image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "replica_count": 3,
+    "history_layout": "SEPARATE_HISTORY_TABLE",
+    "salt_profile_id": "crc32-bucket-v1",
+    "auth_mode": "SECURE_PASSWORD_ADAPTER",
+    "tls_enabled": true,
+    "read_cache_enabled": false,
+    "cluster_id": "42",
+    "table_group_id": "j60-formal-isolated-example"
+  },
+  "milvus": {
+    "version": "v3.0.1",
+    "source_commit": "658cbd16899bb715a17d4d6f727531a376678ca6",
+    "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "topology": "distributed",
+    "tso_patch_applied": false,
+    "tso_patch_id": "none",
+    "etcd_client_version": "v3.5.23"
+  },
+  "kafka": {"image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "mode": "kraft"},
+  "hbase": {"mode": "temporary-secure-hbase", "version": "2.6.6-hadoop3"},
+  "etcdctl_version": "v3.5.23"
+}

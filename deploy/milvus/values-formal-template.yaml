@@ -1,0 +1,124 @@
+{
+  "etcd": {
+    "use": {"embed": false},
+    "endpoints": ["https://etcd-hbase-data.example.invalid:2379"],
+    "auth": {
+      "enabled": true,
+      "secretName": "milvus-etcd-auth",
+      "usernameKey": "username",
+      "passwordKey": "password"
+    },
+    "tls": {
+      "enabled": true,
+      "secretName": "milvus-etcd-client-tls",
+      "caKey": "ca.crt",
+      "certKey": "client.crt",
+      "keyKey": "client.key",
+      "serverName": "etcd-hbase-data.example.invalid",
+      "certificateSans": ["etcd-hbase-data.example.invalid", "*.etcd-hbase-data.example.invalid"]
+    },
+    "rootPath": "milvus-formal-isolated",
+    "metaSubPath": "meta",
+    "kvSubPath": "kv",
+    "configSubPath": "config",
+    "requestTimeoutMs": 10000,
+    "paginationSize": 100000
+  },
+  "mq": {"type": "kafka"},
+  "kafka": {"address": "kafka.example.invalid:9092"},
+  "networkPolicy": {
+    "etcdHbasePolicyName": "etcd-hbase-no-kafka-egress",
+    "source": "J60.1 deploy/milvus/k8s/networkpolicy-no-kafka-egress.yaml",
+    "kafkaEgressAllowed": false
+  },
+  "etcd_hbase": {
+    "serviceName": "etcd-hbase-data",
+    "namespace": "etcd-hbase",
+    "deploymentName": "etcd-hbase-runtime",
+    "replicaCount": 3,
+    "authMode": "SECURE_PASSWORD_ADAPTER",
+    "image": {
+      "repository": "etcd-hbase.example.invalid/runtime",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "healthcheck": {
+      "configMapName": "etcd-hbase-healthcheck",
+      "mountPath": "/opt/m6",
+      "script": "/opt/m6/scripts/ops/etcd-hbase-healthcheck.sh",
+      "serviceName": "etcd-hbase-data",
+      "probeMode": "ready",
+      "etcdctlVersion": "v3.5.23"
+    },
+    "runtimePath": "/app",
+    "configPath": "/app"
+  },
+  "milvus": {
+    "image": {
+      "tag": "v3.0.1",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "auth": {"enabled": false},
+    "topology": "distributed",
+    "components": {
+      "mixcoord": {"replicas": 1, "serviceName": "milvus-mixcoord", "deploymentNameSuffix": "mixcoord"},
+      "rootcoord": {"replicas": 1, "serviceName": "milvus-rootcoord", "deploymentNameSuffix": "rootcoord"},
+      "datacoord": {"replicas": 1, "serviceName": "milvus-datacoord", "deploymentNameSuffix": "datacoord"},
+      "querycoord": {"replicas": 1, "serviceName": "milvus-querycoord", "deploymentNameSuffix": "querycoord"},
+      "streamingcoord": {"replicas": 1, "serviceName": "milvus-streamingcoord", "deploymentNameSuffix": "streamingcoord"},
+      "streamingnode": {"replicas": 1, "serviceName": "milvus-streamingnode", "deploymentNameSuffix": "streamingnode"},
+      "proxy": {"replicas": 1, "serviceName": "milvus-proxy", "deploymentNameSuffix": "proxy"},
+      "datanode": {"replicas": 1, "serviceName": "milvus-datanode", "deploymentNameSuffix": "datanode"},
+      "querynode": {"replicas": 1, "serviceName": "milvus-querynode", "deploymentNameSuffix": "querynode"}
+    },
+    "initContainers": [
+      {
+        "name": "wait-for-etcd-hbase-data",
+        "image": "m6-healthcheck.example.invalid/j67:verified@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "command": [
+          "/bin/sh", "-ec",
+          "until /opt/m6/scripts/ops/etcd-hbase-healthcheck.sh probe --endpoints https://etcd-hbase-data.example.invalid:2379 --cacert /etc/etcd-hbase/tls/ca.crt --cert /etc/etcd-hbase/tls/client.crt --key /etc/etcd-hbase/tls/client.key --user \"$ETCDHBASE_USER\" --mode ready --etcdctl-bin /usr/local/bin/etcdctl --timeout 5; do sleep 2; done"
+        ],
+        "serviceName": "etcd-hbase-data",
+        "configMapName": "etcd-hbase-healthcheck",
+        "publishNotReadyAddresses": false,
+        "authSecretName": "milvus-etcd-auth",
+        "tlsSecretName": "milvus-etcd-client-tls",
+        "env": [
+          {
+            "name": "ETCDHBASE_USER",
+            "valueFrom": {"secretKeyRef": {"name": "milvus-etcd-auth", "key": "username"}}
+          },
+          {
+            "name": "ETCDCTL_PASSWORD",
+            "valueFrom": {"secretKeyRef": {"name": "milvus-etcd-auth", "key": "password"}}
+          }
+        ],
+        "volumeMounts": [
+          {"name": "etcd-hbase-healthcheck", "mountPath": "/opt/m6", "readOnly": true},
+          {"name": "etcd-hbase-client-tls", "mountPath": "/etc/etcd-hbase/tls", "readOnly": true}
+        ]
+      }
+    ],
+    "healthcheckVolume": {
+      "name": "etcd-hbase-healthcheck",
+      "configMapName": "etcd-hbase-healthcheck",
+      "mountPath": "/opt/m6",
+      "defaultMode": 365,
+      "items": [
+        {"key": "etcd-hbase-healthcheck.sh", "path": "scripts/ops/etcd-hbase-healthcheck.sh"},
+        {"key": "j67_ops.py", "path": "scripts/verify/m6/j67_ops.py"},
+        {"key": "common.py", "path": "scripts/verify/m6/common.py"}
+      ]
+    },
+    "tlsVolume": {
+      "name": "etcd-hbase-client-tls",
+      "secretName": "milvus-etcd-client-tls",
+      "mountPath": "/etc/etcd-hbase/tls",
+      "items": [
+        {"key": "ca.crt", "path": "ca.crt"},
+        {"key": "client.crt", "path": "client.crt"},
+        {"key": "client.key", "path": "client.key"}
+      ]
+    }
+  }
+}
