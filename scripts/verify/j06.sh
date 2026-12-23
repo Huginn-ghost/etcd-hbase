@@ -9,7 +9,12 @@ mkdir -p "$REPORT"
 python3 scripts/verify/j06-source.py "$REPORT"
 python3 scripts/verify/test_j06_source.py
 python3 scripts/verify/test_j06_report.py
-scripts/dev/mvn21.sh -B -ntp -pl server -am -Pj03-wire,j04-hbase-local clean verify > "$REPORT/maven.log" 2>&1 || {
+maven=(scripts/dev/mvn21.sh -B -ntp -pl server -am -Pj03-wire,j04-hbase-local clean verify)
+unit_selector="$(python3 scripts/verify/ci_specialized_units.py j06 J06 "j03-wire,j04-hbase-local" "${UNIT_TEST_PROVIDER:-none}")"
+if [[ -n "$unit_selector" ]]; then
+  maven+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}" > "$REPORT/maven.log" 2>&1 || {
   tail -n 70 "$REPORT/maven.log" >&2
   exit 1
 }

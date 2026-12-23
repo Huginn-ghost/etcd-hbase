@@ -242,6 +242,7 @@ jobs:
     uses: ./.github/workflows/j06.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      unit_test_provider: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' && needs.plan.outputs.unit_test_provider || 'none' }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j07:
@@ -260,6 +261,7 @@ jobs:
     uses: ./.github/workflows/j08.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      unit_test_provider: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' && needs.plan.outputs.unit_test_provider || 'none' }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j09:
@@ -295,6 +297,7 @@ jobs:
     uses: ./.github/workflows/j23.yml
     with:
       maven_preparation_result: ${{ needs.maven-dependencies.result }}
+      unit_test_provider: ${{ github.event_name == 'pull_request' && needs.plan.outputs.stage == '' && needs.plan.outputs.unit_test_provider || 'none' }}
       maven_cache_key: ${{ needs.maven-dependencies.outputs.maven_cache_key }}
 
   j24:

@@ -21,6 +21,21 @@ J05_REQUIRED_UNITS = frozenset({
 })
 
 
+J23_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.core.commit.CommitPublisherTest",
+    "io.etcdhbase.core.commit.CommitOutcomeResolverTest",
+    "io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+    "io.etcdhbase.hbase.codec.CommitDecisionMessagesTest",
+})
+
+EARLY_TASK_PROFILES = {
+    ("j05", "J05"): {"j05-hbase-local"},
+    ("j06", "J06"): {"j03-wire", "j04-hbase-local"},
+    ("j08", "J08"): set(),
+    ("j23", "J23"): {"j23-review-local"},
+}
+
+
 def profile_only_configures_failsafe(profile: ET.Element) -> bool:
     namespace = "{" + MAVEN_XML["m"] + "}"
     if {node.tag.removeprefix(namespace) for node in profile} - {"id", "properties", "build"}:
@@ -67,7 +82,11 @@ def equivalent_unit_profiles(root: Path, profiles: set[str]) -> bool:
 def required_units(root: Path, stage: str, task: str) -> set[str]:
     if stage == "j05":
         return set(J05_REQUIRED_UNITS)
+    if stage == "j23":
+        return set(J23_REQUIRED_UNITS)
     report = runpy.run_path(str(root / "scripts/verify" / f"{stage}-report.py"))
+    if stage in {"j06", "j08"}:
+        return set(report["REQUIRED_UNITS"])
     if stage == "m3":
         return set(report["RUN_TASKS"][task]["units"] or ())
     registry = report["load_registry"](root / "testkit/cases/m4-cases.json")
@@ -79,14 +98,14 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
     if provider not in {"j09", "shared-unit-tests"}:
         return []
     supported = {
-        "j05": {"J05"},
         "m3": {"J28.2", "J30", "J31", "J32", "J33", "J34", "J35"},
         "m4": {"J40", "J41", "J42", "J43", "J44", "J45"},
     }
-    if task not in supported.get(stage, set()):
+    early_profiles = EARLY_TASK_PROFILES.get((stage, task))
+    if early_profiles is None and task not in supported.get(stage, set()):
         return []
-    if task == "J05":
-        expected = {"j05-hbase-local"}
+    if early_profiles is not None:
+        expected = early_profiles
     elif task == "J28.2":
         expected = {"m3-j28-history-public"}
     elif task == "J30":
@@ -109,12 +128,12 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("j05", "m3", "m4"))
+    parser.add_argument("stage", choices=("j05", "j06", "j08", "j23", "m3", "m4"))
     parser.add_argument("task")
     parser.add_argument("profiles")
     parser.add_argument("provider")
     args = parser.parse_args()
-    print(",".join(select_units(ROOT, args.stage, args.task, set(args.profiles.split(",")), args.provider)))
+    print(",".join(select_units(ROOT, args.stage, args.task, set(args.profiles.split(",")) if args.profiles else set(), args.provider)))
 
 
 if __name__ == "__main__":

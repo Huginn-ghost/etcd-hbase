@@ -2032,6 +2032,21 @@ class UnitTestProviderTest(unittest.TestCase):
                     self.assertEqual(task == "J45",
                                      "io.etcdhbase.server.commit.WatchGoInteropTest" in selected)
 
+    def test_early_tasks_select_only_report_units_with_an_equivalent_provider(self):
+        cases = (
+            ("j06", {"j03-wire", "j04-hbase-local"}, 7),
+            ("j08", set(), 7),
+            ("j23", {"j23-review-local"}, 4),
+        )
+        for stage, profiles, count in cases:
+            with self.subTest(stage=stage):
+                task = stage.upper()
+                for provider in ("j09", "shared-unit-tests"):
+                    self.assertEqual(count, len(specialized_units.select_units(ROOT, stage, task, profiles, provider)))
+                self.assertEqual([], specialized_units.select_units(ROOT, stage, task, profiles, "none"))
+                self.assertEqual([], specialized_units.select_units(
+                    ROOT, stage, task, profiles | {"unknown"}, "shared-unit-tests"))
+
     def test_j05_preserves_the_report_units_only_with_complete_provider(self):
         from ci_specialized_units import J05_REQUIRED_UNITS, select_units
 

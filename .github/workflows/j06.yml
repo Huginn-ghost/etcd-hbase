@@ -3,6 +3,10 @@ name: "J06 · 服务配置、请求生命周期与 HBase"
 on:
   workflow_call:
     inputs:
+      unit_test_provider:
+        description: Complete Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -54,4 +58,6 @@ jobs:
         with:
           key: ${{ inputs.maven_cache_key }}
       - name: 验证 J06 配置、取消、资源释放与互通
+        env:
+          UNIT_TEST_PROVIDER: ${{ inputs.unit_test_provider }}
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/j06.sh

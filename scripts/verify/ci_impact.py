@@ -202,7 +202,7 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
 WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
-WATCH_STORAGE_AUDIT = "d94046fe678df5aec9772bd618e38f7015d5ca44"
+WATCH_STORAGE_AUDIT = "1fdbc3db48810db951b52c250a8826129f025654"
 WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
 WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
 WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"

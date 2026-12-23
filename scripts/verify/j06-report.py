@@ -9,15 +9,17 @@ import xml.etree.ElementTree as ET
 
 MODULES = ("protocol", "spi", "core", "hbase", "grpc", "admin", "server")
 
-REQUIRED = {
+REQUIRED_UNITS = {
     "io.etcdhbase.core.request.RequestScopeTest",
     "io.etcdhbase.hbase.connection.HBaseRequestContextTest",
-    "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
     "io.etcdhbase.server.config.RuntimeConfigurationLoaderTest",
     "io.etcdhbase.server.config.RuntimeConfigurationSchemaTest",
     "io.etcdhbase.server.observability.RequestMetricsTest",
     "io.etcdhbase.server.RuntimeServerTest",
     "io.etcdhbase.server.RequestLifecycleTest",
+}
+REQUIRED = REQUIRED_UNITS | {
+    "io.etcdhbase.hbase.probe.LocalHBaseProbeIT",
     "io.etcdhbase.server.GoInteropIT",
 }
 
