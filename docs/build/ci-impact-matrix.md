@@ -33,6 +33,7 @@ merge queue 的 `checks_requested` 事件、`workflow_dispatch` 阶段候选和�
 | `M4LeaseBindingRpcIT` | J41 |
 | `M4LeaseKeepAliveRpcIT` | J42、J43 |
 | `M4LeaseRevokeRpcIT` | J43 |
+| `J47WatchReplayGcIT` | J47 整类，保留真实 HBase 回放和回收检查 |
 | `M4WatchRpcIT` | 同时选择 J46、J47 的普通 PR 由 J47 执行四个登记方法，J46 执行其余方法。单独运行 J46 时仍执行整类。普通 PR 仅修改此测试文件时，J46/J47 承担各自登记的 UT，不另起全模块共享 UT。 |
 | 表 2 中精确登记的 M5 集成测试路径 | 仅对应 M5 任务；多消费者测试取任务并集，仍执行共享单测与必选报告验收 |
 | `core/src/**/io/etcdhbase/core/commit/**` | 全量回退；J57.2 的直接回归由 M5/J52 注册表强制选择，不代表 J57 备份集成验收 |

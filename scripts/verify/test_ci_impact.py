@@ -703,6 +703,7 @@ class FocusedSelectionTest(unittest.TestCase):
             "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
             "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
             "M4WatchRpcIT": ("m4", ["J46", "J47"]),
+            "commit/J47WatchReplayGcIT": ("m4", ["J47"]),
         }
         for name, (group, tasks) in suites.items():
             with self.subTest(suite=name):
