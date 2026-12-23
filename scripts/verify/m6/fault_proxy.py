@@ -48,23 +48,6 @@ class _ConnectionState:
     reset_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
-async def _await_before_deadline(awaitables, deadline: float) -> set[asyncio.Task]:
-    tasks = {asyncio.create_task(awaitable) for awaitable in awaitables}
-    if not tasks:
-        return set()
-    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-    if remaining:
-        _, pending = await asyncio.wait(tasks, timeout=remaining)
-    else:
-        pending = tasks
-    for task in pending:
-        task.cancel()
-    for task in tasks - pending:
-        if not task.cancelled():
-            task.exception()
-    return pending
-
-
 class FaultProxy:
     """Forward TCP byte streams and inject one bounded rule per active flow."""
 
@@ -99,7 +82,8 @@ class FaultProxy:
         self._closing_connections: set[asyncio.Task[None]] = set()
         self._shutdown_deadline: float | None = None
         self._connection_count = 0
-        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
+        self._connection_close_failure: Exception | None = None
 
     @property
     def address(self) -> tuple[str, int]:
@@ -121,14 +105,14 @@ class FaultProxy:
         return self._rule
 
     def set_rule(self, rule: FaultRule) -> None:
-        if self._closed:
+        if self._close_task is not None:
             raise M6VerificationError("fault proxy is closed")
         if not isinstance(rule, FaultRule):
             raise M6VerificationError("fault rule is invalid")
         self._rule = rule
 
     async def start(self) -> FaultProxy:
-        if self._server is not None or self._closed:
+        if self._server is not None or self._close_task is not None:
             raise M6VerificationError("fault proxy cannot be started in its current state")
         self._server = await asyncio.start_server(self._handle_connection, self.host, self.port)
         return self
@@ -152,7 +136,7 @@ class FaultProxy:
         upstream_writer: asyncio.StreamWriter | None = None
         try:
             rule = self._rule
-            if self._closed or rule.mode is FaultMode.DROP_IMMEDIATELY:
+            if self._close_task is not None or rule.mode is FaultMode.DROP_IMMEDIATELY:
                 return
             if rule.mode is FaultMode.STALL_MS:
                 await asyncio.sleep((rule.value or 0) / 1000)
@@ -172,6 +156,10 @@ class FaultProxy:
             self._closing_connections.add(task)
             try:
                 await self._settle_writers(writers)
+            except Exception as error:
+                # The listener callback may finish before close takes its task snapshot.
+                if self._connection_close_failure is None:
+                    self._connection_close_failure = error
             finally:
                 self._writers.difference_update(writers)
                 self._closing_connections.discard(task)
@@ -293,12 +281,21 @@ class FaultProxy:
             pass
 
     async def close(self, *, drain_timeout: float = 2.0) -> None:
-        if self._closed:
-            return
-        if (isinstance(drain_timeout, bool) or not isinstance(drain_timeout, (int, float)) or
-                not math.isfinite(drain_timeout) or not 0 <= drain_timeout <= 30):
-            raise M6VerificationError("drain timeout must be within 30 seconds")
-        self._closed = True
+        if self._close_task is None:
+            if (isinstance(drain_timeout, bool) or not isinstance(drain_timeout, (int, float)) or
+                    not math.isfinite(drain_timeout) or not 0 <= drain_timeout <= 30):
+                raise M6VerificationError("drain timeout must be within 30 seconds")
+            self._close_task = asyncio.create_task(self._finish_close(drain_timeout))
+            self._close_task.add_done_callback(self._observe_close_result)
+        await asyncio.shield(self._close_task)
+
+    @staticmethod
+    def _observe_close_result(task: asyncio.Task[None]) -> None:
+        # The sole caller may be cancelled. A later caller can still await this same outcome.
+        if not task.cancelled():
+            task.exception()
+
+    async def _finish_close(self, drain_timeout: float) -> None:
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + drain_timeout
@@ -323,7 +320,11 @@ class FaultProxy:
                 if not task.cancelled():
                     task.result()
         if server is not None:
-            pending = await _await_before_deadline([server.wait_closed()], deadline)
-            if pending:
-                raise M6VerificationError("fault proxy listener did not close before shutdown")
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await server.wait_closed()
+            except TimeoutError as error:
+                raise M6VerificationError("fault proxy listener did not close before shutdown") from error
         self._server = None
+        if self._connection_close_failure is not None:
+            raise M6VerificationError("fault proxy connection cleanup failed") from self._connection_close_failure
