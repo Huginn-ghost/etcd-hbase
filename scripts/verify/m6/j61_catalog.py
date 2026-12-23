@@ -17,13 +17,15 @@ if str(ROOT) not in sys.path:
 from scripts.verify.m6.audit_client import empty_range_audit, parse_r10_range_summary
 from scripts.verify.m6.common import (
     M6VerificationError,
-    read_bytes_safely,
     read_json_safely,
     require_non_sensitive,
-    sha256_bytes,
     write_json_atomic,
 )
-from scripts.verify.m6.schema import validate_catalog_coverage, validate_environment_manifest, validate_evidence
+from scripts.verify.m6.schema import (
+    load_environment_manifest,
+    validate_catalog_coverage,
+    validate_evidence,
+)
 
 DEFAULT_CASE = ROOT / "testkit/cases/m6/J61.json"
 DEFAULT_MANIFEST = ROOT / "config/examples/m6/smoke-manifest.example.json"
@@ -307,26 +309,13 @@ def validate_r10_consumer_errors(count: Any) -> None:
         raise M6VerificationError("J61 R10 audit detected a revision-filtered Range consumer error")
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise M6VerificationError("J61 manifest contains duplicate JSON keys")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(value: str) -> None:
-    raise M6VerificationError("J61 manifest contains a non-standard JSON number")
-
-
-def _offline_evidence(manifest: Mapping[str, Any], manifest_bytes: bytes, case: Mapping[str, Any]) -> dict[str, Any]:
+def _offline_evidence(manifest: Mapping[str, Any], manifest_sha256: str, case: Mapping[str, Any]) -> dict[str, Any]:
     checked_case = validate_case(dict(case))
     result = {
         "schema": "m6-evidence/v1",
         "task": "J61",
         "execution_mode": "offline-unit",
-        "manifest_sha256": sha256_bytes(manifest_bytes),
+        "manifest_sha256": manifest_sha256,
         "source_commit": manifest["source_commit"],
         "status": "passed",
         "scenarios": [
@@ -346,7 +335,10 @@ def _offline_evidence(manifest: Mapping[str, Any], manifest_bytes: bytes, case: 
         "not_covered": checked_case["not_covered"],
         "cleanup": {"containers_removed": True, "temp_secrets_removed": True, "table_group_isolated": False},
     }
-    return validate_evidence(result, manifest=manifest, manifest_sha256=sha256_bytes(manifest_bytes), required_scenarios=checked_case["scenario_ids"])
+    return validate_evidence(
+        result, manifest=manifest, manifest_sha256=manifest_sha256,
+        required_scenarios=checked_case["scenario_ids"],
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -361,15 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     try:
         case = validate_case(read_json_safely(arguments.case_file))
-        manifest_bytes = read_bytes_safely(arguments.manifest)
-        manifest_value = json.loads(
-            manifest_bytes.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_json_constant,
-        )
-        require_non_sensitive(manifest_value)
-        manifest = validate_environment_manifest(manifest_value)
-        evidence = _offline_evidence(manifest, manifest_bytes, case)
+        manifest, manifest_sha256 = load_environment_manifest(arguments.manifest)
+        evidence = _offline_evidence(manifest, manifest_sha256, case)
         if arguments.evidence_file:
             write_json_atomic(arguments.evidence_file, evidence)
         else:

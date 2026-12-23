@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 
 from scripts.verify.m6.audit_client import empty_range_audit
 from scripts.verify.m6.common import M6VerificationError, read_json_safely
 from scripts.verify.m6.j61_catalog import (
     CATALOG_TASKS,
     DEFAULT_CASE,
+    DEFAULT_MANIFEST,
     compare_recovery_snapshots,
     gc_confirm,
+    main,
     r10_counter_delta,
     validate_case,
     validate_catalog_tables,
@@ -58,6 +66,26 @@ def snapshot() -> dict:
 
 
 class J61CatalogTests(unittest.TestCase):
+    def test_cli_hashes_the_manifest_bytes_used_by_shared_validation(self) -> None:
+        raw = DEFAULT_MANIFEST.read_bytes()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manifest_path = Path(temporary_directory) / "manifest.json"
+            manifest_path.write_bytes(raw)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(0, main(["--manifest", str(manifest_path)]))
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), evidence["manifest_sha256"])
+
+    def test_cli_uses_shared_duplicate_key_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manifest_path = Path(temporary_directory) / "manifest.json"
+            manifest_path.write_text('{"source_commit":"a","source_commit":"b"}', encoding="utf-8")
+            error_output = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(error_output):
+                self.assertEqual(1, main(["--manifest", str(manifest_path)]))
+        self.assertIn("input is not valid UTF-8 JSON", error_output.getvalue())
+
     def test_case_declares_three_independent_complete_catalogs(self) -> None:
         case = catalog_case()
         self.assertEqual(set(CATALOG_TASKS), set(case["catalog_tables"]))

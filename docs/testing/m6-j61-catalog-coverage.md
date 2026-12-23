@@ -1,10 +1,12 @@
-# J61 Catalog 覆盖表与证据约定
+# 1. J61 Catalog 覆盖表与证据约定
 
 本文件定义 RootCoord、DataCoord、QueryCoord 三张互相独立的覆盖表。机器清单位于 `testkit/cases/m6/J61.json`；校验逻辑位于 `scripts/verify/m6/j61_catalog.py`。每张表单独使用 `m6-catalog-coverage/v1`，并绑定同一份 40 位 `source_commit`。不能把一张汇总表拆成三个 scenario 来替代独立表。
 
 每条覆盖记录至少包含 `operation`、`case_id` 和 `status`，完整报告还应提供 `evidence_ref` 与 `notes`。只有 `passed` 可满足完成门槛；`failed`、`not-covered`、`skipped` 或缺项均阻断。覆盖表必须列出来源 commit，现场运行时再与环境清单校验一致。
 
-## J61.1 Root catalog
+## 1.1 J61.1 Root catalog
+
+**表 1：J61.1 Root catalog 覆盖项**
 
 | 操作 | 核验内容 | 使用基线 |
 |---|---|---|
@@ -18,7 +20,9 @@
 | `legacy-tombstone-gc-empty-prefix-walk` | 空集群旧 tombstone 前缀 Walk 成功返回空；value 不被服务端解释为逻辑删除 | U11 |
 | `legacy-snapshot-gc-empty-prefix-walk` | 空集群旧 snapshot 前缀 Walk 成功返回空 | U11 |
 
-## J61.2 Data catalog
+## 1.2 J61.2 Data catalog
+
+**表 2：J61.2 Data catalog 覆盖项**
 
 | 操作 | 核验内容 | 使用基线 |
 |---|---|---|
@@ -32,7 +36,9 @@
 | `gc-confirm-complete-prefix-read` | GcConfirm 对 collection / partition 完整前缀读取后判断空值 | U10 |
 | `gc-confirm-backend-error-returns-false` | 后端读取报错时 GcConfirm 返回 `false`，不得把错误当作空前缀 | U10 |
 
-## J61.3 Query catalog
+## 1.3 J61.3 Query catalog
+
+**表 3：J61.3 Query catalog 覆盖项**
 
 | 操作 | 核验内容 | 使用基线 |
 |---|---|---|
@@ -43,13 +49,13 @@
 | `balance-release` | Balance 后释放 collection，Target 与分配状态收敛 | QueryCoord catalog |
 | `querycoordv2-metakv-prefix-inventory` | 与固定 Milvus v3.0.1 `internal/querycoordv2` 的 MetaKv 前缀清单逐项比对 | J00 固定源码 commit |
 
-## 恢复快照与分页断言
+## 2. 恢复快照与分页断言
 
 协调器重启前后快照字段固定为 collection IDs、partition IDs、segment ID → row count、segment → index status、replica / target 分布。对集合型列表按稳定内容排序再比较；任一对象、segment、行数、索引状态或分布差异均失败。快照必须包含业务 collection、partition、已 Flush 的 segment 和已 Load 的 target，空快照不能作为恢复通过证据。
 
 `WalkWithPrefix` 每页必须按原始 key bytes 升序；`More=true` 必须给出 `lastKey + 0x00`，且后续页首 key 严格大于前页末 key。完整扫描须与调用方预期 key 集合完全一致，以同时发现丢项和重项。成功的空扫描使用单个空终页（`More=false`）。
 
-## R10 与验证边界
+## 3. R10 与验证边界
 
 R10 使用 M6.0 `audit_client.parse_r10_range_summary` 解析运行前后计数并计算差值。计数回退、非零 `range_count_only_other_rejected`、`unexpected_total_count_dependency_detected=true` 或 revision-filtered Range 消费异常均失败。`revision_filtered_range` 请求计数本身不代表异常，须由运行时错误记录关联具体场景判断。
 
