@@ -8,12 +8,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,9 @@ from scripts.verify.m6.common import (
     sha256_bytes,
     write_json_atomic,
 )
+from scripts.verify.m6.j60_smoke import (
+    _cleanup_kafka_topics, _list_kafka_topics, _render_chart_values, _verify_live_chart,
+)
 from scripts.verify.m6.orchestrator import (
     ClusterHandle,
     CommandResult,
@@ -45,10 +50,14 @@ DEFAULT_VALUES = ROOT / "deploy/milvus/values-formal-template.yaml"
 DEFAULT_MANIFEST = ROOT / "config/examples/m6/formal-manifest.example.json"
 DEFAULT_POLICY = ROOT / "deploy/milvus/k8s/networkpolicy-no-kafka-egress.yaml"
 DEFAULT_CASE = ROOT / "testkit/cases/m6/J60.2.json"
-REQUIRED_COMPONENTS = frozenset({
-    "mixcoord", "rootcoord", "datacoord", "querycoord", "streamingcoord",
-    "streamingnode", "proxy", "datanode", "querynode",
-})
+CHART_COMPONENTS = {
+    "mixcoord": "mixCoordinator",
+    "streamingnode": "streamingNode",
+    "proxy": "proxy",
+    "datanode": "dataNode",
+    "querynode": "queryNode",
+}
+REQUIRED_COMPONENTS = frozenset(CHART_COMPONENTS)
 REQUIRED_SCENARIOS = (
     "J60.2-j55-empty-table-group-active",
     "J60.2-j51-auth-registry-bound",
@@ -91,6 +100,7 @@ class ApplyState:
     total_deadline: float
     evidence_directory: Path
     touched_keys: list[tuple[str, str]]
+    topic_prefix: str
     release_attempted: bool = False
     cleanup_failed: bool = False
     table_group_isolated: bool = False
@@ -431,7 +441,7 @@ def _validate_init_container(values: dict[str, Any], endpoints: Sequence[Any], a
     command_text = " ".join(command).lower()
     if "auth-bootstrap" in command_text or "auth-bootstrap" in json.dumps(container).lower():
         raise M6VerificationError("J67 readiness must never probe auth-bootstrap")
-    expected_command = _j67_probe_shell_command(readiness, endpoints, tls)
+    expected_command = _j67_probe_shell_command(readiness, endpoints)
     if command != ["/bin/sh", "-ec", expected_command]:
         raise M6VerificationError("J67 initContainer command differs from the bounded TLS/Auth probe")
     if (container.get("serviceName") != readiness["serviceName"]
@@ -466,15 +476,14 @@ def _validate_init_container(values: dict[str, Any], endpoints: Sequence[Any], a
         raise M6VerificationError("J67 readiness TLS Secret volume is inconsistent")
 
 
-def _j67_probe_shell_command(readiness: Mapping[str, Any], endpoints: Sequence[Any],
-                             tls: Mapping[str, Any]) -> str:
+def _j67_probe_shell_command(readiness: Mapping[str, Any], endpoints: Sequence[Any]) -> str:
     endpoint_list = ",".join(endpoints)
     script = readiness["script"]
     return (
         f'until {script} probe --endpoints {endpoint_list} '
-        f'--cacert /etc/etcd-hbase/tls/{tls["caKey"]} '
-        f'--cert /etc/etcd-hbase/tls/{tls["certKey"]} '
-        f'--key /etc/etcd-hbase/tls/{tls["keyKey"]} '
+        f'--cacert /etc/etcd-hbase/tls/ca.crt '
+        f'--cert /etc/etcd-hbase/tls/client.crt '
+        f'--key /etc/etcd-hbase/tls/client.key '
         '--user "$ETCDHBASE_USER" --mode ready --etcdctl-bin /usr/local/bin/etcdctl --timeout 5; '
         'do sleep 2; done'
     )
@@ -903,17 +912,19 @@ def _j55_status(arguments: argparse.Namespace, inputs: FormalInputs, runner: Com
 
 def _verify_empty_table_group(arguments: argparse.Namespace, inputs: FormalInputs,
                                runner: CommandRunner, deadline: float) -> None:
-    root_path = inputs.values["etcd"]["rootPath"].strip("/")
-    if not root_path:
-        raise M6VerificationError("formal Milvus rootPath must be a bounded non-empty prefix")
     result = _with_password(arguments, lambda: _json_command(
-        runner, _etcdctl(arguments, inputs, "get", root_path, "--prefix", "--write-out=json"), deadline,
+        runner, _etcdctl(arguments, inputs, "get", "", "--from-key", "--count-only",
+                         "--limit=1", "--write-out=json"), deadline,
     ))
-    kvs = result.get("kvs") if isinstance(result, dict) else None
-    if not isinstance(kvs, list):
-        raise M6VerificationError("J55 table-group emptiness query returned an invalid result")
-    if kvs:
-        raise M6VerificationError("J55 table group contains existing Milvus keys")
+    header = result.get("header") if isinstance(result, dict) else None
+    cluster_id = int(inputs.manifest["etcd_hbase"]["cluster_id"])
+    if not isinstance(header, dict) or header.get("cluster_id") != cluster_id:
+        raise M6VerificationError("J55 emptiness query returned an unexpected cluster ID")
+    count = result.get("count", 0)
+    if type(count) is not int or count < 0 or result.get("kvs") or result.get("more"):
+        raise M6VerificationError("J55 table-group emptiness query returned an invalid count")
+    if count:
+        raise M6VerificationError("J55 table group contains existing keys")
 
 
 def _verify_j55_and_isolation(arguments: argparse.Namespace, inputs: FormalInputs,
@@ -1216,7 +1227,7 @@ def _verify_deployment_and_pods(arguments: argparse.Namespace, inputs: FormalInp
 def _wait_for_milvus(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner, deadline: float) -> None:
     components = inputs.values["milvus"]["components"]
     for name in sorted(REQUIRED_COMPONENTS):
-        service = components[name]["serviceName"]
+        service = arguments.release if name == "proxy" else f"{arguments.release}-{name}"
         with ClusterHandle(
             arguments.milvus_namespace, arguments.context, runner,
             kubectl=arguments.kubectl_bin, helm=arguments.helm_bin,
@@ -1262,7 +1273,7 @@ def _wait_for_milvus(arguments: argparse.Namespace, inputs: FormalInputs, runner
 def _pod_component(pod: Any) -> Any:
     metadata = pod.get("metadata", {}) if isinstance(pod, dict) else {}
     labels = metadata.get("labels", {}) if isinstance(metadata, dict) else {}
-    return labels.get("app.kubernetes.io/component") if isinstance(labels, dict) else None
+    return labels.get("component") if isinstance(labels, dict) else None
 
 
 def _pod_instance(pod: Any) -> Any:
@@ -1434,16 +1445,104 @@ def _verify_kafka_egress_denied_all(arguments: argparse.Namespace, inputs: Forma
         _verify_kafka_egress_denied(arguments, inputs, runner, pod_name, deadline)
 
 
+def _formal_chart_values(inputs: FormalInputs, release: str, topic_prefix: str) -> dict[str, Any]:
+    values = inputs.values
+    etcd, milvus = values["etcd"], values["milvus"]
+    health, tls = milvus["healthcheckVolume"], milvus["tlsVolume"]
+    render_profile = {
+        "etcd": {**etcd, "ssl": etcd["tls"], "requestTimeout": etcd["requestTimeoutMs"]},
+        "kafka": values["kafka"],
+        "metastore": {"type": "etcd", "paginationSize": etcd["paginationSize"]},
+        "mq": values["mq"],
+        "milvus": {
+            **milvus,
+            "components": {chart_key: milvus["components"][role]["replicas"]
+                           for role, chart_key in CHART_COMPONENTS.items()},
+        },
+    }
+    chart_values = _render_chart_values(render_profile, release, topic_prefix)
+    config = json.loads(chart_values["extraConfigFiles"]["user.yaml"])
+    mount = tls["mountPath"]
+    config["etcd"]["ssl"].update({
+        "tlsCACert": f"{mount}/ca.crt", "tlsCert": f"{mount}/client.crt", "tlsKey": f"{mount}/client.key",
+    })
+    chart_values["extraConfigFiles"]["user.yaml"] = json.dumps(config)
+    chart_values["volumes"] = [
+        {"name": tls["name"], "secret": {"secretName": tls["secretName"], "items": tls["items"]}},
+        {"name": health["name"], "configMap": {
+            "name": health["configMapName"], "defaultMode": health["defaultMode"], "items": health["items"],
+        }},
+    ]
+    chart_values["volumeMounts"] = [{"name": tls["name"], "mountPath": mount, "readOnly": True}]
+    for chart_key in CHART_COMPONENTS.values():
+        for entry, key in zip(chart_values[chart_key]["extraEnv"], ("usernameKey", "passwordKey"), strict=True):
+            entry["valueFrom"]["secretKeyRef"]["key"] = etcd["auth"][key]
+    return chart_values
+
+
+def _formal_post_renderer(directory: Path, inputs: FormalInputs, release: str, kubectl: str) -> Path:
+    init = inputs.values["milvus"]["initContainers"][0]
+    container = {field: init[field] for field in ("name", "image", "command", "env", "volumeMounts")}
+    patch = [{"op": "add", "path": "/spec/template/spec/initContainers", "value": [container]}]
+    kustomization = {
+        "apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization",
+        "resources": ["rendered.yaml"],
+        "patches": [
+            {
+                "target": {"group": "apps", "version": "v1", "kind": "Deployment", "name": f"{release}-{role}"},
+                "patch": json.dumps(patch),
+            }
+            for role in CHART_COMPONENTS
+        ],
+    }
+    write_json_atomic(directory / "kustomization.yaml", kustomization)
+    script = directory / "post-render"
+    script.write_text(
+        '#!/bin/sh\nset -eu\ncd -- "$(dirname -- "$0")"\ncat > rendered.yaml\n'
+        f'exec {shlex.quote(kubectl)} kustomize .\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    return script
+
+
+@contextmanager
+def _formal_helm_inputs(arguments: argparse.Namespace, inputs: FormalInputs, topic_prefix: str) -> Iterator[list[str]]:
+    _verify_live_chart(arguments.chart)
+    _validate_secret_name(arguments.release, "Milvus release")
+    _validate_secret_name(arguments.milvus_namespace, "Milvus namespace")
+    with tempfile.TemporaryDirectory(prefix="m6-formal-chart-") as directory:
+        path = Path(directory)
+        values = path / "values.json"
+        write_json_atomic(values, _formal_chart_values(inputs, arguments.release, topic_prefix))
+        post_renderer = _formal_post_renderer(path, inputs, arguments.release, arguments.kubectl_bin)
+        yield [
+            arguments.release, str(Path(arguments.chart).resolve()), "--namespace", arguments.milvus_namespace,
+            "--values", str(values), "--post-renderer", str(post_renderer),
+        ]
+
+
+def _render_formal_chart(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner) -> bytes:
+    with _formal_helm_inputs(arguments, inputs, arguments.release) as chart_arguments:
+        return _command_output(runner, [
+            arguments.helm_bin, "template", *chart_arguments,
+        ], time.monotonic() + 60)
+
+
 def _deploy_formal_milvus(arguments: argparse.Namespace, inputs: FormalInputs,
                           runner: CommandRunner, state: ApplyState, deadline: float) -> None:
-    state.release_attempted = True
-    _command_output(runner, [
-        arguments.helm_bin, "upgrade", "--install", state.release,
-        str(ClusterHandle._chart_path(arguments.chart)), "--kube-context", arguments.context,
-        "--namespace", arguments.milvus_namespace, "--values", str(Path(arguments.values).absolute()),
-        "--wait", "--timeout", f"{max(1, int(deadline - time.monotonic()))}s",
-    ], deadline)
+    if _list_kafka_topics(runner, arguments, state.topic_prefix, deadline):
+        raise M6VerificationError("the formal Kafka topic prefix already exists")
+    with _formal_helm_inputs(arguments, inputs, state.topic_prefix) as chart_arguments:
+        state.release_attempted = True
+        _command_output(runner, [
+            arguments.helm_bin, "upgrade", "--install", *chart_arguments,
+            "--kube-context", arguments.context,
+            "--wait", "--timeout", f"{max(1, int(deadline - time.monotonic()))}s",
+        ], deadline)
     _wait_for_milvus(arguments, inputs, runner, deadline)
+    if not _list_kafka_topics(runner, arguments, state.topic_prefix, deadline):
+        raise M6VerificationError("Milvus did not create a topic in the formal run's Kafka namespace")
 
 
 def _read_etcd_value(runner: CommandRunner, arguments: argparse.Namespace, inputs: FormalInputs, key: str, deadline: float) -> bytes | None:
@@ -1454,7 +1553,10 @@ def _read_etcd_value(runner: CommandRunner, arguments: argparse.Namespace, input
         response = json.loads(result)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise M6VerificationError("etcd key read returned invalid JSON") from error
-    kvs = response.get("kvs") if isinstance(response, dict) else None
+    header = response.get("header") if isinstance(response, dict) else None
+    if not isinstance(header, dict) or header.get("cluster_id") != int(inputs.manifest["etcd_hbase"]["cluster_id"]):
+        raise M6VerificationError("exact etcd read returned an unexpected cluster ID")
+    kvs = response.get("kvs", [])
     if not isinstance(kvs, list) or len(kvs) > 1:
         raise M6VerificationError("exact etcd key read returned an invalid result")
     if not kvs:
@@ -1527,6 +1629,7 @@ def _cleanup_release(arguments: argparse.Namespace, runner: CommandRunner, state
             "--namespace", arguments.milvus_namespace, "--wait", "--timeout", "60s",
             "--ignore-not-found",
         ], state.total_deadline)
+        _cleanup_kafka_topics(runner, arguments, state.topic_prefix, state.total_deadline)
     except M6VerificationError:
         state.cleanup_failed = True
 
@@ -1585,6 +1688,8 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
         raise M6VerificationError("service namespace differs from the formal template")
     _require_formal_manifest(inputs)
     _reject_placeholder_digests(inputs)
+    _verify_live_chart(arguments.chart)
+    arguments.kafka_address = inputs.values["kafka"]["address"]
     started = time.monotonic()
     total_deadline = started + arguments.timeout_seconds
     cleanup_reserve = min(90, max(15, arguments.timeout_seconds // 8))
@@ -1594,7 +1699,10 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
         raise M6VerificationError("manifest source commit does not match the live checkout")
     _verify_j59_release(inputs, arguments, runner, operation_deadline)
     evidence_directory = _prepare_evidence_directory(arguments.evidence_dir)
-    state = ApplyState(arguments.release, operation_deadline, total_deadline, evidence_directory, [])
+    state = ApplyState(
+        arguments.release, operation_deadline, total_deadline, evidence_directory, [],
+        f"j60-formal-{secrets.token_hex(16)}",
+    )
     scenarios: list[dict[str, Any]] = []
     failure: M6VerificationError | None = None
     pod_names: list[str] = []
@@ -1666,6 +1774,7 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="run the formal suite in a labeled temporary cluster")
+    parser.add_argument("--render-chart", action="store_true", help="render the formal chart without deploying")
     parser.add_argument("--values", default=str(DEFAULT_VALUES))
     parser.add_argument("--manifest")
     parser.add_argument("--network-policy", default=str(DEFAULT_POLICY))
@@ -1696,6 +1805,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--repository")
     parser.add_argument("--kubectl-bin", default="kubectl")
     parser.add_argument("--helm-bin", default="helm")
+    parser.add_argument("--kafka-topics-bin", default="kafka-topics.sh")
+    parser.add_argument("--kafka-command-config")
     return parser
 
 
@@ -1703,10 +1814,13 @@ def main(argv: list[str] | None = None, *, runner: CommandRunner | None = None) 
     arguments = _parser().parse_args(argv)
     try:
         inputs = _load_inputs(arguments)
+        if arguments.render_chart:
+            if arguments.apply or not arguments.chart or not arguments.milvus_namespace:
+                raise M6VerificationError("--render-chart requires --chart and --milvus-namespace without --apply")
+            sys.stdout.buffer.write(_render_formal_chart(arguments, inputs, runner or SubprocessCommandRunner()))
+            return 0
         if arguments.apply:
-            raise ExternalBlockerError(
-                "live J60.2 requires a verified chart adapter for the formal topology and J67 init probe"
-            )
+            evidence = run_apply(arguments, inputs, runner or SubprocessCommandRunner())
         else:
             evidence = _offline_evidence(inputs)
             if arguments.evidence_file:

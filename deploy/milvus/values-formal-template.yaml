@@ -61,12 +61,8 @@
     "topology": "distributed",
     "components": {
       "mixcoord": {"replicas": 1, "serviceName": "milvus-mixcoord", "deploymentNameSuffix": "mixcoord"},
-      "rootcoord": {"replicas": 1, "serviceName": "milvus-rootcoord", "deploymentNameSuffix": "rootcoord"},
-      "datacoord": {"replicas": 1, "serviceName": "milvus-datacoord", "deploymentNameSuffix": "datacoord"},
-      "querycoord": {"replicas": 1, "serviceName": "milvus-querycoord", "deploymentNameSuffix": "querycoord"},
-      "streamingcoord": {"replicas": 1, "serviceName": "milvus-streamingcoord", "deploymentNameSuffix": "streamingcoord"},
       "streamingnode": {"replicas": 1, "serviceName": "milvus-streamingnode", "deploymentNameSuffix": "streamingnode"},
-      "proxy": {"replicas": 1, "serviceName": "milvus-proxy", "deploymentNameSuffix": "proxy"},
+      "proxy": {"replicas": 1, "serviceName": "milvus", "deploymentNameSuffix": "proxy"},
       "datanode": {"replicas": 1, "serviceName": "milvus-datanode", "deploymentNameSuffix": "datanode"},
       "querynode": {"replicas": 1, "serviceName": "milvus-querynode", "deploymentNameSuffix": "querynode"}
     },
