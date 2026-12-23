@@ -206,6 +206,8 @@ class MemberListGatewayTest {
       RecordingObserver observer = fixture.call(false, Optional.empty(), scope);
 
       observer.requireFailure(Status.Code.UNAVAILABLE);
+      assertEquals("member directory capability is not enabled",
+          Status.fromThrowable(observer.failure).getDescription());
       verify(fixture.members, never()).readWithRevision(
           eq(TABLE_GROUP), any(RequestScope.class), any());
       verify(fixture.control, never()).read(any(RequestScope.class));
