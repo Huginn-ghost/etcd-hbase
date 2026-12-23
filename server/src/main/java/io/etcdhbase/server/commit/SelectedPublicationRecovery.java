@@ -31,24 +31,31 @@ final class SelectedPublicationRecovery {
   static CompletableFuture<Void> resumeIfPending(CommitControlStore control,
       InvocationRepository invocations, CommitFinalizer finalizer,
       CommitOwnerService.OwnerToken owner, Clock clock, RequestScope scope) {
-    return validateWorkerAdmission(control, owner, scope).thenCompose(admitted -> admitted
-        ? resumeFromControl(control, invocations, finalizer, owner, clock, scope)
-        : unavailable());
+    return resumeIfPending(control, invocations, finalizer, owner, clock, scope,
+        BackupWriterTicket.Kind.EVENT_BACKFILL, BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
+  }
+
+  static CompletableFuture<Void> resumeIfPending(CommitControlStore control,
+      InvocationRepository invocations, CommitFinalizer finalizer,
+      CommitOwnerService.OwnerToken owner, Clock clock, RequestScope scope,
+      BackupWriterTicket.Kind workerKind, String workerName) {
+    return validateWorkerAdmission(control, owner, scope, workerKind, workerName).thenCompose(admitted ->
+        admitted ? resumeFromControl(control, invocations, finalizer, owner, clock, scope) : unavailable());
   }
 
   private static CompletableFuture<Boolean> validateWorkerAdmission(
-      CommitControlStore control, CommitOwnerService.OwnerToken owner, RequestScope scope) {
+      CommitControlStore control, CommitOwnerService.OwnerToken owner, RequestScope scope,
+      BackupWriterTicket.Kind workerKind, String workerName) {
     Optional<BackupWriterTicket> inherited = scope.backupWriterTicket();
     if (inherited.isEmpty()) return CompletableFuture.completedFuture(true);
     BackupWriterTicket ticket = inherited.orElseThrow();
     Optional<String> tableGroupId = control.tableGroupId();
-    if (ticket.kind() != BackupWriterTicket.Kind.EVENT_BACKFILL || tableGroupId.isEmpty()) {
+    if (ticket.kind() != workerKind || tableGroupId.isEmpty()) {
       return CompletableFuture.completedFuture(false);
     }
     String tableGroup = tableGroupId.orElseThrow();
     UUID expectedTicketId = BackupWriterTicketGuard.workerTicketId(tableGroup, owner,
-        BackupWriterTicket.Kind.EVENT_BACKFILL,
-        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
+        workerKind, workerName);
     if (!ticket.ticketId().equals(expectedTicketId)
         || !ticket.tableGroupId().equals(tableGroup)) {
       return CompletableFuture.completedFuture(false);

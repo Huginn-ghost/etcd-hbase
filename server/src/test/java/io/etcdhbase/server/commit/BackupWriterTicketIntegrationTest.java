@@ -449,6 +449,25 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void gcWorkersFinishPendingPublicationUsingItsOwnTicket() {
+    for (var kind : List.of(BackupWriterTicket.Kind.GC, BackupWriterTicket.Kind.PHYSICAL_GC)) {
+      var fixture = new SelectedLeaseRecoveryFixture(0);
+      var owner = fixture.originalOwner;
+      String workerName = kind == BackupWriterTicket.Kind.GC
+          ? "gc-checkpoint" : "physical-gc-maintenance";
+      Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
+      try (var scope = RequestScope.withoutDeadline()) {
+        BackupWriterTicketGuard.runForWorker(fixture.control, "table-group", owner, kind,
+            workerName, scope, admitted -> SelectedPublicationRecovery.resumeIfPending(
+                fixture.control, fixture.invocations, fixture.finalizer, owner, clock, admitted,
+                kind, workerName)).join();
+        assertFinalizedAndDrained(fixture.control.state.get());
+        assertEquals(List.of(BackupWriterTicket.Kind.LEASE_RENEWAL), fixture.finalizationKinds);
+      }
+    }
+  }
+
+  @Test
   void eventBackfillRetryFinalizesPublicationLeftPendingByUnknownOutcome() {
     var fixture = new SelectedLeaseRecoveryFixture(1, 1);
     var owner = fixture.originalOwner;
