@@ -3,6 +3,10 @@ name: "J04 · HBase 认证、令牌与 ACL 访问"
 on:
   workflow_call:
     inputs:
+      unit_test_provider:
+        description: Complete Java unit-test provider required by the CI summary.
+        type: string
+        default: none
       maven_preparation_result:
         description: Result of the shared Maven preparation job.
         required: true
@@ -54,4 +58,6 @@ jobs:
         with:
           key: ${{ inputs.maven_cache_key }}
       - name: Verify real HBase Kerberos, delegation token, custom DIGEST and ACL operations
+        env:
+          UNIT_TEST_PROVIDER: ${{ inputs.unit_test_provider }}
         run: ETCD_HBASE_JDK21_HOME="$JAVA_HOME" scripts/verify/hbase-probe.sh --profile public-local

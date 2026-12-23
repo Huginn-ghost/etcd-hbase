@@ -2035,6 +2035,8 @@ class UnitTestProviderTest(unittest.TestCase):
 
     def test_early_tasks_select_only_report_units_with_an_equivalent_provider(self):
         cases = (
+            ("j03", {"j03-wire"}, 1),
+            ("j04", {"j04-hbase-local"}, 6),
             ("j06", {"j03-wire", "j04-hbase-local"}, 7),
             ("j08", set(), 7),
             ("j23", {"j23-review-local"}, 4),
@@ -2043,7 +2045,10 @@ class UnitTestProviderTest(unittest.TestCase):
             with self.subTest(stage=stage):
                 task = stage.upper()
                 for provider in ("j09", "shared-unit-tests"):
-                    self.assertEqual(count, len(specialized_units.select_units(ROOT, stage, task, profiles, provider)))
+                    selected = specialized_units.select_units(ROOT, stage, task, profiles, provider)
+                    self.assertEqual(count, len(selected))
+                    if stage == "j03":
+                        self.assertEqual(["!*"], selected)
                 self.assertEqual([], specialized_units.select_units(ROOT, stage, task, profiles, "none"))
                 self.assertEqual([], specialized_units.select_units(
                     ROOT, stage, task, profiles | {"unknown"}, "shared-unit-tests"))

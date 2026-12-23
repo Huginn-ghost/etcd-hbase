@@ -37,9 +37,14 @@ print("J03 Go module pins verified")
 PY
 "$REPO_ROOT/scripts/dev/go-j03.sh" vet .
 python3 "$REPO_ROOT/scripts/verify/vendor-proto.py" --lock "$REPO_ROOT/protocol/upstream-lock.json" --root "$REPO_ROOT/protocol/src/main/proto"
-"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl server -am clean verify -Pj03-wire \
-  '-Dit.test=LocalHBaseProbeIT,HBaseMaintenanceAlarmStoreIT,GoInteropIT,M5MaintenanceAlarmSourceIT' \
-  -Dfailsafe.failIfNoSpecifiedTests=false
+maven=("$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl server -am clean verify -Pj03-wire
+       '-Dit.test=LocalHBaseProbeIT,HBaseMaintenanceAlarmStoreIT,GoInteropIT,M5MaintenanceAlarmSourceIT'
+       -Dfailsafe.failIfNoSpecifiedTests=false)
+unit_selector="$(python3 "$REPO_ROOT/scripts/verify/ci_specialized_units.py" j03 J03 j03-wire "${UNIT_TEST_PROVIDER:-none}")"
+if [[ -n "$unit_selector" ]]; then
+  maven+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}"
 
 python3 - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
 import json

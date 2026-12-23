@@ -36,9 +36,14 @@ PY
 }
 trap 'record_exit "$?"' EXIT
 python3 -B "$REPO_ROOT/scripts/verify/test_j04_secure_report.py"
-"$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl hbase -am clean verify -Pj04-hbase-local
+maven=("$REPO_ROOT/scripts/dev/mvn21.sh" -B -ntp -pl hbase -am clean verify -Pj04-hbase-local)
+unit_selector="$(python3 "$REPO_ROOT/scripts/verify/ci_specialized_units.py" j04 J04 j04-hbase-local "${UNIT_TEST_PROVIDER:-none}")"
+if [[ -n "$unit_selector" ]]; then
+  maven+=("-Dtest=$unit_selector" -Dsurefire.failIfNoSpecifiedTests=false)
+fi
+"${maven[@]}"
 
-python3 -B - "$REPO_ROOT" "$ARTIFACT_ROOT" <<'PY'
+python3 -B - "$REPO_ROOT" "$ARTIFACT_ROOT" "$unit_selector" <<'PY'
 import hashlib
 import json
 import re
@@ -48,14 +53,21 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-root, artifacts = map(Path, sys.argv[1:])
+root, artifacts = map(Path, sys.argv[1:3])
+focused_units = bool(sys.argv[3])
+sys.path.insert(0, str(root / "scripts/verify"))
+from ci_specialized_units import J04_REQUIRED_UNITS
+from evidence import java_reports
+from j04_secure_report import validate_secure_report
+
+java_reports(root, J04_REQUIRED_UNITS, ("hbase",), report_kinds=("surefire-reports",))
 totals = dict.fromkeys(("tests", "failures", "errors", "skipped"), 0)
 suites = []
 for module in ("spi", "core", "hbase"):
     reports = sorted((root / module / "target/surefire-reports").glob("TEST-*.xml"))
     if module == "hbase":
         reports += sorted((root / module / "target/failsafe-reports").glob("TEST-*.xml"))
-    if not reports:
+    if not reports and (module == "hbase" or not focused_units):
         raise SystemExit("missing J04 test reports for " + module)
     for report in reports:
         suite = ET.parse(report).getroot()
@@ -69,13 +81,6 @@ for module in ("spi", "core", "hbase"):
         suites.append({"file": str(relative), "sha256": hashlib.sha256(report.read_bytes()).hexdigest(), **counts})
         for key, value in counts.items():
             totals[key] += value
-required_authentication_suites = {
-    "HBaseBackendIdentityProviderTest", "KerberosUserContextTest", "DelegationTokenUserTest",
-    "DigestPasswordUserTest", "HBaseAuthenticationProvidersTest", "HBaseAccessVerifiersTest",
-}
-observed_authentication_suites = {Path(suite["file"]).stem.rsplit(".", 1)[-1] for suite in suites}
-if not required_authentication_suites <= observed_authentication_suites:
-    raise SystemExit("missing required J04 authentication suites")
 integration = root / "hbase/target/failsafe-reports/TEST-io.etcdhbase.hbase.probe.LocalHBaseProbeIT.xml"
 if not integration.is_file() or int(ET.parse(integration).getroot().attrib.get("tests", "0")) != 1:
     raise SystemExit("J04 real HBase integration test must execute exactly once")
@@ -84,8 +89,6 @@ secure_integration = root / "hbase/target/failsafe-reports/TEST-io.etcdhbase.hba
 if not secure_integration.is_file():
     raise SystemExit("J04 real secure HBase integration report is required")
 secure_suite = ET.parse(secure_integration).getroot()
-sys.path.insert(0, str(root / "scripts/verify"))
-from j04_secure_report import validate_secure_report
 try:
     validate_secure_report(root)
 except ValueError as failure:
