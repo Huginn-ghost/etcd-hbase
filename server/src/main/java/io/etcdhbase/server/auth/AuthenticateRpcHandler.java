@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -41,12 +42,11 @@ public final class AuthenticateRpcHandler
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(observer, "observer");
     RequestScope scope = Objects.requireNonNull(requestScopes.get(), "request scope");
-    var delivery = new UndeliveredTokenGuard(sessions);
-    var deliveryRegistration = new AtomicReference<RequestScope.ScopedCleanup>();
+    var delivery = new TokenDelivery(sessions);
     if (!scope.startIfOpen(() -> {
       // Issuance includes slot cleanup, so it cannot be a producer that cleanup waits on.
       // The guard owns issuance/delivery; storage adapters track their physical producers.
-      deliveryRegistration.set(scope.registerScopedCleanup(delivery, delivery.cleanupCompletion()));
+      delivery.register(scope);
     })) return;
 
     char[] password = request.getPassword().toCharArray();
@@ -58,12 +58,12 @@ public final class AuthenticateRpcHandler
       try {
         scope.startIfOpen(() -> observer.onError(ErrorProjection.project(invalid)));
       } finally {
-        closeRegistration(deliveryRegistration.get());
+        delivery.closeRegistration();
       }
       return;
     } catch (Error fatal) {
       delivery.issuanceFailed();
-      closeRegistration(deliveryRegistration.get());
+      delivery.closeRegistration();
       throw fatal;
     } finally {
       Arrays.fill(password, '\0');
@@ -79,62 +79,76 @@ public final class AuthenticateRpcHandler
       try {
         scope.startIfOpen(() -> observer.onError(ErrorProjection.project(failure)));
       } finally {
-        closeRegistration(deliveryRegistration.get());
+        delivery.closeRegistration();
       }
       return;
     } catch (Error fatal) {
       credentials.close();
       delivery.issuanceFailed();
-      closeRegistration(deliveryRegistration.get());
+      delivery.closeRegistration();
       throw fatal;
     }
-    issued.whenComplete((token, failure) -> {
-      boolean headerScheduled = false;
-      try {
-        if (failure != null) {
-          delivery.issuanceFailed();
-          scope.startIfOpen(() -> observer.onError(ErrorProjection.project(failure)));
-          return;
-        }
-        AuthSessionService.IssuedToken issuedToken = token;
-        if (issuedToken == null) {
-          delivery.issuanceFailed();
-          scope.startIfOpen(() -> observer.onError(ErrorProjection.project(
-              new NullPointerException("issued token"))));
-          return;
-        }
-        delivery.issued(issuedToken);
-        CompletionStage<Rpc.ResponseHeader> header;
-        try {
-          header = Objects.requireNonNull(headers.apply(scope), "authentication header stage");
-        } catch (RuntimeException headerFailure) {
-          scope.startIfOpen(() -> observer.onError(ErrorProjection.project(headerFailure)));
-          return;
-        }
-        header.whenComplete((value, headerFailure) -> {
-          try {
-            scope.startIfOpen(() -> {
-              if (headerFailure != null || value == null) {
-                observer.onError(ErrorProjection.project(headerFailure != null ? headerFailure
-                    : new NullPointerException("authentication response header")));
-                return;
-              }
-              if (!delivery.startDelivery()) return;
-              observer.onNext(Rpc.AuthenticateResponse.newBuilder()
-                  .setHeader(value).setToken(issuedToken.tokenForResponse()).build());
-              observer.onCompleted();
-            });
-          } finally {
-            closeRegistration(deliveryRegistration.get());
-          }
-        });
-        headerScheduled = true;
+    issued.whenComplete((token, failure) ->
+        onIssued(token, failure, credentials, scope, observer, delivery));
+  }
+
+  private void onIssued(AuthSessionService.IssuedToken token, Throwable failure,
+      BackendCredentials credentials, RequestScope scope,
+      StreamObserver<Rpc.AuthenticateResponse> observer, TokenDelivery delivery) {
+    boolean headerScheduled = false;
+    try {
+      if (failure != null) {
+        delivery.issuanceFailed();
+        scope.startIfOpen(() -> observer.onError(ErrorProjection.project(failure)));
         return;
-      } finally {
-        if (!headerScheduled) closeRegistration(deliveryRegistration.get());
-        credentials.close();
       }
-    });
+      if (token == null) {
+        delivery.issuanceFailed();
+        scope.startIfOpen(() -> observer.onError(ErrorProjection.project(
+            new NullPointerException("issued token"))));
+        return;
+      }
+      delivery.issued(token);
+      headerScheduled = scheduleHeaderDelivery(token, scope, observer, delivery);
+    } finally {
+      if (!headerScheduled) delivery.closeRegistration();
+      credentials.close();
+    }
+  }
+
+  private boolean scheduleHeaderDelivery(AuthSessionService.IssuedToken token,
+      RequestScope scope, StreamObserver<Rpc.AuthenticateResponse> observer,
+      TokenDelivery delivery) {
+    CompletionStage<Rpc.ResponseHeader> header;
+    try {
+      header = Objects.requireNonNull(headers.apply(scope), "authentication header stage");
+    } catch (RuntimeException failure) {
+      scope.startIfOpen(() -> observer.onError(ErrorProjection.project(failure)));
+      return false;
+    }
+    header.whenComplete((value, failure) ->
+        completeHeaderDelivery(token, value, failure, scope, observer, delivery));
+    return true;
+  }
+
+  private void completeHeaderDelivery(AuthSessionService.IssuedToken token,
+      Rpc.ResponseHeader value, Throwable failure, RequestScope scope,
+      StreamObserver<Rpc.AuthenticateResponse> observer, TokenDelivery delivery) {
+    try {
+      scope.startIfOpen(() -> {
+        if (failure != null || value == null) {
+          observer.onError(ErrorProjection.project(failure != null ? failure
+              : new NullPointerException("authentication response header")));
+          return;
+        }
+        if (!delivery.startDelivery()) return;
+        observer.onNext(Rpc.AuthenticateResponse.newBuilder()
+            .setHeader(value).setToken(token.tokenForResponse()).build());
+        observer.onCompleted();
+      });
+    } finally {
+      delivery.closeRegistration();
+    }
   }
 
   private static void closeRegistration(RequestScope.ScopedCleanup registration) {
@@ -143,6 +157,31 @@ public final class AuthenticateRpcHandler
       registration.close();
     } catch (Exception failure) {
       throw new IllegalStateException("unable to close token-delivery guard", failure);
+    }
+  }
+
+  /** Owns the request registration and issued session until delivery or retirement is settled. */
+  private static final class TokenDelivery {
+    private final UndeliveredTokenGuard guard;
+    private final AtomicReference<RequestScope.ScopedCleanup> registration = new AtomicReference<>();
+    private final AtomicBoolean registrationClosed = new AtomicBoolean();
+
+    private TokenDelivery(AuthSessionService sessions) {
+      guard = new UndeliveredTokenGuard(sessions);
+    }
+
+    private void register(RequestScope scope) {
+      registration.set(scope.registerScopedCleanup(guard, guard.cleanupCompletion()));
+    }
+
+    private void issued(AuthSessionService.IssuedToken token) { guard.issued(token); }
+    private void issuanceFailed() { guard.issuanceFailed(); }
+    private boolean startDelivery() { return guard.startDelivery(); }
+
+    private void closeRegistration() {
+      if (registrationClosed.compareAndSet(false, true)) {
+        AuthenticateRpcHandler.closeRegistration(registration.get());
+      }
     }
   }
 
