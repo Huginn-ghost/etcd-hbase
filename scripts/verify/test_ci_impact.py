@@ -1046,7 +1046,7 @@ class FocusedSelectionTest(unittest.TestCase):
                     expected = set(CI_IMPACT.WORKFLOW_GROUPS)
                     if not drift:
                         expected -= CI_IMPACT.WATCH_STORAGE_GROUPS
-                    self.assertEqual(drift, selection["full"])
+                    self.assertEqual(bool(drift), selection["full"])
                     self.assertEqual(expected, set(selection["groups"]))
 
     def test_watch_rpc_it_leaves_unit_tests_to_both_required_tasks(self):
