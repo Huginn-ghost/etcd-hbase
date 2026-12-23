@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import re
 import secrets
 import shutil
 import tempfile
@@ -58,6 +59,11 @@ class FakeCommandRunner:
         self.preexisting_policies: list[dict] = []
         self.preexisting_releases: list[dict] = []
         self.policy_applied = False
+        self.fail_policy_apply = False
+        self.fail_policy_delete = False
+        self.topic_prefix: str | None = None
+        self.topics = {"unrelated-topic"}
+        self.deleted_topics: set[str] = set()
         self.populated = populated
         self.commands: list[list[str]] = []
         self.commit = "a" * 40
@@ -105,10 +111,31 @@ class FakeCommandRunner:
         if argv[0] == "kubectl" and ("apply" in argv or "delete" in argv):
             if "apply" in argv:
                 self.policy_applied = True
+                if self.fail_policy_apply:
+                    return CommandResult(1, b"", b"client timed out after API write")
+            else:
+                if self.fail_policy_delete:
+                    return CommandResult(1, b"", b"delete failed")
+                self.policy_applied = False
             return self._result(b"")
         if argv[0] == "kubectl" and "exec" in argv:
             return self._result(b"")
-        if argv[0] in {"helm", "kafka-topics.sh"} or "MilvusClient" in " ".join(argv):
+        if argv[:2] == ["helm", "upgrade"]:
+            chart = read_json_safely(Path(argv[argv.index("--values") + 1]))
+            config = json.loads(chart["extraConfigFiles"]["user.yaml"])
+            self.topic_prefix = config["msgChannel"]["chanNamePrefix"]["cluster"]
+            self.topics.update({f"{self.topic_prefix}-rootcoord-dml_0", f"{self.topic_prefix}-rootcoord-dml_1"})
+            self.topics.add(f"{self.topic_prefix}other-unrelated-topic")
+        if argv[0] == "kafka-topics.sh":
+            if "--list" in argv:
+                return self._result("\n".join(sorted(self.topics)).encode())
+            if "--delete" in argv:
+                pattern = argv[argv.index("--topic") + 1]
+                self.deleted_topics = {topic for topic in self.topics if re.fullmatch(pattern, topic)}
+                self.topics -= self.deleted_topics
+                return self._result(b"")
+            raise AssertionError("smoke runner must not create unrelated stand-in topics")
+        if argv[0] == "helm" or "MilvusClient" in " ".join(argv):
             return self._result(b"")
         raise AssertionError(f"unhandled command: {argv}")
 
@@ -205,13 +232,14 @@ class J60SmokeTests(unittest.TestCase):
         values["etcd"]["auth"]["enabled"] = True
         values["etcd"]["ssl"]["enabled"] = True
         checked, *_ = validate_offline_inputs(values, self.manifest, self.policy, self.case, self.schema)
-        chart = _render_chart_values(checked, "smoke")
+        chart = _render_chart_values(checked, "smoke", "owned-prefix")
         config = json.loads(chart["extraConfigFiles"]["user.yaml"])
 
         self.assertFalse(chart["etcd"]["enabled"])
         self.assertEqual(values["etcd"]["endpoints"], chart["externalEtcd"]["endpoints"])
         self.assertEqual(values["kafka"]["address"], chart["externalKafka"]["brokerList"])
         self.assertEqual("kafka", config["mq"]["type"])
+        self.assertEqual("owned-prefix", config["msgChannel"]["chanNamePrefix"]["cluster"])
         self.assertEqual(values["metastore"], config["metastore"])
         self.assertEqual(values["etcd"]["requestTimeout"], config["etcd"]["requestTimeout"])
         self.assertTrue(config["etcd"]["ssl"]["enabled"])
@@ -395,10 +423,63 @@ class J60SmokeTests(unittest.TestCase):
         commands = [" ".join(command) for command in runner.commands]
         self.assertTrue(any("--from-key --count-only --limit=1" in command for command in commands))
         self.assertFalse(any("auth-registry" in command for command in commands))
-        self.assertTrue(any("--create --if-not-exists --topic" in command for command in commands))
+        self.assertEqual(
+            {f"{runner.topic_prefix}-rootcoord-dml_0", f"{runner.topic_prefix}-rootcoord-dml_1"},
+            runner.deleted_topics,
+        )
+        self.assertEqual({"unrelated-topic", f"{runner.topic_prefix}other-unrelated-topic"}, runner.topics)
+        uninstall = next(index for index, command in enumerate(commands) if command.startswith("helm uninstall "))
+        delete = next(index for index, command in enumerate(commands) if "--delete --if-exists --topic" in command)
+        self.assertLess(uninstall, delete)
+        self.assertTrue(any("--list" in command for command in commands[delete + 1:]))
         smoke_command = next(command for command in commands if "MilvusClient" in command)
         for operation in ("create_collection", "insert", "flush", "create_index", "load_collection", "search", "drop_collection"):
             self.assertIn(operation, smoke_command)
+
+    def test_policy_apply_failure_still_cleans_up_the_persisted_policy(self) -> None:
+        self.manifest["source_commit"] = "a" * 40
+        self.manifest["worktree_clean"] = True
+        self.values["milvus"]["image"]["digest"] = "sha256:" + "a" * 64
+        self.manifest["milvus"]["image_digest"] = self.values["milvus"]["image"]["digest"]
+        arguments = Namespace(
+            timeout_seconds=300, evidence_dir="", auth_registry_config=None, m3_config=None,
+            chart="", j55_config="j55.json", bootstrap_input="bootstrap.json",
+            bootstrap_operator_config="operator.json", pin_registry="2:16:60000",
+            milvus_uri="http://milvus.example.invalid:19530", milvus_token_env=None,
+            password_env=None, context="temporary-context", namespace="temporary-milvus",
+            etcdctl_bin="etcdctl", etcdctl_ca=None, etcdctl_cert=None, etcdctl_key=None,
+            kafka_topics_bin="kafka-topics.sh", kafka_command_config=None,
+            kafka_address=self.values["kafka"]["address"], helm_bin="helm", kubectl_bin="kubectl",
+            etcd_hbase_deployment="etcd-hbase-runtime", rootcoord_service="milvus-rootcoord",
+            etcd_hbase_namespace="temporary-service",
+            proxy_service="milvus-proxy", network_policy=str(DEFAULT_POLICY),
+            values=str(DEFAULT_VALUES), release=None,
+        )
+        for delete_fails in (False, True):
+            with self.subTest(delete_fails=delete_fails), RepositoryTemporaryDirectory() as temporary_directory:
+                chart = Path(temporary_directory) / "chart"
+                chart.mkdir()
+                evidence_directory = Path(temporary_directory) / "evidence"
+                arguments.chart = str(chart)
+                arguments.evidence_dir = str(evidence_directory)
+                runner = FakeCommandRunner(self.policy)
+                runner.fail_policy_apply = True
+                runner.fail_policy_delete = delete_fails
+                with self.assertRaisesRegex(M6VerificationError, "command failed"):
+                    run_apply(
+                        arguments, self.values, self.manifest, self.policy, self.case,
+                        sha256_bytes(json.dumps(self.manifest).encode()), runner, "offline-unit",
+                    )
+                written = read_json_safely(evidence_directory / "evidence-J60.1.json")
+                self.assertEqual("failed", written["status"])
+                self.assertEqual(not delete_fails, written["cleanup"]["containers_removed"])
+                self.assertEqual(delete_fails, runner.policy_applied)
+                self.assertEqual(delete_fails, "network-policy" in written["scenarios"][0]["notes"])
+                self.assertTrue(any(
+                    command[0] == "kubectl" and "delete" in command and "--ignore-not-found=true" in command
+                    for command in runner.commands
+                ))
+                self.assertFalse(any(command[:2] == ["helm", "upgrade"] for command in runner.commands))
 
     def test_secure_smoke_checks_j51_status_and_rejects_inflight_update(self) -> None:
         self.manifest["etcd_hbase"]["auth_mode"] = "SECURE_PASSWORD_ADAPTER"

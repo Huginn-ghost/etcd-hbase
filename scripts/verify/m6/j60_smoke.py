@@ -587,10 +587,9 @@ def _cleanup_commands(
     runner: CommandRunner,
     arguments: argparse.Namespace,
     release: str,
-    topic: str,
+    topic_prefix: str,
     release_attempted: bool,
-    topic_created: bool,
-    policy_attempted: bool,
+    policy_name: str | None,
     collection_attempted: bool,
     collection: str,
     token_env: str,
@@ -605,21 +604,24 @@ def _cleanup_commands(
             arguments.helm_bin, "uninstall", release, "--kube-context", arguments.context,
             "--namespace", arguments.namespace, "--wait", "--timeout", "60s", "--ignore-not-found",
         ]))
-    if policy_attempted:
+    if policy_name is not None:
         commands.append(("network-policy", [
             arguments.kubectl_bin, "--context", arguments.context, "--namespace", arguments.etcd_hbase_namespace,
-            "delete", "-f", arguments.network_policy, "--ignore-not-found=true",
+            "delete", "networkpolicy", policy_name, "--ignore-not-found=true",
         ]))
-    if topic_created:
-        commands.append(("kafka-topic", [
-            arguments.kafka_topics_bin, "--bootstrap-server", arguments.kafka_address,
-            "--delete", "--topic", topic,
-        ] + (["--command-config", arguments.kafka_command_config] if arguments.kafka_command_config else [])))
     for name, command in commands:
         try:
             _command_output(runner, command, deadline)
         except M6VerificationError:
             errors.append(name)
+    if "milvus-release" in errors:
+        # A release that may still be running can recreate topics.
+        errors.append("kafka-topics")
+    elif release_attempted:
+        try:
+            _cleanup_kafka_topics(runner, arguments, topic_prefix, deadline)
+        except M6VerificationError:
+            errors.append("kafka-topics")
     return errors
 
 
@@ -632,7 +634,7 @@ class ApplyContext:
     source_commit: str
     evidence_directory: Path
     release: str
-    topic: str
+    topic_prefix: str
     collection: str
 
 
@@ -725,11 +727,11 @@ def _prepare_apply_context(
         raise M6VerificationError("manifest source identity does not match the clean checkout")
     evidence_directory = _prepare_evidence_directory(arguments.evidence_dir)
     release = arguments.release or f"j60-smoke-{secrets.token_hex(4)}"
-    topic = f"j60-smoke-{secrets.token_hex(6)}"
+    topic_prefix = f"j60-smoke-{secrets.token_hex(16)}"
     collection_name = f"j60_smoke_{secrets.token_hex(12)}"
     arguments.collection_name = collection_name
     return ApplyContext(token_env, operation_deadline, total_deadline, started_at, source_commit,
-                        evidence_directory, release, topic, collection_name)
+                        evidence_directory, release, topic_prefix, collection_name)
 
 
 def _apply_namespace_preflight(
@@ -744,6 +746,8 @@ def _apply_namespace_preflight(
     deadline = context.operation_deadline
     _verify_namespace(runner, arguments.kubectl_bin, arguments.context, arguments.namespace, deadline)
     _verify_owned_resources_absent(runner, arguments, context, policy["metadata"]["name"], deadline)
+    if _list_kafka_topics(runner, arguments, context.topic_prefix, deadline):
+        raise M6VerificationError("refusing to use an existing smoke Kafka topic prefix")
     pod_labels = _verify_etcd_hbase_namespace(runner, arguments, deadline)
     _verify_j55(runner, arguments, manifest, deadline)
     _verify_auth_registry(runner, arguments, manifest, deadline)
@@ -752,7 +756,6 @@ def _apply_namespace_preflight(
     stages["table_group_isolated"] = True
     _verify_runtime_has_no_queue_dependency(runner, arguments, deadline)
     _apply_and_check_policy(runner, arguments, policy, pod_labels, deadline, stages)
-    _create_temporary_topic(runner, arguments, context, stages)
 
 
 def _verify_owned_resources_absent(
@@ -793,11 +796,12 @@ def _apply_and_check_policy(
     stages: dict[str, bool],
 ) -> None:
     policy_file = str(Path(arguments.network_policy).resolve())
+    # The API server can persist the policy before the client receives its result.
+    stages["policy"] = True
     _command_output(runner, [
         arguments.kubectl_bin, "--context", arguments.context,
         "--namespace", arguments.etcd_hbase_namespace, "apply", "-f", policy_file,
     ], deadline)
-    stages["policy"] = True
     live_policy = _json_command(runner, [
         arguments.kubectl_bin, "--context", arguments.context,
         "--namespace", arguments.etcd_hbase_namespace,
@@ -809,21 +813,41 @@ def _apply_and_check_policy(
     )
 
 
-def _create_temporary_topic(
-    runner: CommandRunner, arguments: argparse.Namespace, context: ApplyContext, stages: dict[str, bool],
-) -> None:
-    stages["topic"] = True
-    command = [
-        arguments.kafka_topics_bin, "--bootstrap-server", arguments.kafka_address,
-        "--create", "--if-not-exists", "--topic", context.topic,
-        "--partitions", "1", "--replication-factor", "1",
-    ]
+def _kafka_command(arguments: argparse.Namespace, *options: str) -> list[str]:
+    command = [arguments.kafka_topics_bin, "--bootstrap-server", arguments.kafka_address, *options]
     if arguments.kafka_command_config:
         command.extend(["--command-config", arguments.kafka_command_config])
-    _command_output(runner, command, context.operation_deadline)
+    return command
 
 
-def _render_chart_values(values: dict[str, Any], release: str) -> dict[str, Any]:
+def _list_kafka_topics(
+    runner: CommandRunner, arguments: argparse.Namespace, topic_prefix: str, deadline: float,
+) -> list[str]:
+    output = _command_text(runner, _kafka_command(arguments, "--list"), deadline)
+    return sorted({
+        name for name in output.splitlines() if re.fullmatch(
+            re.escape(topic_prefix) + r"-[a-zA-Z0-9._-]+", name,
+        )
+    })
+
+
+def _cleanup_kafka_topics(
+    runner: CommandRunner, arguments: argparse.Namespace, topic_prefix: str, deadline: float,
+) -> None:
+    topics = _list_kafka_topics(runner, arguments, topic_prefix, deadline)
+    if not topics:
+        return
+    # Kafka's --topic accepts a regular expression. Delete only the observed exact names.
+    exact_topics = "^(" + "|".join(map(re.escape, topics)) + ")$"
+    _command_output(runner, _kafka_command(arguments, "--delete", "--if-exists", "--topic", exact_topics), deadline)
+    while _list_kafka_topics(runner, arguments, topic_prefix, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise M6VerificationError("Kafka topic deletion was not confirmed")
+        time.sleep(min(1.0, remaining))
+
+
+def _render_chart_values(values: dict[str, Any], release: str, topic_prefix: str) -> dict[str, Any]:
     etcd = values["etcd"]
     milvus = values["milvus"]
     tls = {"enabled": etcd["ssl"]["enabled"]}
@@ -863,6 +887,7 @@ def _render_chart_values(values: dict[str, Any], release: str) -> dict[str, Any]
         "etcd": runtime_etcd,
         "metastore": values["metastore"],
         "mq": values["mq"],
+        "msgChannel": {"chanNamePrefix": {"cluster": topic_prefix}},
         "common": {"security": {"authorizationEnabled": milvus["auth"]["enabled"]}},
     })}
     return chart_values
@@ -907,7 +932,7 @@ def _deploy_smoke_milvus(
     chart = str(ClusterHandle._chart_path(arguments.chart))
     with tempfile.TemporaryDirectory(prefix="m6-milvus-values-") as directory:
         rendered_values = Path(directory) / "values.json"
-        write_json_atomic(rendered_values, _render_chart_values(values, context.release))
+        write_json_atomic(rendered_values, _render_chart_values(values, context.release, context.topic_prefix))
         stages["release"] = True
         _command_output(runner, [
             arguments.helm_bin, "upgrade", "--install", context.release, chart,
@@ -939,7 +964,7 @@ def _execute_apply(
     live: bool,
 ) -> tuple[M6VerificationError | None, list[str], dict[str, bool], int]:
     stage_state = {
-        "policy": False, "release": False, "topic": False, "collection": False,
+        "policy": False, "release": False, "collection": False,
         "table_group_isolated": False,
     }
     cleanup_errors: list[str] = []
@@ -947,12 +972,15 @@ def _execute_apply(
     try:
         _apply_namespace_preflight(arguments, values, manifest, policy, runner, context, stage_state)
         _deploy_smoke_milvus(arguments, values, runner, context, stage_state, live=live)
+        if not _list_kafka_topics(runner, arguments, context.topic_prefix, context.operation_deadline):
+            raise M6VerificationError("Milvus smoke did not create any topics in its Kafka prefix")
     except M6VerificationError as error:
         failure = error
     finally:
         cleanup_errors = _cleanup_commands(
-            runner, arguments, context.release, context.topic, stage_state["release"], stage_state["topic"],
-            stage_state["policy"], stage_state["collection"], context.collection,
+            runner, arguments, context.release, context.topic_prefix, stage_state["release"],
+            policy["metadata"]["name"] if stage_state["policy"] else None,
+            stage_state["collection"], context.collection,
             context.token_env, context.total_deadline,
         )
     duration_ms = int((time.monotonic() - context.started_at) * 1000)
@@ -977,7 +1005,7 @@ def _live_evidence(
         "scenarios": [{
             "id": case["scenario_ids"][0], "usage_ids": [], "case_id": case["scenario_ids"][0],
             "status": "passed" if passed else "failed", "duration_ms": duration_ms, "metrics": {},
-            "error_chains": [], "notes": _evidence_notes(execution_mode, passed),
+            "error_chains": [], "notes": _evidence_notes(execution_mode, passed, cleanup_errors),
         }],
         "r10_range_audit": empty_range_audit(),
         "not_covered": case["not_covered"],
@@ -993,7 +1021,9 @@ def _live_evidence(
     )
 
 
-def _evidence_notes(execution_mode: str, passed: bool) -> str:
+def _evidence_notes(execution_mode: str, passed: bool, cleanup_errors: list[str]) -> str:
+    if cleanup_errors:
+        return "J60.1 cleanup unconfirmed for " + ", ".join(cleanup_errors)
     if not passed:
         return "J60.1 smoke or cleanup failed"
     if execution_mode == "offline-unit":
