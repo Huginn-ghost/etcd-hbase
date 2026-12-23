@@ -1,0 +1,75 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J62",
+  "milvus": {
+    "version": "v3.0.1",
+    "source_commit": "658cbd16899bb715a17d4d6f727531a376678ca6"
+  },
+  "etcd_client_version": "v3.5.23",
+  "scenario_ids": [
+    "J62.1-session-registration-renewal-loss",
+    "J62.2-coordinator-failover-fencing",
+    "J62.3-streaming-resolver-compact-token-rebuild",
+    "J62.4-watchers-cross-pod-reconciliation"
+  ],
+  "scenarios": {
+    "J62.1": {
+      "id": "J62.1-session-registration-renewal-loss",
+      "contract": "atomic-role-registration-shared-lease-and-revoke-or-expiry-prevkv",
+      "coordinator_legacy_roles": ["QueryCoord", "DataCoord", "RootCoord"],
+      "assertions": [
+        "session-id-counter-advances-once",
+        "version-zero-registration-has-one-winner",
+        "role-keys-share-one-lease",
+        "version-key-is-unleased-and-survives-expiry",
+        "keepalive-does-not-advance-business-revision-or-emit-put",
+        "graceful-revoke-and-expiry-delete-with-prevkv-at-one-revision",
+        "ttl-not-found-or-nonpositive-triggers-session-process-exit"
+      ]
+    },
+    "J62.2": {
+      "id": "J62.2-coordinator-failover-fencing",
+      "contract": "one-active-coordinator-and-restored-old-active-is-fenced",
+      "assertions": [
+        "standby-observes-active-delete-and-takes-over",
+        "standby-waits-on-active-key-watch",
+        "exactly-one-active-throughout-transition",
+        "restored-old-active-is-fenced-and-demotes-or-restarts",
+        "takeover-performs-real-ddl-and-query"
+      ]
+    },
+    "J62.3": {
+      "id": "J62.3-streaming-resolver-compact-token-rebuild",
+      "contract": "serializable-list-r-to-watch-r-plus-one-and-rebuild-after-compaction-or-token-refresh",
+      "assertions": [
+        "compact-revision-exceeds-initial-list-revision",
+        "canceled-watch-includes-compact-revision-and-five-layer-error-chain",
+        "milvus-classifies-compact-error-retriable-and-relists",
+        "refreshed-token-rebuilds-watch-without-clearing-healthy-sessions",
+        "resolver-view-equals-authoritative-session-prefix"
+      ]
+    },
+    "J62.4": {
+      "id": "J62.4-watchers-cross-pod-reconciliation",
+      "contract": "proxy-coordinator-and-streaming-watchers-converge-after-cross-pod-disruption",
+      "assertions": [
+        "each-watcher-records-add-delete-and-rewatch-coverage",
+        "each-disruption-overlaps-node-offline-and-online",
+        "each-watcher-view-equals-authoritative-session-prefix",
+        "no-ghost-session-and-no-missing-online-session"
+      ]
+    }
+  },
+  "watchers": ["ProxyWatcher", "QueryCoord", "DataCoord", "StreamingResolver"],
+  "coordinator_legacy_roles": ["QueryCoord", "DataCoord", "RootCoord"],
+  "disruptions": [
+    "delete-one-etcd-pod",
+    "restart-all-etcd-pods",
+    "list-watch-handoff-race"
+  ],
+  "not_covered": [
+    "offline preflight does not execute Milvus, Kafka, HBase, or a real etcd-hbase runtime",
+    "offline observations do not establish session or watcher behavior as passed",
+    "target-environment acceptance requires a real L3 run on the packaged runtime and fixed Milvus v3.0.1"
+  ]
+}
