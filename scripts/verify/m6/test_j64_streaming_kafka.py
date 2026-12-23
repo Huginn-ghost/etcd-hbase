@@ -253,6 +253,25 @@ class J64StreamingKafkaTests(unittest.TestCase):
         with self.assertRaisesRegex(M6VerificationError, "unbounded egress"):
             check_network_policy(policy)
 
+    def test_networkpolicy_endport_ranges_are_checked_for_kafka_overlap(self) -> None:
+        policy = policy_fixture()
+        policy["spec"]["egress"][0]["ports"] = [
+            {"protocol": "TCP", "port": 9000, "endPort": 10000},
+        ]
+        with self.assertRaisesRegex(M6VerificationError, "Kafka broker port"):
+            check_network_policy(policy)
+
+        policy["spec"]["egress"][0]["ports"] = [
+            {"protocol": "TCP", "port": 9300, "endPort": 9400},
+        ]
+        check_network_policy(policy)
+
+        policy["spec"]["egress"][0]["ports"] = [
+            {"protocol": "TCP", "port": 9400, "endPort": 9300},
+        ]
+        with self.assertRaisesRegex(M6VerificationError, "port range is invalid"):
+            check_network_policy(policy)
+
     def test_runtime_process_snapshot_rejects_kafka_environment_config_and_connections(self) -> None:
         baseline = ({"JAVA_HOME": "/usr/lib/jvm"}, [{"logging": {"level": "INFO"}}], [])
         self.assertEqual(1, validate_runtime_snapshot(*baseline)["environment_entries"])
@@ -282,6 +301,22 @@ class J64StreamingKafkaTests(unittest.TestCase):
         )
         self.assertEqual(1, metrics["replicas_inspected"])
         self.assertEqual(1, metrics["config_documents"])
+
+    def test_live_runtime_probe_accepts_resolved_duplicate_ip_endpoints(self) -> None:
+        for endpoints in (
+            ["192.0.2.25:19092"],
+            ["broker-a.invalid:19092", "broker-b.invalid:19092"],
+        ):
+            arguments = Namespace(
+                context="public-temporary", etcd_hbase_namespace="runtime-test",
+                etcd_hbase_deployment="runtime", container="server",
+                config_directory="/etc/etcd-hbase", kafka_endpoint=endpoints,
+                kubectl_bin="kubectl", timeout_seconds=900,
+            )
+            metrics = inspect_runtime_replicas(
+                RuntimeSnapshotCommandRunner(), arguments, deadline=time.monotonic() + 30,
+            )
+            self.assertEqual(1, metrics["replicas_inspected"])
 
     def test_live_runtime_probe_rejects_kafka_environment_before_writing_evidence(self) -> None:
         arguments = Namespace(

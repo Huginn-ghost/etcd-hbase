@@ -325,6 +325,16 @@ def _port_number(port: Any) -> int | None:
     raise M6VerificationError("NetworkPolicy contains a port that cannot be audited")
 
 
+def _port_range(port: Any) -> tuple[int, int]:
+    start = _port_number(port)
+    if type(start) is not int or not 1 <= start <= 65535:
+        raise M6VerificationError("NetworkPolicy port is outside the valid range")
+    end = port.get("endPort", start) if isinstance(port, dict) else start
+    if type(end) is not int or not start <= end <= 65535:
+        raise M6VerificationError("NetworkPolicy port range is invalid")
+    return start, end
+
+
 def check_network_policy(policy: Any) -> None:
     """Reject Kafka ports and unbounded egress from the service's NetworkPolicy."""
     if not isinstance(policy, dict) or policy.get("kind") != "NetworkPolicy":
@@ -346,8 +356,10 @@ def check_network_policy(policy: Any) -> None:
     for rule in rules:
         if not isinstance(rule, dict) or not isinstance(rule.get("ports"), list) or not rule["ports"]:
             raise M6VerificationError("NetworkPolicy contains an unbounded egress rule")
-        if any(_port_number(port) in KAFKA_PORTS for port in rule["ports"]):
-            raise M6VerificationError("NetworkPolicy allows a Kafka broker port")
+        for port in rule["ports"]:
+            start, end = _port_range(port)
+            if any(start <= kafka_port <= end for kafka_port in KAFKA_PORTS):
+                raise M6VerificationError("NetworkPolicy allows a Kafka broker port")
 
 
 def _configuration_contains_kafka(value: Any) -> bool:
@@ -371,18 +383,24 @@ def validate_runtime_snapshot(
         raise M6VerificationError("runtime network snapshot is invalid")
     if any(not isinstance(key, str) or not isinstance(value, str) for key, value in environment.items()):
         raise M6VerificationError("runtime environment snapshot contains invalid entries")
-    configured_endpoints = {
-        endpoint.casefold() for endpoint in kafka_endpoints if isinstance(endpoint, str) and endpoint.strip()
-    }
-    if len(configured_endpoints) != len(kafka_endpoints):
-        raise M6VerificationError("Kafka endpoint inventory contains an invalid value")
+    configured_endpoints: set[str] = set()
+    endpoint_hosts: set[str] = set()
+    for endpoint in kafka_endpoints:
+        host, port = _endpoint_host_port(endpoint)
+        try:
+            canonical_host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            canonical_host = host.casefold()
+        formatted_host = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+        configured_endpoints.add(endpoint.casefold())
+        configured_endpoints.add(f"{formatted_host}:{port}".casefold())
+        endpoint_hosts.update((host.casefold(), canonical_host.casefold()))
     environment_text = " ".join((*environment.keys(), *environment.values()))
     config_text = json.dumps(config_documents, ensure_ascii=False, sort_keys=True)
     if any(_KAFKA_ARTIFACT.search(item) for item in (*environment.keys(), *environment.values())) or any(
         _configuration_contains_kafka(document) for document in config_documents
     ):
         raise M6VerificationError("etcd-hbase process environment or configuration contains a Kafka address")
-    endpoint_hosts = {_endpoint_host_port(endpoint)[0].casefold() for endpoint in configured_endpoints}
     if any(endpoint in environment_text.casefold() or endpoint in config_text.casefold()
            for endpoint in configured_endpoints | endpoint_hosts):
         raise M6VerificationError("etcd-hbase process environment or configuration contains a Kafka endpoint")
