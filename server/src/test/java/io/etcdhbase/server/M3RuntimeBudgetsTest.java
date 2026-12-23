@@ -18,6 +18,27 @@ import org.junit.jupiter.api.Test;
 
 class M3RuntimeBudgetsTest {
   @Test
+  void kvScanBudgetAccommodatesLongMetadataHeadsAndStaysBounded() throws Exception {
+    var reservation = M3MemoryReservations.kvScan(M3MemoryReservations.REQUEST, 16);
+    var limits = new BudgetManager.Limits(1, 1, 1, 1, 1, 1024, reservation.total());
+    var budgets = new BudgetManager(limits, java.util.Map.of("group", limits), limits);
+    try (var scope = RequestScope.withoutDeadline(); var account = budgets.admit("group", scope, reservation)) {
+      var leases = new java.util.ArrayList<BudgetManager.Lease>();
+      try {
+        for (int i = 0; i < 16 * 3; i++) {
+          leases.add(account.tryRetain(BudgetManager.Memory.HEAD, 33_023).orElseThrow());
+        }
+        assertTrue(account.tryRetain(BudgetManager.Memory.HEAD, reservation.heads()).isEmpty());
+      } finally {
+        leases.forEach(BudgetManager.Lease::close);
+      }
+    }
+    assertEquals(0, budgets.snapshot().reservedBytes());
+    assertThrows(IllegalArgumentException.class, () -> M3MemoryReservations.kvScan(M3MemoryReservations.REQUEST, 0));
+    assertThrows(IllegalArgumentException.class, () -> M3MemoryReservations.kvScan(M3MemoryReservations.REQUEST, 4097));
+  }
+
+  @Test
   void m4MinimumAccountsForEveryGroupAndConcurrentLeaseOwner() throws Exception {
     int maximumRequestBytes = 1_572_864;
     var resources = new RuntimeConfiguration.ResourceBudgets(65_536, 2, 30_000,
