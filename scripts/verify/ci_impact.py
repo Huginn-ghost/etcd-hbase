@@ -151,7 +151,7 @@ TASK_SCRIPT_GROUPS = {
     "scripts/verify/j57-backup.sh": frozenset({"j57-backup"}),
 }
 WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
-WATCH_STORAGE_AUDIT = "bd3290b4a6cca082b202542058b9ec989099ec25"
+WATCH_STORAGE_AUDIT = "d94046fe678df5aec9772bd618e38f7015d5ca44"
 WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
 WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
 WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"
@@ -496,6 +496,11 @@ def j57_units_already_covered(root: Path, selection: dict[str, object]) -> bool:
         return False
 
 
+def _workflow_job_blocks(workflow: str) -> dict[str, str]:
+    blocks = re.split(r"(?m)^  ([\w-]+):[ \t]*$", workflow.split("\njobs:\n", 1)[-1])
+    return dict(zip(blocks[1::2], blocks[2::2]))
+
+
 def watch_storage_audit_matches(root: Path) -> bool:
     try:
         diff = subprocess.run(
@@ -512,12 +517,8 @@ def watch_storage_audit_matches(root: Path) -> bool:
     except (OSError, subprocess.CalledProcessError):
         return False
 
-    def jobs(workflow: str) -> dict[str, str]:
-        blocks = re.split(r"(?m)^  ([\w-]+):[ \t]*$", workflow.split("\njobs:\n", 1)[-1])
-        return dict(zip(blocks[1::2], blocks[2::2]))
-
-    audited_jobs = jobs(audited)
-    actual_jobs = jobs(actual)
+    audited_jobs = _workflow_job_blocks(audited)
+    actual_jobs = _workflow_job_blocks(actual)
     return all(group in audited_jobs and audited_jobs[group].rstrip() == actual_jobs.get(group, "").rstrip()
                for group in WATCH_STORAGE_GROUPS)
 

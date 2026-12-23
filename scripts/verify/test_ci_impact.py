@@ -957,6 +957,44 @@ class FocusedSelectionTest(unittest.TestCase):
               patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
             self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
 
+    def test_watch_fragmenter_real_git_falls_back_when_audited_inputs_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.git(root, "init", "--quiet")
+            self.git(root, "config", "user.name", "CI fixture")
+            self.git(root, "config", "user.email", "ci@example.invalid")
+            workflow = root / ".github/workflows/ci.yml"
+            storage = root / "hbase/pom.xml"
+            fragmenter = root / CI_IMPACT.WATCH_FRAGMENTER
+            for file in (workflow, storage, fragmenter):
+                file.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
+            storage.write_text("<project/>\n", encoding="utf-8")
+            fragmenter.write_text("final class WatchResponseFragmenter {}\n", encoding="utf-8")
+            self.git(root, "add", ".")
+            self.git(root, "commit", "--quiet", "-m", "audited inputs")
+            audit = self.git(root, "rev-parse", "HEAD")
+
+            for drift in (False, True):
+                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", audit):
+                    self.git(root, "switch", "--detach", "--quiet", audit)
+                    if drift:
+                        storage.write_text("<project><!-- new input --></project>\n", encoding="utf-8")
+                        self.git(root, "commit", "--quiet", "-am", "advance audited storage input")
+                    base = self.git(root, "rev-parse", "HEAD")
+                    fragmenter.write_text("final class WatchResponseFragmenter { int limit; }\n",
+                                          encoding="utf-8")
+                    self.git(root, "commit", "--quiet", "-am", "modify existing fragmenter")
+                    head = self.git(root, "rev-parse", "HEAD")
+                    self.assertEqual([CI_IMPACT.WATCH_FRAGMENTER],
+                                     CI_IMPACT.git_changed_paths(base, head, root))
+                    selection = CI_IMPACT.classify_event("pull_request", base, head, root)
+                    expected = set(CI_IMPACT.WORKFLOW_GROUPS)
+                    if not drift:
+                        expected -= CI_IMPACT.WATCH_STORAGE_GROUPS
+                    self.assertEqual(drift, selection["full"])
+                    self.assertEqual(expected, set(selection["groups"]))
+
     def test_watch_rpc_it_leaves_unit_tests_to_both_required_tasks(self):
         path = CI_IMPACT.WATCH_RPC_IT
         with (patch.object(CI_IMPACT, "git_changed_paths", return_value=[path]),
