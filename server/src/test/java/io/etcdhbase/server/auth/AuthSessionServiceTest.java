@@ -1021,7 +1021,8 @@ class AuthSessionServiceTest {
       var protector = new AesGcmCredentialEnvelopeProtector(keys, new SecureRandom());
       AuthSessionService auth = service(store, protector, identities, 1);
       request.trackPhysicalProducer(producer);
-      var handler = new AuthenticateRpcHandler(auth, () -> request);
+      var handler = new AuthenticateRpcHandler(auth,
+          ignored -> CompletableFuture.completedFuture(Rpc.ResponseHeader.getDefaultInstance()), () -> request);
       var observerCalled = new AtomicBoolean();
       handler.accept(Rpc.AuthenticateRequest.newBuilder()
           .setName("milvus-service").setPassword("password-1").build(),

@@ -279,9 +279,11 @@ class M5GatewayAuthenticationRpcTest {
 
     try (var keys = keyProvider;
          var authenticateReplica = RpcNode.start(new KvService(),
-             new AuthService(new AuthenticateRpcHandler(sessionsA)));
+             new AuthService(new AuthenticateRpcHandler(sessionsA, ignored ->
+                 CompletableFuture.completedFuture(Rpc.ResponseHeader.newBuilder().setClusterId(1).setMemberId(1).build()))));
          var nonOwnerReplica = RpcNode.start(kv, leaseService,
-             new AuthService(new AuthenticateRpcHandler(sessionsB)))) {
+             new AuthService(new AuthenticateRpcHandler(sessionsB, ignored ->
+                 CompletableFuture.completedFuture(Rpc.ResponseHeader.newBuilder().setClusterId(1).setMemberId(2).build()))))) {
       try {
         String token = AuthGrpc.newBlockingStub(authenticateReplica.channel())
             .withDeadlineAfter(3, TimeUnit.SECONDS)

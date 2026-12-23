@@ -12,20 +12,26 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Adapts the etcd Authenticate RPC to the persistent session service. */
 public final class AuthenticateRpcHandler
     implements BiConsumer<Rpc.AuthenticateRequest, StreamObserver<Rpc.AuthenticateResponse>> {
   private final AuthSessionService sessions;
+  private final Function<RequestScope, CompletionStage<Rpc.ResponseHeader>> headers;
   private final Supplier<RequestScope> requestScopes;
 
-  public AuthenticateRpcHandler(AuthSessionService sessions) {
-    this(sessions, RequestScopeInterceptor::currentScope);
+  public AuthenticateRpcHandler(AuthSessionService sessions,
+      Function<RequestScope, CompletionStage<Rpc.ResponseHeader>> headers) {
+    this(sessions, headers, RequestScopeInterceptor::currentScope);
   }
 
-  AuthenticateRpcHandler(AuthSessionService sessions, Supplier<RequestScope> requestScopes) {
+  AuthenticateRpcHandler(AuthSessionService sessions,
+      Function<RequestScope, CompletionStage<Rpc.ResponseHeader>> headers,
+      Supplier<RequestScope> requestScopes) {
     this.sessions = Objects.requireNonNull(sessions, "sessions");
+    this.headers = Objects.requireNonNull(headers, "headers");
     this.requestScopes = Objects.requireNonNull(requestScopes, "requestScopes");
   }
 
@@ -83,6 +89,7 @@ public final class AuthenticateRpcHandler
       throw fatal;
     }
     issued.whenComplete((token, failure) -> {
+      boolean headerScheduled = false;
       try {
         if (failure != null) {
           delivery.issuanceFailed();
@@ -97,15 +104,34 @@ public final class AuthenticateRpcHandler
           return;
         }
         delivery.issued(issuedToken);
-        scope.startIfOpen(() -> {
-          if (!delivery.startDelivery()) return;
-          observer.onNext(Rpc.AuthenticateResponse.newBuilder()
-              .setToken(issuedToken.tokenForResponse())
-              .build());
-          observer.onCompleted();
+        CompletionStage<Rpc.ResponseHeader> header;
+        try {
+          header = Objects.requireNonNull(headers.apply(scope), "authentication header stage");
+        } catch (RuntimeException headerFailure) {
+          scope.startIfOpen(() -> observer.onError(ErrorProjection.project(headerFailure)));
+          return;
+        }
+        header.whenComplete((value, headerFailure) -> {
+          try {
+            scope.startIfOpen(() -> {
+              if (headerFailure != null || value == null) {
+                observer.onError(ErrorProjection.project(headerFailure != null ? headerFailure
+                    : new NullPointerException("authentication response header")));
+                return;
+              }
+              if (!delivery.startDelivery()) return;
+              observer.onNext(Rpc.AuthenticateResponse.newBuilder()
+                  .setHeader(value).setToken(issuedToken.tokenForResponse()).build());
+              observer.onCompleted();
+            });
+          } finally {
+            closeRegistration(deliveryRegistration.get());
+          }
         });
+        headerScheduled = true;
+        return;
       } finally {
-        closeRegistration(deliveryRegistration.get());
+        if (!headerScheduled) closeRegistration(deliveryRegistration.get());
         credentials.close();
       }
     });

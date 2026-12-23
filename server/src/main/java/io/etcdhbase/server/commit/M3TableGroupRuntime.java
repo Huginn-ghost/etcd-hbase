@@ -1,5 +1,6 @@
 package io.etcdhbase.server.commit;
 
+import etcdserverpb.Rpc;
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.AuthorizationBarrierUpgrade;
@@ -1244,16 +1245,16 @@ public final class M3TableGroupRuntime implements AutoCloseable {
           business.txnReads()::invalidateAuthorization);
       watchService = new WatchService(watchGateway.handler());
     }
+    java.util.function.Function<RequestScope, java.util.concurrent.CompletionStage<Rpc.ResponseHeader>> authHeader =
+        scope -> stores.control().read(scope).thenApply(found -> {
+          var snapshot = found.orElseThrow(() -> new java.util.concurrent.CompletionException(
+              new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
+          return ResponseHeaderFactory.create(stores.clusterId(), activation.memberIdBits(),
+              snapshot.state().publishedRevision(), 0);
+        });
     AuthService authService = authSessions == null ? new AuthService()
-        : new AuthService(new AuthenticateRpcHandler(authSessions),
-            new AuthStatusRpcHandler(authSessions::readAuthConfiguration, scope ->
-                stores.control().read(scope).thenApply(found -> {
-                  var snapshot = found.orElseThrow(() ->
-                      new java.util.concurrent.CompletionException(
-                          new BackendFailure(BackendFailure.Category.UNAVAILABLE)));
-                  return ResponseHeaderFactory.create(stores.clusterId(), activation.memberIdBits(),
-                      snapshot.state().publishedRevision(), 0);
-                })));
+        : new AuthService(new AuthenticateRpcHandler(authSessions, authHeader),
+            new AuthStatusRpcHandler(authSessions::readAuthConfiguration, authHeader));
     var tableGroupTables = tableGroupTables(plan);
     var memberList = new MemberListGateway(plan.source().tableGroupId(), identity, authorization,
         stores.clusterId(), activation.memberIdBits(), stores.control(), memberDirectory,
