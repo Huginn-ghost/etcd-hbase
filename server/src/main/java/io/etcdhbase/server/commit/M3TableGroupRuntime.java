@@ -963,7 +963,10 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         ? LEASE_REQUEST_MEMORY : REQUEST_MEMORY;
     var putProcessor = new PutOwnerProcessor(plan.source().tableGroupId(), owner::currentToken, budgets,
         mutationReservation, executor, stores.outcomes());
-    var txnLimits = new TxnExecutionLimits(5L << 20, 8L << 20, 32L << 20, 4096, 4096);
+    int buckets = plan.primary().codec().saltProfile().bucketCount();
+    var txnReservation = M3MemoryReservations.kvScan(mutationReservation, buckets);
+    var txnLimits = new TxnExecutionLimits(5L << 20, 8L << 20, 32L << 20,
+        M3MemoryReservations.KV_SCAN_PAGE_BYTES, 4096);
     var txnPreparation = new TxnCommitPreparation(new ResultPreparation(stores.resultRepository()),
         stores.results(), new ManifestPreparation(stores.manifestRepository(),
             new ManifestPreparation.Limits(128, 4L << 20, 128, 8L << 20)), invocations, 8L << 20);
@@ -976,7 +979,7 @@ public final class M3TableGroupRuntime implements AutoCloseable {
             stores.control(), stores.views(), stores.manifests(), stores.records(), stores.manifestRepository(),
             connections, plan.primary(), pending.worker, scans, txnPreparation, publisher, txnLimits, metrics);
     var txnProcessor = new TxnOwnerProcessor(plan.source().tableGroupId(), owner::currentToken, budgets,
-        mutationReservation, txnExecutor, stores.outcomes(), activation.maxEtcdRequestBytes());
+        txnReservation, txnExecutor, stores.outcomes(), activation.maxEtcdRequestBytes());
     if (cacheLimits.isPresent()) pending.createCache(plan, stores, budgets, cacheLimits.orElseThrow());
     var txnReads = new TxnReadExecutor(plan.source().tableGroupId(), stores.views(), stores.manifests(),
         connections, plan.primary(), pending.worker, scans, txnLimits, metrics, Optional.ofNullable(pending.cache));
@@ -1147,7 +1150,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var txnGateway = new TxnGateway(plan.source().tableGroupId(), identity, authorization,
         stores.clusterId(), activation.memberIdBits(), activation.maxEtcdRequestBytes(),
         stores.control(), relay, stores.invocationResults(), business.txnReads(), budgets,
-        REQUEST_MEMORY, pending.worker, business.metrics(), authSessions);
+        M3MemoryReservations.kvScan(REQUEST_MEMORY, plan.primary().codec().saltProfile().bucketCount()),
+        pending.worker, business.metrics(), authSessions);
     LeaseService leaseService = new LeaseService();
     WatchService watchService = new WatchService();
     if (business.lease().isPresent()) {

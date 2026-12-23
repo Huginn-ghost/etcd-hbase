@@ -185,6 +185,31 @@ class M3TxnRpcIT {
         assertEquals(afterAccepted.publishedSequence(), afterFailure.publishedSequence());
         assertEquals(afterAccepted.publishedRevision(), afterFailure.publishedRevision());
       }
+      var start = ByteString.copyFrom(new byte[] {0});
+      var end = ByteString.copyFrom(new byte[] {1});
+      var longKey = ByteString.copyFrom(new byte[maximum]);
+      var range = Rpc.RangeRequest.newBuilder().setKey(start).setRangeEnd(end).build();
+      var beforeDelete = stub.range(range);
+      assertEquals(1, beforeDelete.getKvsCount());
+      assertEquals(longKey, beforeDelete.getKvs(0).getKey());
+      var deleted = stub.deleteRange(Rpc.DeleteRangeRequest.newBuilder()
+          .setKey(start).setRangeEnd(end).setPrevKv(true).build());
+      assertEquals(1, deleted.getDeleted());
+      assertEquals(longKey, deleted.getPrevKvs(0).getKey());
+      assertEquals(0, stub.range(range).getKvsCount());
+      byte[] largestPlainKey = new byte[org.apache.hadoop.hbase.HConstants.MAX_ROW_LENGTH
+          - plan.system().saltProfile().saltWidthBytes() - 1 - 16 - 2];
+      java.util.Arrays.fill(largestPlainKey, (byte) 'z');
+      var plainKey = ByteString.copyFrom(largestPlainKey);
+      stub.put(Rpc.PutRequest.newBuilder().setKey(plainKey).build());
+      var plainStart = ByteString.copyFromUtf8("z");
+      var plainEnd = ByteString.copyFromUtf8("{");
+      var plainRange = Rpc.RangeRequest.newBuilder().setKey(plainStart).setRangeEnd(plainEnd).build();
+      assertTrue(stub.range(plainRange).getKvsList().stream().anyMatch(kv -> kv.getKey().equals(plainKey)));
+      var plainDelete = stub.deleteRange(Rpc.DeleteRangeRequest.newBuilder()
+          .setKey(plainStart).setRangeEnd(plainEnd).setPrevKv(true).build());
+      assertTrue(plainDelete.getPrevKvsList().stream().anyMatch(kv -> kv.getKey().equals(plainKey)));
+      assertTrue(stub.range(plainRange).getKvsList().stream().noneMatch(kv -> kv.getKey().equals(plainKey)));
     } finally {
       channel.shutdownNow();
       assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
