@@ -14,6 +14,7 @@ import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfigurationValidator;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.server.observability.RequestMetrics;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.IOException;
@@ -521,6 +522,13 @@ public final class RuntimeServer implements AutoCloseable {
         .findFirst()
         .map(reason -> " identity_reason=" + reason.name())
         .orElse("");
+    String bindingReason = causes.stream()
+        .filter(DeploymentBindingLifecycleException.class::isInstance)
+        .map(DeploymentBindingLifecycleException.class::cast)
+        .map(DeploymentBindingLifecycleException::reason)
+        .findFirst()
+        .map(reason -> " binding_reason=" + reason.name())
+        .orElse("");
     var startup = causes.stream()
         .filter(M3TableGroupRuntime.StartupException.class::isInstance)
         .map(M3TableGroupRuntime.StartupException.class::cast)
@@ -529,7 +537,7 @@ public final class RuntimeServer implements AutoCloseable {
         .orElse("");
     String category = startup.isPresent() ? "startup" : failureCategory(failure, causes);
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + identityReason + startupFailure + " category=" + category;
+        + identityReason + startupFailure + bindingReason + " category=" + category;
   }
 
   private static String failureCategory(Throwable failure, List<Throwable> causes) {
