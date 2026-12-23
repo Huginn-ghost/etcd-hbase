@@ -101,6 +101,7 @@ class J591PublicBuildTest(unittest.TestCase):
             "    branches:\n"
             "      - main\n"
             "  pull_request:\n"
+            "    types: [opened, synchronize, reopened, ready_for_review]\n"
             "    branches:\n"
             "      - main\n"
             "  merge_group:\n"
