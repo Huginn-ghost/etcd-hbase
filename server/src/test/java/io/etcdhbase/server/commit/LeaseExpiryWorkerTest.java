@@ -348,7 +348,7 @@ class LeaseExpiryWorkerTest {
   }
 
   @Test
-  void ownerRecoversSelectedPublicationBeforeInspectingExpiryCheckpoint() {
+  void ownerRecoversSelectedPublicationBeforeInspectingExpiryCheckpoint() throws Exception {
     var token = new CommitOwnerService.OwnerToken("owner-a", 7);
     var owner = mock(M3OwnerLease.class);
     when(owner.currentToken()).thenReturn(Optional.of(token));
