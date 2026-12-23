@@ -1,0 +1,29 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J65",
+  "scenario_ids": [
+    "J65-cdc-conditional-delete",
+    "J65-telemetry-global-prefix"
+  ],
+  "cdc_protocol": [
+    "prefix-list-key-ascending",
+    "watch-from-list-revision-plus-one-with-prefix-and-prevkv",
+    "modrevision-conditional-delete",
+    "stale-delete-preserves-newer-task",
+    "duplicate-delete-has-no-delete-event"
+  ],
+  "telemetry_checks": [
+    "global-prefix-read-put-overwrite-delete",
+    "root-path-isolation",
+    "unprefixed-global-key",
+    "special-bytes-00-ff",
+    "no-lease-and-lease-list",
+    "server-read-error-propagation"
+  ],
+  "not_covered": [
+    "dual-cluster CDC data replication",
+    "HBase backend read fault injection",
+    "Milvus Telemetry manager loadCache consumer logging and retained-cache behavior",
+    "target-environment acceptance"
+  ]
+}
