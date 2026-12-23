@@ -12,6 +12,7 @@ import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.server.membership.DeploymentBindingLifecycleException;
 import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -318,6 +319,64 @@ class RuntimeServerTest {
     assertEquals("runtime server failed classes=[java.io.IOException,"
         + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,java.lang.IllegalArgumentException]"
         + " cause=IllegalArgumentException startup_failure=UNSPECIFIED category=startup", startup);
+  }
+
+  @Test
+  void reportsTheFirstNestedBindingReasonWithoutMessages() {
+    var inner = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.UNAVAILABLE,
+        new IllegalStateException("sensitive backend address"));
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH, inner);
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException("sensitive config path", new ExecutionException("sensitive host", binding)));
+
+    assertEquals("runtime server failed classes=[java.io.IOException,"
+        + "java.util.concurrent.ExecutionException,"
+        + "io.etcdhbase.server.membership.DeploymentBindingLifecycleException,"
+        + "io.etcdhbase.server.membership.DeploymentBindingLifecycleException,"
+        + "java.lang.IllegalStateException] cause=IllegalStateException"
+        + " binding_reason=IDENTITY_MISMATCH category=completion", diagnostic);
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
+  }
+
+  @Test
+  void reportsBindingReasonAlongsideIdentityAndStartupReasons() {
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.REVOKED,
+        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+    var startup = M3TableGroupRuntimeStartupFixture.startup(binding);
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new ExecutionException("sensitive wrapper", startup));
+
+    assertEquals("runtime server failed classes=[java.util.concurrent.ExecutionException,"
+        + "io.etcdhbase.server.commit.M3TableGroupRuntime$StartupException,"
+        + "io.etcdhbase.server.membership.DeploymentBindingLifecycleException,"
+        + "io.etcdhbase.spi.identity.BackendIdentityException]"
+        + " cause=BackendIdentityException identity_reason=TIMEOUT"
+        + " startup_failure=ACTIVATION_TIMEOUT binding_reason=REVOKED category=startup", diagnostic);
+    assertFalse(diagnostic.contains("sensitive"), diagnostic);
+  }
+
+  @Test
+  void reportsNoBindingReasonForCyclesOrCausesOutsideTheBound() {
+    var first = new IOException("sensitive first");
+    var second = new ExecutionException("sensitive second", first);
+    first.initCause(second);
+    String cyclic = RuntimeServer.failureDiagnostic(first);
+    assertFalse(cyclic.contains("binding_reason="), cyclic);
+    assertFalse(cyclic.contains("sensitive"), cyclic);
+
+    Throwable failure = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH);
+    for (int depth = 0; depth < 7; depth++) {
+      failure = new IOException("sensitive wrapper", failure);
+    }
+    String atBound = RuntimeServer.failureDiagnostic(failure);
+    assertTrue(List.of(atBound.split(" ")).contains("binding_reason=IDENTITY_MISMATCH"), atBound);
+    String beyondBound = RuntimeServer.failureDiagnostic(new IOException("sensitive wrapper", failure));
+    assertFalse(beyondBound.contains("binding_reason="), beyondBound);
+    assertFalse(beyondBound.contains("sensitive"), beyondBound);
   }
 
   private ObjectNode example() throws Exception {
