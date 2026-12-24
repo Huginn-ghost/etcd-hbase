@@ -338,8 +338,8 @@ class CompactGatewayAuthorizationTest {
     private final AuthSessionService.ResolvedIdentity held = resolved();
     private IntFunction<CompletableFuture<List<Boolean>>> permissions =
         ignored -> CompletableFuture.completedFuture(List.of(true, true, true));
-    private IntFunction<CompletionStage<AuthSessionService.ResolvedIdentity>> revalidation =
-        ignored -> CompletableFuture.completedFuture(resolved());
+    private IntFunction<CompletableFuture<Void>> revalidation =
+        ignored -> CompletableFuture.completedFuture(null);
 
     private Fixture() {
       this(true);
@@ -351,7 +351,7 @@ class CompactGatewayAuthorizationTest {
       configureRecords();
       when(sessions.resolve(anyString(), any())).thenReturn(CompletableFuture.failedFuture(invalidToken()));
       when(sessions.resolve(eq(TOKEN), any())).thenReturn(CompletableFuture.completedFuture(held));
-      when(sessions.resolveByDigest(any(), any())).thenAnswer(ignored ->
+      when(sessions.revalidateHeldIdentity(eq(held), any())).thenAnswer(ignored ->
           revalidation.apply(sessionChecks.incrementAndGet()));
       when(connections.connectionFor(USER)).thenReturn(CompletableFuture.completedFuture(connection));
       if (!authenticated) {

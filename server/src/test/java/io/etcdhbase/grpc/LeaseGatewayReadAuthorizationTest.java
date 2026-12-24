@@ -78,10 +78,10 @@ class LeaseGatewayReadAuthorizationTest {
       scope.cancel();
       assertFalse(scope.physicalProducersCompletion().toCompletableFuture().isDone());
       assertEquals(0, fixture.releases.get());
-      fixture.validation.complete(fixture.current);
+      fixture.validation.complete(null);
       scope.cleanupCompletion().toCompletableFuture().get(1, TimeUnit.SECONDS);
       assertEquals(0, fixture.responses.get());
-      assertEquals(2, fixture.releases.get());
+      assertEquals(1, fixture.releases.get());
     }
   }
 
@@ -102,8 +102,7 @@ class LeaseGatewayReadAuthorizationTest {
     private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1);
     private final AuthSessionService sessions = mock(AuthSessionService.class);
     private final AuthSessionService.ResolvedIdentity original = mock(AuthSessionService.ResolvedIdentity.class);
-    private final AuthSessionService.ResolvedIdentity current = mock(AuthSessionService.ResolvedIdentity.class);
-    private final CompletableFuture<AuthSessionService.ResolvedIdentity> validation = new CompletableFuture<>();
+    private final CompletableFuture<Void> validation = new CompletableFuture<>();
     private final AtomicBoolean revoked = new AtomicBoolean();
     private final AtomicBoolean pending = new AtomicBoolean();
     private final AtomicBoolean completed = new AtomicBoolean();
@@ -121,19 +120,17 @@ class LeaseGatewayReadAuthorizationTest {
       var session = new AuthSession(ByteKey.copyOf(new byte[16]), ByteKey.copyOf(new byte[32]),
           ByteKey.copyOf(new byte[32]), "trust", "provider", authScope, ByteKey.copyOf(new byte[32]),
           1, 1, 1, 2, 0, 1, AuthSession.Status.ACTIVE, envelope);
-      for (var resolved : new AuthSessionService.ResolvedIdentity[] {original, current}) {
-        when(resolved.identity()).thenReturn(identity);
-        when(resolved.session()).thenReturn(session);
-        when(resolved.release()).thenAnswer(ignored -> {
-          releases.incrementAndGet();
-          return CompletableFuture.completedFuture(null);
-        });
-      }
+      when(original.identity()).thenReturn(identity);
+      when(original.session()).thenReturn(session);
+      when(original.release()).thenAnswer(ignored -> {
+        releases.incrementAndGet();
+        return CompletableFuture.completedFuture(null);
+      });
       when(sessions.resolve(any(), any())).thenReturn(CompletableFuture.completedFuture(original));
-      when(sessions.resolveByDigest(any(), any())).thenAnswer(ignored -> {
+      when(sessions.revalidateHeldIdentity(eq(original), any())).thenAnswer(ignored -> {
         if (revoked.get()) return CompletableFuture.failedFuture(
             new AuthSessionException(AuthSessionException.Reason.INVALID_TOKEN));
-        return pending.get() ? validation : CompletableFuture.completedFuture(current);
+        return pending.get() ? validation : CompletableFuture.completedFuture(null);
       });
       var view = mock(ReadView.class);
       when(view.targetRevision()).thenReturn(1L);

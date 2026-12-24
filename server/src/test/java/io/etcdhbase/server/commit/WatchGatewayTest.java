@@ -17,6 +17,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -193,16 +194,12 @@ class WatchGatewayTest {
         return CompletableFuture.completedFuture(null);
       });
 
-      var activeRecheckIdentity = mock(AuthSessionService.ResolvedIdentity.class);
-      when(activeRecheckIdentity.session()).thenReturn(session);
-      when(activeRecheckIdentity.identity()).thenReturn(identity);
-      when(activeRecheckIdentity.release()).thenReturn(CompletableFuture.completedFuture(null));
-      var revokedRecheck = new CompletableFuture<AuthSessionService.ResolvedIdentity>();
+      var revokedRecheck = new CompletableFuture<Void>();
       AuthSessionService authSessions = mock(AuthSessionService.class);
       when(authSessions.resolve(AUTH_TOKEN, scope))
           .thenReturn(CompletableFuture.completedFuture(initialIdentity));
-      when(authSessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
-          .thenReturn(CompletableFuture.completedFuture(activeRecheckIdentity), revokedRecheck);
+      when(authSessions.revalidateHeldIdentity(eq(initialIdentity), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.completedFuture(null), revokedRecheck);
 
       var pending = new M3TableGroupRuntime.Pending(startup, null, true);
       pending.installEventTailer(tailer);
@@ -251,6 +248,7 @@ class WatchGatewayTest {
         worker.runUntilIdle();
         assertEquals(AuthorizationScopeDigest.fromSessionRead(identity, session),
             invalidatedAuthorization.get());
+        verify(authSessions, times(2)).revalidateHeldIdentity(initialIdentity, scope);
 
         boolean terminatedBeforeDrain = observer.failure != null;
         int responsesBeforeDrain = observer.responses.size();

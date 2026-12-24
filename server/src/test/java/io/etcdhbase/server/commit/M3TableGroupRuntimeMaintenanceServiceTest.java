@@ -137,7 +137,6 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
     private final AuthSessionService sessions;
     private final AuthSession session;
     private final AuthSessionService.ResolvedIdentity authorized;
-    private final AuthSessionService.ResolvedIdentity revalidated;
     private final RpcFixture rpc;
 
     private AlarmReadFixture() throws Exception {
@@ -159,11 +158,10 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
       session = authSession();
       var tokenIdentity = identity("customer", "token-context");
       authorized = resolvedIdentity(session, tokenIdentity);
-      revalidated = resolvedIdentity(session, tokenIdentity);
       when(sessions.resolve(eq(AUTH_TOKEN), any(RequestScope.class)))
           .thenReturn(CompletableFuture.completedFuture(authorized));
-      when(sessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
-          .thenReturn(CompletableFuture.completedFuture(revalidated));
+      when(sessions.revalidateHeldIdentity(eq(authorized), any(RequestScope.class)))
+          .thenReturn(CompletableFuture.completedFuture(null));
 
       var service = M3TableGroupRuntime.createMaintenanceService(stores, TABLE_GROUP,
           identity("service", "service-context"), SERVICE_AUTHORIZATION, sessions,
@@ -201,7 +199,7 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
           eq(alarmIdentity(MaintenanceAlarm.Type.NOSPACE)), any(RequestScope.class));
       order.verify(records).read(eq(SystemRecordType.MAINTENANCE_ALARM),
           eq(alarmIdentity(MaintenanceAlarm.Type.CORRUPT)), any(RequestScope.class));
-      order.verify(sessions).resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class));
+      order.verify(sessions).revalidateHeldIdentity(eq(authorized), any(RequestScope.class));
     }
 
     private void assertAlarmRecordsWereNotWritten() {
@@ -215,7 +213,6 @@ class M3TableGroupRuntimeMaintenanceServiceTest {
 
     private void assertAuthorizedIdentitiesReleased() {
       verify(authorized).release();
-      verify(revalidated).release();
     }
 
     @Override
