@@ -320,18 +320,17 @@ public final class CommitState {
         || !ticket.profileFingerprint().equals(profileFingerprint)) {
       throw new IllegalStateException("backup writer admission is fenced or stale");
     }
-    var retained = retainedBackupWriterTickets();
-    if (retained.size() >= MAX_BACKUP_WRITER_TICKETS) {
+    if (backupWriterTickets.size() >= MAX_BACKUP_WRITER_TICKETS) {
       throw new IllegalStateException("backup writer admission limit reached");
     }
-    if (retained.stream().anyMatch(existing -> existing.ticketId().equals(ticket.ticketId()))) {
+    if (backupWriterTickets.stream().anyMatch(existing -> existing.ticketId().equals(ticket.ticketId()))) {
       throw new IllegalStateException("backup writer ticket ID is already in use");
     }
     if (!supportsAuthorizationBarrier() || !supportsEventRevisionIndex()
         || eventRegistryNamespace.isEmpty()) {
       throw new IllegalStateException("backup writer tickets require the complete control format");
     }
-    var admitted = new java.util.ArrayList<>(retained);
+    var admitted = new java.util.ArrayList<>(backupWriterTickets);
     admitted.add(ticket);
     return new CommitState(BACKUP_MAINTENANCE_FORMAT_VERSION, profileFingerprint, ownerInstance,
         ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence,
@@ -339,17 +338,6 @@ public final class CommitState {
         eventRegistryNamespace, pendingEventRegistryNamespace, eventRegistryAttempts,
         authorizationBarrierEnabled, authorizationBarrierGeneration, compactOperationId,
         physicalCompactionSummary, backupMaintenanceFence, admitted, admissionGeneration);
-  }
-
-  /** Drops tickets from superseded writers while preserving the selected publication's ticket. */
-  java.util.List<BackupWriterTicket> retainedBackupWriterTickets() {
-    var selectedTicketId = publication.map(slot ->
-        BackupWriterTicketWork.ticketIdForInvocation(slot.invocationId()));
-    return backupWriterTickets.stream().filter(ticket ->
-        selectedTicketId.filter(ticket.ticketId()::equals).isPresent()
-            || (ownerInstance.filter(ticket.ownerInstance()::equals).isPresent()
-                && ticket.ownerEpoch() == ownerEpoch && ticket.generation() == backupFenceGeneration))
-        .toList();
   }
 
   /** Rebinds an outstanding ticket only when its exact invocation owns the selected publication. */

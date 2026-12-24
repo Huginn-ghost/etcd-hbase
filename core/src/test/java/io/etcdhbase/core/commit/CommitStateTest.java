@@ -428,7 +428,7 @@ class CommitStateTest {
   }
 
   @Test
-  void supersededTicketsAreDroppedBeforeTheBoundFencesWrites() {
+  void supersededTicketsRemainAndTheBoundFailsClosedAfterOwnerTakeover() {
     CommitState ready = backupReadyState();
     long generation = 1;
     for (int index = 0; index < CommitState.MAX_BACKUP_WRITER_TICKETS; index++) {
@@ -441,10 +441,29 @@ class CommitStateTest {
         "table-group", FINGERPRINT, generation, "owner-b", current.ownerEpoch(),
         BackupWriterTicket.Kind.PRODUCER);
     assertEquals(CommitState.MAX_BACKUP_WRITER_TICKETS, current.backupWriterTickets().size());
-    CommitState admitted = current.admitBackupWriter(fresh);
+    assertThrows(IllegalStateException.class, () -> current.admitBackupWriter(fresh));
+    assertEquals(ready.backupWriterTickets(), current.backupWriterTickets());
+  }
 
-    assertEquals(1, admitted.backupWriterTickets().size());
-    assertEquals(fresh, admitted.backupWriterTickets().getFirst());
+  @Test
+  void supersededWriterTicketBlocksBackupClosureUntilItsMutationCompletes() {
+    CommitState beforeTakeover = backupReadyState();
+    var oldWriterTicket = new BackupWriterTicket(UUID.fromString(
+        "00000000-0000-0000-0000-000000000301"), "table-group", FINGERPRINT,
+        1, beforeTakeover.ownerInstance().orElseThrow(),
+        beforeTakeover.ownerEpoch(), BackupWriterTicket.Kind.PRODUCER);
+    CommitState newOwner = beforeTakeover.admitBackupWriter(oldWriterTicket)
+        .claimOwner("owner-b", 200, 400);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000303");
+    CommitState draining = newOwner.beginBackupMaintenance(operationId).markBackupDraining(operationId);
+
+    assertEquals(List.of(oldWriterTicket), draining.backupWriterTickets());
+    assertThrows(IllegalStateException.class, () -> draining.beginBackupClosure(operationId));
+
+    CommitState released = draining.releaseBackupWriter(oldWriterTicket.ticketId());
+    assertTrue(released.backupWriterTickets().isEmpty());
+    assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE,
+        released.beginBackupClosure(operationId).backupMaintenanceFence().orElseThrow().phase());
   }
 
   @Test

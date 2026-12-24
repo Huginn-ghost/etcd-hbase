@@ -57,7 +57,7 @@ public final class BackupWriterTicketManager {
           state, ticket, tableGroupId, ownerInstance, expectedOwnerEpoch, kind);
     }
     return state.backupMaintenanceFence().filter(BackupMaintenanceFence::admissionClosed).isEmpty()
-        && state.retainedBackupWriterTickets().size() < CommitState.MAX_BACKUP_WRITER_TICKETS;
+        && state.backupWriterTickets().size() < CommitState.MAX_BACKUP_WRITER_TICKETS;
   }
 
   private static boolean canRebindSelectedPublication(CommitState state, BackupWriterTicket existing,

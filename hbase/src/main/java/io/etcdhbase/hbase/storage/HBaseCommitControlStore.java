@@ -298,9 +298,8 @@ public final class HBaseCommitControlStore implements CommitControlStore {
             .filter(candidate -> observed.backupWriterTickets().stream()
                 .noneMatch(existing -> existing.ticketId().equals(candidate.ticketId())))
             .toList();
-        // Admission may drop records that can never be admitted again, so the expected replacement
-        // is the admitted state itself rather than a strict "+1" delta.
         return added.size() == 1
+            && replacement.backupWriterTickets().size() == observed.backupWriterTickets().size() + 1
             && sameControlState(replacement, observed.admitBackupWriter(added.getFirst()));
       }
       if (observed.formatVersion() != CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
@@ -309,9 +308,9 @@ public final class HBaseCommitControlStore implements CommitControlStore {
           .filter(candidate -> observed.backupWriterTickets().stream()
               .noneMatch(existing -> existing.ticketId().equals(candidate.ticketId())))
           .toList();
-      if (added.size() == 1
-          && sameControlState(replacement, observed.admitBackupWriter(added.getFirst()))) {
-        return true;
+      if (added.size() == 1 && replacement.backupWriterTickets().size()
+          == observed.backupWriterTickets().size() + 1) {
+        return sameControlState(replacement, observed.admitBackupWriter(added.getFirst()));
       }
       List<BackupWriterTicket> removed = observed.backupWriterTickets().stream()
           .filter(candidate -> replacement.backupWriterTickets().stream()
