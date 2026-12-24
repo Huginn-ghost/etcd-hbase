@@ -207,6 +207,41 @@ class FormalContractTest(unittest.TestCase):
         with self.assertRaises(M6VerificationError):
             self.validate_contract(values=values)
 
+    def test_runtime_pods_check_egress_policies_against_all_actual_labels(self):
+        values, manifest, policy, case = self.validate_contract()
+        inputs = j60_formal.FormalInputs(values, manifest, case, b"", policy)
+        required = policy["spec"]["podSelector"]["matchLabels"]
+        digest = manifest["etcd_hbase"]["package_or_image_digest"]
+        replicas = manifest["etcd_hbase"]["replica_count"]
+        deployment = {"spec": {
+            "replicas": replicas, "selector": {"matchLabels": required},
+            "template": {"metadata": {"labels": required}, "spec": {
+                "containers": [{"image": "runtime@" + digest}],
+            }},
+        }, "status": {"readyReplicas": replicas}}
+        pods = {"items": [{
+            "metadata": {"name": f"runtime-{replica}", "labels": dict(required)},
+            "status": {"containerStatuses": [{"ready": True, "imageID": "runtime@" + digest}]},
+        } for replica in range(replicas)]}
+        values["networkPolicy"]["etcdHbasePolicyName"] = policy["metadata"]["name"]
+        extra = {"metadata": {"name": "extra"}, "spec": {
+            "podSelector": {"matchLabels": {**required, "tier": "backend"}},
+            "policyTypes": ["Egress"], "egress": [{}],
+        }}
+        args = SimpleNamespace(context="test", service_namespace="test",
+                               kubectl_bin="kubectl", network_policy="policy.yaml")
+        with patch.object(j60_formal, "_json_command", side_effect=[
+            deployment, pods, {"items": [policy, extra]},
+        ]):
+            self.assertEqual([f"runtime-{replica}" for replica in range(replicas)],
+                j60_formal._verify_deployment_and_pods(args, inputs, FixedRunner(0), time.monotonic() + 5))
+        pods["items"][-1]["metadata"]["labels"]["tier"] = "backend"
+        with patch.object(j60_formal, "_json_command", side_effect=[
+            deployment, pods, {"items": [policy, extra]},
+        ]):
+            with self.assertRaisesRegex(M6VerificationError, "egress rule"):
+                j60_formal._verify_deployment_and_pods(args, inputs, FixedRunner(0), time.monotonic() + 5)
+
     def test_tcp_egress_probe_rejects_a_reachable_broker(self):
         values, manifest, policy, case = self.validate_contract()
         inputs = j60_formal.FormalInputs(values, manifest, case, b"{}", policy)
