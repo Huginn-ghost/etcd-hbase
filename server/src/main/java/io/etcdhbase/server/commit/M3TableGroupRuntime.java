@@ -2,6 +2,7 @@ package io.etcdhbase.server.commit;
 
 import io.etcdhbase.admin.M3TableGroupPlan;
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.AuthorizationBarrierUpgrade;
 import io.etcdhbase.core.commit.CommitOwnerService;
 import io.etcdhbase.core.commit.CommitControlStore;
@@ -1219,10 +1220,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
         var gcDispatcher = new GcCycleDispatcher(gcCycle::run, preparationGcCycle::run);
         var fencedGc = (java.util.function.Function<RequestScope,
             CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
-                .map(token -> BackupWriterTicketGuard.runForWorker(stores.control(),
-                    plan.source().tableGroupId(), token,
-                    io.etcdhbase.core.commit.BackupWriterTicket.Kind.GC, "gc-checkpoint",
-                    scope, gcDispatcher::run))
+                .map(token -> runGcAfterPublicationRecovery(stores, plan.source().tableGroupId(), token,
+                    BackupWriterTicket.Kind.GC, "gc-checkpoint", scope, gcDispatcher::run))
                 .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
         pending.installGcWorker(new GcCheckpointWorker(pending.worker, pending.timers(),
             Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedGc, business.metrics()));
@@ -1387,10 +1386,8 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var maintenance = new PhysicalGcMaintenanceCycle(cycle, summary);
     var fencedMaintenance = (java.util.function.Function<RequestScope,
         CompletableFuture<GcCheckpointWorker.Outcome>>) scope -> owner.currentToken()
-            .map(token -> BackupWriterTicketGuard.runForWorker(stores.control(),
-                plan.source().tableGroupId(), token,
-                io.etcdhbase.core.commit.BackupWriterTicket.Kind.PHYSICAL_GC,
-                "physical-gc-maintenance", scope, maintenance::run))
+            .map(token -> runGcAfterPublicationRecovery(stores, plan.source().tableGroupId(), token,
+                BackupWriterTicket.Kind.PHYSICAL_GC, "physical-gc-maintenance", scope, maintenance::run))
             .orElseGet(() -> CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE));
     var completion = new PhysicalCompactionWaiter(plan.source().tableGroupId(), budgets,
         pending.timers(), pending.worker, Duration.ofMillis(limits.requestDeadlineMs()),
@@ -1398,6 +1395,16 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     pending.installHistoryMaintenance(new GcCheckpointWorker(pending.worker, pending.timers(),
         Duration.ofMillis(GC_TIMEOUT_MILLIS), fencedMaintenance, metrics), completion);
     return Optional.of(completion);
+  }
+
+  private static CompletableFuture<GcCheckpointWorker.Outcome> runGcAfterPublicationRecovery(
+      TableGroupStores stores, String tableGroup, CommitOwnerService.OwnerToken owner,
+      BackupWriterTicket.Kind workerKind, String workerName, RequestScope scope,
+      java.util.function.Function<RequestScope, CompletableFuture<GcCheckpointWorker.Outcome>> gc) {
+    return BackupWriterTicketGuard.runForWorker(stores.control(), tableGroup, owner,
+        workerKind, workerName, scope, admitted -> SelectedPublicationRecovery.resumeIfPending(
+            stores.control(), stores.invocations(), stores.finalizer(), owner, Clock.systemUTC(),
+            admitted, workerKind, workerName).thenCompose(ignored -> gc.apply(admitted)));
   }
 
   private static Optional<io.etcdhbase.core.commit.GcCheckpoint.RegistryBinding> physicalRegistries(

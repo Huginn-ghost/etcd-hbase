@@ -23,32 +23,44 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Resumes the selected control-row publication before a background writer retries its next cycle. */
 final class SelectedPublicationRecovery {
+  private static final Logger LOG = LoggerFactory.getLogger(SelectedPublicationRecovery.class);
+
   private SelectedPublicationRecovery() {}
 
   static CompletableFuture<Void> resumeIfPending(CommitControlStore control,
       InvocationRepository invocations, CommitFinalizer finalizer,
       CommitOwnerService.OwnerToken owner, Clock clock, RequestScope scope) {
-    return validateWorkerAdmission(control, owner, scope).thenCompose(admitted -> admitted
-        ? resumeFromControl(control, invocations, finalizer, owner, clock, scope)
-        : unavailable());
+    return resumeIfPending(control, invocations, finalizer, owner, clock, scope,
+        BackupWriterTicket.Kind.EVENT_BACKFILL, BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
+  }
+
+  static CompletableFuture<Void> resumeIfPending(CommitControlStore control,
+      InvocationRepository invocations, CommitFinalizer finalizer,
+      CommitOwnerService.OwnerToken owner, Clock clock, RequestScope scope,
+      BackupWriterTicket.Kind workerKind, String workerName) {
+    return validateWorkerAdmission(control, owner, scope, workerKind, workerName).thenCompose(admitted ->
+        admitted ? resumeFromControl(control, invocations, finalizer, owner, clock, scope)
+            : rejected("worker_admission"));
   }
 
   private static CompletableFuture<Boolean> validateWorkerAdmission(
-      CommitControlStore control, CommitOwnerService.OwnerToken owner, RequestScope scope) {
+      CommitControlStore control, CommitOwnerService.OwnerToken owner, RequestScope scope,
+      BackupWriterTicket.Kind workerKind, String workerName) {
     Optional<BackupWriterTicket> inherited = scope.backupWriterTicket();
     if (inherited.isEmpty()) return CompletableFuture.completedFuture(true);
     BackupWriterTicket ticket = inherited.orElseThrow();
     Optional<String> tableGroupId = control.tableGroupId();
-    if (ticket.kind() != BackupWriterTicket.Kind.EVENT_BACKFILL || tableGroupId.isEmpty()) {
+    if (ticket.kind() != workerKind || tableGroupId.isEmpty()) {
       return CompletableFuture.completedFuture(false);
     }
     String tableGroup = tableGroupId.orElseThrow();
     UUID expectedTicketId = BackupWriterTicketGuard.workerTicketId(tableGroup, owner,
-        BackupWriterTicket.Kind.EVENT_BACKFILL,
-        BackupWriterTicketGuard.EVENT_HISTORY_BACKFILL_WORKER);
+        workerKind, workerName);
     if (!ticket.ticketId().equals(expectedTicketId)
         || !ticket.tableGroupId().equals(tableGroup)) {
       return CompletableFuture.completedFuture(false);
@@ -65,7 +77,7 @@ final class SelectedPublicationRecovery {
       CommitState state = found.orElseThrow().state();
       if (state.publication().isEmpty()) return CompletableFuture.completedFuture(null);
       PublicationSlot slot = state.publication().orElseThrow();
-      if (!activeOwner(state, slot, owner, clock)) return unavailable();
+      if (!activeOwner(state, slot, owner, clock)) return rejected("owner_fence");
       return invocations.read(slot.invocationId(), scope).thenCompose(stored ->
           resumeBinding(control, finalizer, owner, slot, stored, scope));
     });
@@ -81,8 +93,17 @@ final class SelectedPublicationRecovery {
         new IllegalStateException("selected publication differs from its durable invocation binding"));
     var selected = new CommitOutcomeResolver.Resolution(CommitOutcomeResolver.State.SELECTED_PENDING,
         Optional.of(CommitDecision.from(slot)), Optional.empty());
-    return finishWithInvocationTicket(finalizer, invocation, selected, scope).thenCompose(result ->
-        verifyFinalized(control, owner, slot, result, scope));
+    return finishWithInvocationTicket(finalizer, invocation, selected, scope)
+        .whenComplete((result, failure) -> {
+          if (failure == null) {
+            LOG.debug("selected publication finalize state={}", result.state());
+          } else if (unwrap(failure) instanceof BackendFailure backend) {
+            LOG.debug("selected publication finalize failed backend_category={}", backend.category());
+          } else {
+            LOG.debug("selected publication finalize failed");
+          }
+        })
+        .thenCompose(result -> verifyFinalized(control, owner, slot, result, scope));
   }
 
   private static CompletableFuture<CommitOutcomeResolver.Resolution> finishWithInvocationTicket(
@@ -179,13 +200,18 @@ final class SelectedPublicationRecovery {
     return primary;
   }
 
+  private static CompletableFuture<Void> rejected(String phase) {
+    LOG.debug("selected publication recovery rejected phase={}", phase);
+    return unavailable();
+  }
+
   private static CompletableFuture<Void> verifyFinalized(CommitControlStore control,
       CommitOwnerService.OwnerToken owner, PublicationSlot selected,
       CommitOutcomeResolver.Resolution result, RequestScope scope) {
     CommitDecision expected = CommitDecision.from(selected);
     if (result.state() != CommitOutcomeResolver.State.SELECTED_FINALIZED
         || result.decision().filter(expected::equals).isEmpty()) {
-      return unavailable();
+      return rejected("finalizer_decision");
     }
     return control.read(scope).thenApply(found -> {
       CommitState state = found.orElseThrow(
@@ -197,6 +223,7 @@ final class SelectedPublicationRecovery {
           || state.finalizedSequence() < selected.sequence()
           || state.publishedRevision() < selected.revision()
           || state.finalizedRevision() < selected.revision()) {
+        LOG.debug("selected publication recovery rejected phase=finalized_control");
         throw new java.util.concurrent.CompletionException(
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
