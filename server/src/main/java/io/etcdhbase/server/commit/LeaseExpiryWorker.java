@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** Runs a single bounded expiry step at a time while this table-group runtime owns M2. */
@@ -79,11 +80,27 @@ public final class LeaseExpiryWorker {
   private long initialExpiryClosureOwnerEpoch = -1;
   private long lastIdleWindowStart = -1;
 
+  private final Optional<BiFunction<CommitOwnerService.OwnerToken, RequestScope,
+      CompletableFuture<Void>>> publicationRecovery;
+
   public LeaseExpiryWorker(String tableGroup, ByteKey authorizationDigest, int bucketCount,
       long timeoutMillis, CommitControlStore control, SystemRecordStore records,
       M3OwnerLease owner, MutationRelay relay, AuthorizedBackendIdentity identity,
       LeaseTimeSource time, BudgetManager budgets, BudgetManager.Reservation reservation,
       Executor worker, ScheduledExecutorService timer, Clock clock, RequestMetrics metrics) {
+    this(tableGroup, authorizationDigest, bucketCount, timeoutMillis, control, records, owner, relay,
+        identity, time, budgets, reservation, worker, timer, clock, metrics, Optional.empty());
+  }
+
+  LeaseExpiryWorker(String tableGroup, ByteKey authorizationDigest, int bucketCount,
+      long timeoutMillis, CommitControlStore control, SystemRecordStore records,
+      M3OwnerLease owner, MutationRelay relay, AuthorizedBackendIdentity identity,
+      LeaseTimeSource time, BudgetManager budgets, BudgetManager.Reservation reservation,
+      Executor worker, ScheduledExecutorService timer, Clock clock, RequestMetrics metrics,
+      Optional<BiFunction<CommitOwnerService.OwnerToken, RequestScope, CompletableFuture<Void>>>
+          publicationRecovery) {
+    this.publicationRecovery = Objects.requireNonNull(publicationRecovery, "publicationRecovery");
+
     this.tableGroup = Objects.requireNonNull(tableGroup, "tableGroup");
     this.authorizationDigest = Objects.requireNonNull(authorizationDigest, "authorizationDigest");
     this.control = Objects.requireNonNull(control, "control");
@@ -427,6 +444,13 @@ public final class LeaseExpiryWorker {
   CompletableFuture<CheckpointStatus> inspectCheckpoint(
       CommitOwnerService.OwnerToken token, LeaseTimeObservation observation, RequestScope scope,
       BudgetManager.Account account) {
+    return inspectCheckpoint(token, observation, scope, account, publicationRecovery);
+  }
+
+  private CompletableFuture<CheckpointStatus> inspectCheckpoint(
+      CommitOwnerService.OwnerToken token, LeaseTimeObservation observation, RequestScope scope,
+      BudgetManager.Account account,
+      Optional<BiFunction<CommitOwnerService.OwnerToken, RequestScope, CompletableFuture<Void>>> recovery) {
     final CompletableFuture<Optional<ControlSnapshot>> read = readCheckpointControl(scope, account);
     CompletableFuture<CheckpointStatus> inspection = read.thenCompose(snapshot -> {
       if (snapshot.isEmpty()) {
@@ -444,6 +468,20 @@ public final class LeaseExpiryWorker {
       if (state.publication().isPresent()) {
         // A selected commit must finish before scanning, but it does not invalidate a checkpoint
         // already verified for this owner. A new owner still waits for its first inspection.
+        if (recovery.isPresent()) {
+          return recovery.orElseThrow().apply(token, scope)
+              .exceptionally(failure -> {
+                if (CompletionFailures.unwrapCompletion(failure) instanceof BackendFailure unavailable
+                    && unavailable.category() == BackendFailure.Category.UNAVAILABLE) {
+                  // A foreground writer can finish or replace the selected publication.
+                  // Recheck the owner and slot before deciding whether the checkpoint can be read.
+                  return null;
+                }
+                throw new CompletionException(failure);
+              })
+              .thenCompose(ignored ->
+                  inspectCheckpoint(token, observation, scope, account, Optional.empty()));
+        }
         return CompletableFuture.completedFuture(new CheckpointStatus(0, false));
       }
       long sequence = state.finalizedSequence();
