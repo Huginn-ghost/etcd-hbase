@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.commit.M3TableGroupRuntimeStartupFixture;
@@ -34,6 +35,35 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class RuntimeServerTest {
+  @Test
+  void failureDiagnosticIdentifiesDeepestProjectGuardWithoutIncludingSourceMetadata() {
+    var cause = new IllegalStateException("private detail");
+    cause.setStackTrace(new StackTraceElement[] {
+        new StackTraceElement("org.example.External", "reject", "internal.java", 10),
+        new StackTraceElement("io.etcdhbase.Guard", "bad name", "internal.java", 11),
+        new StackTraceElement("io.etcdhbase.Guard", "reject", "internal.java", 12),
+        new StackTraceElement("io.etcdhbase.Startup", "check", "internal.java", 13)
+    });
+
+    String diagnostic = RuntimeServer.failureDiagnostic(new BackendFailure(BackendFailure.Category.UNKNOWN, cause));
+
+    assertTrue(diagnostic.contains("guard_site=io.etcdhbase.Guard.reject"), diagnostic);
+    assertTrue(diagnostic.contains("guard_path=io.etcdhbase.Guard.reject<io.etcdhbase.Startup.check"),
+        diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+    assertFalse(diagnostic.contains("internal.java"), diagnostic);
+    assertFalse(diagnostic.contains("bad name"), diagnostic);
+  }
+
+  @Test
+  void failureDiagnosticIncludesBackendCategoryWithoutCauseMessage() {
+    var failure = new IOException("private wrapper", new BackendFailure(
+        BackendFailure.Category.RESOURCE_LIMIT, new IllegalStateException("private detail")));
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+    assertTrue(diagnostic.contains("backend_category=RESOURCE_LIMIT"), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
   @Test
   void failureDiagnosticRetainsOnlyBoundedThrowableClassNames() {
     IOException root = new IOException("private host and path");
