@@ -95,6 +95,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -372,13 +373,8 @@ final class M3RuntimeGroups implements AutoCloseable {
               memberRenewals);
         }
       }
-      var authRecovery = CompletableFuture.allOf(opened.values().stream()
-          .map(value -> value.resources().initialRecoveryReadiness())
-          .toArray(CompletableFuture[]::new));
-      authRecovery.get(activation.startupTimeoutMs(), TimeUnit.MILLISECONDS);
-      if (opened.values().stream().anyMatch(value -> !value.resources().recoveryReady())) {
-        throw new IllegalStateException("authentication recovery lost readiness during startup");
-      }
+      awaitAllRecoveryReady(opened.values().stream().map(ManagedGroup::resources).toList(),
+          activation.startupTimeoutMs());
       if (ownerForwarding != null) ownerForwarding.start();
       if (ownerForwarding != null) {
         for (var entry : opened.entrySet()) {
@@ -667,7 +663,7 @@ final class M3RuntimeGroups implements AutoCloseable {
   private static void notifyServicesReady(M3TableGroupPlan plan, M3RuntimeConfiguration activation,
       GroupResources resources, StartupListener listener, M3TableGroupRuntime runtime) {
     resources.startRecovery(activation.startupTimeoutMs());
-    awaitAuthRecovery(resources, activation.startupTimeoutMs());
+    resources.awaitRecoveryReady(activation.startupTimeoutMs());
     listener.servicesReady(plan.source().tableGroupId(), runtime,
         () -> runtimeHealth(resources, runtime));
   }
@@ -679,26 +675,32 @@ final class M3RuntimeGroups implements AutoCloseable {
         authenticationReady && runtime.isDataPathReady());
   }
 
-  private static void awaitAuthRecovery(GroupResources resources, int timeoutMs) {
-    try {
-      resources.initialRecoveryReadiness().get(timeoutMs, TimeUnit.MILLISECONDS);
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw new java.util.concurrent.CompletionException(interrupted);
-    } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
-      throw new java.util.concurrent.CompletionException(failure);
-    }
-    resources.awaitRecoveryReady(timeoutMs);
+  static void awaitAllRecoveryReady(List<GroupResources> groups, int timeoutMs) {
+    // All groups share one budget after opening. Recheck earlier groups after waiting for later ones.
+    long deadline = recoveryDeadline(timeoutMs);
+    do {
+      for (GroupResources group : groups) group.awaitRecoveryReadyUntil(deadline);
+    } while (!groups.stream().allMatch(GroupResources::recoveryReady));
   }
 
-  private static void awaitRecoveryCycle(AuthDeploymentRecoveryWorker recovery, long remainingNanos) {
+  private static long recoveryDeadline(int timeoutMs) {
+    if (timeoutMs < 1) throw new IllegalArgumentException("recovery readiness timeout must be positive");
+    return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+  }
+
+  private static void awaitRecoverySignal(CompletableFuture<Void> signal, long deadline) {
     try {
-      recovery.nextCycleCompletion().get(remainingNanos, TimeUnit.NANOSECONDS);
+      long remaining = deadline - System.nanoTime();
+      if (remaining <= 0) {
+        throw new TimeoutException(
+            "authentication recovery did not regain readiness during startup");
+      }
+      signal.get(remaining, TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      throw new java.util.concurrent.CompletionException(interrupted);
-    } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
-      throw new java.util.concurrent.CompletionException(failure);
+      throw new CompletionException(interrupted);
+    } catch (ExecutionException | TimeoutException failure) {
+      throw new CompletionException(failure);
     }
   }
 
@@ -1828,16 +1830,18 @@ final class M3RuntimeGroups implements AutoCloseable {
     }
 
     void awaitRecoveryReady(int timeoutMs) {
-      if (timeoutMs < 1) throw new IllegalArgumentException("recovery readiness timeout must be positive");
-      long deadline = Math.addExact(System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));
-      while (!recoveryReady()) {
-        long remaining = deadline - System.nanoTime();
-        if (remaining <= 0) {
-          throw new CompletionException(new java.util.concurrent.TimeoutException(
-              "authentication recovery did not regain readiness during startup"));
-        }
-        if (recovery == null) return;
-        awaitRecoveryCycle(recovery, remaining);
+      awaitRecoveryReadyUntil(recoveryDeadline(timeoutMs));
+    }
+
+    private void awaitRecoveryReadyUntil(long deadline) {
+      if (recoveryCycle == null) return;
+      var worker = Objects.requireNonNull(recovery, "auth recovery has not started");
+      awaitRecoverySignal(worker.initialReadiness(), deadline);
+      while (true) {
+        // Subscribe first so a cycle that finishes during the readiness check cannot be missed.
+        var nextCycle = worker.nextCycleCompletion();
+        if (recoveryReady()) return;
+        awaitRecoverySignal(nextCycle, deadline);
       }
     }
 

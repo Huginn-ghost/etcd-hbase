@@ -69,4 +69,4 @@ kubectl --context <temporary-context> --namespace <service-namespace> \
   get networkpolicy etcd-hbase-no-kafka-egress -o yaml
 ```
 
-NetworkPolicy 必须位于 etcd-hbase Pod 所在的服务命名空间。J60.2 `--apply` 会对策略做 server-side dry-run，并确认该命名空间中已安装的策略与 J60.1 文件匹配；它不会安装策略。策略缺失或内容不匹配时，运行会在安装 Milvus release 前失败。准备好策略后，真实冷启动还需要独立隔离环境、可追溯的 J59 制品，以及配置好的 Kafka 管理 CLI。`--apply` 在冷启动前确认随机主题前缀为空，卸载本次 Helm release 后只清理已观察到的本次运行主题。J67 initContainer 在每次探测前检查实际 `etcdctl` 二进制版本必须为 v3.5.23。
+NetworkPolicy 必须位于 etcd-hbase Pod 所在的服务命名空间。J60.2 `--apply` 会对策略做 server-side dry-run，并确认该命名空间中已安装的策略与 J60.1 文件匹配。校验使用每个实际运行的 etcd-hbase Pod 的完整标签，检查所有选中该 Pod 的 egress 策略。该步骤只校验已安装的策略。策略缺失或内容不匹配时，运行会在安装 Milvus release 前失败。准备好策略后，真实冷启动还需要独立隔离环境、可追溯的 J59 制品，以及配置好的 Kafka 管理 CLI。`--apply` 在冷启动前确认随机主题前缀为空，卸载本次 Helm release 后只清理已观察到的本次运行主题。J67 initContainer 在每次探测前检查实际 `etcdctl` 二进制版本必须为 v3.5.23。

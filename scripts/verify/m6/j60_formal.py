@@ -1092,7 +1092,8 @@ def _verify_healthcheck_configmap(arguments: argparse.Namespace, inputs: FormalI
             raise M6VerificationError("J67 readiness ConfigMap does not match its checked-in source files")
 
 
-def _verify_policy_applied(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner, deadline: float) -> None:
+def _verify_policy_applied(arguments: argparse.Namespace, inputs: FormalInputs,
+                           runner: CommandRunner, deadline: float) -> list[Any]:
     if inputs.policy is None:
         raise ExternalBlockerError("J60.1 NetworkPolicy source is required for --apply")
     policy_path = Path(arguments.network_policy).absolute()
@@ -1113,7 +1114,7 @@ def _verify_policy_applied(arguments: argparse.Namespace, inputs: FormalInputs, 
                 and policy.get("metadata", {}).get("name") == required_name]
     if len(required) != 1 or required[0].get("spec") != inputs.policy.get("spec"):
         raise M6VerificationError("live etcd-hbase no-Kafka NetworkPolicy differs from J60.1")
-    _verify_selected_egress_policies(policies, inputs.policy["spec"]["podSelector"]["matchLabels"])
+    return policies
 
 
 def _verify_selected_egress_policies(policies: Sequence[Any], pod_labels: Mapping[str, str]) -> None:
@@ -1188,6 +1189,7 @@ def _verify_deployment_and_pods(arguments: argparse.Namespace, inputs: FormalInp
     items = pods.get("items") if isinstance(pods, dict) else None
     if not isinstance(items, list) or len(items) != expected:
         raise M6VerificationError("etcd-hbase runtime Pod count differs from its replica count")
+    policies = _verify_policy_applied(arguments, inputs, runner, deadline)
     names = []
     for pod in items:
         metadata = pod.get("metadata", {}) if isinstance(pod, dict) else {}
@@ -1206,6 +1208,7 @@ def _verify_deployment_and_pods(arguments: argparse.Namespace, inputs: FormalInp
         if not any(isinstance(item.get("imageID"), str) and item["imageID"].endswith(expected_digest)
                    for item in ready_statuses):
             raise M6VerificationError("runtime Pod image is not the J59-verified image")
+        _verify_selected_egress_policies(policies, pod_labels)
         names.append(pod_name)
     return names
 
@@ -1706,7 +1709,6 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
              inputs.values["etcd"]["tls"]["keyKey"]), operation_deadline,
         )
         _verify_healthcheck_configmap(arguments, inputs, runner, operation_deadline)
-        _verify_policy_applied(arguments, inputs, runner, operation_deadline)
         actions: tuple[tuple[str, Callable[[], None]], ...] = (
             (REQUIRED_SCENARIOS[0], lambda: _verify_j55_and_isolation(
                 arguments, inputs, runner, state, operation_deadline,

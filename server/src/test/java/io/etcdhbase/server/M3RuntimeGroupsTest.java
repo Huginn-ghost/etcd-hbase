@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.request.RequestScope;
+import io.etcdhbase.server.auth.AuthDeploymentRecoveryWorker;
+import io.etcdhbase.server.auth.AuthSessionService;
 import io.etcdhbase.server.auth.CredentialKeyProvider;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.config.M3RuntimeConfiguration.MemberAdvertisement;
@@ -337,6 +339,96 @@ class M3RuntimeGroupsTest {
     resources.recoveryDrained().get(2, TimeUnit.SECONDS);
     resources.close();
     assertFalse(resources.recoveryReady());
+  }
+
+  @Test
+  void startupReadinessDoesNotMissRecoveryBetweenObservationAndWait() throws Exception {
+    var resources = new M3RuntimeGroups.GroupResources();
+    var sessions = org.mockito.Mockito.mock(AuthSessionService.class);
+    var cycles = new AtomicInteger();
+    var secondStarted = new CountDownLatch(1);
+    var second = new CompletableFuture<Void>();
+    resources.configureAuthSessionService(sessions);
+    resources.configureRecovery(scope -> {
+      if (cycles.incrementAndGet() == 2) {
+        secondStarted.countDown();
+        return second;
+      }
+      return CompletableFuture.completedFuture(null);
+    });
+    resources.startRecovery(5_000);
+    try {
+      resources.initialRecoveryReadiness().get(2, TimeUnit.SECONDS);
+      assertTrue(secondStarted.await(2, TimeUnit.SECONDS));
+      var secondSettled = recoveryWorker(resources).nextCycleCompletion();
+      org.mockito.Mockito.when(sessions.runtimeLeaseUsable()).thenAnswer(ignored -> {
+        second.complete(null);
+        secondSettled.get(2, TimeUnit.SECONDS);
+        return false;
+      }).thenReturn(true);
+
+      resources.awaitRecoveryReady(750);
+
+      assertTrue(resources.recoveryReady());
+      assertEquals(2, cycles.get(), "readiness must not wait for a later recovery cycle");
+    } finally {
+      second.complete(null);
+      resources.stopRecovery();
+      resources.recoveryDrained().get(2, TimeUnit.SECONDS);
+      resources.close();
+    }
+  }
+
+  @Test
+  void aggregateStartupWaitsForAnOpenedGroupToRegainReadiness() throws Exception {
+    var earlier = new M3RuntimeGroups.GroupResources();
+    var later = new M3RuntimeGroups.GroupResources();
+    var cycles = new AtomicInteger();
+    var secondStarted = new CountDownLatch(1);
+    var second = new CompletableFuture<Void>();
+    var recovering = new CompletableFuture<Void>();
+    earlier.configureRecovery(scope -> switch (cycles.incrementAndGet()) {
+      case 1 -> CompletableFuture.completedFuture(null);
+      case 2 -> {
+        secondStarted.countDown();
+        yield second;
+      }
+      default -> recovering;
+    });
+    earlier.startRecovery(5_000);
+    try {
+      earlier.initialRecoveryReadiness().get(2, TimeUnit.SECONDS);
+      assertTrue(secondStarted.await(2, TimeUnit.SECONDS));
+      var worker = recoveryWorker(earlier);
+      var secondSettled = worker.nextCycleCompletion();
+      second.completeExceptionally(new IllegalStateException("temporary backend failure"));
+      secondSettled.get(2, TimeUnit.SECONDS);
+      assertFalse(earlier.recoveryReady());
+
+      CompletionException failure = assertThrows(CompletionException.class,
+          () -> M3RuntimeGroups.awaitAllRecoveryReady(List.of(earlier, later), 100));
+      assertTrue(failure.getCause() instanceof TimeoutException);
+      assertFalse(worker.nextCycleCompletion().isDone());
+
+      recovering.complete(null);
+      M3RuntimeGroups.awaitAllRecoveryReady(List.of(earlier, later), 2_000);
+      assertTrue(earlier.recoveryReady());
+      assertTrue(later.recoveryReady());
+    } finally {
+      second.complete(null);
+      recovering.complete(null);
+      earlier.stopRecovery();
+      earlier.recoveryDrained().get(2, TimeUnit.SECONDS);
+      earlier.close();
+      later.close();
+    }
+  }
+
+  private static AuthDeploymentRecoveryWorker recoveryWorker(M3RuntimeGroups.GroupResources resources)
+      throws ReflectiveOperationException {
+    var field = M3RuntimeGroups.GroupResources.class.getDeclaredField("recovery");
+    field.setAccessible(true);
+    return (AuthDeploymentRecoveryWorker) field.get(resources);
   }
 
   @Test
