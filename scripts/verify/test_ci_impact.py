@@ -1013,6 +1013,10 @@ class FocusedSelectionTest(unittest.TestCase):
               patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
             self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
 
+    def test_watch_fragmenter_audit_digest_matches_current_checkout(self):
+        self.assertEqual(CI_IMPACT.WATCH_STORAGE_AUDIT,
+                         CI_IMPACT.watch_storage_audit_digest(ROOT))
+
     def test_watch_fragmenter_real_git_falls_back_when_audited_inputs_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

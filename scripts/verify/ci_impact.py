@@ -204,7 +204,7 @@ TASK_SCRIPT_GROUPS = {
 }
 WATCH_FRAGMENTER = "server/src/main/java/io/etcdhbase/server/commit/WatchResponseFragmenter.java"
 # Digest of the audited Git tree entries and the four CI job definitions.
-WATCH_STORAGE_AUDIT = "c7a0d59ac793bd9f106e9cc1e524bbcae01647018d4ad468feb563c31935ce19"
+WATCH_STORAGE_AUDIT = "0d9b90900102ea6e3383933ec721fb87d659f604920ef42232f8339ef0d116dc"
 WATCH_STORAGE_GROUPS = frozenset({"j10", "j11", "j24", "m1"})
 WATCH_STORAGE_REASON = "watch-fragmenter-hbase-reactor-excluded"
 WATCH_RPC_IT = "server/src/test/java/io/etcdhbase/server/M4WatchRpcIT.java"
