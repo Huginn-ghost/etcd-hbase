@@ -162,21 +162,25 @@ class J62SessionWatchTests(unittest.TestCase):
     def test_valid_session_registration_records_atomic_revokes(self) -> None:
         validate_session_registration(make_session_observation())
 
-    def test_session_registration_requires_two_same_round_same_key_attempts(self) -> None:
+    def test_session_registration_requires_two_attempts_in_one_round(self) -> None:
         observation = make_session_observation()
         observation["registration_attempts"] = observation["registration_attempts"][:1]
         with self.assertRaisesRegex(M6VerificationError, "at least two competing"):
             validate_session_registration(observation)
 
         observation = make_session_observation()
-        observation["registration_attempts"][1]["target_key"] = "/root/session/MixCoord-8"
-        with self.assertRaisesRegex(M6VerificationError, "same key"):
-            validate_session_registration(observation)
-
-        observation = make_session_observation()
         observation["registration_attempts"][1]["round_id"] = "other-round"
         with self.assertRaisesRegex(M6VerificationError, "one competition round"):
             validate_session_registration(observation)
+
+    def test_session_registration_attempts_must_target_the_subject_key(self) -> None:
+        for wrong_attempt_indexes in ((1,), (0, 1)):
+            observation = make_session_observation()
+            for index in wrong_attempt_indexes:
+                observation["registration_attempts"][index]["target_key"] = "/root/session/MixCoord-8"
+            with self.subTest(wrong_attempt_indexes=wrong_attempt_indexes):
+                with self.assertRaisesRegex(M6VerificationError, "must target the registered session key"):
+                    validate_session_registration(observation)
 
     def test_session_registration_requires_exactly_one_racing_winner(self) -> None:
         for outcomes in ([True, True], [False, False]):
