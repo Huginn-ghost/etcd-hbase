@@ -106,23 +106,9 @@ class ApplyState:
     table_group_isolated: bool = False
 
 
-def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise M6VerificationError("formal input contains duplicate fields")
-        result[key] = value
-    return result
-
-
-def _read_json_yaml(path: str | Path, label: str) -> tuple[Any, bytes]:
+def _read_json_yaml(path: str | Path) -> tuple[Any, bytes]:
     raw = read_bytes_safely(path)
-    try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_pairs)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
-        raise M6VerificationError(f"{label} must be unambiguous JSON-compatible YAML") from error
-    require_non_sensitive(value)
-    return value, raw
+    return parse_json_safely(raw), raw
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -651,11 +637,11 @@ def _walk_sensitive(value: Any):
 
 
 def _load_inputs(arguments: argparse.Namespace) -> FormalInputs:
-    values, _ = _read_json_yaml(arguments.values, "formal values")
-    case, _ = _read_json_yaml(arguments.case_file, "J60.2 case")
+    values, _ = _read_json_yaml(arguments.values)
+    case, _ = _read_json_yaml(arguments.case_file)
     policy = None
     if Path(arguments.network_policy).exists():
-        policy, _ = _read_json_yaml(arguments.network_policy, "J60.1 NetworkPolicy")
+        policy, _ = _read_json_yaml(arguments.network_policy)
     else:
         raise ExternalBlockerError("the J60.1 no-Kafka NetworkPolicy is not available in this checkout")
     manifest_path = arguments.manifest or DEFAULT_MANIFEST
