@@ -100,8 +100,8 @@ class MemberListGatewayTest {
     AuthSessionService.ResolvedIdentity initial = resolved(USER_IDENTITY, session);
     when(sessions.resolve(eq(TOKEN), any(RequestScope.class)))
         .thenReturn(CompletableFuture.completedFuture(initial));
-    when(sessions.resolveByDigest(eq(session.tokenDigest()), any(RequestScope.class)))
-        .thenAnswer(ignored -> CompletableFuture.completedFuture(resolved(USER_IDENTITY, session)));
+    when(sessions.revalidateHeldIdentity(eq(initial), any(RequestScope.class)))
+        .thenReturn(CompletableFuture.completedFuture(null));
     fixture.stubDirectory(snapshot(List.of(member(LOCAL_MEMBER_ID,
         "https://member-11.example:2379"))));
 
@@ -111,7 +111,7 @@ class MemberListGatewayTest {
       assertNotNull(observer.response);
       assertTrue(observer.completed);
       verify(sessions).resolve(TOKEN, scope);
-      verify(sessions, times(2)).resolveByDigest(session.tokenDigest(), scope);
+      verify(sessions, times(2)).revalidateHeldIdentity(initial, scope);
       verify(fixture.connections, times(2)).connectionFor(USER_IDENTITY);
       verify(fixture.connections, never()).connectionFor(SERVICE_IDENTITY);
     }

@@ -69,6 +69,64 @@ class ProviderSessionIdentityManagerTest {
   }
 
   @Test
+  void heldLeaseRechecksBackendAccessWithoutCreatingAnotherProvider() throws Exception {
+    var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+    var provider = provider();
+    var identity = identity("held-revalidation");
+    when(provider.authenticate(any(), eq(SCOPE)))
+        .thenReturn(CompletableFuture.completedFuture(identity));
+    when(provider.verifyCurrentAccess(identity)).thenReturn(
+        CompletableFuture.completedFuture(null),
+        CompletableFuture.failedFuture(new BackendIdentityException(Reason.INSUFFICIENT_PERMISSION)));
+    try (router; var manager = new ProviderSessionIdentityManager(
+        () -> provider, router, SCOPE, "provider", 1, 1);
+        var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var lease = manager.activate(session(), credentials).toCompletableFuture().get();
+      var denied = assertThrows(CompletionException.class, () -> lease.revalidate().toCompletableFuture().join());
+      assertEquals(Reason.INSUFFICIENT_PERMISSION, ((BackendIdentityException) denied.getCause()).reason());
+      verify(provider).authenticate(any(), eq(SCOPE));
+      verify(provider, times(2)).verifyCurrentAccess(identity);
+      lease.release().toCompletableFuture().get();
+      assertThrows(CompletionException.class, () -> lease.revalidate().toCompletableFuture().join());
+    }
+  }
+
+  @Test
+  void failedHeldRecheckRetiresProviderBeforeReturningTheBorrow() throws Exception {
+    var router = new HBaseConnectionRouter(mock(HBaseConnectionFactory.class));
+    var first = authenticatedProvider("failed-held-recheck");
+    var replacement = authenticatedProvider("replacement-held-recheck");
+    var failure = new BackendIdentityException(Reason.BACKEND_UNAVAILABLE);
+    when(first.verifyCurrentAccess(any())).thenReturn(
+        CompletableFuture.completedFuture(null), CompletableFuture.failedFuture(failure));
+    var retirement = new CompletableFuture<Void>();
+    when(first.retire(any())).thenReturn(retirement);
+    var providers = java.util.List.of(first, replacement).iterator();
+    try (router; var manager = new ProviderSessionIdentityManager(
+        providers::next, router, SCOPE, "provider", 1, 1);
+        var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
+      var lease = manager.activate(session(), credentials).toCompletableFuture().get();
+      try {
+        var revalidation = lease.revalidate().toCompletableFuture();
+        assertTrue(revalidation.isDone(), "failure must return before the current borrow drains");
+        assertSame(failure, assertThrows(CompletionException.class, revalidation::join).getCause());
+        verify(first).retire(lease.identity());
+        assertFalse(retirement.isDone());
+        lease.release().toCompletableFuture().get();
+        assertEquals(0, manager.connectionStats().idle());
+        retirement.complete(null);
+        assertEquals(1, manager.connectionStats().retired());
+        var next = manager.activate(session(), credentials).toCompletableFuture().get();
+        assertEquals("replacement-held-recheck", next.identity().contextRef());
+        next.release().toCompletableFuture().get();
+      } finally {
+        lease.release().toCompletableFuture().join();
+        retirement.complete(null);
+      }
+    }
+  }
+
+  @Test
   void evictsLeastRecentlyReleasedIdentityAndReusesRemainingConnection() {
     var first = authenticatedProvider("first");
     var second = authenticatedProvider("second");
@@ -269,10 +327,15 @@ class ProviderSessionIdentityManagerTest {
     when(provider.verifyCurrentAccess(identity)).thenReturn(
         CompletableFuture.completedFuture(null),
         CompletableFuture.failedFuture(new BackendIdentityException(Reason.RESOURCE_LIMIT)),
+        CompletableFuture.failedFuture(new BackendIdentityException(Reason.RESOURCE_LIMIT)),
         CompletableFuture.completedFuture(null));
     var manager = new ProviderSessionIdentityManager(() -> provider, router, SCOPE, "provider", 1);
     try (var credentials = new BackendCredentials("milvus", new char[] {'p'})) {
       var first = manager.activate(session(), credentials).toCompletableFuture().get();
+      var heldFailure = assertThrows(CompletionException.class,
+          () -> first.revalidate().toCompletableFuture().join());
+      assertEquals(Reason.RESOURCE_LIMIT, ((BackendIdentityException) heldFailure.getCause()).reason());
+      verify(provider, never()).retire(identity);
       var failure = assertThrows(CompletionException.class,
           () -> manager.activate(session(), credentials).toCompletableFuture().join());
       assertEquals(Reason.RESOURCE_LIMIT, ((BackendIdentityException) failure.getCause()).reason());

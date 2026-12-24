@@ -577,7 +577,8 @@ class M5GatewayAuthenticationRpcTest {
         releaseCount.incrementAndGet();
         releases.countDown();
         return CompletableFuture.completedFuture(null);
-      }));
+      }, () -> CompletableFuture.completedFuture(null),
+          () -> CompletableFuture.completedFuture(null)));
     }
 
     @Override

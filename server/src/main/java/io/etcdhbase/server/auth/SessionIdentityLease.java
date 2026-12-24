@@ -13,21 +13,18 @@ public final class SessionIdentityLease {
   private final AuthorizedBackendIdentity identity;
   private final Supplier<? extends CompletionStage<Void>> releaser;
   private final Supplier<? extends CompletionStage<Void>> retirer;
+  private final Supplier<? extends CompletionStage<Void>> revalidator;
   private final AtomicReference<CompletableFuture<Void>> release = new AtomicReference<>();
   private final AtomicReference<CompletableFuture<Void>> retirement = new AtomicReference<>();
 
   public SessionIdentityLease(AuthorizedBackendIdentity identity,
-      Supplier<? extends CompletionStage<Void>> releaser) {
-    this(identity, releaser, () -> CompletableFuture.failedFuture(
-        new UnsupportedOperationException("identity retirement is unavailable")));
-  }
-
-  public SessionIdentityLease(AuthorizedBackendIdentity identity,
       Supplier<? extends CompletionStage<Void>> releaser,
-      Supplier<? extends CompletionStage<Void>> retirer) {
+      Supplier<? extends CompletionStage<Void>> retirer,
+      Supplier<? extends CompletionStage<Void>> revalidator) {
     this.identity = Objects.requireNonNull(identity, "identity");
     this.releaser = Objects.requireNonNull(releaser, "releaser");
     this.retirer = Objects.requireNonNull(retirer, "retirer");
+    this.revalidator = Objects.requireNonNull(revalidator, "revalidator");
   }
 
   /** Binds this lease to the provider that owns the identity and its connection resources. */
@@ -36,10 +33,22 @@ public final class SessionIdentityLease {
     Objects.requireNonNull(provider, "provider");
     Objects.requireNonNull(identity, "identity");
     return new SessionIdentityLease(identity, () -> provider.release(identity),
-        () -> provider.retire(identity));
+        () -> provider.retire(identity), () -> provider.verifyCurrentAccess(identity));
   }
 
   public AuthorizedBackendIdentity identity() { return identity; }
+
+  boolean availableForRevalidation() {
+    return release.get() == null && retirement.get() == null;
+  }
+
+  CompletionStage<Void> revalidate() {
+    if (!availableForRevalidation()) {
+      return CompletableFuture.failedFuture(
+          new IllegalStateException("identity borrow is not available for revalidation"));
+    }
+    return Objects.requireNonNull(revalidator.get(), "identity revalidation stage");
+  }
 
   /** Stops new borrows immediately; completion waits for the provider's physical retirement. */
   public CompletionStage<Void> retire() {

@@ -1,6 +1,5 @@
 package io.etcdhbase.server.commit;
 
-import io.etcdhbase.core.auth.AuthSession;
 import io.etcdhbase.core.auth.AuthSessionException;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.error.BackendFailure;
@@ -59,7 +58,7 @@ final class AuthenticatedRequestIdentityResolver {
         .toCompletableFuture();
   }
 
-  /** Rechecks the durable session and obtains a fresh borrow of its backend identity. */
+  /** Rechecks the durable session and backend access through this request's held identity borrow. */
   CompletableFuture<Void> revalidate(ResolvedRequestIdentity expected, RequestScope scope) {
     Objects.requireNonNull(expected, "expected");
     Objects.requireNonNull(scope, "scope");
@@ -68,24 +67,15 @@ final class AuthenticatedRequestIdentityResolver {
     if (sessions == null) return CompletableFuture.failedFuture(
         new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
 
-    AuthSession expectedSession = held.session();
-    return sessions.resolveByDigest(expectedSession.tokenDigest(), scope).thenCompose(current -> {
-      boolean sameAuthorization = expectedSession.equals(current.session())
-          && expected.authorizationDigest().equals(
-              AuthorizationScopeDigest.fromIdentity(current.identity()))
-          && tableGroup.equals(current.identity().scope().tableGroupId())
-          && current.identity().allowedTableGroupIds().contains(tableGroup);
-      return current.release().handle((ignored, releaseFailure) -> {
-        if (releaseFailure != null) {
-          throw new java.util.concurrent.CompletionException(
-              new AuthSessionException(AuthSessionException.Reason.DEPENDENCY_UNAVAILABLE));
-        }
-        if (!sameAuthorization) {
-          throw new AuthSessionException(AuthSessionException.Reason.PERMISSION_DENIED);
-        }
-        return (Void) null;
-      });
-    }).whenComplete((ignored, failure) -> {
+    boolean sameAuthorization = expected.authorizationDigest().equals(
+        AuthorizationScopeDigest.fromIdentity(held.identity()))
+        && tableGroup.equals(held.identity().scope().tableGroupId())
+        && held.identity().allowedTableGroupIds().contains(tableGroup);
+    CompletableFuture<Void> revalidation = sameAuthorization
+        ? sessions.revalidateHeldIdentity(held, scope).toCompletableFuture()
+        : CompletableFuture.failedFuture(
+            new AuthSessionException(AuthSessionException.Reason.PERMISSION_DENIED));
+    return revalidation.whenComplete((ignored, failure) -> {
       if (failure != null
           && CompletionFailures.unwrapCompletion(failure) instanceof AuthSessionException) {
         if (expected.retireOnAuthorizationFailure(failure) && invalidateReadAuthorization != null) {

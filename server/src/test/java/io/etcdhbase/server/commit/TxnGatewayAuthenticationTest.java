@@ -174,13 +174,15 @@ class TxnGatewayAuthenticationTest {
   void queuedReadsOnBothGatewaysRejectSharedSessionRevocation() throws Exception {
     var first = new ReadDeliveryFixture();
     var second = new ReadDeliveryFixture();
-    var sharedRevalidation = new CompletableFuture<AuthSessionService.ResolvedIdentity>();
+    var sharedRevalidation = new CompletableFuture<Void>();
     try (RequestScope firstScope = RequestScope.withTimeout(Duration.ofSeconds(5));
          RequestScope secondScope = RequestScope.withTimeout(Duration.ofSeconds(5))) {
       first.start(firstScope);
       second.start(secondScope);
-      when(first.sessions.resolveByDigest(any(), any(RequestScope.class))).thenReturn(sharedRevalidation);
-      when(second.sessions.resolveByDigest(any(), any(RequestScope.class))).thenReturn(sharedRevalidation);
+      when(first.sessions.revalidateHeldIdentity(eq(first.original), any(RequestScope.class)))
+          .thenReturn(sharedRevalidation);
+      when(second.sessions.revalidateHeldIdentity(eq(second.original), any(RequestScope.class)))
+          .thenReturn(sharedRevalidation);
       first.worker.runNext();
       second.worker.runNext();
       sharedRevalidation.completeExceptionally(
@@ -262,10 +264,10 @@ class TxnGatewayAuthenticationTest {
       assertFalse(scope.physicalProducersCompletion().toCompletableFuture().isDone());
       scope.cancel();
       assertEquals(0, fixture.releases.get());
-      fixture.revalidation.complete(fixture.current);
+      fixture.revalidation.complete(null);
       scope.cleanupCompletion().toCompletableFuture().get(1, TimeUnit.SECONDS);
       assertEquals(0, fixture.responses.get());
-      assertEquals(2, fixture.releases.get(), "releases");
+      assertEquals(1, fixture.releases.get(), "the request's held identity borrow is released once");
     }
   }
 
@@ -277,7 +279,7 @@ class TxnGatewayAuthenticationTest {
       fixture.worker.runNext();
       fixture.worker.runNext();
       assertEquals(0, fixture.responses.get());
-      fixture.revalidation.complete(fixture.current);
+      fixture.revalidation.complete(null);
       assertEquals(1, fixture.responses.get());
       assertTrue(fixture.completed.get());
       assertNull(fixture.failure.get());
@@ -356,7 +358,7 @@ class TxnGatewayAuthenticationTest {
       assertEquals(1, fixture.forwards.get());
       assertEquals(0, fixture.responses.get());
 
-      fixture.revalidation.complete(fixture.current);
+      fixture.revalidation.complete(null);
 
       assertEquals(1, fixture.forwards.get());
       assertEquals(1, fixture.responses.get(), String.valueOf(fixture.failure.get()));
@@ -365,8 +367,8 @@ class TxnGatewayAuthenticationTest {
       assertTrue(fixture.closed.get());
       scope.cancel();
       scope.cleanupCompletion().toCompletableFuture().get(1, TimeUnit.SECONDS);
-      assertEquals(2, fixture.releases.get(),
-          "the request identity and the identity resolved by the recheck both release after drain");
+      assertEquals(1, fixture.releases.get(),
+          "the held request identity releases after the recheck and physical work drain");
     }
   }
 
@@ -388,10 +390,9 @@ class TxnGatewayAuthenticationTest {
     private final QueueExecutor worker = new QueueExecutor();
     private final AuthSessionService sessions = mock(AuthSessionService.class);
     private final AuthSessionService.ResolvedIdentity original = mock(AuthSessionService.ResolvedIdentity.class);
-    private final AuthSessionService.ResolvedIdentity current = mock(AuthSessionService.ResolvedIdentity.class);
     private final InvocationResultResolver resolver = mock(InvocationResultResolver.class);
     private final TxnReadExecutor reads = mock(TxnReadExecutor.class);
-    private final CompletableFuture<AuthSessionService.ResolvedIdentity> revalidation = new CompletableFuture<>();
+    private final CompletableFuture<Void> revalidation = new CompletableFuture<>();
     private final CompletableFuture<Void> forwarded = new CompletableFuture<>();
     private final AtomicInteger forwards = new AtomicInteger();
     private final AtomicInteger revalidations = new AtomicInteger();
@@ -407,7 +408,7 @@ class TxnGatewayAuthenticationTest {
 
     private void start(RequestScope scope, boolean revalidate, boolean changed) {
       var user = identity("milvus-user");
-      for (var resolved : List.of(original, current)) {
+      for (var resolved : List.of(original)) {
         when(resolved.identity()).thenReturn(user);
         when(resolved.session()).thenReturn(session());
         when(resolved.release()).thenAnswer(ignored -> {
@@ -417,7 +418,7 @@ class TxnGatewayAuthenticationTest {
       }
       when(sessions.resolve(eq(TOKEN), any(RequestScope.class)))
           .thenReturn(CompletableFuture.completedFuture(original));
-      when(sessions.resolveByDigest(any(), any(RequestScope.class))).thenAnswer(ignored -> {
+      when(sessions.revalidateHeldIdentity(eq(original), any(RequestScope.class))).thenAnswer(ignored -> {
         revalidations.incrementAndGet();
         return revalidation;
       });
@@ -483,9 +484,8 @@ class TxnGatewayAuthenticationTest {
     private final QueueExecutor worker = new QueueExecutor();
     private final AuthSessionService sessions = mock(AuthSessionService.class);
     private final AuthSessionService.ResolvedIdentity original = mock(AuthSessionService.ResolvedIdentity.class);
-    private final AuthSessionService.ResolvedIdentity current = mock(AuthSessionService.ResolvedIdentity.class);
     private final TxnReadExecutor reads = mock(TxnReadExecutor.class);
-    private final CompletableFuture<AuthSessionService.ResolvedIdentity> revalidation = new CompletableFuture<>();
+    private final CompletableFuture<Void> revalidation = new CompletableFuture<>();
     private final AtomicInteger releases = new AtomicInteger();
     private final AtomicInteger responses = new AtomicInteger();
     private final AtomicBoolean completed = new AtomicBoolean();
@@ -495,7 +495,7 @@ class TxnGatewayAuthenticationTest {
 
     private void start(RequestScope scope) {
       var user = identity("milvus-user");
-      for (var resolved : List.of(original, current)) {
+      for (var resolved : List.of(original)) {
         when(resolved.identity()).thenReturn(user);
         when(resolved.session()).thenReturn(session());
         when(resolved.release()).thenAnswer(ignored -> {
@@ -505,7 +505,8 @@ class TxnGatewayAuthenticationTest {
       }
       when(sessions.resolve(eq(TOKEN), any(RequestScope.class)))
           .thenReturn(CompletableFuture.completedFuture(original));
-      when(sessions.resolveByDigest(any(), any(RequestScope.class))).thenReturn(revalidation);
+      when(sessions.revalidateHeldIdentity(eq(original), any(RequestScope.class)))
+          .thenReturn(revalidation);
       var header = new ResultNode.Header(true, 1);
       var tree = new ResultTree(new ResultNode.Txn(0, header, true,
           List.of(new ResultNode.Range(0, header, List.of(), 0, false))));

@@ -84,7 +84,7 @@ class CompactGatewayAuthorizationTest {
             default -> true;
           }, true, true));
       if (scenario == 3) fixture.revalidation = attempt -> attempt < 3
-          ? CompletableFuture.completedFuture(fixture.resolved())
+          ? CompletableFuture.completedFuture(null)
           : CompletableFuture.failedFuture(invalidToken());
       var authorization = new CompactRequestAuthorization(GROUP, SERVICE,
           AuthorizationScopeDigest.fromIdentity(SERVICE), fixture.sessions, fixture.connections, TABLES);
@@ -244,7 +244,7 @@ class CompactGatewayAuthorizationTest {
   void sessionRevokedBeforeSelectionCannotAdvanceControl() {
     var fixture = new Fixture();
     fixture.revalidation = attempt -> attempt == 1
-        ? CompletableFuture.completedFuture(fixture.resolved())
+        ? CompletableFuture.completedFuture(null)
         : CompletableFuture.failedFuture(invalidToken());
     try (var scope = RequestScope.withoutDeadline()) {
       fixture.call(Optional.of(TOKEN), false, scope).requireFailure(Status.Code.UNAUTHENTICATED);
@@ -338,8 +338,8 @@ class CompactGatewayAuthorizationTest {
     private final AuthSessionService.ResolvedIdentity held = resolved();
     private IntFunction<CompletableFuture<List<Boolean>>> permissions =
         ignored -> CompletableFuture.completedFuture(List.of(true, true, true));
-    private IntFunction<CompletionStage<AuthSessionService.ResolvedIdentity>> revalidation =
-        ignored -> CompletableFuture.completedFuture(resolved());
+    private IntFunction<CompletableFuture<Void>> revalidation =
+        ignored -> CompletableFuture.completedFuture(null);
 
     private Fixture() {
       this(true);
@@ -351,7 +351,10 @@ class CompactGatewayAuthorizationTest {
       configureRecords();
       when(sessions.resolve(anyString(), any())).thenReturn(CompletableFuture.failedFuture(invalidToken()));
       when(sessions.resolve(eq(TOKEN), any())).thenReturn(CompletableFuture.completedFuture(held));
-      when(sessions.resolveByDigest(any(), any())).thenAnswer(ignored ->
+      ByteKey tokenDigest = held.session().tokenDigest();
+      when(sessions.resolveByDigest(eq(tokenDigest), any())).thenAnswer(ignored ->
+          revalidation.apply(sessionChecks.incrementAndGet()).thenApply(verified -> resolved()));
+      when(sessions.revalidateHeldIdentity(eq(held), any())).thenAnswer(ignored ->
           revalidation.apply(sessionChecks.incrementAndGet()));
       when(connections.connectionFor(USER)).thenReturn(CompletableFuture.completedFuture(connection));
       if (!authenticated) {
