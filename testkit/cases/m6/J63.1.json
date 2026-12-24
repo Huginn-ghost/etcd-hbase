@@ -1,0 +1,15 @@
+{
+  "schema": "m6-testkit-case/v1",
+  "task": "J63.1",
+  "observation_schema": "m6-j63.1-observation/v1",
+  "scenario_ids": [
+    "J63.1-serializable-config-polling",
+    "J63.1-cross-replica-linearizable-refresh",
+    "J63.1-failed-poll-keeps-last-config",
+    "J63.1-no-cache-baseline-cost"
+  ],
+  "not_covered": [
+    "live Milvus capture and fault injection",
+    "J63.2 runtime cache and request coalescing"
+  ]
+}
