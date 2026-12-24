@@ -111,7 +111,7 @@ class MemberListGatewayTest {
       assertNotNull(observer.response);
       assertTrue(observer.completed);
       verify(sessions).resolve(TOKEN, scope);
-      verify(sessions).revalidateHeldIdentity(initial, scope);
+      verify(sessions, times(2)).revalidateHeldIdentity(initial, scope);
       verify(fixture.connections, times(2)).connectionFor(USER_IDENTITY);
       verify(fixture.connections, never()).connectionFor(SERVICE_IDENTITY);
     }

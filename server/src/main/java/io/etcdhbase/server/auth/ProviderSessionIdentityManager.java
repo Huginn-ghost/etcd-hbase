@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -519,7 +520,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
           lease = new SessionIdentityLease(selected.identity(),
               () -> releaseBorrow(entry, selected, selectedBorrow),
               () -> retireBorrowedIdentity(entry, selected),
-              () -> selected.provider().verifyCurrentAccess(selected.identity()));
+              () -> verifyManagedAccess(entry, selected));
         }
       } else if (failure == null) {
         failure = new BackendIdentityException(Reason.CANCELLED);
@@ -542,6 +543,17 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     borrow.result.whenComplete((ignored, failure) -> {
       if (borrow.result.isCancelled()) lease.release();
     });
+    verifyManagedAccess(borrow.entry, owned).whenComplete((ignored, failure) -> {
+      if (failure != null) {
+        lease.release();
+        borrow.result.completeExceptionally(unwrap(failure));
+      } else if (!borrow.result.complete(lease)) {
+        lease.release();
+      }
+    });
+  }
+
+  private CompletionStage<Void> verifyManagedAccess(ActivationEntry entry, OwnedIdentity owned) {
     CompletionStage<Void> verification;
     try {
       verification = Objects.requireNonNull(
@@ -549,28 +561,24 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
     } catch (RuntimeException failure) {
       verification = CompletableFuture.failedFuture(failure);
     }
-    verification.whenComplete((ignored, verificationFailure) -> {
+    return verification.handle((ignored, verificationFailure) -> {
       Throwable failure = verificationFailure == null ? null : unwrap(verificationFailure);
       boolean retire = false;
       synchronized (gate) {
-        if (failure == null && (closed || borrow.entry.state != ActivationState.ACTIVE)) {
+        if (failure == null && (closed || entry.state != ActivationState.ACTIVE)) {
           failure = new BackendIdentityException(Reason.CANCELLED);
         }
         if (failure != null && !(failure instanceof BackendIdentityException backend
-            && backend.reason() == Reason.RESOURCE_LIMIT)
-            && borrow.entry.state == ActivationState.ACTIVE) {
-          idle.remove(borrow.entry.key, borrow.entry);
-          borrow.entry.state = ActivationState.RETIRING;
+            && backend.reason() == Reason.RESOURCE_LIMIT) && entry.state == ActivationState.ACTIVE) {
+          idle.remove(entry.key, entry);
+          entry.state = ActivationState.RETIRING;
           retire = true;
         }
       }
-      if (retire) retireEntry(borrow.entry);
-      if (failure != null) {
-        lease.release();
-        borrow.result.completeExceptionally(failure);
-      } else if (!borrow.result.complete(lease)) {
-        lease.release();
-      }
+      // An in-use borrow can keep retirement pending until after the caller receives this failure.
+      if (retire) retireEntry(entry);
+      if (failure != null) throw new CompletionException(failure);
+      return null;
     });
   }
 
@@ -852,7 +860,7 @@ public final class ProviderSessionIdentityManager implements SessionIdentityMana
   }
 
   private static Throwable unwrap(Throwable failure) {
-    while ((failure instanceof java.util.concurrent.CompletionException)
+    while ((failure instanceof CompletionException)
         && failure.getCause() != null) failure = failure.getCause();
     return failure;
   }

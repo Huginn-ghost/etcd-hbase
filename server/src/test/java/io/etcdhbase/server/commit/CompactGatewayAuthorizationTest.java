@@ -84,7 +84,7 @@ class CompactGatewayAuthorizationTest {
             default -> true;
           }, true, true));
       if (scenario == 3) fixture.revalidation = attempt -> attempt < 3
-          ? CompletableFuture.completedFuture(fixture.resolved())
+          ? CompletableFuture.completedFuture(null)
           : CompletableFuture.failedFuture(invalidToken());
       var authorization = new CompactRequestAuthorization(GROUP, SERVICE,
           AuthorizationScopeDigest.fromIdentity(SERVICE), fixture.sessions, fixture.connections, TABLES);
@@ -244,7 +244,7 @@ class CompactGatewayAuthorizationTest {
   void sessionRevokedBeforeSelectionCannotAdvanceControl() {
     var fixture = new Fixture();
     fixture.revalidation = attempt -> attempt == 1
-        ? CompletableFuture.completedFuture(fixture.resolved())
+        ? CompletableFuture.completedFuture(null)
         : CompletableFuture.failedFuture(invalidToken());
     try (var scope = RequestScope.withoutDeadline()) {
       fixture.call(Optional.of(TOKEN), false, scope).requireFailure(Status.Code.UNAUTHENTICATED);
@@ -351,6 +351,9 @@ class CompactGatewayAuthorizationTest {
       configureRecords();
       when(sessions.resolve(anyString(), any())).thenReturn(CompletableFuture.failedFuture(invalidToken()));
       when(sessions.resolve(eq(TOKEN), any())).thenReturn(CompletableFuture.completedFuture(held));
+      ByteKey tokenDigest = held.session().tokenDigest();
+      when(sessions.resolveByDigest(eq(tokenDigest), any())).thenAnswer(ignored ->
+          revalidation.apply(sessionChecks.incrementAndGet()).thenApply(verified -> resolved()));
       when(sessions.revalidateHeldIdentity(eq(held), any())).thenAnswer(ignored ->
           revalidation.apply(sessionChecks.incrementAndGet()));
       when(connections.connectionFor(USER)).thenReturn(CompletableFuture.completedFuture(connection));
