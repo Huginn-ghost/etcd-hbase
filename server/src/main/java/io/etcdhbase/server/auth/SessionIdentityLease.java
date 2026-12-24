@@ -18,12 +18,6 @@ public final class SessionIdentityLease {
   private final AtomicReference<CompletableFuture<Void>> retirement = new AtomicReference<>();
 
   public SessionIdentityLease(AuthorizedBackendIdentity identity,
-      Supplier<? extends CompletionStage<Void>> releaser) {
-    this(identity, releaser, () -> CompletableFuture.failedFuture(
-        new UnsupportedOperationException("identity retirement is unavailable")));
-  }
-
-  public SessionIdentityLease(AuthorizedBackendIdentity identity,
       Supplier<? extends CompletionStage<Void>> releaser,
       Supplier<? extends CompletionStage<Void>> retirer,
       Supplier<? extends CompletionStage<Void>> revalidator) {
