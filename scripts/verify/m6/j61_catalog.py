@@ -230,9 +230,7 @@ def verify_walk_pages(
     if not prefix_bytes:
         raise M6VerificationError("J61 WalkWithPrefix requires a bounded non-empty prefix")
     if not pages:
-        if expected_keys is not None and list(expected_keys):
-            raise M6VerificationError("J61 WalkWithPrefix lost or repeated keys")
-        return []
+        raise M6VerificationError("J61 WalkWithPrefix observed no pages")
     observed: list[bytes] = []
     previous_key: bytes | None = None
     for page_index, page in enumerate(pages):
@@ -269,15 +267,12 @@ def verify_walk_pages(
 
 def gc_confirm(read_complete_prefix: Callable[[], Iterable[Any]]) -> bool:
     """Return true only after a successful complete empty-prefix read."""
+    empty = object()
     try:
-        entries = read_complete_prefix()
-        iterator = iter(entries)
-        next(iterator)
-    except StopIteration:
-        return True
+        iterator = iter(read_complete_prefix())
+        return next(iterator, empty) is empty
     except Exception:
         return False
-    return False
 
 
 def r10_counter_delta(before: Any, after: Any) -> dict[str, int | bool]:

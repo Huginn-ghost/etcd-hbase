@@ -62,7 +62,7 @@ R10 使用 M6.0 `audit_client.parse_r10_range_summary` 解析运行前后计数�
 定向离线命令由调度器执行：
 
 ```bash
-python3 -B -m unittest scripts/verify/m6/test_j61_catalog -v
+python3 -B -m unittest scripts.verify.m6.test_j61_catalog -v
 git diff --check
 ```
 

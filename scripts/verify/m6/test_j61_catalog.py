@@ -147,6 +147,12 @@ class J61CatalogTests(unittest.TestCase):
         keys = verify_walk_pages(pages, prefix=b"p/", expected_keys=[b"p/a", b"p/b", b"p/c"])
         self.assertEqual([b"p/a", b"p/b", b"p/c"], keys)
 
+    def test_walk_with_prefix_requires_an_observed_terminal_page_for_empty_scan(self) -> None:
+        with self.assertRaisesRegex(M6VerificationError, "no pages"):
+            verify_walk_pages([], prefix=b"p/", expected_keys=[])
+        pages = [{"keys": [], "more": False, "next_start": None}]
+        self.assertEqual([], verify_walk_pages(pages, prefix=b"p/", expected_keys=[]))
+
     def test_walk_with_prefix_rejects_lost_or_repeated_keys(self) -> None:
         valid = [
             {"keys": [b"p/a", b"p/b"], "more": True, "next_start": b"p/b\x00"},
@@ -174,6 +180,18 @@ class J61CatalogTests(unittest.TestCase):
             raise OSError("backend unavailable")
 
         self.assertFalse(gc_confirm(failed_prefix_read))
+
+    def test_gc_confirm_rejects_stop_iteration_before_an_iterator_is_obtained(self) -> None:
+        def failed_prefix_read():
+            raise StopIteration
+
+        class FailedIterable:
+            def __iter__(self):
+                raise StopIteration
+
+        self.assertFalse(gc_confirm(failed_prefix_read))
+        self.assertFalse(gc_confirm(FailedIterable))
+        self.assertFalse(gc_confirm(lambda: None))
 
     def test_gc_confirm_only_returns_true_for_a_successful_empty_read(self) -> None:
         self.assertTrue(gc_confirm(lambda: []))
