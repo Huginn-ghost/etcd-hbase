@@ -1970,7 +1970,9 @@ class M4LeaseRpcIT {
           if (workerFailure != null) {
             throw new AssertionError("mixed-load worker failed before expiry completed", workerFailure);
           }
-          throw timeoutOrFailure;
+          throw new AssertionError("mixed-load expiry did not complete; runtime_ready="
+              + server.dataReady() + "; expiry_metrics="
+              + server.metrics().getFirst().leaseExpiry(), timeoutOrFailure);
         }
         expiryObservedEpochMillis = System.currentTimeMillis();
         activeWorkersAtExpiry = activeWorkers.get();

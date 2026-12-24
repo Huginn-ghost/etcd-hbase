@@ -632,9 +632,7 @@ final class M3RuntimeGroups implements AutoCloseable {
         throw fatal;
       }
       try {
-        if (!resources.recoveryReady()) {
-          throw new IllegalStateException("authentication recovery lost readiness during startup");
-        }
+        resources.awaitRecoveryReady(activation.startupTimeoutMs());
         if (resources.sessionIdentities != null) {
           runtime.metrics().bindIdentityConnections(resources.sessionIdentities::connectionStats);
         }
@@ -690,8 +688,17 @@ final class M3RuntimeGroups implements AutoCloseable {
     } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
       throw new java.util.concurrent.CompletionException(failure);
     }
-    if (!resources.recoveryReady()) {
-      throw new IllegalStateException("authentication recovery lost readiness during startup");
+    resources.awaitRecoveryReady(timeoutMs);
+  }
+
+  private static void awaitRecoveryCycle(AuthDeploymentRecoveryWorker recovery, long remainingNanos) {
+    try {
+      recovery.nextCycleCompletion().get(remainingNanos, TimeUnit.NANOSECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new java.util.concurrent.CompletionException(interrupted);
+    } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+      throw new java.util.concurrent.CompletionException(failure);
     }
   }
 
@@ -1818,6 +1825,20 @@ final class M3RuntimeGroups implements AutoCloseable {
 
     CompletableFuture<Void> initialRecoveryReadiness() {
       return recovery == null ? CompletableFuture.completedFuture(null) : recovery.initialReadiness();
+    }
+
+    void awaitRecoveryReady(int timeoutMs) {
+      if (timeoutMs < 1) throw new IllegalArgumentException("recovery readiness timeout must be positive");
+      long deadline = Math.addExact(System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));
+      while (!recoveryReady()) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+          throw new CompletionException(new java.util.concurrent.TimeoutException(
+              "authentication recovery did not regain readiness during startup"));
+        }
+        if (recovery == null) return;
+        awaitRecoveryCycle(recovery, remaining);
+      }
     }
 
     @Override

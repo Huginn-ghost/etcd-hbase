@@ -70,6 +70,7 @@ UNIMPLEMENTED_ETCDCTL_COMMANDS = frozenset(
 
 HEALTHCHECK_STEPS = ("MemberList", "NewClient", "Get(health)", "AlarmList")
 HEALTHCHECK_TIMEOUT_SECONDS = 3
+ETCDCTL_VERSION = "3.5.23"
 _MISSING = object()
 
 
@@ -516,6 +517,14 @@ def _decode_json_output(command_name: str, returncode: int, output: str) -> Any:
         raise J67Error(f"etcdctl {command_name} returned invalid JSON") from error
 
 
+def _require_etcdctl_version(executable: str, *, timeout: float) -> None:
+    returncode, output = _run_etcdctl([executable, "version"], timeout=timeout, password=None)
+    if (returncode != 0 or re.search(
+            rf"(?m)^etcdctl version:\s*{re.escape(ETCDCTL_VERSION)}\s*$", output
+    ) is None):
+        raise J67EnvironmentError("etcdctl must be version v3.5.23")
+
+
 def _probe(options: argparse.Namespace) -> dict[str, Any]:
     executable = shutil.which(options.etcdctl_bin)
     if executable is None:
@@ -525,6 +534,7 @@ def _probe(options: argparse.Namespace) -> dict[str, Any]:
         raise J67Error("at least one endpoint is required")
     if not math.isfinite(options.timeout) or options.timeout <= 0 or options.timeout > 3600:
         raise J67Error("timeout must be positive")
+    _require_etcdctl_version(executable, timeout=min(options.timeout, 5.0))
     if bool(options.cert) != bool(options.key):
         raise J67Error("--cert and --key must be supplied together")
     if any(value == "" for value in (options.cacert, options.cert, options.key)):

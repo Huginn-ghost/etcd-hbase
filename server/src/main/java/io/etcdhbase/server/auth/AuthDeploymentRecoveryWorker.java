@@ -25,6 +25,7 @@ public final class AuthDeploymentRecoveryWorker {
       Thread.ofPlatform().daemon().name("auth-deployment-recovery").factory());
   private final CompletableFuture<Void> drained = new CompletableFuture<>();
   private final CompletableFuture<Void> initiallyReady = new CompletableFuture<>();
+  private CompletableFuture<Void> nextCycleCompletion = new CompletableFuture<>();
   private final AtomicBoolean drainStarted = new AtomicBoolean();
   private ScheduledFuture<?> scheduled;
   private RequestScope active;
@@ -62,6 +63,11 @@ public final class AuthDeploymentRecoveryWorker {
 
   public CompletableFuture<Void> initialReadiness() { return initiallyReady.copy(); }
 
+  /** Completes when the next recovery cycle has settled, whether it succeeds or fails. */
+  public CompletableFuture<Void> nextCycleCompletion() {
+    synchronized (lock) { return nextCycleCompletion.copy(); }
+  }
+
   public boolean isReady() {
     synchronized (lock) {
       return running && initiallyReady.isDone() && !initiallyReady.isCompletedExceptionally()
@@ -72,6 +78,7 @@ public final class AuthDeploymentRecoveryWorker {
   public void stop() {
     RequestScope cancel;
     boolean idle;
+    CompletableFuture<Void> cycleCompletion;
     synchronized (lock) {
       if (started && !running) return;
       started = true;
@@ -80,9 +87,13 @@ public final class AuthDeploymentRecoveryWorker {
       scheduled = null;
       cancel = active;
       idle = cancel == null;
+      cycleCompletion = idle ? nextCycleCompletion : null;
       timer.shutdown();
     }
     initiallyReady.completeExceptionally(new CancellationException("recovery worker stopped"));
+    if (cycleCompletion != null) {
+      cycleCompletion.completeExceptionally(new CancellationException("recovery worker stopped"));
+    }
     if (cancel != null) cancel.cancelAsync(CLEANUP);
     if (idle) finishDrain();
   }
@@ -95,6 +106,7 @@ public final class AuthDeploymentRecoveryWorker {
       lastFailure = failure;
       drainFailure = failure;
       initiallyReady.completeExceptionally(failure);
+      nextCycleCompletion.completeExceptionally(failure);
       timer.shutdown();
       finishDrain();
     }
@@ -125,9 +137,11 @@ public final class AuthDeploymentRecoveryWorker {
         request.physicalProducersCompletion().toCompletableFuture()).whenComplete((ignored, cleanupFailure) -> {
       boolean stop;
       boolean ready = false;
+      CompletableFuture<Void> completedCycle;
       synchronized (lock) {
         if (active != request) return;
         active = null;
+        completedCycle = nextCycleCompletion;
         stop = !running;
         if (cleanupFailure != null) {
           lastFailure = cleanupFailure;
@@ -139,9 +153,15 @@ public final class AuthDeploymentRecoveryWorker {
         else {
           lastFailure = failure;
           ready = lastFailure == null;
+          nextCycleCompletion = new CompletableFuture<>();
           schedule(intervalMillis);
         }
       }
+      if (stop) {
+        Throwable stopped = cleanupFailure == null
+            ? new CancellationException("recovery worker stopped") : cleanupFailure;
+        completedCycle.completeExceptionally(stopped);
+      } else completedCycle.complete(null);
       if (ready) initiallyReady.complete(null);
       if (cleanupFailure != null) initiallyReady.completeExceptionally(cleanupFailure);
       if (stop) finishDrain();

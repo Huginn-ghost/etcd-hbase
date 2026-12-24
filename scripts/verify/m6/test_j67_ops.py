@@ -277,6 +277,28 @@ class MilvusHealthCheckContractTest(unittest.TestCase):
 
 
 class EtcdctlMatrixTest(unittest.TestCase):
+    def test_healthcheck_requires_the_pinned_etcdctl_binary_version(self) -> None:
+        with patch.object(
+            j67_ops,
+            "_run_etcdctl",
+            return_value=(0, "etcdctl version: 3.5.23\nAPI version: 3.5\n"),
+        ) as run:
+            j67_ops._require_etcdctl_version("/usr/local/bin/etcdctl", timeout=5)
+        run.assert_called_once_with(
+            ["/usr/local/bin/etcdctl", "version"], timeout=5, password=None
+        )
+
+        for result in (
+            (0, "etcdctl version: 3.5.22\nAPI version: 3.5\n"),
+            (1, "etcdctl version: 3.5.23\n"),
+            (0, "server version: 3.5.23\n"),
+        ):
+            with self.subTest(result=result), patch.object(
+                j67_ops, "_run_etcdctl", return_value=result
+            ):
+                with self.assertRaisesRegex(j67_ops.J67EnvironmentError, "v3.5.23"):
+                    j67_ops._require_etcdctl_version("/usr/local/bin/etcdctl", timeout=5)
+
     def test_healthcheck_script_syntax(self) -> None:
         subprocess.run(["bash", "-n", str(ROOT / "scripts/ops/etcd-hbase-healthcheck.sh")],
                        check=True, timeout=5)
