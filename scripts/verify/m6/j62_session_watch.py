@@ -105,14 +105,14 @@ def validate_case(case: Any) -> dict[str, Any]:
 def validate_session_registration(observation: Any) -> None:
     """Check atomic registration, lease bindings, keepalive, and session loss facts."""
     item = _mapping(observation, "session registration")
-    _validate_session_id_allocation(item)
-    lease_id, key_names = _validate_shared_lease_keys(item)
+    lease_id, key_names, registration_key = _validate_shared_lease_keys(item)
+    _validate_session_id_allocation(item, registration_key)
     _validate_version_and_keepalive(item)
     _validate_session_revokes(item, lease_id, key_names)
     _validate_ttl_exit(item)
 
 
-def _validate_session_id_allocation(item: Mapping[str, Any]) -> None:
+def _validate_session_id_allocation(item: Mapping[str, Any], registration_key: str) -> None:
     allocated_id = _positive_integer(item.get("allocated_id"), "allocated_id")
     counter_after = _positive_integer(item.get("counter_after"), "counter_after")
     _expect_equal(counter_after, allocated_id + 1, "session id counter did not advance once")
@@ -140,11 +140,12 @@ def _validate_session_id_allocation(item: Mapping[str, Any]) -> None:
         successes.append(entry["succeeded"])
     _expect_equal(len(attempt_ids), len(attempts), "registration attempt ids must be unique")
     _expect_equal(len(rounds), 1, "registration attempts must belong to one competition round")
-    _expect_equal(len(targets), 1, "registration attempts must target the same key")
+    _expect_equal(targets, {registration_key},
+                  "registration attempts must target the registered session key")
     _expect_equal(sum(successes), 1, "VERSION=0 conflict must have exactly one winner")
 
 
-def _validate_shared_lease_keys(item: Mapping[str, Any]) -> tuple[str, set[str]]:
+def _validate_shared_lease_keys(item: Mapping[str, Any]) -> tuple[str, set[str], str]:
     lease_id = item.get("lease_id")
     _require(isinstance(lease_id, str) and lease_id, "session lease id is missing")
     subject_key = _mapping(item.get("subject_key"), "subject key")
@@ -168,7 +169,7 @@ def _validate_shared_lease_keys(item: Mapping[str, Any]) -> tuple[str, set[str]]
     _expect_equal(roles, set(EXPECTED_LEGACY_ROLES), "coordinator registration lacks legacy role keys")
     _expect_equal(len(key_names), 1 + len(role_keys),
                   "subject and coordinator role keys must be physically distinct")
-    return lease_id, key_names
+    return lease_id, key_names, subject_key["key"]
 
 
 def _validate_version_and_keepalive(item: Mapping[str, Any]) -> None:
