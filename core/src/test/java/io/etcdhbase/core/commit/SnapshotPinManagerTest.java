@@ -433,6 +433,57 @@ class SnapshotPinManagerTest {
   }
 
   @Test
+  void freeslotIsPreferredOverRevokingAnExpiredPin() {
+    var records = new MemoryRecords();
+    var clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+    var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofSeconds(1));
+    SnapshotPinManager manager = open(records, configuration, clock);
+
+    try (RequestScope scope = scope()) {
+      manager.register(stableView(5), scope).join();
+      clock.advance(Duration.ofSeconds(2));
+      ReadViewPinRegistry.Pin second = manager.register(stableView(6), scope).join();
+      assertTrue(second != null);
+      // 过期 pin 仍保留为 ACTIVE：注册未触发整行撤销，优先用了空闲 slot。
+      assertEquals(2, records.shardSlotStatuses(0).stream()
+          .filter(status -> status == SnapshotPinShard.Status.ACTIVE).count());
+    }
+  }
+
+  @Test
+  void expiredSlotRevocationSurvivesShortContention() {
+    var records = new MemoryRecords();
+    var clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+    var configuration = new SnapshotPinConfiguration(1, 1, Duration.ofSeconds(1));
+    SnapshotPinManager manager = open(records, configuration, clock);
+
+    try (RequestScope scope = scope()) {
+      manager.register(stableView(5), scope).join();
+      clock.advance(Duration.ofSeconds(2));
+      records.refuseNextCasWrites(3);
+      ReadViewPinRegistry.Pin renewed = manager.register(stableView(6), scope).join();
+      assertTrue(renewed != null);
+    }
+  }
+
+  @Test
+  void persistedRevocationContentionReportsRetryableUnavailability() {
+    var records = new MemoryRecords();
+    var clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+    var configuration = new SnapshotPinConfiguration(1, 1, Duration.ofSeconds(1));
+    SnapshotPinManager manager = open(records, configuration, clock);
+
+    try (RequestScope scope = scope()) {
+      manager.register(stableView(5), scope).join();
+      clock.advance(Duration.ofSeconds(2));
+      records.refuseNextCasWrites(Integer.MAX_VALUE);
+      BackendFailure contended = assertInstanceOf(BackendFailure.class,
+          failure(() -> manager.register(stableView(6), scope).join()));
+      assertEquals(BackendFailure.Category.UNAVAILABLE, contended.category());
+    }
+  }
+
+  @Test
   void expiryAloneDoesNotReleaseProtectionAndRevocationFencesTheOldLease() {
     var records = new MemoryRecords();
     var clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
@@ -932,6 +983,7 @@ class SnapshotPinManagerTest {
     private volatile CyclicBarrier readBarrier;
     private final AtomicInteger pausedReads = new AtomicInteger();
     private final AtomicBoolean loseCasReplyAfterWrite = new AtomicBoolean();
+    private int refuseCasWrites;
     private final AtomicBoolean loseSealReplyAfterWrite = new AtomicBoolean();
     private BackendFailure.Category failSealBeforeWrite;
     private Integer nextFailedShard;
@@ -1009,6 +1061,10 @@ class SnapshotPinManagerTest {
 
     private synchronized CompletableFuture<Boolean> compareAndSetNow(SystemRecordType type, ByteKey identity,
         Optional<ByteKey> expected, ByteKey replacement) {
+      if (refuseCasWrites > 0) {
+        refuseCasWrites--;
+        return CompletableFuture.completedFuture(false);
+      }
       RecordKey key = new RecordKey(type, identity);
       ByteKey existing = rows.get(key);
       if (!expected.equals(Optional.ofNullable(existing))) return CompletableFuture.completedFuture(false);
@@ -1031,6 +1087,24 @@ class SnapshotPinManagerTest {
     private void pauseNextShardReads(int count) {
       readBarrier = new CyclicBarrier(count);
       pausedReads.set(count);
+    }
+
+    private void refuseNextCasWrites(int attempts) { refuseCasWrites = attempts; }
+
+    private java.util.List<SnapshotPinShard.Status> shardSlotStatuses(int shard) {
+      for (var entry : rows.entrySet()) {
+        if (entry.getKey().type() != SystemRecordType.SNAPSHOT_PIN) continue;
+        SnapshotPinShard decoded;
+        try {
+          decoded = SnapshotPinRecordCodec.decodeShard(entry.getValue());
+        } catch (RuntimeException notAShard) {
+          continue;
+        }
+        if (decoded.shard() == shard) {
+          return decoded.slots().stream().map(SnapshotPinShard.Slot::status).toList();
+        }
+      }
+      throw new IllegalStateException("shard record is missing");
     }
 
     private void loseNextCasReplyAfterWrite() { loseCasReplyAfterWrite.set(true); }

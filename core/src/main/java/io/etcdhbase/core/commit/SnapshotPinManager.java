@@ -32,6 +32,9 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
   private static final int MAX_INITIALIZATION_ATTEMPTS = 32;
   private static final int INITIALIZATION_BATCH = 8;
   private static final int BOUNDARY_BATCH = 16;
+  private static final long RETRY_BACKOFF_CEILING_MILLIS = 64;
+  /** Whole-registration retries after a contended slot revoke; keeps startup latency bounded. */
+  private static final int MAX_REVOKE_RESELECT_ATTEMPTS = 3;
   private static final Duration RELEASE_TIMEOUT = Duration.ofSeconds(5);
   private static final ByteKey CONFIGURATION_ID = ByteKey.copyOf(
       new byte[] {0x53, 0x50, 0x49, 0x4e, 0x01, 0x00});
@@ -726,18 +729,53 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
       }
       return expireAndRetry(stored, existing, pinId, requirement, scope, attempt);
     }
+    // A slot that needs no revocation is strictly better than one that does: revoking rewrites the
+    // whole shard row, so it keeps losing against floor advancement and other owners' registrations
+    // while a free slot is available.
+    if (reusableSlot(current) >= 0) {
+      return registerInReusableSlot(stored, pinId, requirement, scope, attempt, now);
+    }
     int expired = expiredPinSlot(current, now);
     if (expired >= 0) {
       return expireAndRetry(stored, expired, pinId, requirement, scope, attempt);
     }
-    return registerInReusableSlot(stored, pinId, requirement, scope, attempt, now);
+    return failed(new BackendFailure(BackendFailure.Category.RESOURCE_LIMIT));
   }
 
   private CompletableFuture<PinLease> expireAndRetry(StoredShard stored, int slot,
       ByteKey pinId, PinRequirement requirement, RequestScope scope, int attempt) {
     return transitionExpiredSlot(stored, slot, scope, 0)
-        .thenCompose(ignored -> registerAttempt(stored.shard().shard(), pinId,
-            requirement, scope, attempt + 1));
+        .handle((ignored, failure) -> new StoreResult<>(ignored, failure))
+        .thenCompose(result -> {
+          if (result.failure() == null) {
+            return registerAttempt(stored.shard().shard(), pinId, requirement, scope, attempt + 1);
+          }
+          if (result.failure() != null && outcomeUnknown(result.failure())
+              && attempt + 1 < MAX_REVOKE_RESELECT_ATTEMPTS) {
+            // The shard row is shared with floor advancement and other registrations, so revoking
+            // one expired slot can keep losing its whole-row compare-and-set. Re-read and choose a
+            // slot again instead of failing the whole registration on the first contended slot.
+            return backoff(attempt).thenCompose(ignored -> registerAttempt(
+                stored.shard().shard(), pinId, requirement, scope, attempt + 1));
+          }
+          if (result.failure() != null && outcomeUnknown(result.failure())) {
+            // Bounded contention is reported as retryable unavailability, not as an ambiguous
+            // outcome: nothing was written by this attempt.
+            return failed(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+          }
+          return failed(CompletionFailures.unwrapCompletion(result.failure()));
+        });
+  }
+
+  /**
+   * Jitters a contended retry so that owners starting together stop invalidating each other's
+   * compare-and-set. The delay stays bounded, a few tens of milliseconds at most.
+   */
+  private static CompletableFuture<Void> backoff(int attempt) {
+    long ceiling = Math.min(RETRY_BACKOFF_CEILING_MILLIS, 1L << Math.min(attempt, 6));
+    long delay = java.util.concurrent.ThreadLocalRandom.current().nextLong(ceiling + 1);
+    return CompletableFuture.supplyAsync(() -> null, CompletableFuture.delayedExecutor(
+        delay, java.util.concurrent.TimeUnit.MILLISECONDS));
   }
 
   private CompletableFuture<PinLease> registerInReusableSlot(StoredShard stored, ByteKey pinId,
@@ -801,7 +839,11 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
             shard, pinId, requirement, scope, priorFailure))
         .thenCompose(resolved -> resolved != null
         ? CompletableFuture.completedFuture(resolved)
-        : registerAttempt(shard, pinId, requirement, scope, attempt));
+        // A lost whole-row compare-and-set means another owner wrote this shard between our read
+        // and our write. Yield for a jittered delay before competing again, so owners that start
+        // together cannot starve each other's registration.
+        : backoff(attempt)
+            .thenCompose(ignored -> registerAttempt(shard, pinId, requirement, scope, attempt)));
   }
 
   private PinLease resolveObservedRegistration(StoredShard stored, Throwable readFailure, int shard,
@@ -853,7 +895,10 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
                 || observed.expiresAtEpochMillis() > clock.millis()) {
               return CompletableFuture.completedFuture(null);
             }
-            return transitionExpiredSlot(latest, slotIndex, scope, attempt + 1);
+            // Another owner changed this row between the read and the compare-and-set; yield for a
+            // jittered delay before competing again so a hot row cannot starve the revoke.
+            return backoff(attempt).thenCompose(ignored ->
+                transitionExpiredSlot(latest, slotIndex, scope, attempt + 1));
           });
         });
   }
