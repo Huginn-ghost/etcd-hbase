@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 JAVA_MODULES = ("protocol", "spi", "core", "hbase", "grpc", "admin", "server")
 GO_PACKAGES = {
     "cmd/j56k8s",
+    "cmd/j66probe",
     "cmd/m0driver",
     "cmd/m3driver",
     "cmd/m3history",
