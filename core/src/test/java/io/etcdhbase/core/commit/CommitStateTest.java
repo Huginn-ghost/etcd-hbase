@@ -428,6 +428,71 @@ class CommitStateTest {
   }
 
   @Test
+  void supersededTicketsRemainAndTheBoundFailsClosedAfterOwnerTakeover() {
+    CommitState ready = backupReadyState();
+    long generation = 1;
+    for (int index = 0; index < CommitState.MAX_BACKUP_WRITER_TICKETS; index++) {
+      ready = ready.admitBackupWriter(new BackupWriterTicket(new UUID(0x5eedL, index),
+          "table-group", FINGERPRINT, generation, ready.ownerInstance().orElseThrow(),
+          ready.ownerEpoch(), BackupWriterTicket.Kind.PRODUCER));
+    }
+    CommitState current = ready.claimOwner("owner-b", 200, 400);
+    var fresh = new BackupWriterTicket(new UUID(0x5eedL, CommitState.MAX_BACKUP_WRITER_TICKETS),
+        "table-group", FINGERPRINT, generation, "owner-b", current.ownerEpoch(),
+        BackupWriterTicket.Kind.PRODUCER);
+    assertEquals(CommitState.MAX_BACKUP_WRITER_TICKETS, current.backupWriterTickets().size());
+    assertThrows(IllegalStateException.class, () -> current.admitBackupWriter(fresh));
+    assertEquals(ready.backupWriterTickets(), current.backupWriterTickets());
+  }
+
+  @Test
+  void supersededWriterTicketBlocksBackupClosureUntilItsMutationCompletes() {
+    CommitState beforeTakeover = backupReadyState();
+    var oldWriterTicket = new BackupWriterTicket(UUID.fromString(
+        "00000000-0000-0000-0000-000000000301"), "table-group", FINGERPRINT,
+        1, beforeTakeover.ownerInstance().orElseThrow(),
+        beforeTakeover.ownerEpoch(), BackupWriterTicket.Kind.PRODUCER);
+    CommitState newOwner = beforeTakeover.admitBackupWriter(oldWriterTicket)
+        .claimOwner("owner-b", 200, 400);
+    var operationId = UUID.fromString("00000000-0000-0000-0000-000000000303");
+    CommitState draining = newOwner.beginBackupMaintenance(operationId).markBackupDraining(operationId);
+
+    assertEquals(List.of(oldWriterTicket), draining.backupWriterTickets());
+    assertThrows(IllegalStateException.class, () -> draining.beginBackupClosure(operationId));
+
+    CommitState released = draining.releaseBackupWriter(oldWriterTicket.ticketId());
+    assertTrue(released.backupWriterTickets().isEmpty());
+    assertEquals(BackupMaintenanceFence.Phase.VERIFYING_CLOSURE,
+        released.beginBackupClosure(operationId).backupMaintenanceFence().orElseThrow().phase());
+  }
+
+  @Test
+  void selectedPublicationTicketSurvivesATakeoverAdmission() {
+    CommitState ready = backupReadyState();
+    UUID publicationTicket = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);
+    var publicationWriter = new BackupWriterTicket(publicationTicket, "table-group", FINGERPRINT,
+        1, ready.ownerInstance().orElseThrow(), ready.ownerEpoch(),
+        BackupWriterTicket.Kind.OWNER_MUTATION);
+    CommitState selected = ready.admitBackupWriter(publicationWriter)
+        .publish(slot(0, 7, true, ready.ownerEpoch()));
+
+    // A newer owner admits its own writer. The publication's ticket belongs to the superseded
+    // generation, but it is the only warrant for finishing that publication, so it must stay.
+    CommitState takeover = selected.claimOwner("owner-b", 200, 400);
+    var fresh = new BackupWriterTicket(
+        UUID.fromString("00000000-0000-0000-0000-000000000302"), "table-group", FINGERPRINT,
+        takeover.backupFenceGeneration(), "owner-b", takeover.ownerEpoch(),
+        BackupWriterTicket.Kind.PRODUCER);
+    CommitState admitted = takeover.admitBackupWriter(fresh);
+
+    assertTrue(admitted.backupWriterTickets().stream()
+            .anyMatch(ticket -> ticket.ticketId().equals(publicationTicket)),
+        "the selected publication keeps the ticket that warrants finishing it");
+    assertTrue(admitted.backupWriterTickets().stream()
+        .anyMatch(ticket -> ticket.ticketId().equals(fresh.ticketId())));
+  }
+
+  @Test
   void selectedPublicationTicketCanBeReboundAfterRepeatedOwnerTakeover() {
     CommitState ready = backupReadyState();
     UUID ticketId = BackupWriterTicketWork.ticketIdForInvocation(INVOCATION);

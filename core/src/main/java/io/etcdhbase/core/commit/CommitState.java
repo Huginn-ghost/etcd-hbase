@@ -317,9 +317,11 @@ public final class CommitState {
     if (backupMaintenanceFence.filter(BackupMaintenanceFence::admissionClosed).isPresent()
         || ownerInstance.filter(ticket.ownerInstance()::equals).isEmpty()
         || ticket.ownerEpoch() != ownerEpoch || ticket.generation() != admissionGeneration
-        || !ticket.profileFingerprint().equals(profileFingerprint)
-        || backupWriterTickets.size() >= MAX_BACKUP_WRITER_TICKETS) {
+        || !ticket.profileFingerprint().equals(profileFingerprint)) {
       throw new IllegalStateException("backup writer admission is fenced or stale");
+    }
+    if (backupWriterTickets.size() >= MAX_BACKUP_WRITER_TICKETS) {
+      throw new IllegalStateException("backup writer admission limit reached");
     }
     if (backupWriterTickets.stream().anyMatch(existing -> existing.ticketId().equals(ticket.ticketId()))) {
       throw new IllegalStateException("backup writer ticket ID is already in use");
