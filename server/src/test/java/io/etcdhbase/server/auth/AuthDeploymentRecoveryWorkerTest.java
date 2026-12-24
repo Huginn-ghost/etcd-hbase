@@ -53,6 +53,40 @@ class AuthDeploymentRecoveryWorkerTest {
   }
 
   @Test
+  void nextCycleCompletionObservesReadinessRecoveryAfterATransientFailure() throws Exception {
+    var calls = new AtomicInteger();
+    var secondCycleStarted = new CountDownLatch(1);
+    var recovered = new CountDownLatch(1);
+    var secondCycle = new CompletableFuture<Void>();
+    var worker = new AuthDeploymentRecoveryWorker(scope -> {
+      int call = calls.incrementAndGet();
+      if (call == 2) {
+        secondCycleStarted.countDown();
+        return secondCycle;
+      }
+      if (call == 3) recovered.countDown();
+      return CompletableFuture.completedFuture(null);
+    }, Duration.ofSeconds(2), Duration.ofMillis(10));
+    worker.start();
+    try {
+      worker.initialReadiness().get(5, TimeUnit.SECONDS);
+      assertTrue(secondCycleStarted.await(5, TimeUnit.SECONDS));
+      var failedCycle = worker.nextCycleCompletion();
+      secondCycle.completeExceptionally(new IllegalStateException("transient failure"));
+      failedCycle.get(5, TimeUnit.SECONDS);
+      assertFalse(worker.isReady());
+
+      var recoveredCycle = worker.nextCycleCompletion();
+      assertTrue(recovered.await(5, TimeUnit.SECONDS));
+      recoveredCycle.get(5, TimeUnit.SECONDS);
+      assertTrue(worker.isReady());
+    } finally {
+      worker.stop();
+      worker.drained().get(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
   void stopCancelsTheScopeAndWaitsForThePhysicalProducer() throws Exception {
     var started = new CountDownLatch(1);
     var activeScope = new AtomicReference<RequestScope>();
