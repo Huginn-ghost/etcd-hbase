@@ -4,7 +4,7 @@ J59.3a 使用已经发布的 J59.1a artifact 执行安全端到端验收。验�
 
 ## 1. 动态来源绑定与 CI
 
-`.github/workflows/j59-3-e2e.yml` 是单独的只读 workflow，触发于 PR、`main`、`merge_group` 和手动调度。它没有配置伪造的 `after_ci` 队列条件。每次执行先用 GitHub API 写入本次受控的 `j59-3-source.json`，producer 和 validator 随后从同一份候选证据读取期望来源：
+`.github/workflows/j59-3-e2e.yml` 是只读 workflow。面向 `main` 的 PR 由 `ci.yml` 调用，它也保留 `main` push、`merge_group` 和手动调度入口。J59.1 的独立 `main` push workflow 继续提供已完成并可核验的发行制品。它没有配置伪造的 `after_ci` 队列条件。每次执行先用 GitHub API 写入本次受控的 `j59-3-source.json`，producer 和 validator 随后从同一份候选证据读取期望来源：
 
 - 描述绑定 upstream、J59.1 PR #93 和已合入 J59.2 PR #107 的身份，以及各自 commit/tree；同时单独记录 `j59_build_head/tree`，支持 J59.1 在 main 上的 push run 或仍在 PR 中的 `pull_request` run。
 - 描述固定 `run_id`、`run_attempt`、`run_event`、成功 check/job ID、artifact ID/name/digest 和 candidate head。使用前重新读取当前 PR、merged PR、run、check、job、artifact 与 Git tree，不把描述文件或 e2e 自报 JSON 当可信根。

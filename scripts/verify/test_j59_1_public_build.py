@@ -100,9 +100,7 @@ class J591PublicBuildTest(unittest.TestCase):
             "  push:\n"
             "    branches:\n"
             "      - main\n"
-            "  pull_request:\n"
-            "    branches:\n"
-            "      - main\n"
+            "  workflow_call:\n"
             "  merge_group:\n"
             "    types:\n"
             "      - checks_requested\n",

@@ -1,14 +1,7 @@
 name: CI · 定向测试执行链回归
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/ci-focused-regression.yml
-      - .github/workflows/ci.yml
-      - scripts/verify/ci_focused_tests.py
-      - scripts/verify/ci_impact.py
-      - scripts/verify/evidence.py
+  workflow_call:
 
 permissions:
   contents: read

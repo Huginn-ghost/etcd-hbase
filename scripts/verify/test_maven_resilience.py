@@ -1037,7 +1037,14 @@ class MavenCachePolicyTest(unittest.TestCase):
         content = path.read_text()
         damages = (
             content.replace(
-                "  pull_request:\n    branches:\n      - main\n",
+                "  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n",
+                "",
+                1,
+            ),
+            content.replace(", ready_for_review", "", 1),
+            content.replace(" && !github.event.pull_request.draft", "", 1),
+            content.replace(
+                " || needs.stage-candidate-gate.result == 'success'",
                 "",
                 1,
             ),
@@ -1107,8 +1114,8 @@ class MavenCachePolicyTest(unittest.TestCase):
                 1,
             ),
             content.replace(
+                "    if: ${{ always() && (github.event_name != 'pull_request' || needs.stage-candidate-gate.result != 'skipped') }}\n",
                 "    if: ${{ always() }}\n",
-                "    if: ${{ success() }}\n",
                 1,
             ),
         )

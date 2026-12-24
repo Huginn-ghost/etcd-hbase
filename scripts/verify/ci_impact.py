@@ -31,6 +31,57 @@ WORKFLOW_GROUPS = (
     "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
     "j56-kubernetes", "j57-backup",
 )
+# PR-only checks moved from their workflow event filters. They are independent
+# of the 19 validation groups used by stage acceptance.
+MAIN_PR_CHECKS = ("j59-1-public-build", "j59-3-e2e")
+PR_CHECK_PATHS = {
+    "ci-focused-regression": (
+        ".github/workflows/ci-focused-regression.yml",
+        ".github/workflows/ci.yml",
+        "scripts/verify/ci_focused_tests.py",
+        "scripts/verify/ci_impact.py",
+        "scripts/verify/evidence.py",
+    ),
+    "j58-5-default-isolation": (
+        ".github/workflows/j58-5-default-isolation.yml",
+        "docs/spi/j58-extension-compatibility.md",
+        "scripts/verify/j58-default-isolation.py",
+        "scripts/verify/test_j58_default_isolation.py",
+        "pom.xml",
+        "**/pom.xml",
+        "build/dependency-lock.json",
+        "build/maven-settings-public.xml",
+        ".mvn/**",
+        "config/examples/j06/**",
+        "config/examples/m3/**",
+        "examples/extensions/minimal-provider/**",
+        "mvnw",
+        "scripts/dev/**",
+        "scripts/verify/j58-example.py",
+        "scripts/verify/build_process.py",
+        "scripts/verify/evidence.py",
+        "scripts/verify/j09-locked.py",
+        "scripts/verify/j06-source.py",
+        "scripts/verify/maven-lock.py",
+        "scripts/verify/maven-reproducible-build.py",
+        "scripts/verify/package-runtime.py",
+        "scripts/verify/packaged-runtime.py",
+        "scripts/verify/runtime_probe.py",
+        "scripts/verify/release-readiness.py",
+        "scripts/verify/test_maven_lock.py",
+        "scripts/verify/test_mvn21_args.sh",
+        "protocol/src/**",
+        "core/src/**",
+        "server/src/**",
+        "hbase/src/**",
+        "spi/src/**",
+        "grpc/src/**",
+        "admin/src/**",
+        "testkit/src/**",
+    ),
+}
+PR_CHECKS = (*PR_CHECK_PATHS, *MAIN_PR_CHECKS)
+
 STAGE_TASKS = {
     "m3": ["J28.2", "J30", "J31", "J32", "J33", "J34", "J35"],
     "m4": ["J40", "J41", "J42", "J43", "J44", "J45", "J46", "J47"],
@@ -549,6 +600,21 @@ def select_watch_rpc_task_units(root: Path, base: str, head: str, selection: dic
         selection.update(modules=[], reason=WATCH_RPC_TASK_UNITS_REASON)
 
 
+def select_pr_checks(base_ref: str, paths: list[str] | None) -> list[str]:
+    selected = list(MAIN_PR_CHECKS) if base_ref == "main" else []
+    for check, patterns in PR_CHECK_PATHS.items():
+        if check == "ci-focused-regression" and base_ref != "main":
+            continue
+        if paths is None or any(
+            path == pattern
+            or (pattern.endswith("/**") and path.startswith(pattern[:-2]))
+            or (pattern == "**/pom.xml" and path.endswith("/pom.xml"))
+            for path in paths for pattern in patterns
+        ):
+            selected.append(check)
+    return selected
+
+
 def classify_event(
     event_name: str,
     base_sha: str = "",
@@ -875,6 +941,12 @@ def _validate_result_statuses(
     }
     required.update({group: group in groups for group in WORKFLOW_GROUPS})
     issues = []
+    if "pr_checks" in selection:
+        pr_checks = selection["pr_checks"]
+        if not isinstance(pr_checks, list) or any(check not in PR_CHECKS for check in pr_checks):
+            issues.append("invalid PR check selection")
+        else:
+            required.update({check: check in pr_checks for check in PR_CHECKS})
     for check_id, selected in required.items():
         expected = "success" if selected else "skipped"
         actual = statuses.get(check_id, "missing")
@@ -919,6 +991,7 @@ def _selection_from_environment() -> dict[str, object]:
     groups = json.loads(os.environ.get("SELECTED_GROUPS", ""))
     return {
         "groups": groups,
+        "pr_checks": _read_json_environment("SELECTED_PR_CHECKS"),
         "reason": os.environ.get("SELECTION_REASON", ""),
         "full": _read_bool_environment("RUN_FULL"),
         "tasks": json.loads(os.environ.get("SELECTED_TASKS", "")),
@@ -952,7 +1025,7 @@ def _statuses_from_environment() -> dict[str, str]:
         "stage-candidate-gate": os.environ.get("STAGE_CANDIDATE_GATE_RESULT", ""),
         "m5-stage-aggregate": os.environ.get("RESULT_M5_STAGE_AGGREGATE", ""),
     }
-    for group in WORKFLOW_GROUPS:
+    for group in (*WORKFLOW_GROUPS, *PR_CHECKS):
         env_name = "RESULT_" + re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
         statuses[group] = os.environ.get(env_name, "")
     return statuses
@@ -1087,6 +1160,7 @@ def write_github_outputs(selection: dict[str, object], output_path: Path) -> Non
     provider = planned_unit_test_provider(selection)
     values = {
         "groups": json.dumps(selection["groups"], separators=(",", ":")),
+        "pr_checks": json.dumps(selection.get("pr_checks", []), separators=(",", ":")),
         "tasks": json.dumps(selection["tasks"], separators=(",", ":")),
         "m3_tasks": json.dumps(selection["tasks"]["m3"], separators=(",", ":")),
         "m4_tasks": json.dumps(selection["tasks"]["m4"], separators=(",", ":")),
@@ -1190,6 +1264,7 @@ def run_focused_tests(base: str, head: str, output_path: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", help="GitHub event name")
+    parser.add_argument("--base-ref", default="main", help="target branch for pull_request")
     parser.add_argument("--base", default="", help="base commit SHA for pull_request")
     parser.add_argument("--head", default="", help="head commit SHA for pull_request")
     parser.add_argument("--stage", default="", help="stage name for workflow_dispatch")
@@ -1233,26 +1308,35 @@ def main() -> int:
                 print("shared unit-test modules differ from the changed-path selection", file=sys.stderr)
                 return 2
         return run_shared_unit_tests(selection["modules"])
-    if arguments.print_selection:
-        if not arguments.event:
-            parser.error("--event is required with --print-selection")
+    if not arguments.event or (not arguments.print_selection and not arguments.output):
+        parser.error("--event and --output are required unless printing or checking results")
+
+    if arguments.event == "pull_request" and arguments.base_ref != "main":
+        selection = {
+            "full": False,
+            "groups": [],
+            "tasks": {name: [] for name in STAGE_TASKS},
+            "modules": [],
+            "maven": False,
+            "docs": False,
+            "reason": "non-main-pull-request",
+        }
+    else:
         selection = classify_event(
-            arguments.event, arguments.base, arguments.head,
-            stage=arguments.stage, final_task=arguments.final_task,
+            arguments.event,
+            arguments.base,
+            arguments.head,
+            stage=arguments.stage,
+            final_task=arguments.final_task,
             candidate_sha=arguments.candidate_sha,
         )
+    if arguments.event == "pull_request":
+        selection["pr_checks"] = select_pr_checks(
+            arguments.base_ref, git_changed_paths(arguments.base, arguments.head)
+        )
+    if arguments.print_selection:
         print(json.dumps(selection, ensure_ascii=True, sort_keys=True))
         return 0
-    if not arguments.event or not arguments.output:
-        parser.error("--event and --output are required unless --check-results is used")
-    selection = classify_event(
-        arguments.event,
-        arguments.base,
-        arguments.head,
-        stage=arguments.stage,
-        final_task=arguments.final_task,
-        candidate_sha=arguments.candidate_sha,
-    )
     write_github_outputs(selection, arguments.output)
     print(json.dumps(selection, ensure_ascii=True))
     return 0
