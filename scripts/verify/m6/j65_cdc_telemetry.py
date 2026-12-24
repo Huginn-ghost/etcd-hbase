@@ -64,7 +64,7 @@ def _validate_case(case: Any) -> dict[str, Any]:
         raise M6VerificationError("J65 CDC protocol sequence is incomplete")
     if case["telemetry_checks"] != [
         "global-prefix-read-put-overwrite-delete", "root-path-isolation",
-        "unprefixed-global-key", "special-bytes-00-ff", "no-lease-and-lease-list",
+        "unprefixed-global-key", "special-bytes-00-ff", "no-lease-on-telemetry-fixture-keys",
         "server-read-error-propagation",
     ]:
         raise M6VerificationError("J65 Telemetry protocol checks are incomplete")

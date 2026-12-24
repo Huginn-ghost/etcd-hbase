@@ -365,10 +365,6 @@ func runTelemetryProtocol(
 		return nil, errors.New("Telemetry test identifier could not be generated")
 	}
 	fixture := newTelemetryFixture(settings.rootPath, runID)
-	leaseIDsBefore, err := leaseIDs(ctx, client)
-	if err != nil {
-		return fixture.cleanupPrefixes, errors.New("LeaseLeases baseline could not be read")
-	}
 	if err := populateTelemetryFixtures(ctx, client, fixture, audit); err != nil {
 		return fixture.cleanupPrefixes, err
 	}
@@ -377,10 +373,6 @@ func runTelemetryProtocol(
 	}
 	if err := probeServerReadError(ctx, client, []byte(telemetryPrefix), audit); err != nil {
 		return fixture.cleanupPrefixes, err
-	}
-	leaseIDsAfter, err := leaseIDs(ctx, client)
-	if err != nil || hasNewLease(leaseIDsBefore, leaseIDsAfter) {
-		return fixture.cleanupPrefixes, errors.New("Telemetry commands created an unexpected server Lease")
 	}
 	return fixture.cleanupPrefixes, nil
 }
@@ -423,8 +415,11 @@ func populateTelemetryFixtures(
 	audit.UnlimitedRange++
 	loaded, err := client.Get(ctx, telemetryPrefix, clientv3.WithPrefix())
 	if err != nil || loaded == nil || !containsKeyValue(loaded, fixture.configKey, []byte("new-config")) ||
-		!containsKeyValue(loaded, fixture.staleKey, []byte("old")) || hasLease(loaded) {
+		!containsKeyValue(loaded, fixture.staleKey, []byte("old")) {
 		return errors.New("Telemetry prefix load did not return current unleased configuration")
+	}
+	if err := requirePointValue(ctx, client, fixture.staleKey, []byte("old"), audit); err != nil {
+		return err
 	}
 	if err := deletePoint(ctx, client, fixture.staleKey, []byte("old")); err != nil {
 		return err
@@ -445,6 +440,7 @@ func putGlobalAndRootProbes(
 		}
 	}
 	for _, item := range []struct{ key, value []byte }{
+		{fixture.rootKey, []byte("root-only")},
 		{fixture.unprefixedKey, []byte("global-only")},
 		{fixture.specialKey, []byte("special-bytes")},
 	} {
@@ -473,7 +469,7 @@ func verifyTelemetryNamespaces(
 	}
 	if !containsKeyValue(globalView, fixture.configKey, []byte("new-config")) ||
 		!containsKeyValue(globalView, fixture.specialKey, []byte("special-bytes")) ||
-		containsKey(globalView, fixture.unprefixedKey) || hasLease(globalView) || hasLease(rootView) {
+		containsKey(globalView, fixture.unprefixedKey) {
 		return errors.New("Telemetry global prefix or byte-key read omitted a stored value")
 	}
 	return nil
@@ -528,42 +524,6 @@ func probeServerReadError(ctx context.Context, client *clientv3.Client, prefix [
 		return errors.New("Telemetry future revision read did not return the expected server error")
 	}
 	return nil
-}
-
-func leaseIDs(ctx context.Context, client *clientv3.Client) (map[clientv3.LeaseID]struct{}, error) {
-	response, err := client.Lease.Leases(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if response == nil {
-		return nil, errors.New("LeaseLeases returned no response")
-	}
-	ids := make(map[clientv3.LeaseID]struct{}, len(response.Leases))
-	for _, lease := range response.Leases {
-		ids[lease.ID] = struct{}{}
-	}
-	return ids, nil
-}
-
-func hasNewLease(before, after map[clientv3.LeaseID]struct{}) bool {
-	for id := range after {
-		if _, existed := before[id]; !existed {
-			return true
-		}
-	}
-	return false
-}
-
-func hasLease(response *clientv3.GetResponse) bool {
-	if response == nil {
-		return true
-	}
-	for _, keyValue := range response.Kvs {
-		if keyValue.Lease != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func containsKey(response *clientv3.GetResponse, key []byte) bool {

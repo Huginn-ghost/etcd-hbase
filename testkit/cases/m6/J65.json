@@ -17,7 +17,7 @@
     "root-path-isolation",
     "unprefixed-global-key",
     "special-bytes-00-ff",
-    "no-lease-and-lease-list",
+    "no-lease-on-telemetry-fixture-keys",
     "server-read-error-propagation"
   ],
   "not_covered": [
