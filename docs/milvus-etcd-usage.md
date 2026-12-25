@@ -48,7 +48,7 @@ v3.0.1 的实际 etcd 依赖与计划 v3.5.23 一致，无需因本次 Milvus �
 | U11 | [RootCoord legacy GC][tombstone]、[legacy snapshot GC][snapshotgc] | 类别前缀 Walk，页/批量 2000；检查 value 后分批删除，key 从完整路径转为相对路径 | 新集群没有 legacy 数据也可能发起空范围扫描；不要因“无迁移”删掉兼容调用。业务 tombstone 字节只是 value，不是服务逻辑删除 | R03/D01/T01；C03/C09 |
 | U12 | [Streaming catalog][scatalog]、[Node catalog][ncatalog]、[恢复持久化][recovery] | `M/streamingcoord-meta/`、`M/streamingnode-meta/wal/<pchannel>/...`；子元数据批量读写，随后保存 salvage checkpoint 和 consume checkpoint | 元数据全部成功后才推进 checkpoint；这是多个请求之间的顺序，不是要求服务理解 Kafka 消息 | P01/T01；C24 |
 | U13 | [CDC meta][cdc]、[controller][cdcwatch] | 复制任务 Prefix + key 排序；MOD=读取到的 ModRevision 条件删除；Watch Prefix/PrevKV/WithRev | ModRevision 和 Txn.Succeeded 防止迟到删除新任务；Header.Revision 接列表与监听 | R02/T02/W01；C12/C25 |
-| U14 | [TSO][tso]、[TSO KV root][tsokv] | K 下的单 key Load/Save，高水位原始字节 | v3.0.1 的 loadTimestamp 对任何 Load 错误返回 ZeroTime,nil；J66 验证服务与 Go client 保留失败并记录消费行为。R08 保持开放。由 Milvus 上游跟踪修复是待批准提议，仍须满足 [J66/M6 退出条件](specs/2026-12-18-m6-milvus-integration-design.md#92-milvus-上游风险-r08) | R01/P01/E01；C26 |
+| U14 | [TSO][tso]、[TSO KV root][tsokv] | K 下的单 key Load/Save，高水位原始字节 | v3.0.1 的 loadTimestamp 对任何 Load 错误返回 ZeroTime,nil；J66 验证服务与 Go client 保留失败并记录消费行为。R08 标为开放的上游缺陷，后续独立向 Milvus 提交修复并复验；开放的 R08 不阻塞 J66.2 开发、提交与 C26 项目内验收 | R01/P01/E01；C26 |
 | U15 | [Telemetry][telemetry]、[构造路径][telemetrymanager] | `/client-telemetry/configs/` 全局前缀，点 Put/Delete，无 Lease；不局限 M/K | 启动 loadCache 读取错误仅记录日志；旧配置删除 best effort；一次性命令 TTL 在客户端内存，不是 etcd Lease | R02/P01/D01；C27 |
 | U16 | [HealthCheck][client] | MemberList → 逐 member ClientURLs 建 client → Get("health") → AlarmList | ClientURLs 必须非空、可连接；不存在的 health key可正常成功，PermissionDenied 也被视为探测成功；真实 alarm 或失败会使健康检查失败 | O01/O02；C28 |
 
