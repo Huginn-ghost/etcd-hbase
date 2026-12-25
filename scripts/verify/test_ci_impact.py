@@ -482,6 +482,7 @@ class M5TestImpactSelectionTest(unittest.TestCase):
         self.assertEqual(CI_IMPACT.STAGE_TASKS["m5"], selection["tasks"]["m5"])
 
 class FocusedSelectionTest(unittest.TestCase):
+    WATCH_STORAGE_AUDIT_FIXTURE_DIGEST = "9fd261cf67d8bb852f8ec56d0ac253aa573f537e29d45b52d7e81a56c6d9c8ac"
     SERVER_TESTS = "server/src/test/java/io/etcdhbase/server"
     OWNER_IMPLEMENTATION = "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java"
     OWNER_CONTRACT = "core/src/main/java/io/etcdhbase/core/commit/OwnerForwarding.java"
@@ -1013,10 +1014,6 @@ class FocusedSelectionTest(unittest.TestCase):
               patch.object(CI_IMPACT, "watch_storage_audit_matches", return_value=True)):
             self.assertTrue(CI_IMPACT.classify_event("pull_request", base, head)["full"])
 
-    def test_watch_fragmenter_audit_digest_matches_current_checkout(self):
-        self.assertEqual(CI_IMPACT.WATCH_STORAGE_AUDIT,
-                         CI_IMPACT.watch_storage_audit_digest(ROOT))
-
     def test_watch_fragmenter_real_git_falls_back_when_audited_inputs_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1026,20 +1023,46 @@ class FocusedSelectionTest(unittest.TestCase):
             workflow = root / ".github/workflows/ci.yml"
             storage = root / "hbase/pom.xml"
             fragmenter = root / CI_IMPACT.WATCH_FRAGMENTER
-            for file in (workflow, storage, fragmenter):
-                file.parent.mkdir(parents=True, exist_ok=True)
-            workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
+            workflow.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_text(textwrap.dedent("""\
+                name: fixed watch audit fixture
+                jobs:
+                  j10:
+                    uses: ./.github/workflows/j10.yml
+                  j11:
+                    uses: ./.github/workflows/j11.yml
+                  j24:
+                    uses: ./.github/workflows/j24.yml
+                  m1:
+                    uses: ./.github/workflows/m1.yml
+                """), encoding="utf-8")
+            for path in CI_IMPACT.WATCH_STORAGE_INPUTS:
+                target = root / path
+                if path in {".mvn", "build", "config", "spi", "core", "hbase", "testkit",
+                            ".github/actions", "scripts/dev"} or any(
+                        other.startswith(path.rstrip("/") + "/")
+                       for other in CI_IMPACT.WATCH_STORAGE_INPUTS):
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "fixture.txt").write_text(f"fixed audit fixture: {path}\n", encoding="utf-8")
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(f"fixed audit fixture: {path}\n", encoding="utf-8")
+            storage.parent.mkdir(parents=True, exist_ok=True)
             storage.write_text("<project/>\n", encoding="utf-8")
+            fragmenter.parent.mkdir(parents=True, exist_ok=True)
             fragmenter.write_text("final class WatchResponseFragmenter {}\n", encoding="utf-8")
             self.git(root, "add", ".")
             self.git(root, "commit", "--quiet", "-m", "audited inputs")
             audit = self.git(root, "rev-parse", "HEAD")
 
             digest = CI_IMPACT.watch_storage_audit_digest(root)
+            self.assertEqual(self.WATCH_STORAGE_AUDIT_FIXTURE_DIGEST, digest)
 
             for drift in (None, "storage", "workflow"):
-                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", digest):
+                with self.subTest(drift=drift), patch.object(
+                        CI_IMPACT, "WATCH_STORAGE_AUDIT", self.WATCH_STORAGE_AUDIT_FIXTURE_DIGEST):
                     self.git(root, "switch", "--detach", "--quiet", audit)
+                    self.assertTrue(CI_IMPACT.watch_storage_audit_matches(root))
                     if drift == "storage":
                         storage.write_text("<project><!-- new input --></project>\n", encoding="utf-8")
                         self.git(root, "commit", "--quiet", "-am", "advance audited storage input")
@@ -1048,6 +1071,7 @@ class FocusedSelectionTest(unittest.TestCase):
                         workflow.write_text(content.replace("  j24:\n", "  j24:\n    # audited job changed\n", 1),
                                             encoding="utf-8")
                         self.git(root, "commit", "--quiet", "-am", "change audited workflow job")
+                    self.assertEqual(not drift, CI_IMPACT.watch_storage_audit_matches(root))
                     base = self.git(root, "rev-parse", "HEAD")
                     fragmenter.write_text("final class WatchResponseFragmenter { int limit; }\n",
                                           encoding="utf-8")
