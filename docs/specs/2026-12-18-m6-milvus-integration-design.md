@@ -20,7 +20,7 @@ M1–M5 完成了存储与扫描、提交与一致读、KV/Txn、Lease/Watch、A
 | [Milvus 调用基线](../milvus-etcd-usage.md)与 [源码审计清单](../baselines/j00-source-baseline.json) 已固化 Milvus v3.0.1（`658cbd16899bb715a17d4d6f727531a376678ca6`）的 U01–U16 静态审计；`testkit` 目前只有 L1/L2 原生对照与独立 Go 场景 | 建立真实的 L3 Milvus 消费者端到端驱动、覆盖矩阵与故障证据，覆盖全部 U01–U16 及接口层间接调用，不能用 L2 合成 RPC 替代真实 Milvus 组件 |
 | `deploy/kubernetes` 已提供 J56.4a Chart 模板（独立 auth/data Service、PDB、NetworkPolicy、动态/静态 owner identity），但未包含 Milvus 新集群外部 etcd 接入模板与参数校验 | 提供新集群外部 etcd + Kafka 接入模板、凭据/TLS/端口映射规范、启动顺序和部署检查清单，禁止内嵌 etcd 或旧数据迁移路径混入 |
 | [API 矩阵](../api-matrix.md) 明确了轻量 Count 差异、非 Raft `Status` 投影、Auth 管理拒绝和全局 key 空间；`m3-runtime.schema.json` 当前将 `read_cache_enabled` 锁死为 `false` | 在真实 Milvus 路径复核 R10 Count 消费者与全部非 rootPath 全局 key；J63 先完成无缓存基线，J63.2 再在 J36/J51.3 启用门槛解除后对照验证优化路径 |
-| [Milvus 调用基线 U14](../milvus-etcd-usage.md) 确认 v3.0.1 `internal/tso/tso.go` 的 `loadTimestamp` 会吞掉后端 Load 错误并返回零时间（R08 仍未关闭） | J66 审计高水位/ID/元数据的错误消费，验证服务及 Go client 保留真实失败，并登记 Milvus 上游风险 |
+| [Milvus 调用基线 U14](../milvus-etcd-usage.md) 确认 v3.0.1 `internal/tso/tso.go` 的 `loadTimestamp` 会吞掉后端 Load 错误并返回零时间（R08 仍未关闭） | J66 审计全部高水位/ID/元数据吞错点，落实获批准的调用侧修复或经验证的故障隔离方案，并出具端到端故障阻断证据 |
 | J54 已实现 `MemberList`、非 Raft `Status`（`M3MaintenanceStatusReader`）与 `Alarm GET`（`MaintenanceAlarmService`），并含 `testkit/etcdctl` 锁版本依赖 | J67 按 Milvus `HealthCheck`、部署探测脚本和运维常用 `etcdctl` 命令逐项核对 TLS、ClientURLs、`Status.errors` 分类及操作手册一致性 |
 
 M6 保持项目既定边界：仅面向**新建 Milvus 集群**、**外部 etcd endpoints** 和 **Kafka** 消息队列；不覆盖旧集群数据迁移工具（`cmd/tools/migration`）、embedded etcd 模式、Woodpecker 内部路径或未声明的第三方扩展。`etcd-hbase` 自身不依赖 Kafka，也不解释 Milvus 的 protobuf value 或目录业务语义。大规模压测、长期稳态、HBase Region split/RS 故障和原生同负载性能对照继续归 M7（J70–J77）；生产灰度、监控门槛、运行手册移交与制品正式发布归 M8（J80–J86）。
@@ -35,7 +35,7 @@ M6 保持项目既定边界：仅面向**新建 Milvus 集群**、**外部 etcd 
 | J63.1 / J63.2 | 5 秒配置轮询（参数化周期）与线性化写后读无缓存基线；J36 解锁后的身份/视图失效与合并收益独立对照 |
 | J64 | StreamingCoord/Node 子元数据与 salvage/consume checkpoint 顺序持久化及 Kafka 环境业务恢复验证 |
 | J65 | CDC 复制任务 ModRevision 条件删除与迟到任务防护；Telemetry `/client-telemetry/configs/` 等全局前缀无白名单遗漏验证 |
-| J66 | TSO/ID 初始化与后端读取失败端到端错误链审计、吞错风险（R08）记录及服务端错误传播证据 |
+| J66 | TSO/ID 初始化与后端读取失败端到端错误链审计、吞错风险（R08）处置方案与故障阻断证据 |
 | J67 | Milvus HealthCheck、部署就绪/探活脚本、常用 `etcdctl` 入口与非 Raft `Status`/TLS/Member URLs 操作手册对齐 |
 
 ## 2. 总体集成架构与不变量〔提议〕
@@ -85,7 +85,7 @@ flowchart TD
 |---|---|---|
 | `etcd-hbase` 服务端 | 严格执行固定 etcd v3.5.23 协议、原始字节排序、全局 key 空间、跨副本 Auth/Lease/Watch/MVCC 与受控错误投影 | 不得添加 Milvus rootPath 白名单、不得解析 Milvus proto、不得引入 Kafka 依赖、不得以空响应掩盖后端故障 |
 | Milvus 部署模板与配置 | 固化镜像摘要、外部 etcd endpoints、TLS/SNI、HBase 凭据引用、Kafka 地址、metaRoot/kvRoot/configRoot 及健康探测参数 | 不得默认开启 embedded etcd、不得复用已存数据的旧表组、不得把真实凭据明文写入模板或仓库 |
-| 高水位读取错误验证（J66） | 验证 HBase 读取错误经过 etcd-hbase 和 Go client 正确传播，并观察固定版本 Milvus 的实际行为 | Milvus 吞错登记为上游风险，R08 保持开放 |
+| 调用侧安全补丁/隔离（J66） | 消除或隔离 TSO/ID 把读取失败误判为零值初始化的行为，明确故障停机或阻断边界 | 不得通过修改 `etcd-hbase` 将存储错误改成空 KV，也不得跳过端到端失败演练 |
 | L3 集成验证夹具（`testkit` / 独立 runner） | 编排空表组 bootstrap、多副本服务、Kafka、Milvus 组件与可复现故障注入，采集协议/消费者覆盖表与结构化证据 | 不得把开发无认证 loopback smoke 冒充安全/多副本正式验收；不得在公开 CI 隐式依赖私有镜像或目标凭据 |
 
 M6 必须始终保持以下不变量：
@@ -271,18 +271,32 @@ J66 首先对固定 Milvus v3.0.1 源码执行定向错误消费审计，覆盖�
 2. **ID 分配器路径：** RootCoord / Global ID allocator（`idalloc`）对初始高水位 key 的读取、缺失判定与持久化更新，确认是否严格区分 `ErrKeyNotFound` 与 I/O/认证/超时错误。
 3. **其他关键首启初始化路径：** Session ID 计数器（`M/session/id`）、Catalog 初始元数据加载、`GcConfirm` 与 `EtcdSource` 配置首读，逐项登记当前源码对 `ErrKeyNotFound` 与后端错误的处理矩阵。
 
-### 9.2 Milvus 上游风险 R08
+### 9.2 吞错风险（R08）的两种可选处置路径〔评审点〕
 
 M6 使用固定版本的 Milvus 公开镜像。J66.2 先交付 HBase、`etcd-hbase`、Go client 的错误传播探针和原版 Milvus 消费观察；这些结果可以独立记录，但不能单独关闭 R08 或满足 J66/M6 退出条件。R08 仍须按获批准方案完成调用侧修复，或以端到端证据证明隔离方案满足原有门槛。
+
+**表 6 R08（TSO 吞错）处置方案比较**
+
+| 方案 | 具体机制 | 适用范围与收益 | 代价与限制 |
+|---|---|---|---|
+| **方案 A（推荐）：调用侧最小修复补丁** | 仅在真实缺键时允许首次初始化；其他读取错误直接返回并阻断分配器；同步修复同类 ID/初始化吞错点 | 覆盖启动期及运行期重新加载，不改变 `etcd-hbase` 协议语义 | 需要维护修复后的 Milvus 镜像并固定补丁提交与镜像摘要 |
+| **方案 B（受限备选）：接入侧阻断与隔离** | 独立启动前检查高水位读取及认证权限，配合故障时组件隔离或停机 | 短期可沿用未修补的镜像 | 单次预检无法消除通过后到首次读取之间或运行期重新加载时发生后端故障、权限撤销的竞态 |
+
+选择方案 B 时须验证隔离在上述窗口仍能阻断不安全的实例，并明确残余风险。未覆盖的运行期重新加载场景仍是阻塞项；单次启动探针不构成关闭 R08 的证据。
 
 将“R08 修复全部归 Milvus 上游、项目内只观察原版消费者”作为退出门槛变更，目前是无批准记录的待决提议。若采纳，须在维护者决定中分别写明 J66.2 工具验收、完整 C26/J66/M6 故障安全验收和残余风险接受边界；在该提议获批前，恢复原有门槛。
 
 ### 9.3 端到端故障注入矩阵（C26）
 
-1. **成功空读与正常重启（E02）。** 验证成功响应的 `Count=0`、真实 Milvus 首次初始化及正常重启的分配单调性。
-2. **后端不可用或超时（E01）。** 在空表组和已有高水位两种状态下，确认失败经 etcd-hbase 和 Go client 传播为适用的 `UNAVAILABLE` 或 `DEADLINE_EXCEEDED`，与成功空读可区分。
-3. **认证失败或权限不足（E05/E06）。** 检查 `UNAUTHENTICATED` 或 `PERMISSION_DENIED` 传播到 Go client，并记录实际 Milvus 消费行为。
-4. **已有高水位的初始化读失败，后续写入仍可用。** 记录原版 Milvus 是否继续尝试写入、已存高水位及恢复行为，并验证消费者阻断初始化、不回写零值覆盖既有高水位。环境缺失或场景未执行时保留证据缺口；该场景不能以导入观察校验替代。
+完整验收须沿真实 HBase → `etcd-hbase` → Go client → Milvus TSO 与全局 ID，分别验证以下场景：
+
+1. **成功空读与正常重启（E02）。** 验证成功响应的 `Count=0` 允许首次初始化并持久化高水位；正常重启后继续单调分配。
+2. **后端不可用或超时（E01）。** 在空表组及已有高水位两种状态下，确认失败传播为适用的 `UNAVAILABLE` 或 `DEADLINE_EXCEEDED`。消费者必须阻断初始化，不得误判首次空库或覆盖既有高水位。
+3. **认证失败或权限不足（E05/E06）。** 确认 `UNAUTHENTICATED` 或 `PERMISSION_DENIED` 传播到 Go client，消费者同样必须阻断初始化，不得误判首次空库或覆盖既有高水位。
+4. **已有高水位的初始化读失败，后续写入仍可用。** 单独证明写路径仍可用，并观察分配器没有尝试写入高水位、持久化高水位未改变。
+5. **故障解除后重启或恢复。** 在上述故障场景解除后验证既有高水位被正确读回，首次分配值严格高于故障前最后一次分配值；无分配历史的空表组不得把故障期当作成功初始化。
+
+原版 Milvus 的错误传播与实际消费单列为 J66.2 观察，即使如实记录了吞错或写入尝试也不算通过安全验收。未采集场景保留缺口，导入记录校验不能代替现场证据。
 
 ## 10. J67：健康检查、部署脚本与 `etcdctl` 运维入口适配〔提议〕
 
@@ -376,7 +390,7 @@ M6 属于 L3 消费者验收，依赖真实 Milvus 组件、Kafka 与 HBase，�
 | 公共仓库中仅保存部署模板、公开镜像/版本锁和验证运行器，不固化生产目标地址、私有镜像或真实凭据 | 符合开源与安全基线（R11）；目标集群接入通过参数化 values 与独立目标证据报告衔接 | 无；禁止在公开仓库中写入任何环境专用凭据或内网地址 |
 | 真实 Milvus L3 套件作为受控集成任务执行，不并入纯文档/单测 PR 必跑路径，但纳入 M6 阶段候选门禁 | 控制普通 PR CI 耗时与外部镜像依赖波动，同时保证 M6 退出有完整真实消费者证据 | 若要求每次普通 PR 运行完整 Milvus + Kafka + HBase，需先解决专用 runner 容量、镜像缓存和运行超时预算 |
 
-本轮设计评审请重点确认上述表 9 的六项取舍，以及：
+本轮设计评审请重点确认上述表 9 的七项取舍，以及：
 
 1. M6 验收所固定的 Milvus v3.0.1 公开镜像摘要；
 2. 公开临时 L3 验收所用的底层历史存储布局（如 J24/J52 选型仍处于双布局并存阶段，是否要求 J60.2 仅覆盖已选定布局或双布局各跑一次）；
