@@ -1,4 +1,8 @@
 import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 from .common import M6VerificationError, read_json_safely
@@ -55,7 +59,7 @@ class ObservationReviewTest(unittest.TestCase):
     def test_complete_observations_report_rollback_and_leave_risk_open(self):
         result = self.review()
         self.assertEqual("complete", result["status"])
-        self.assertEqual("open-upstream", result["r08_status"])
+        self.assertEqual("open", result["r08_status"])
         self.assertEqual(16, len(result["results"]))
         self.assertEqual(2, sum(item.get("high_water_decreased", False) for item in result["results"]))
 
@@ -64,6 +68,19 @@ class ObservationReviewTest(unittest.TestCase):
         result = self.review()
         self.assertEqual("partial", result["status"])
         self.assertIn("global_id/first-start", result["missing"])
+
+    def test_no_arguments_keeps_upstream_ownership_pending(self):
+        completed = subprocess.run(
+            [sys.executable, "-B", "-m", "scripts.verify.m6.j66_tso_e2e"],
+            cwd=Path(__file__).resolve().parents[3],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        self.assertEqual(2, completed.returncode, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual("blocked", result["status"])
+        self.assertEqual("open", result["r08_status"])
 
     def test_duplicate_and_wrong_cluster_are_rejected(self):
         record = self.bundle["records"][0]

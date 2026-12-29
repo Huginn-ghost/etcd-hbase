@@ -142,7 +142,7 @@ def validate_observations(observations: Any, manifest: dict, manifest_sha256: st
         "status": "complete" if results.keys() == expected.keys() else "partial",
         "results": [results[key] for key in expected if key in results],
         "missing": [f"{key[0]}/{key[1]}" for key in expected if key not in results],
-        "r08_status": "open-upstream",
+        "r08_status": "open",
     }
 
 
@@ -153,7 +153,7 @@ def main() -> int:
     args = parser.parse_args()
     if not args.manifest and not args.observations:
         print(json.dumps({"task": "J66.2", "status": "blocked", "reason": "missing C26 observations",
-                          "r08_status": "open-upstream"}))
+                          "r08_status": "open"}))
         return 2
     if not args.manifest or not args.observations:
         parser.error("--manifest and --observations must be supplied together")
