@@ -25,6 +25,14 @@
     "etcd_client_version": "v3.5.23"
   },
   "kafka": {"image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "mode": "kraft"},
+  "helper_provenance": {
+    "approval_id": "j67-example",
+    "approval_manifest_sha256": "167e1d89090375acc95197edbebcfbe0fbf3dd07ae247c5d478fb178fff6e5a9",
+    "repository": "m6-healthcheck.example.invalid/j67",
+    "tag": "verified",
+    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "provenance": "https://example.invalid/m6/j67-helper/example"
+  },
   "hbase": {"mode": "temporary-secure-hbase", "version": "2.6.6-hadoop3"},
   "etcdctl_version": "v3.5.23"
 }

@@ -73,12 +73,36 @@ class FormalContractTest(unittest.TestCase):
         cls.case = json.loads((ROOT / "testkit/cases/m6/J60.2.json").read_text())
 
     def validate_contract(self, values=None, manifest=None, policy=None, case=None):
-        return j60_formal._validate_values(
-            copy.deepcopy(self.values if values is None else values),
-            copy.deepcopy(self.manifest if manifest is None else manifest),
-            copy.deepcopy(J60_1_POLICY if policy is None else policy),
-            copy.deepcopy(self.case if case is None else case),
-        )
+        with tempfile.TemporaryDirectory() as temporary:
+            approval_path = Path(temporary) / "approvals.json"
+            approved_digest = self.values["milvus"]["initContainers"][0]["image"].rsplit("@", 1)[1]
+            approval_path.write_text(json.dumps({
+                "schema": "j67-helper-approved-images/v1",
+                "approvals": [{
+                    "id": "test-fixture",
+                    "repository": "m6-healthcheck.example.invalid/j67",
+                    "tag": "verified",
+                    "digest": approved_digest,
+                    "provenance": "https://example.invalid/m6/j67-helper/test",
+                    "approved_by": "test-fixture",
+                }],
+            }), encoding="utf-8")
+            checked_manifest = copy.deepcopy(self.manifest if manifest is None else manifest)
+            checked_manifest["helper_provenance"] = {
+                "approval_id": "test-fixture",
+                "approval_manifest_sha256": j60_formal.sha256_bytes(approval_path.read_bytes()),
+                "repository": "m6-healthcheck.example.invalid/j67",
+                "tag": "verified",
+                "digest": approved_digest,
+                "provenance": "https://example.invalid/m6/j67-helper/test",
+            }
+            with patch.object(j60_formal, "HELPER_APPROVALS", approval_path):
+                return j60_formal._validate_values(
+                    copy.deepcopy(self.values if values is None else values),
+                    checked_manifest,
+                    copy.deepcopy(J60_1_POLICY if policy is None else policy),
+                    copy.deepcopy(self.case if case is None else case),
+                )
 
     def test_formal_chart_maps_roles_tls_and_probe(self):
         values, manifest, policy, case = self.validate_contract()
@@ -132,6 +156,135 @@ class FormalContractTest(unittest.TestCase):
         self.assertEqual(manifest["scope"], "public-temporary-l3")
         self.assertEqual(policy["metadata"]["name"], "etcd-hbase-no-kafka-egress")
         self.assertEqual(case["scenario_ids"], list(j60_formal.REQUIRED_SCENARIOS))
+
+    def test_helper_image_must_match_the_checked_in_approval(self):
+        manifest = copy.deepcopy(self.manifest)
+        with patch.object(j60_formal, "HELPER_APPROVALS", ROOT / "deploy/milvus/j67-helper-approved-images.json"):
+            with self.assertRaisesRegex(M6VerificationError, "not in the approved"):
+                j60_formal._validate_values(
+                    copy.deepcopy(self.values), manifest, copy.deepcopy(J60_1_POLICY),
+                    copy.deepcopy(self.case),
+                )
+
+        approved_digest = self.values["milvus"]["initContainers"][0]["image"].rsplit("@", 1)[1]
+        approvals = {
+            "schema": "j67-helper-approved-images/v1",
+            "approvals": [{
+                "id": "approved-fixture",
+                "repository": "m6-healthcheck.example.invalid/j67",
+                "tag": "verified",
+                "digest": approved_digest,
+                "provenance": "https://example.invalid/m6/j67-helper/example",
+                "approved_by": "fixture",
+            }],
+        }
+        manifest["helper_provenance"] = {
+            "approval_id": "approved-fixture",
+            "approval_manifest_sha256": "0" * 64,
+            "repository": "m6-healthcheck.example.invalid/j67",
+            "tag": "verified",
+            "digest": approved_digest,
+            "provenance": "https://example.invalid/m6/j67-helper/example",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            approval_path = Path(temporary) / "approvals.json"
+            approval_path.write_text(json.dumps(approvals), encoding="utf-8")
+            manifest["helper_provenance"]["approval_manifest_sha256"] = (
+                j60_formal.sha256_bytes(approval_path.read_bytes())
+            )
+            with patch.object(j60_formal, "HELPER_APPROVALS", approval_path):
+                j60_formal._validate_values(
+                    copy.deepcopy(self.values), copy.deepcopy(manifest),
+                    copy.deepcopy(J60_1_POLICY), copy.deepcopy(self.case),
+                )
+
+                mismatched = copy.deepcopy(manifest)
+                mismatched["helper_provenance"]["digest"] = "sha256:" + "1" * 64
+                with self.assertRaisesRegex(M6VerificationError, "provenance differs"):
+                    j60_formal._validate_values(
+                        copy.deepcopy(self.values), mismatched,
+                        copy.deepcopy(J60_1_POLICY), copy.deepcopy(self.case),
+                    )
+
+                values = copy.deepcopy(self.values)
+                values["milvus"]["initContainers"][0]["image"] = (
+                    "m6-healthcheck.example.invalid/j67:other@sha256:" + "2" * 64
+                )
+                with self.assertRaisesRegex(M6VerificationError, "differs from its approved"):
+                    j60_formal._validate_values(
+                        values, copy.deepcopy(manifest),
+                        copy.deepcopy(J60_1_POLICY), copy.deepcopy(self.case),
+                    )
+
+    def test_live_helper_image_identity_requires_one_approved_pod_digest(self):
+        values = copy.deepcopy(self.values)
+        manifest = copy.deepcopy(self.manifest)
+        policy = copy.deepcopy(J60_1_POLICY)
+        case = copy.deepcopy(self.case)
+        digest = values["milvus"]["initContainers"][0]["image"].rsplit("@", 1)[1]
+        manifest["helper_provenance"]["digest"] = digest
+        inputs = j60_formal.FormalInputs(values, manifest, case, b"", policy)
+        arguments = SimpleNamespace(
+            kubectl_bin="kubectl", context="temporary", milvus_namespace="milvus",
+            release="formal",
+        )
+        helper = values["milvus"]["initContainers"][0]["name"]
+        pods = {"items": [{
+            "metadata": {"labels": {"app.kubernetes.io/instance": "formal"}},
+            "status": {"initContainerStatuses": [{
+                "name": helper, "imageID": "docker.io/helper/pinned@" + digest,
+            }]},
+        }]}
+        pod = pods["items"][0]
+        pod["spec"] = {"initContainers": [{
+            "name": helper, "image": values["milvus"]["initContainers"][0]["image"],
+            "command": values["milvus"]["initContainers"][0]["command"],
+            "env": values["milvus"]["initContainers"][0]["env"],
+            "volumeMounts": values["milvus"]["initContainers"][0]["volumeMounts"],
+        }]}
+        pod["status"]["initContainerStatuses"][0]["state"] = {
+            "terminated": {"exitCode": 0},
+        }
+        pod["spec"]["volumes"] = [
+            {"name": values["milvus"]["healthcheckVolume"]["name"],
+             "configMap": {
+                 "name": values["milvus"]["healthcheckVolume"]["configMapName"],
+                 "defaultMode": values["milvus"]["healthcheckVolume"]["defaultMode"],
+                 "items": values["milvus"]["healthcheckVolume"]["items"],
+             }},
+            {"name": values["milvus"]["tlsVolume"]["name"],
+             "secret": {
+                 "secretName": values["milvus"]["tlsVolume"]["secretName"],
+                 "items": values["milvus"]["tlsVolume"]["items"],
+             }},
+        ]
+        approvals = {
+            "schema": "j67-helper-approved-images/v1",
+            "approvals": [{
+                "id": manifest["helper_provenance"]["approval_id"],
+                "repository": manifest["helper_provenance"]["repository"],
+                "tag": manifest["helper_provenance"]["tag"],
+                "digest": digest,
+                "provenance": manifest["helper_provenance"]["provenance"],
+                "approved_by": "fixture",
+            }],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            approval_path = Path(temporary) / "approvals.json"
+            approval_path.write_text(json.dumps(approvals), encoding="utf-8")
+            manifest["helper_provenance"]["approval_manifest_sha256"] = (
+                j60_formal.sha256_bytes(approval_path.read_bytes())
+            )
+            with patch.object(j60_formal, "HELPER_APPROVALS", approval_path):
+                self.assertEqual(
+                    "docker.io/helper/pinned@" + digest,
+                    j60_formal._verify_milvus_health_init(pod, inputs),
+                )
+                pod["status"]["initContainerStatuses"][0]["imageID"] = (
+                    "docker.io/helper/pinned@sha256:" + "3" * 64
+                )
+                with self.assertRaisesRegex(M6VerificationError, "did not run the approved"):
+                    j60_formal._verify_milvus_health_init(pod, inputs)
 
     def test_single_replica_is_rejected_in_values_and_manifest(self):
         values = copy.deepcopy(self.values)
@@ -284,6 +437,16 @@ class FormalContractTest(unittest.TestCase):
 
         with self.assertRaises(M6VerificationError):
             j60_formal._reject_placeholder_digests(inputs)
+
+    def test_apply_requires_nonempty_approved_helper_identity(self):
+        values = copy.deepcopy(self.values)
+        manifest = copy.deepcopy(self.manifest)
+        policy = copy.deepcopy(J60_1_POLICY)
+        case = copy.deepcopy(self.case)
+        inputs = j60_formal.FormalInputs(values, manifest, case, b"{}", policy)
+        with patch.object(j60_formal, "_load_helper_approvals", return_value=(b"{}", {})):
+            with self.assertRaises(j60_formal.ExternalBlockerError):
+                j60_formal._validate_apply_helper_provenance(inputs)
 
 
 if __name__ == "__main__":

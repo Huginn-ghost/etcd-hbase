@@ -47,6 +47,18 @@
         "mode": {"enum": ["kraft", "zk"]}
       }
     },
+    "helper_provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["approval_id", "approval_manifest_sha256", "repository", "tag", "digest", "provenance"],
+      "properties": {
+        "approval_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "approval_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "repository": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]{0,254}$"},
+        "tag": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "provenance": {"type": "string", "pattern": "^https://[^\\s]+$"}
+      }
+    },
     "hbase": {
       "type": "object", "additionalProperties": false,
       "required": ["mode", "version"],
