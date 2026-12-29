@@ -97,6 +97,13 @@ class FormalInputs:
     policy: dict[str, Any] | None
 
 
+@dataclass(frozen=True)
+class ApprovedHelper:
+    approval_id: str
+    approval_manifest_sha256: str
+    digest: str
+
+
 @dataclass
 class ApplyState:
     release: str
@@ -281,37 +288,9 @@ def _validate_values(values: Any, manifest: Any, policy: Any, case: Any) -> tupl
     return checked_values, checked_manifest, checked_policy, checked_case
 
 
-def _validate_helper_provenance(
-    values: Mapping[str, Any], manifest: Mapping[str, Any],
-    approvals: Mapping[str, Mapping[str, Any]], approvals_sha256: str,
-) -> None:
-    provenance = _mapping(manifest.get("helper_provenance"), "J67 helper provenance")
-    _only_fields(provenance, {
-        "approval_id", "approval_manifest_sha256", "repository", "tag", "digest", "provenance",
-    }, "J67 helper provenance")
-    if (provenance.get("approval_manifest_sha256") != approvals_sha256):
-        raise M6VerificationError("J67 helper provenance must reference the approved manifest")
-    approval_id = _nonempty_text(provenance.get("approval_id"), "J67 helper approval id")
-    approval = approvals.get(approval_id)
-    if approval is None:
-        raise M6VerificationError("J67 helper image is not in the approved image manifest")
-    for field in ("repository", "tag", "digest", "provenance"):
-        if provenance.get(field) != approval[field]:
-            raise M6VerificationError("J67 helper provenance differs from its approved record")
-    init_containers = _mapping(values.get("milvus"), "Milvus values").get("initContainers")
-    if not isinstance(init_containers, list) or len(init_containers) != 1:
-        raise M6VerificationError("one J67 startup readiness initContainer is required")
-    init = _mapping(init_containers[0], "J67 initContainer")
-    repository, tag, digest = _validate_image_reference(init.get("image"), "J67 healthcheck image")
-    if (repository, tag, digest) != (
-        approval["repository"], approval["tag"], approval["digest"],
-    ):
-        raise M6VerificationError("J67 helper image differs from its approved provenance")
-
-
 def _validate_formal_contract(values: dict[str, Any], manifest: dict[str, Any], policy: dict[str, Any]) -> None:
     if "helper_provenance" not in manifest:
-        raise M6VerificationError("formal execution requires approved J67 helper provenance")
+        raise M6VerificationError("formal configuration requires J67 helper provenance")
     etcd = _mapping(values.get("etcd"), "etcd values")
     _only_fields(etcd, {
         "use", "endpoints", "auth", "tls", "rootPath", "metaSubPath", "kvSubPath",
@@ -344,10 +323,11 @@ def _validate_formal_contract(values: dict[str, Any], manifest: dict[str, Any], 
     _validate_etcd_tls(values, endpoints, etcd_hbase)
     _validate_network_policy_reference(values.get("networkPolicy"))
     _validate_milvus(values, manifest)
-    approvals_bytes, approvals = _load_helper_approvals(HELPER_APPROVALS)
-    _validate_helper_provenance(
-        values, manifest, approvals, sha256_bytes(approvals_bytes),
-    )
+    provenance = manifest["helper_provenance"]
+    _validate_provenance_uri(provenance["provenance"], "J67 helper provenance")
+    expected_image = f"{provenance['repository']}:{provenance['tag']}@{provenance['digest']}"
+    if values["milvus"]["initContainers"][0]["image"] != expected_image:
+        raise M6VerificationError("J67 helper image differs from its manifest provenance")
     _validate_policy_excludes_brokers(policy, values["kafka"]["address"])
     digest = etcd_hbase.get("image")
     image = _mapping(digest, "etcd-hbase image")
@@ -364,21 +344,21 @@ def _validate_formal_contract(values: dict[str, Any], manifest: dict[str, Any], 
         raise M6VerificationError("runtime package inspection paths are not supported")
 
 
-def _validate_apply_helper_provenance(inputs: FormalInputs) -> None:
-    provenance = _mapping(inputs.manifest.get("helper_provenance"), "J67 helper provenance")
+def _require_approved_helper(inputs: FormalInputs) -> ApprovedHelper:
     approvals_bytes, approvals = _load_helper_approvals(HELPER_APPROVALS)
     if not approvals:
-        raise ExternalBlockerError(
-            "J67 helper provenance is approved by an empty checked-in approval manifest"
-        )
-    if provenance.get("approval_manifest_sha256") != sha256_bytes(approvals_bytes):
+        raise ExternalBlockerError("the checked-in J67 helper approval manifest is empty")
+    provenance = inputs.manifest["helper_provenance"]
+    approvals_sha256 = sha256_bytes(approvals_bytes)
+    if provenance["approval_manifest_sha256"] != approvals_sha256:
         raise M6VerificationError("J67 helper approval manifest digest is stale")
-    _validate_helper_provenance(
-        inputs.values, inputs.manifest, approvals, sha256_bytes(approvals_bytes),
-    )
-    approval_id = _nonempty_text(provenance.get("approval_id"), "J67 helper approval id")
-    if approval_id not in approvals:
+    approval_id = provenance["approval_id"]
+    approval = approvals.get(approval_id)
+    if approval is None:
         raise M6VerificationError("J67 helper image is not in the approved image manifest")
+    if any(provenance[field] != approval[field] for field in ("repository", "tag", "digest", "provenance")):
+        raise M6VerificationError("J67 helper provenance differs from its approved record")
+    return ApprovedHelper(approval_id, approvals_sha256, approval["digest"])
 
 
 def _validate_policy_excludes_brokers(policy: Mapping[str, Any], broker_list: str) -> None:
@@ -797,10 +777,6 @@ def _reject_placeholder_digests(inputs: FormalInputs) -> None:
     )
     if any(set(value.removeprefix("sha256:")) == {"0"} for value in digest_values):
         raise M6VerificationError("live execution refuses example or zero-filled digests")
-    approval_bytes, approvals = _load_helper_approvals(HELPER_APPROVALS)
-    _validate_helper_provenance(
-        inputs.values, inputs.manifest, approvals, sha256_bytes(approval_bytes),
-    )
 
 
 def _require_formal_manifest(inputs: FormalInputs) -> None:
@@ -1349,7 +1325,8 @@ def _verify_deployment_and_pods(arguments: argparse.Namespace, inputs: FormalInp
     return names
 
 
-def _wait_for_milvus(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner, deadline: float) -> str:
+def _wait_for_milvus(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner,
+                     deadline: float, approved_helper: ApprovedHelper) -> str:
     components = inputs.values["milvus"]["components"]
     for name in sorted(REQUIRED_COMPONENTS):
         service = arguments.release if name == "proxy" else f"{arguments.release}-{name}"
@@ -1393,7 +1370,7 @@ def _wait_for_milvus(arguments: argparse.Namespace, inputs: FormalInputs, runner
             raise M6VerificationError(f"Milvus {component_name} did not reach its declared replica count")
         for pod in ready:
             _verify_milvus_image(pod, inputs.manifest["milvus"]["image_digest"])
-            helper_image_ids.add(_verify_milvus_health_init(pod, inputs))
+            helper_image_ids.add(_verify_milvus_health_init(pod, inputs, approved_helper))
     if len(helper_image_ids) != 1:
         raise M6VerificationError("Milvus J67 helper image identity is missing or inconsistent")
     return helper_image_ids.pop()
@@ -1434,7 +1411,7 @@ def _verify_milvus_image(pod: Any, digest: str) -> None:
 
 
 def _verify_milvus_health_init(
-    pod: Any, inputs: FormalInputs,
+    pod: Any, inputs: FormalInputs, approved_helper: ApprovedHelper,
 ) -> str:
     spec = pod.get("spec", {}) if isinstance(pod, dict) else {}
     init_containers = spec.get("initContainers", []) if isinstance(spec, dict) else []
@@ -1445,10 +1422,6 @@ def _verify_milvus_health_init(
     actual = matches[0]
     if actual.get("image") != expected["image"] or actual.get("command") != expected["command"]:
         raise M6VerificationError("Milvus Pod J67 readiness image or command differs from the formal template")
-    approvals_bytes, approvals = _load_helper_approvals(HELPER_APPROVALS)
-    _validate_helper_provenance(
-        inputs.values, inputs.manifest, approvals, sha256_bytes(approvals_bytes),
-    )
     status = pod.get("status", {}) if isinstance(pod, dict) else {}
     init_statuses = status.get("initContainerStatuses", []) if isinstance(status, dict) else []
     completed = [item for item in init_statuses if isinstance(item, dict) and item.get("name") == expected["name"]]
@@ -1457,11 +1430,8 @@ def _verify_milvus_health_init(
     if not isinstance(terminated, dict) or terminated.get("exitCode") != 0:
         raise M6VerificationError("Milvus Pod did not complete the J67 readiness probe successfully")
     observed_image_id = _pod_helper_image_id(pod, expected["name"])
-    approved_digest = _mapping(
-        inputs.manifest.get("helper_provenance"), "J67 helper provenance",
-    )["digest"]
     if (not isinstance(observed_image_id, str)
-            or not _image_id_ends_with_digest(observed_image_id, approved_digest)):
+            or not _image_id_ends_with_digest(observed_image_id, approved_helper.digest)):
         raise M6VerificationError("Milvus Pod J67 readiness initContainer did not run the approved digest")
     env = actual.get("env")
     expected_env = {item["name"]: item["valueFrom"]["secretKeyRef"] for item in expected["env"]}
@@ -1687,7 +1657,8 @@ def _render_formal_chart(arguments: argparse.Namespace, inputs: FormalInputs, ru
 
 
 def _deploy_formal_milvus(arguments: argparse.Namespace, inputs: FormalInputs,
-                          runner: CommandRunner, state: ApplyState, deadline: float) -> None:
+                          runner: CommandRunner, state: ApplyState, deadline: float,
+                          approved_helper: ApprovedHelper) -> None:
     if _list_kafka_topics(runner, arguments, state.topic_prefix, deadline):
         raise M6VerificationError("the formal Kafka topic prefix already exists")
     with _formal_helm_inputs(arguments, inputs, state.topic_prefix) as chart_arguments:
@@ -1697,7 +1668,7 @@ def _deploy_formal_milvus(arguments: argparse.Namespace, inputs: FormalInputs,
             "--kube-context", arguments.context,
             "--wait", "--timeout", f"{max(1, int(deadline - time.monotonic()))}s",
         ], deadline)
-    state.helper_image_id = _wait_for_milvus(arguments, inputs, runner, deadline)
+    state.helper_image_id = _wait_for_milvus(arguments, inputs, runner, deadline, approved_helper)
     if not _list_kafka_topics(runner, arguments, state.topic_prefix, deadline):
         raise M6VerificationError("Milvus did not create a topic in the formal run's Kafka namespace")
 
@@ -1811,8 +1782,8 @@ def _run_scenario(scenarios: list[dict[str, Any]], scenario_id: str, action: Cal
 
 
 def _live_evidence(inputs: FormalInputs, scenarios: list[dict[str, Any]], source_commit: str,
-                   duration_ms: int, cleanup_failed: bool, table_group_isolated: bool,
-                   failure: M6VerificationError | None, helper_image_id: str | None) -> dict[str, Any]:
+                   cleanup_failed: bool, table_group_isolated: bool, failure: M6VerificationError | None,
+                   approved_helper: ApprovedHelper, helper_image_id: str | None) -> dict[str, Any]:
     completed = {scenario["id"] for scenario in scenarios}
     for scenario_id in REQUIRED_SCENARIOS:
         if scenario_id not in completed:
@@ -1835,25 +1806,26 @@ def _live_evidence(inputs: FormalInputs, scenarios: list[dict[str, Any]], source
             "table_group_isolated": table_group_isolated,
         },
     }
-    if helper_image_id is None:
+    if passed and helper_image_id is None:
         raise M6VerificationError("live J60.2 evidence has no observed J67 helper image")
-    evidence["helper_provenance"] = {
-        "approval_id": inputs.manifest["helper_provenance"]["approval_id"],
-        "approval_manifest_sha256": inputs.manifest["helper_provenance"]["approval_manifest_sha256"],
-        "digest": inputs.manifest["helper_provenance"]["digest"],
-        "observed_image_id": helper_image_id,
-    }
+    if helper_image_id is not None:
+        evidence["helper_provenance"] = {
+            "approval_id": approved_helper.approval_id,
+            "approval_manifest_sha256": approved_helper.approval_manifest_sha256,
+            "digest": approved_helper.digest,
+            "observed_image_id": helper_image_id,
+        }
     return validate_evidence(evidence, manifest=inputs.manifest,
         manifest_sha256=sha256_bytes(inputs.manifest_bytes), required_scenarios=REQUIRED_SCENARIOS)
 
 
 def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: CommandRunner) -> dict[str, Any]:
+    approved_helper = _require_approved_helper(inputs)
     _validate_apply_arguments(arguments)
     if arguments.service_namespace != inputs.values["etcd_hbase"]["namespace"]:
         raise M6VerificationError("service namespace differs from the formal template")
     _require_formal_manifest(inputs)
     _reject_placeholder_digests(inputs)
-    _validate_apply_helper_provenance(inputs)
     _verify_live_chart(arguments.chart)
     arguments.kafka_address = inputs.values["kafka"]["address"]
     started = time.monotonic()
@@ -1902,7 +1874,9 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
         if failure is None:
             failure = _run_scenario(
                 scenarios, REQUIRED_SCENARIOS[3],
-                lambda: _deploy_formal_milvus(arguments, inputs, runner, state, operation_deadline),
+                lambda: _deploy_formal_milvus(
+                    arguments, inputs, runner, state, operation_deadline, approved_helper,
+                ),
             )
         if failure is None:
             failure = _run_scenario(
@@ -1925,8 +1899,8 @@ def run_apply(arguments: argparse.Namespace, inputs: FormalInputs, runner: Comma
         _cleanup_keys(arguments, inputs, runner, state)
         _cleanup_release(arguments, runner, state)
     evidence = _live_evidence(
-        inputs, scenarios, source_commit, int((time.monotonic() - started) * 1000),
-        state.cleanup_failed, state.table_group_isolated, failure, state.helper_image_id,
+        inputs, scenarios, source_commit, state.cleanup_failed, state.table_group_isolated,
+        failure, approved_helper, state.helper_image_id,
     )
     write_json_atomic(evidence_directory / "evidence-J60.2.json", evidence)
     if failure is not None:

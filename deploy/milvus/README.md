@@ -71,4 +71,4 @@ kubectl --context <temporary-context> --namespace <service-namespace> \
 
 NetworkPolicy 必须位于 etcd-hbase Pod 所在的服务命名空间。J60.2 `--apply` 会对策略做 server-side dry-run，并确认该命名空间中已安装的策略与 J60.1 文件匹配。校验使用每个实际运行的 etcd-hbase Pod 的完整标签，检查所有选中该 Pod 的 egress 策略。该步骤只校验已安装的策略。策略缺失或内容不匹配时，运行会在安装 Milvus release 前失败。准备好策略后，真实冷启动还需要独立隔离环境、可追溯的 J59 制品，以及配置好的 Kafka 管理 CLI。`--apply` 在冷启动前确认随机主题前缀为空，卸载本次 Helm release 后只清理已观察到的本次运行主题。J67 initContainer 在每次探测前检查实际 `etcdctl` 二进制版本必须为 v3.5.23。
 
-J67 helper 镜像必须在 `deploy/milvus/j67-helper-approved-images.json` 中有受信任的批准记录。`helper_provenance` 同时绑定批准记录、清单文件摘要、仓库、tag、`sha256` 摘要和 HTTPS provenance 链接；离线示例只用于契约校验，`--apply` 会拒绝零摘要、空批准清单和未批准镜像，并在运行后校验实际 initContainer 的 imageID 与批准摘要一致。helper 仍能读取 Auth Secret 与 TLS 客户端私钥，因此只有该镜像的发布来源和摘要获批后才能执行真实 L3。
+离线预检和渲染只校验 `helper_provenance` 的结构及其与 values 中镜像引用的一致性，不表示镜像已获批准。正式 `--apply` 在部署前核对 `deploy/milvus/j67-helper-approved-images.json` 中的批准记录、清单文件摘要、仓库、tag、`sha256` 摘要和 HTTPS provenance 链接。空批准清单返回受阻（退出码 2），零摘要和未批准镜像均不允许部署。运行时仍校验各 Pod 实际 initContainer 的 imageID 与批准摘要一致。helper 能读取 Auth Secret 与 TLS 客户端私钥，因此只有镜像的发布来源和摘要获批后才能执行真实 L3。
