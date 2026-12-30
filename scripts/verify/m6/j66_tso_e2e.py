@@ -22,6 +22,17 @@ EVENT_CODES = {
     "authorization": {"PermissionDenied"},
     "read-failure-write-available": {"Unavailable", "DeadlineExceeded"},
 }
+REMOTE_ERROR_IDENTITIES = {
+    "Unavailable": {
+        "unclassified", "etcd/NoLeader", "etcd/LeaderChanged", "etcd/NotCapable", "etcd/Stopped",
+        "etcd/Timeout", "etcd/TimeoutDueToLeaderFail", "etcd/TimeoutDueToConnectionLost",
+        "etcd/TimeoutWaitAppliedIndex", "etcd/Unhealthy", "etcd/NotSupportedForLearner",
+        "etcd/ClusterVersionUnavailable",
+    },
+    "DeadlineExceeded": {"unclassified", "etcd/DeadlineExceeded"},
+    "Unauthenticated": {"unclassified", "etcd/InvalidAuthToken"},
+    "PermissionDenied": {"etcd/PermissionDenied"},
+}
 
 
 def _require(condition: bool, detail: str) -> None:
@@ -46,11 +57,11 @@ def _validate_read(probe: Any, expected_codes: set[str], cluster_id: str, expect
              "failed exact read must have a client error and no success response")
     code = error.get("grpc_code")
     _require(isinstance(code, str) and code in expected_codes, "unexpected Go client status")
-    _require(error.get("consumer_kind") in {"etcd-client-error", "grpc-status"},
+    _require(error.get("consumer_kind") in ("etcd-client-error", "grpc-status"),
              "local cancellation or deadline does not prove a remote failure")
-    if expected_codes == {"PermissionDenied"}:
-        _require(error.get("semantic_kind") == "etcd/PermissionDenied",
-                 "permission denial must preserve the etcd client error identity")
+    identity = error.get("semantic_kind")
+    _require(isinstance(identity, str) and identity in REMOTE_ERROR_IDENTITIES[code],
+             "Go client error identity does not match the remote status")
 
 
 def _validate_control(record: dict, cluster_id: str, count: int) -> None:
@@ -78,6 +89,7 @@ def _validate_fault(record: dict, scenario_id: str, cluster_id: str, count: int)
     probe = record.get("fault_read")
     _validate_read(probe, expected_codes, cluster_id, count)
     chain = validate_error_chain(record.get("error_chain"))
+    _require(chain["fault_injected"] == scenario_id, "injected fault does not match the C26 scenario")
     code = probe["error"]["grpc_code"]
     _require(chain["grpc_code"] == code
              and chain["client_sentinel"] == probe["error"]["semantic_kind"],

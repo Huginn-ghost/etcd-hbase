@@ -51,7 +51,7 @@ go -C testkit/go run ./cmd/j66probe --endpoint "$C26_ETCD_ENDPOINT" --cacert "$C
 用 [C26 场景清单](../../testkit/cases/m6/J66.json) 收集 TSO 与全局 ID 两条路径。每个记录包含 `consumer`、`scenario_id` 和原样的 Go 探针 JSON `control_read`。
 
 - `first-start` 提供 `consumer_observation`，记录 `last_allocated_before_restart`、`persisted_high_water_before_restart`、`first_allocated_after_restart` 和 `persisted_high_water_after_restart`。
-- 每个故障场景提供 `fault_read` 和 `error_chain`。错误链包含故障操作、HBase 原因、服务分类、gRPC code 和描述、客户端错误标识、消费者名称和实际结果。字段名沿用 [M6 证据契约](../../scripts/verify/m6/schemas/evidence.schema.json) 的 `errorChain`。客户端错误标识取 `fault_read.error.semantic_kind`。
+- 每个故障场景提供 `fault_read` 和 `error_chain`。错误链包含故障操作、HBase 原因、服务分类、gRPC code 和描述、客户端错误标识、消费者名称和实际结果。字段名沿用 [M6 证据契约](../../scripts/verify/m6/schemas/evidence.schema.json) 的 `errorChain`。C26 的 `fault_injected` 填当前矩阵的 `scenario_id`，客户端错误标识取 `fault_read.error.semantic_kind`，必须与对应的远端 gRPC code 相符。本地 deadline 不算远端超时，权限拒绝仍要求 `etcd/PermissionDenied`。
 - `read-failure-write-available` 同时记录 `consumer_observation`，包括 `write_path_available`、`high_water_write_attempts`、`persisted_high_water_before_fault` 和 `persisted_high_water_after_fault`。用隔离采集器确认写路径仍可用，并观察真实分配器是否尝试写入。
 
 把上述记录放在 `c26-observations/v1` JSON 的 `records` 数组中。顶层填写 `schema`、环境清单原始文件的 `manifest_sha256`、实际运行的 `milvus_image_digest` 和 `records`。

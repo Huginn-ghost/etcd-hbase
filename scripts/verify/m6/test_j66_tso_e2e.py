@@ -39,7 +39,8 @@ class ObservationReviewTest(unittest.TestCase):
         code = sorted(EVENT_CODES[name])[0]
         sentinel = "etcd/PermissionDenied" if code == "PermissionDenied" else "unclassified"
         record["fault_read"] = {"schema": "c26-go-range/v1", "error": {
-            "consumer_kind": "grpc-status", "grpc_code": code, "semantic_kind": sentinel,
+            "consumer_kind": "grpc-status" if sentinel == "unclassified" else "etcd-client-error",
+            "grpc_code": code, "semantic_kind": sentinel,
         }}
         record["error_chain"] = {
             "fault_injected": name, "hbase_cause": "backend read failed", "service_category": "observed",
@@ -106,6 +107,34 @@ class ObservationReviewTest(unittest.TestCase):
         self.bundle["records"][1]["error_chain"]["grpc_code"] = "Unauthenticated"
         with self.assertRaisesRegex(M6VerificationError, "observations disagree"):
             self.review()
+
+    def test_rejects_fault_label_from_another_scenario(self):
+        record = self.bundle["records"][1]
+        record["error_chain"]["fault_injected"] = "authorization"
+        with self.assertRaisesRegex(M6VerificationError, "fault does not match the C26 scenario"):
+            self.review()
+
+    def test_rejects_impossible_remote_error_identities_even_when_chain_agrees(self):
+        for index, identity in (
+            (1, "etcd/KeyNotFound"), (3, "grpc/context-deadline-exceeded"), (6, "unclassified"),
+        ):
+            with self.subTest(identity=identity):
+                bundle = copy.deepcopy(self.bundle)
+                record = bundle["records"][index]
+                record["fault_read"]["error"]["semantic_kind"] = identity
+                record["error_chain"]["client_sentinel"] = identity
+                with self.assertRaisesRegex(M6VerificationError, "identity does not match the remote status"):
+                    validate_observations(bundle, self.manifest, self.digest)
+
+    def test_accepts_canonical_remote_identities(self):
+        for index, identity in (
+            (1, "etcd/NoLeader"), (3, "etcd/DeadlineExceeded"), (5, "etcd/InvalidAuthToken"),
+        ):
+            record = self.bundle["records"][index]
+            record["fault_read"]["error"]["semantic_kind"] = identity
+            record["fault_read"]["error"]["consumer_kind"] = "etcd-client-error"
+            record["error_chain"]["client_sentinel"] = identity
+        self.assertEqual("complete", self.review()["status"])
 
     def test_transient_failure_requires_write_availability(self):
         self.bundle["records"][7]["consumer_observation"]["write_path_available"] = False
