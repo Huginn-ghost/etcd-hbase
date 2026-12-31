@@ -469,6 +469,24 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void recoveryRejectsFinalizerSuccessWhileControlStillHasThePublication() {
+    var fixture = new SelectedLeaseRecoveryFixture(0);
+    CommitState selected = fixture.control.state.get();
+    CommitFinalizer premature = (invocation, pending, scope) -> CompletableFuture.completedFuture(
+        new CommitOutcomeResolver.Resolution(CommitOutcomeResolver.State.SELECTED_FINALIZED,
+            pending.decision(), Optional.empty()));
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
+      var failure = failure(SelectedPublicationRecovery.resumeIfPending(fixture.control,
+          fixture.invocations, premature, fixture.originalOwner, clock, scope));
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure).category());
+      assertEquals(selected, fixture.control.state.get());
+    }
+  }
+
+  @Test
   void gcWorkersFinishPendingPublicationUsingItsOwnTicket() {
     for (var kind : List.of(BackupWriterTicket.Kind.GC, BackupWriterTicket.Kind.PHYSICAL_GC)) {
       var fixture = new SelectedLeaseRecoveryFixture(0);
