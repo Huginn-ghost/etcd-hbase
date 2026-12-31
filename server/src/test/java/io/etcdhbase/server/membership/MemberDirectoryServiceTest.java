@@ -98,6 +98,40 @@ class MemberDirectoryServiceTest {
   }
 
   @Test
+  void newerIncarnationReplacesInterruptedWithdrawalAndRejectsLateCompletion() {
+    DeploymentBindingAuthorizer authorizer = (identity, configuration, scope) ->
+        CompletableFuture.completedFuture(digest(7));
+    var fixture = new Fixture(authorizer);
+    try (var scope = RequestScope.withoutDeadline()) {
+      fixture.seed(configuration(18, 1), scope);
+      fixture.service.registerAndPublish(IDENTITY, scope).toCompletableFuture().join();
+      var revoking = fixture.bindingLifecycle.beginRevocation(IDENTITY, scope)
+          .toCompletableFuture().join();
+      var rejected = assertThrows(CompletionException.class,
+          () -> fixture.service.registerAndPublish(IDENTITY, scope).toCompletableFuture().join());
+      assertEquals(DeploymentBindingLifecycleException.Reason.REVOCATION_IN_PROGRESS,
+          ((DeploymentBindingLifecycleException) rejected.getCause()).reason());
+
+      var next = configuration(17, 2);
+      var replacement = new DeploymentBindingLifecycle(fixture.bindingStore, authorizer, next,
+          fixture.now::get);
+      var service = new MemberDirectoryService(next, replacement, fixture.directory);
+      var registered = service.registerAndPublish(IDENTITY, scope).toCompletableFuture().join();
+      assertEquals(new DeploymentBindingFence(next.key(), 2, revoking.version() + 1), registered);
+
+      fixture.directory.withdrawMember(revoking, scope).join();
+      var late = assertThrows(CompletionException.class, () -> fixture.bindingLifecycle
+          .completeRevocation(IDENTITY, revoking, scope).toCompletableFuture().join());
+      assertEquals(DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+          ((DeploymentBindingLifecycleException) late.getCause()).reason());
+      var members = fixture.directory.read("group-a", scope).join().members();
+      assertEquals(List.of(17L, 18L), members.stream()
+          .map(MemberDirectoryLifecycle.Member::memberId).toList());
+      assertEquals(2, members.getFirst().incarnation());
+    }
+  }
+
+  @Test
   void deniedDeploymentIdentityDoesNotReadOrWriteTheBindingStore() {
     Fixture fixture = new Fixture((identity, configuration, scope) ->
         CompletableFuture.failedFuture(new SecurityException("deployment identity denied")));

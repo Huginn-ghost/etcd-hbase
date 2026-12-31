@@ -130,9 +130,8 @@ public final class DeploymentBindingLifecycle {
         return completed(current);
       }
 
-      if (current.phase() == DeploymentBinding.Phase.REVOKING) {
-        return failed(Reason.REVOCATION_IN_PROGRESS);
-      }
+      // A stalled withdrawal already fenced the old incarnation. Only a strictly newer,
+      // authorized incarnation reaches this CAS, which also invalidates the old revocation fence.
       if (current.phase() == DeploymentBinding.Phase.ACTIVE && !current.isExpiredAt(now)) {
         return failed(Reason.ACTIVE_INCARNATION);
       }
