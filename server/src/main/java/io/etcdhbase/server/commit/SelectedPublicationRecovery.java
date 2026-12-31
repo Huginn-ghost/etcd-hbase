@@ -78,6 +78,13 @@ final class SelectedPublicationRecovery {
       if (state.publication().isEmpty()) return CompletableFuture.completedFuture(null);
       PublicationSlot slot = state.publication().orElseThrow();
       if (!activeOwner(state, slot, owner, clock)) return rejected("owner_fence");
+      if (LOG.isDebugEnabled()) {
+        UUID expected = BackupWriterTicketWork.ticketIdForInvocation(slot.invocationId());
+        boolean present = state.backupWriterTickets().stream()
+            .anyMatch(ticket -> ticket.ticketId().equals(expected));
+        LOG.debug("selected publication recovery format_version={} ticket_present={}",
+            state.formatVersion(), present);
+      }
       return invocations.read(slot.invocationId(), scope).thenCompose(stored ->
           resumeBinding(control, finalizer, owner, slot, stored, scope));
     });

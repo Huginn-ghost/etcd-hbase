@@ -449,6 +449,26 @@ class BackupWriterTicketIntegrationTest {
   }
 
   @Test
+  void recoveryCannotInferTheWriterKindFromASelectedLeaseWithoutItsTicket() {
+    var fixture = new SelectedLeaseRecoveryFixture(0);
+    CommitState selected = fixture.control.state.get();
+    var ticket = selected.backupWriterTickets().getFirst();
+    assertEquals(BackupWriterTicket.Kind.LEASE_RENEWAL, ticket.kind());
+    CommitState missing = selected.releaseBackupWriter(ticket.ticketId());
+    fixture.control.state.set(missing);
+
+    try (var scope = RequestScope.withoutDeadline()) {
+      Clock clock = Clock.fixed(Instant.ofEpochMilli(20), ZoneOffset.UTC);
+      var failure = failure(SelectedPublicationRecovery.resumeIfPending(fixture.control,
+          fixture.invocations, fixture.finalizer, fixture.originalOwner, clock, scope));
+      assertEquals(BackendFailure.Category.UNAVAILABLE,
+          assertInstanceOf(BackendFailure.class, failure).category());
+      assertEquals(missing, fixture.control.state.get());
+      assertTrue(fixture.finalizationKinds.isEmpty());
+    }
+  }
+
+  @Test
   void gcWorkersFinishPendingPublicationUsingItsOwnTicket() {
     for (var kind : List.of(BackupWriterTicket.Kind.GC, BackupWriterTicket.Kind.PHYSICAL_GC)) {
       var fixture = new SelectedLeaseRecoveryFixture(0);
