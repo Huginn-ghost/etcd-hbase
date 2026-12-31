@@ -95,8 +95,11 @@ public final class CommitControlMessages {
       Optional<ByteKey> pendingNamespace = message.hasPendingEventRegistryNamespace()
           ? Optional.of(ByteKey.copyOf(message.getPendingEventRegistryNamespace().toByteArray())) : Optional.empty();
       if (message.hasEventRegistryAttempts() && message.getEventRegistryAttempts() == 0) throw invalid();
-      if (message.getBackupWriterTicketsCount() > CommitState.MAX_BACKUP_WRITER_TICKETS
-          || message.hasBackupFenceGeneration() != (message.getFormatVersion()
+      if (message.getBackupWriterTicketsCount() > CommitState.MAX_BACKUP_WRITER_TICKETS) {
+        throw new BackupWriterTicket.InvalidRecordException(
+            BackupWriterTicket.InvalidRecordException.Reason.LIMIT);
+      }
+      if (message.hasBackupFenceGeneration() != (message.getFormatVersion()
               >= CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION)
           || message.getFormatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
               && (message.hasBackupMaintenance() || message.getBackupWriterTicketsCount() != 0)) {

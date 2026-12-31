@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.etcdhbase.core.commit.BackupWriterTicket.AdmissionException;
+import io.etcdhbase.core.commit.BackupWriterTicket.InvalidRecordException;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
@@ -62,6 +64,21 @@ class RuntimeServerTest {
     String diagnostic = RuntimeServer.failureDiagnostic(failure);
     assertTrue(diagnostic.contains("backend_category=RESOURCE_LIMIT"), diagnostic);
     assertFalse(diagnostic.contains("private"), diagnostic);
+  }
+
+  @Test
+  void ticketDiagnosticsDistinguishAdmissionFromInvalidStorageWithoutMessages() {
+    var full = new BackendFailure(BackendFailure.Category.UNAVAILABLE,
+        new AdmissionException(AdmissionException.Reason.LIMIT));
+    var invalid = new IOException("private", new IllegalArgumentException("private",
+        new InvalidRecordException(InvalidRecordException.Reason.LIMIT)));
+    String admission = RuntimeServer.failureDiagnostic(full);
+    String record = RuntimeServer.failureDiagnostic(invalid);
+    assertTrue(admission.contains(" ticket_admission=LIMIT "), admission);
+    assertFalse(admission.contains("ticket_record="));
+    assertTrue(record.contains(" ticket_record=LIMIT "), record);
+    assertFalse(record.contains("ticket_admission="));
+    assertFalse(record.contains("private"));
   }
 
   @Test

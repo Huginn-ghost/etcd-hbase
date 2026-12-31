@@ -1,8 +1,13 @@
 package io.etcdhbase.core.commit;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket.AdmissionException;
+import io.etcdhbase.core.commit.BackupWriterTicket.InvalidRecordException;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Immutable logical control state; HBase serialization stays in the adapter module. */
 public final class CommitState {
@@ -132,14 +137,6 @@ public final class CommitState {
         || formatVersion == BACKUP_MAINTENANCE_FORMAT_VERSION
             && (backupFenceGeneration == 0 || eventRegistryNamespace.isEmpty()
                 || !authorizationBarrierEnabled)
-        || this.backupWriterTickets.size() > MAX_BACKUP_WRITER_TICKETS
-        || this.backupWriterTickets.stream().map(BackupWriterTicket::ticketId).distinct().count()
-            != this.backupWriterTickets.size()
-        || this.backupWriterTickets.stream().map(BackupWriterTicket::tableGroupId).distinct().count() > 1
-        || this.backupWriterTickets.stream().anyMatch(ticket ->
-            !ticket.profileFingerprint().equals(profileFingerprint)
-                || ticket.generation() > backupFenceGeneration
-                || ticket.ownerEpoch() > ownerEpoch)
         || backupMaintenanceFence.filter(fence -> fence.generation() != backupFenceGeneration
             || fence.cut().filter(cut -> !cut.profileFingerprint().equals(profileFingerprint)
                 || cut.generation() != backupFenceGeneration
@@ -148,6 +145,7 @@ public final class CommitState {
                 || !backupWriterTickets.isEmpty() || publication.isPresent()).isPresent()).isPresent()) {
       throw new IllegalArgumentException("invalid event registry or authorization barrier state");
     }
+    validateWriterTickets(this.backupWriterTickets, profileFingerprint, backupFenceGeneration, ownerEpoch);
     this.eventRegistryAttempts = eventRegistryAttempts;
     this.authorizationBarrierEnabled = authorizationBarrierEnabled;
     this.authorizationBarrierGeneration = authorizationBarrierGeneration;
@@ -314,21 +312,23 @@ public final class CommitState {
     Objects.requireNonNull(ticket, "ticket");
     long admissionGeneration = formatVersion < BACKUP_MAINTENANCE_FORMAT_VERSION
         ? 1 : backupFenceGeneration;
-    if (backupMaintenanceFence.filter(BackupMaintenanceFence::admissionClosed).isPresent()
-        || ownerInstance.filter(ticket.ownerInstance()::equals).isEmpty()
+    if (backupMaintenanceFence.filter(BackupMaintenanceFence::admissionClosed).isPresent()) {
+      throw new AdmissionException(AdmissionException.Reason.FENCED);
+    }
+    if (ownerInstance.filter(ticket.ownerInstance()::equals).isEmpty()
         || ticket.ownerEpoch() != ownerEpoch || ticket.generation() != admissionGeneration
         || !ticket.profileFingerprint().equals(profileFingerprint)) {
-      throw new IllegalStateException("backup writer admission is fenced or stale");
+      throw new AdmissionException(AdmissionException.Reason.STALE);
     }
     if (backupWriterTickets.size() >= MAX_BACKUP_WRITER_TICKETS) {
-      throw new IllegalStateException("backup writer admission limit reached");
+      throw new AdmissionException(AdmissionException.Reason.LIMIT);
     }
     if (backupWriterTickets.stream().anyMatch(existing -> existing.ticketId().equals(ticket.ticketId()))) {
-      throw new IllegalStateException("backup writer ticket ID is already in use");
+      throw new AdmissionException(AdmissionException.Reason.DUPLICATE);
     }
     if (!supportsAuthorizationBarrier() || !supportsEventRevisionIndex()
         || eventRegistryNamespace.isEmpty()) {
-      throw new IllegalStateException("backup writer tickets require the complete control format");
+      throw new AdmissionException(AdmissionException.Reason.INCOMPLETE_FORMAT);
     }
     var admitted = new java.util.ArrayList<>(backupWriterTickets);
     admitted.add(ticket);
@@ -523,6 +523,33 @@ public final class CommitState {
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
         authorizationBarrierGeneration, compactOperationId, Optional.of(summary),
         backupMaintenanceFence, backupWriterTickets, backupFenceGeneration);
+  }
+
+  private static void validateWriterTickets(List<BackupWriterTicket> tickets, ByteKey profile,
+      long generation, long ownerEpoch) {
+    if (tickets.isEmpty()) return;
+    if (tickets.size() > MAX_BACKUP_WRITER_TICKETS) {
+      throw new InvalidRecordException(InvalidRecordException.Reason.LIMIT);
+    }
+    String group = tickets.getFirst().tableGroupId();
+    var ids = new HashSet<UUID>();
+    for (BackupWriterTicket ticket : tickets) {
+      if (!ids.add(ticket.ticketId())) {
+        throw new InvalidRecordException(InvalidRecordException.Reason.DUPLICATE);
+      }
+      if (!group.equals(ticket.tableGroupId())) {
+        throw new InvalidRecordException(InvalidRecordException.Reason.MIXED_GROUPS);
+      }
+      if (!profile.equals(ticket.profileFingerprint())) {
+        throw new InvalidRecordException(InvalidRecordException.Reason.PROFILE);
+      }
+      if (ticket.generation() > generation) {
+        throw new InvalidRecordException(InvalidRecordException.Reason.FUTURE_GENERATION);
+      }
+      if (ticket.ownerEpoch() > ownerEpoch) {
+        throw new InvalidRecordException(InvalidRecordException.Reason.FUTURE_EPOCH);
+      }
+    }
   }
 
   private static void validatePhysicalSummary(Optional<PhysicalCompactionSummary> summary, ByteKey profile,

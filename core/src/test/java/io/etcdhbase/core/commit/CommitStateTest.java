@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.BackupWriterTicket.AdmissionException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Collections;
@@ -297,10 +298,13 @@ class CommitStateTest {
     var frozen = admitted.beginBackupMaintenance(operationId);
 
     assertEquals(1, frozen.backupWriterTickets().size());
-    assertThrows(IllegalStateException.class, () -> frozen.admitBackupWriter(new BackupWriterTicket(
-        UUID.fromString("00000000-0000-0000-0000-000000000060"), "test-group", FINGERPRINT,
-        frozen.backupFenceGeneration(), frozen.ownerInstance().orElseThrow(), frozen.ownerEpoch(),
-        BackupWriterTicket.Kind.GC)));
+    assertEquals(AdmissionException.Reason.DUPLICATE, assertThrows(AdmissionException.class,
+        () -> admitted.admitBackupWriter(ticket)).reason());
+    var blocked = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000060"),
+        "test-group", FINGERPRINT, frozen.backupFenceGeneration(), frozen.ownerInstance().orElseThrow(),
+        frozen.ownerEpoch(), BackupWriterTicket.Kind.GC);
+    assertEquals(AdmissionException.Reason.FENCED, assertThrows(AdmissionException.class,
+        () -> frozen.admitBackupWriter(blocked)).reason());
     assertThrows(IllegalStateException.class, () -> frozen.abortBackupMaintenance(operationId));
 
     var drained = frozen.releaseBackupWriter(ticket.ticketId());
@@ -375,10 +379,11 @@ class CommitStateTest {
 
     assertEquals(ready.ownerEpoch() + 1, takeover.ownerEpoch());
     assertEquals(ticket, takeover.backupWriterTickets().getFirst());
-    assertThrows(IllegalStateException.class, () -> takeover.admitBackupWriter(
-        new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000109"),
-            "table-group", FINGERPRINT, generation, ticket.ownerInstance(), ticket.ownerEpoch(),
-            BackupWriterTicket.Kind.GC)));
+    var stale = new BackupWriterTicket(UUID.fromString("00000000-0000-0000-0000-000000000109"),
+        "table-group", FINGERPRINT, generation, ticket.ownerInstance(), ticket.ownerEpoch(),
+        BackupWriterTicket.Kind.GC);
+    assertEquals(AdmissionException.Reason.STALE, assertThrows(AdmissionException.class,
+        () -> takeover.admitBackupWriter(stale)).reason());
   }
 
   @Test
@@ -441,7 +446,8 @@ class CommitStateTest {
         "table-group", FINGERPRINT, generation, "owner-b", current.ownerEpoch(),
         BackupWriterTicket.Kind.PRODUCER);
     assertEquals(CommitState.MAX_BACKUP_WRITER_TICKETS, current.backupWriterTickets().size());
-    assertThrows(IllegalStateException.class, () -> current.admitBackupWriter(fresh));
+    assertEquals(AdmissionException.Reason.LIMIT, assertThrows(AdmissionException.class,
+        () -> current.admitBackupWriter(fresh)).reason());
     assertEquals(ready.backupWriterTickets(), current.backupWriterTickets());
   }
 

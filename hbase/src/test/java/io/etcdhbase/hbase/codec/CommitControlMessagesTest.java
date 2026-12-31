@@ -2,6 +2,7 @@ package io.etcdhbase.hbase.codec;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,6 +11,7 @@ import com.google.protobuf.UnknownFieldSet;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.BackupWriterTicket;
+import io.etcdhbase.core.commit.BackupWriterTicket.InvalidRecordException;
 import io.etcdhbase.core.commit.InvocationId;
 import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.PhysicalCompactionSummary;
@@ -192,6 +194,41 @@ class CommitControlMessagesTest {
         .setBackupMaintenance(wire.getBackupMaintenance().toBuilder()
             .setPhase(CommitProtos.BackupMaintenancePhase.BACKUP_MAINTENANCE_CUT_ESTABLISHED)
             .setCutSequence(0).setCutRevision(7)).build().toByteArray()));
+  }
+
+  @Test
+  void corruptWriterTicketsKeepTheirReasonAcrossControlDecoding() throws Exception {
+    var state = CommitState.restore(CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION, FINGERPRINT,
+        Optional.of("owner"), 3, 10_000, 100, 50, 30, 50, 30, Optional.empty(), 10,
+        Optional.of(ByteKey.copyOf(new byte[16])), Optional.empty(), 1, true, 4,
+        Optional.of(INVOCATION), Optional.empty(), Optional.empty(), java.util.List.of(), 1);
+    var ticket = new BackupWriterTicket(UUID.randomUUID(), "group", FINGERPRINT, 1,
+        "owner", 3, BackupWriterTicket.Kind.GC);
+    var wire = CommitProtos.CommitControlState.parseFrom(
+        CommitControlMessages.encode(state.admitBackupWriter(ticket)));
+    var original = wire.getBackupWriterTickets(0);
+    assertInvalidTicket(wire.toBuilder().addBackupWriterTickets(original), InvalidRecordException.Reason.DUPLICATE);
+    assertInvalidTicket(wire.toBuilder().addAllBackupWriterTickets(
+        java.util.Collections.nCopies(CommitState.MAX_BACKUP_WRITER_TICKETS, original)),
+        InvalidRecordException.Reason.LIMIT);
+    assertInvalidTicket(wire.toBuilder().addBackupWriterTickets(original.toBuilder()
+        .setTicketId(ByteString.copyFrom(new byte[16])).setTableGroupId("other")),
+        InvalidRecordException.Reason.MIXED_GROUPS);
+    assertInvalidTicket(wire.toBuilder().setBackupWriterTickets(0, original.toBuilder()
+        .setGeneration(2)), InvalidRecordException.Reason.FUTURE_GENERATION);
+    assertInvalidTicket(wire.toBuilder().setBackupWriterTickets(0, original.toBuilder()
+        .setOwnerEpoch(4)), InvalidRecordException.Reason.FUTURE_EPOCH);
+    byte[] other = new byte[32];
+    other[0] = 1;
+    assertInvalidTicket(wire.toBuilder().setBackupWriterTickets(0, original.toBuilder()
+        .setProfileFingerprint(ByteString.copyFrom(other))), InvalidRecordException.Reason.PROFILE);
+  }
+
+  private static void assertInvalidTicket(CommitProtos.CommitControlState.Builder wire,
+      InvalidRecordException.Reason expected) {
+    var failure = assertThrows(IllegalArgumentException.class,
+        () -> CommitControlMessages.decode(wire.build().toByteArray()));
+    assertEquals(expected, assertInstanceOf(InvalidRecordException.class, failure.getCause()).reason());
   }
 
   @Test

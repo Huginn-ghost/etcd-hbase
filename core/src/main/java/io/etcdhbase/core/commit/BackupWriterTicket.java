@@ -22,6 +22,36 @@ public record BackupWriterTicket(UUID ticketId, String tableGroupId,
     }
   }
 
+  /** Admission was rejected before a new ticket could be persisted. */
+  public static final class AdmissionException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    public enum Reason { FENCED, STALE, LIMIT, DUPLICATE, INCOMPLETE_FORMAT }
+
+    private final Reason reason;
+
+    public AdmissionException(Reason reason) {
+      super("backup writer admission rejected: " + reason.name());
+      this.reason = reason;
+    }
+
+    public Reason reason() { return reason; }
+  }
+
+  /** The ticket set is inconsistent with the control row that carries it. */
+  public static final class InvalidRecordException extends IllegalArgumentException {
+    private static final long serialVersionUID = 1L;
+    public enum Reason { LIMIT, DUPLICATE, MIXED_GROUPS, PROFILE, FUTURE_GENERATION, FUTURE_EPOCH }
+
+    private final Reason reason;
+
+    public InvalidRecordException(Reason reason) {
+      super("invalid backup writer ticket record: " + reason.name());
+      this.reason = reason;
+    }
+
+    public Reason reason() { return reason; }
+  }
+
   public enum Kind {
     OWNER_MUTATION,
     LEASE_GRANT,

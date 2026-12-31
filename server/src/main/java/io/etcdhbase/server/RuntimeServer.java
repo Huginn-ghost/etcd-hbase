@@ -1,5 +1,6 @@
 package io.etcdhbase.server;
 
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.core.lease.LeaseTimeSource;
@@ -573,8 +574,20 @@ public final class RuntimeServer implements AutoCloseable {
         .orElse("");
     String category = startup.isPresent() ? "startup" : failureCategory(failure, causes);
     return "runtime server failed classes=[" + classNames + "] cause=" + causeName
-        + backendCategory + identityReason + startupFailure + bindingReason
+        + backendCategory + identityReason + startupFailure + bindingReason + ticketDiagnostic(causes)
         + (backendCategory.isEmpty() ? "" : startupGuardPath(causes)) + " category=" + category;
+  }
+
+  private static String ticketDiagnostic(List<Throwable> causes) {
+    for (Throwable cause : causes) {
+      if (cause instanceof BackupWriterTicket.AdmissionException admission) {
+        return " ticket_admission=" + admission.reason().name();
+      }
+      if (cause instanceof BackupWriterTicket.InvalidRecordException invalid) {
+        return " ticket_record=" + invalid.reason().name();
+      }
+    }
+    return "";
   }
 
   private static String startupGuardPath(List<Throwable> causes) {
