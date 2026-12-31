@@ -529,6 +529,22 @@ class SnapshotPinManagerTest {
   }
 
   @Test
+  void registrationExhaustionPreservesTheLastCasFailureAfterReadback() {
+    var records = new MemoryRecords();
+    var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofSeconds(2));
+    SnapshotPinManager manager = open(records, configuration, Clock.systemUTC());
+    try (var scope = RequestScope.withoutDeadline()) {
+      var timeout = new BackendFailure(BackendFailure.Category.TIMEOUT);
+      records.casFailure = timeout;
+      var exhausted = assertInstanceOf(BackendFailure.class,
+          failure(() -> manager.register(stableView(5), scope).join()));
+      assertEquals(BackendFailure.Category.UNKNOWN, exhausted.category());
+      assertEquals(timeout, exhausted.getCause());
+      assertTrue(manager.readBoundary(scope).join().protections().isEmpty());
+    }
+  }
+
+  @Test
   void unknownCasRepliesAreResolvedFromTheDurableSlot() {
     var records = new MemoryRecords();
     var configuration = new SnapshotPinConfiguration(1, 2, Duration.ofSeconds(2));
@@ -984,6 +1000,7 @@ class SnapshotPinManagerTest {
     private final AtomicInteger pausedReads = new AtomicInteger();
     private final AtomicBoolean loseCasReplyAfterWrite = new AtomicBoolean();
     private int refuseCasWrites;
+    private BackendFailure casFailure;
     private final AtomicBoolean loseSealReplyAfterWrite = new AtomicBoolean();
     private BackendFailure.Category failSealBeforeWrite;
     private Integer nextFailedShard;
@@ -1061,6 +1078,7 @@ class SnapshotPinManagerTest {
 
     private synchronized CompletableFuture<Boolean> compareAndSetNow(SystemRecordType type, ByteKey identity,
         Optional<ByteKey> expected, ByteKey replacement) {
+      if (casFailure != null) return CompletableFuture.failedFuture(casFailure);
       if (refuseCasWrites > 0) {
         refuseCasWrites--;
         return CompletableFuture.completedFuture(false);

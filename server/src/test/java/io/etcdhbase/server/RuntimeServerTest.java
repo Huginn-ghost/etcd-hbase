@@ -56,6 +56,16 @@ class RuntimeServerTest {
   }
 
   @Test
+  void unknownBackendOutcomeReportsNestedCategoryWithoutDisclosingMessages() {
+    var timeout = new BackendFailure(BackendFailure.Category.TIMEOUT, new IOException("private"));
+    var unknown = new BackendFailure(BackendFailure.Category.UNKNOWN, timeout);
+    String diagnostic = RuntimeServer.failureDiagnostic(unknown);
+    assertTrue(diagnostic.contains(" backend_category=UNKNOWN backend_cause_category=TIMEOUT "), diagnostic);
+    assertFalse(diagnostic.contains("private"), diagnostic);
+    assertFalse(RuntimeServer.failureDiagnostic(timeout).contains("backend_cause_category="));
+  }
+
+  @Test
   void failureDiagnosticIncludesBackendCategoryWithoutCauseMessage() {
     var failure = new IOException("private wrapper", new BackendFailure(
         BackendFailure.Category.RESOURCE_LIMIT, new IllegalStateException("private detail")));

@@ -837,13 +837,17 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
     return readShard(shard, scope)
         .handle((stored, readFailure) -> resolveObservedRegistration(stored, readFailure,
             shard, pinId, requirement, scope, priorFailure))
-        .thenCompose(resolved -> resolved != null
-        ? CompletableFuture.completedFuture(resolved)
-        // A lost whole-row compare-and-set means another owner wrote this shard between our read
-        // and our write. Yield for a jittered delay before competing again, so owners that start
-        // together cannot starve each other's registration.
-        : backoff(attempt)
-            .thenCompose(ignored -> registerAttempt(shard, pinId, requirement, scope, attempt)));
+        .thenCompose(resolved -> {
+          if (resolved != null) return CompletableFuture.completedFuture(resolved);
+          if (attempt >= MAX_CAS_ATTEMPTS) {
+            // Keep the ambiguous outcome even when the last CAS failed with a known timeout.
+            Throwable cause = priorFailure == null ? null : CompletionFailures.unwrapCompletion(priorFailure);
+            return failed(new BackendFailure(BackendFailure.Category.UNKNOWN, cause));
+          }
+          // Yield before competing for the same shard again.
+          return backoff(attempt)
+              .thenCompose(ignored -> registerAttempt(shard, pinId, requirement, scope, attempt));
+        });
   }
 
   private PinLease resolveObservedRegistration(StoredShard stored, Throwable readFailure, int shard,

@@ -544,13 +544,20 @@ public final class RuntimeServer implements AutoCloseable {
     Class<?> deepestClass = causes.getLast().getClass();
     String causeName = classes.contains(deepestClass.getName())
         ? deepestClass.getSimpleName() : "unknown";
-    String backendCategory = causes.stream()
+    var backendCategories = causes.stream()
         .filter(BackendFailure.class::isInstance)
         .map(BackendFailure.class::cast)
         .map(BackendFailure::category)
-        .findFirst()
-        .map(category -> " backend_category=" + category.name())
-        .orElse("");
+        .toList();
+    String backendCategory = backendCategories.isEmpty()
+        ? "" : " backend_category=" + backendCategories.getFirst().name();
+    if (!backendCategories.isEmpty() && backendCategories.getFirst() == BackendFailure.Category.UNKNOWN) {
+      backendCategory += backendCategories.stream()
+          .filter(category -> category != BackendFailure.Category.UNKNOWN)
+          .findFirst()
+          .map(category -> " backend_cause_category=" + category.name())
+          .orElse("");
+    }
     String identityReason = causes.stream()
         .filter(BackendIdentityException.class::isInstance)
         .map(BackendIdentityException.class::cast)
